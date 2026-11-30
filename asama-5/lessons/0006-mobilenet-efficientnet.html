@@ -1,0 +1,1051 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 06 — MobileNet ve EfficientNet: verimli CNN'ler</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0005-resnet-ailesi.html">← ResNet ailesi: ResNet, ResNet-D, ResNeXt</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0007-convnext.html">ConvNeXt: CNN'i yeniden tasarlamak →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 06 / 41</p>
+  <h1>MobileNet ve EfficientNet: verimli CNN'ler</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> ters artık bloğun ve SE bloğunun MAC ve parametre sayısını kâğıtta çıkarırsın; doğrusal darboğazın gerekçesini olasılıkla gösterirsin; \(\alpha\beta^2\gamma^2 \approx 2\) kısıtını türetirsin; bir modelin gecikmesini doğru ölçer ve FLOP, parametre ve gecikmenin neden ayrı şeyler olduğunu sayıyla açıklarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 02): Derinlik ayrık evrişimin (depthwise separable convolution) MAC sayısı standart evrişimin kaçta kaçıdır?</summary>
+  <p>Standart \(k\times k\) evrişim her çıkış konumunda \(C_{in}C_{out}k^2\) MAC yapar. Derinlik adımı \(C_{in}k^2\), noktasal (pointwise) adım \(C_{in}C_{out}\) yapar. Oran \((C_{in}k^2 + C_{in}C_{out})/(C_{in}C_{out}k^2) = 1/C_{out} + 1/k^2\). \(k=3\), \(C_{out}=128\) için yaklaşık \(0{,}119\): sekiz kattan fazla kazanç.</p></details>
+  <details><summary>Soru 2 (Ders 05): ResNet darboğaz bloğunda (bottleneck block) kanal sayısı nasıl değişir? Kısayol hangi uçları birleştirir?</summary>
+  <p>Düzen 1×1 → 3×3 → 1×1'dir. İlk 1×1 kanalı daraltır (ör. 256 → 64), 3×3 dar uzayda çalışır, son 1×1 kanalı geri genişletir (64 → 256). Kısayol <em>geniş</em> uçları (256 kanal) birleştirir. Bu derste düzen tersine döner.</p></details>
+  <details><summary>Soru 3 (Ders 02): Aynı MAC sayısına sahip iki katmanın süresi neden farklı olabilir?</summary>
+  <p>Süreyi yalnız aritmetik belirlemez. Her katman girdisini okur ve çıktısını belleğe yazar. MAC başına okunan bayt çoksa işlemci veri bekler. Ders 02'de CPU'da derinlik evrişimi, MAC oranından çok daha yavaş çıktı. Bu derste aynı olguyu GPU'da ve bütün modellerde ölçeceğiz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>ResNet-50 bir 224×224 görüntü için yaklaşık 4,1 milyar MAC (çarpma-toplama, multiply-accumulate) yapar ve 25,6 milyon parametre taşır. Telefon, kamera ve gömülü kartta (kenar cihazı, edge device) bu bütçe çoğu zaman yoktur. Sınırlar dörttür: gecikme (latency), enerji, bellek ve model boyutu.</p>
+  <ul>
+    <li><strong>MobileNetV1</strong> standart evrişimi derinlik ayrık bloğa böldü; maliyet yaklaşık 8–9 kat düştü.</li>
+    <li><strong>MobileNetV2</strong> bloğu tersine çevirdi: ince giriş, geniş iç katman, ince ve <em>doğrusal</em> çıkış.</li>
+    <li><strong>MobileNetV3</strong> sıkıştır-uyar (squeeze-and-excitation, SE) bloğunu ve h-swish aktivasyonunu ekledi; mimariyi arama ile buldu.</li>
+    <li><strong>EfficientNet</strong> tek bir taban ağı derinlik, genişlik ve çözünürlükte birlikte büyüttü (bileşik ölçekleme, compound scaling).</li>
+  </ul>
+  <p>Bu derste bir tuzak da var. MAC sayısını düşürmek, gecikmeyi aynı oranda düşürmez. MobileNetV3-Large, ResNet-50'den 19 kat az MAC yapar. Bu makinenin GPU'sunda batch 1 ile ondan daha hızlı değildir. Nedenini ölçerek göreceğiz.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Ters darboğaz.</strong> ResNet darboğazı pahalı 3×3 evrişimi ucuzlatmak için kanalı daraltır. MobileNetV2'de 3×3 evrişim derinlik evrişimidir; kanal başına tek süzgeçtir ve çok ucuzdur. O hâlde onu <em>geniş</em> uzayda çalıştırmak akıllıcadır. Blok ince girer, genişler, süzer ve tekrar incelir. Kısayol ince uçları birleştirir (Şekil 1).</p>
+<figure>
+<svg viewBox="0 0 640 290" role="img" aria-label="Klasik darboğaz ile ters artık bloğun kanal genişlikleri">
+<defs><marker id="ok06a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="170" y="20" text-anchor="middle">Klasik darboğaz (ResNet)</text>
+<rect class="kutu" x="70" y="34" width="200" height="26" rx="4"/><text x="170" y="52" text-anchor="middle">256</text>
+<path class="cizgi" d="M170,60 L170,92" marker-end="url(#ok06a)"/><text class="kucuk" x="178" y="81">1×1, ReLU</text>
+<rect class="kutu" x="140" y="94" width="60" height="26" rx="4"/><text x="170" y="112" text-anchor="middle">64</text>
+<path class="cizgi" d="M170,120 L170,152" marker-end="url(#ok06a)"/><text class="kucuk" x="178" y="141">3×3, ReLU</text>
+<rect class="kutu" x="140" y="154" width="60" height="26" rx="4"/><text x="170" y="172" text-anchor="middle">64</text>
+<path class="cizgi" d="M170,180 L170,212" marker-end="url(#ok06a)"/><text class="kucuk" x="178" y="201">1×1</text>
+<rect class="kutu" x="70" y="214" width="200" height="26" rx="4"/><text x="170" y="232" text-anchor="middle">256 (+ kısayol)</text>
+<path class="cizgi" d="M270,47 L295,47 L295,227 L272,227" marker-end="url(#ok06a)"/>
+<text class="kucuk soluk" x="170" y="262" text-anchor="middle">kısayol geniş uçları birleştirir</text>
+<text x="470" y="20" text-anchor="middle">Ters artık blok (MobileNetV2)</text>
+<rect class="kutu" x="445" y="34" width="50" height="26" rx="4"/><text x="470" y="52" text-anchor="middle">24</text>
+<path class="cizgi" d="M470,60 L470,92" marker-end="url(#ok06a)"/><text class="kucuk" x="478" y="81">1×1 genişlet, ReLU6</text>
+<rect class="zemin1" x="360" y="94" width="220" height="26" rx="4"/><text x="470" y="112" text-anchor="middle">144 = 6 × 24</text>
+<path class="cizgi" d="M470,120 L470,152" marker-end="url(#ok06a)"/><text class="kucuk" x="478" y="141">3×3 derinlik, ReLU6</text>
+<rect class="zemin1" x="360" y="154" width="220" height="26" rx="4"/><text x="470" y="172" text-anchor="middle">144</text>
+<path class="cizgi" d="M470,180 L470,212" marker-end="url(#ok06a)"/><text class="kucuk" x="478" y="201">1×1 izdüşüm, doğrusal</text>
+<rect class="zemin3" x="445" y="214" width="50" height="26" rx="4"/><text x="470" y="232" text-anchor="middle">24</text>
+<path class="cizgi" d="M495,47 L615,47 L615,227 L497,227" marker-end="url(#ok06a)"/>
+<text class="kucuk soluk" x="470" y="262" text-anchor="middle">kısayol ince uçları birleştirir</text>
+<text class="kucuk soluk" x="470" y="278" text-anchor="middle">yeşil kutu: doğrusal darboğaz</text>
+</svg>
+<figcaption>Şekil 1. Kutu genişliği kanal sayısını gösterir. Solda ResNet darboğazı: geniş → dar → geniş; pahalı 3×3 dar uzayda. Sağda MobileNetV2 ters artık bloğu (MobileNetV2 Şekil 3 ve Tablo 1): ince → geniş → ince; ucuz derinlik evrişimi geniş uzayda. Son 1×1 katmanında aktivasyon yoktur.</figcaption>
+</figure>
+  <p><strong>Doğrusal darboğaz.</strong> ReLU negatif koordinatı sıfıra çeker. Az boyutlu bir uzayda bu, bilgiyi geri dönüşsüz siler: iki farklı girdi aynı çıktıya düşer. Çok boyutlu uzayda ise bilgi başka koordinatlarda yaşamaya devam eder. Bu yüzden ReLU yalnız geniş katmanlarda kalır; ince izdüşüm katmanı doğrusaldır.</p>
+  <p><strong>Kanal dikkati.</strong> Evrişim yalnız yerel pencereye bakar. SE bloğu bütün görüntünün özetinden her kanal için 0 ile 1 arasında bir kapı (gate) üretir. Örneğin "bu görüntüde gökyüzü yok" bilgisi, gökyüzü kanallarını kısar (Şekil 2).</p>
+<figure>
+<svg viewBox="0 0 640 190" role="img" aria-label="Sıkıştır-uyar bloğunun akışı">
+<defs><marker id="ok06b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="10" y="40" width="80" height="44" rx="6"/><text x="50" y="58" text-anchor="middle">X</text><text class="kucuk" x="50" y="76" text-anchor="middle">C×H×W</text>
+<path class="cizgi" d="M90,62 L118,62" marker-end="url(#ok06b)"/>
+<rect class="zemin2" x="120" y="40" width="110" height="44" rx="6"/><text x="175" y="58" text-anchor="middle">sıkıştır</text><text class="kucuk" x="175" y="76" text-anchor="middle">uzamsal ortalama</text>
+<path class="cizgi" d="M230,62 L258,62" marker-end="url(#ok06b)"/><text class="kucuk soluk" x="244" y="34" text-anchor="middle">z ∈ ℝ^C</text>
+<rect class="kutu" x="260" y="40" width="100" height="44" rx="6"/><text x="310" y="58" text-anchor="middle">W₁, ReLU</text><text class="kucuk" x="310" y="76" text-anchor="middle">C → C/r<tspan baseline-shift="sub" font-size="70%">SE</tspan></text>
+<path class="cizgi" d="M360,62 L388,62" marker-end="url(#ok06b)"/>
+<rect class="kutu" x="390" y="40" width="100" height="44" rx="6"/><text x="440" y="58" text-anchor="middle">W₂, kapı</text><text class="kucuk" x="440" y="76" text-anchor="middle">C/r<tspan baseline-shift="sub" font-size="70%">SE</tspan> → C</text>
+<path class="cizgi" d="M490,62 L522,62" marker-end="url(#ok06b)"/><text class="kucuk soluk" x="506" y="34" text-anchor="middle">s ∈ (0,1)^C</text>
+<circle class="kutu" cx="540" cy="62" r="16"/><text x="540" y="67" text-anchor="middle">×</text>
+<path class="cizgi" d="M556,62 L578,62" marker-end="url(#ok06b)"/>
+<rect class="zemin3" x="580" y="40" width="54" height="44" rx="6"/><text x="607" y="67" text-anchor="middle">Y</text>
+<path class="cizgi" d="M50,84 L50,140 L540,140 L540,80" marker-end="url(#ok06b)"/>
+<text class="kucuk soluk" x="300" y="158" text-anchor="middle">X olduğu gibi gelir; kanal c, s_c ile çarpılır</text>
+<text class="kucuk soluk" x="300" y="178" text-anchor="middle">kapı: sigmoid (EfficientNet) ya da h-sigmoid (MobileNetV3)</text>
+</svg>
+<figcaption>Şekil 2. SE bloğu. Sıkıştır: her kanalın uzamsal ortalaması. Uyar: iki katmanlı küçük ağ ve kapı. Ölçekle: her kanal kendi kapı değeriyle çarpılır. MobileNetV3 Şekil 4'teki yerleşim: SE derinlik evrişiminden sonra, geniş temsil üzerindedir.</figcaption>
+</figure>
+  <p><strong>Bileşik ölçekleme.</strong> Daha büyük görüntüde nesne daha çok piksele yayılır. Onu görmek için daha geniş alıcı alan (daha çok katman) ve daha ince desenler için daha çok kanal gerekir. Üç boyutu ayrı ayrı büyütmek çabuk doyar. EfficientNet üçünü sabit oranlarla birlikte büyütür.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Gösterim. Bir evrişim katmanının çıkışı \(h\times w\) uzamsal boyutludur; giriş kanalı \(d_i\), çıkış kanalı \(d_j\), çekirdek \(k\times k\)'dir (MobileNetV2 §3.1'in gösterimi). MAC: bir çarpma ve bir toplama. FLOP genelde \(2\times\) MAC'tir. Batch boyutu 1 kabul edilir. Sapma (bias) ve BatchNorm'un MAC'i ihmal edilir.</p>
+
+  <h3>1. MobileNetV1: derinlik ayrık blok ve genişlik çarpanı</h3>
+  <p>Türetme Ders 02'dedir; burada sonucu kuruyoruz. Standart evrişimin maliyeti (MobileNetV2 §3.1):</p>
+  \[ \mathrm{MAC}_{\text{std}} = h\,w\,d_i\,d_j\,k^2 \]
+  <p>Derinlik ayrık evrişimin maliyeti (MobileNetV2 §3.1, Denklem 1):</p>
+  \[ \mathrm{MAC}_{\text{ayrık}} = \underbrace{h\,w\,d_i\,k^2}_{\text{derinlik}} + \underbrace{h\,w\,d_i\,d_j}_{\text{noktasal}} = h\,w\,d_i\,(k^2 + d_j) \]
+  <p>Oran \(1/d_j + 1/k^2\)'dir. Makalenin dipnotu kazancı tam olarak \(k^2 d_j/(k^2+d_j)\) diye yazar; bu, oranın tersidir. \(k=3\) ve büyük \(d_j\) için kazanç 9'a yaklaşır (D2L §7.5.1.1, Denklem 7.6).</p>
+  <p><strong>V1 bloğu.</strong> 3×3 derinlik evrişimi → BatchNorm → ReLU → 1×1 noktasal evrişim → BatchNorm → ReLU. Örnek seyreltme ayrı havuzlamayla değil, adımı 2 olan derinlik evrişimiyle yapılır. Ağ, tek bir standart kök evrişimiyle başlar ve küresel ortalama havuzlama ile tek tam bağlı katmanla biter (D2L §7.5.1.2). D2L'ye göre ImageNet'te VGG-16'ya 1 puan yaklaşır: 0,57 milyar MAC ve 4,2 milyon parametre.</p>
+  <p><strong>Genişlik çarpanı (width multiplier).</strong> Her katmanın kanal sayısı aynı \(\omega \in (0, 1]\) ile çarpılır. (V1 makalesi bunu \(\alpha\) ile gösterir. EfficientNet'te \(\alpha\) derinlik katsayısı olduğu için burada \(\omega\) yazıyoruz.) Maliyeti adım adım bulalım:</p>
+  <ol class="adim">
+    <li><strong>Derinlik terimi.</strong> \(d_i \to \omega d_i\): \(h\,w\,(\omega d_i)\,k^2 = \omega\cdot h\,w\,d_i\,k^2\). Doğrusal.</li>
+    <li><strong>Noktasal terim.</strong> \(d_i \to \omega d_i\), \(d_j \to \omega d_j\): \(h\,w\,(\omega d_i)(\omega d_j) = \omega^2\cdot h\,w\,d_i\,d_j\). Karesel.</li>
+    <li><strong>Topla.</strong> \(\mathrm{MAC}(\omega) = \omega\, h w d_i k^2 + \omega^2\, h w d_i d_j\). \(d_j \gg k^2\) iken ikinci terim baskındır; maliyet yaklaşık \(\omega^2\) ile ölçeklenir.</li>
+    <li><strong>Parametre.</strong> Aynı mantık: \(\omega d_i k^2 + \omega^2 d_i d_j\). Yine yaklaşık \(\omega^2\).</li>
+  </ol>
+  <p>Çözünürlük çarpanı \(\rho\) girdiyi küçültür: \(h, w \to \rho h, \rho w\). MAC \(\rho^2\) ile düşer; parametre değişmez. MobileNetV2 §4 bu iki düğmeyi "ödünleşim hiperparametresi" olarak kullanır: çözünürlük 96–224, genişlik 0,35–1,4. Bir ayrıntı: \(\omega &lt; 1\) iken son evrişim katmanı (1280 kanal) küçültülmez.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: V1</span>Derinlik ayrık blok maliyeti \(h w d_i(k^2+d_j)\); kazanç \(\approx k^2\). Genişlik çarpanı maliyeti \(\omega\) ile \(\omega^2\) arasında, pratikte \(\approx\omega^2\) düşürür; çözünürlük çarpanı \(\rho^2\) düşürür.</div>
+
+  <h3>2. MobileNetV2: ters artık blok</h3>
+  <p>Blok \(d'\) kanaldan \(d''\) kanala gider; genişletme oranı (expansion ratio) \(t\), adım \(s\), derinlik çekirdeği \(k\)'dir (MobileNetV2 Tablo 1):</p>
+  <table>
+    <tr><th>Girdi</th><th>İşlem</th><th>Çıkış</th></tr>
+    <tr><td>\(h\times w\times d'\)</td><td>1×1 evrişim, ReLU6</td><td>\(h\times w\times t d'\)</td></tr>
+    <tr><td>\(h\times w\times t d'\)</td><td>\(k\times k\) derinlik, adım \(s\), ReLU6</td><td>\(\tfrac{h}{s}\times\tfrac{w}{s}\times t d'\)</td></tr>
+    <tr><td>\(\tfrac{h}{s}\times\tfrac{w}{s}\times t d'\)</td><td>1×1 evrişim, <strong>doğrusal</strong></td><td>\(\tfrac{h}{s}\times\tfrac{w}{s}\times d''\)</td></tr>
+  </table>
+  <p>Kısayol yalnız \(s=1\) ve \(d'=d''\) iken eklenir (MobileNetV2 Şekil 4: kısayol yalnız adım 1 blokta vardır; MobileNetV3 §3 kanal koşulunu yazar). \(t\) bloğun <em>girdi</em> kanalına uygulanır: 64 kanaldan 128 kanala giden blokta iç katman \(64\cdot 6 = 384\) kanaldır (MobileNetV2 §4). Makale \(t = 6\) kullanır; 5 ile 10 arası neredeyse aynı sonucu verir.</p>
+  <p><strong>MAC türetmesi.</strong> Her katmanın MAC'i "çıkış konumu sayısı × konum başına MAC"tır.</p>
+  <ol class="adim">
+    <li><strong>Genişletme 1×1.</strong> Çıkış \(h\,w\) konum, her konumda \(t d'\) çıkış kanalı, her biri \(d'\) girdi okur: \(h\,w\,d'\,(t d')\).</li>
+    <li><strong>Derinlik \(k\times k\).</strong> Çıkış \(\tfrac{h}{s}\tfrac{w}{s}\) konum, \(t d'\) kanal, her kanal kendi \(k^2\) ağırlığını kullanır: \(\tfrac{hw}{s^2}\,(t d')\,k^2\).</li>
+    <li><strong>İzdüşüm 1×1.</strong> \(\tfrac{hw}{s^2}\) konum, \(d''\) çıkış, her biri \(t d'\) girdi okur: \(\tfrac{hw}{s^2}\,(t d')\,d''\).</li>
+    <li><strong>Topla.</strong> \[ \mathrm{MAC} = h\,w\,d'\,t\left(d' + \frac{k^2 + d''}{s^2}\right) \]</li>
+    <li><strong>\(s=1\) özel durumu.</strong> \(\mathrm{MAC} = h\,w\,d'\,t\,(d' + k^2 + d'')\). Bu, MobileNetV2 §3.3'teki formülün aynısıdır.</li>
+  </ol>
+  <p>Makale formülü adım 1 içindir. \(s=2\) blokta derinlik ve izdüşüm dört kat az konumda çalışır; makale formülü bu blokta maliyeti fazla sayar. Elle örnekte iki durumu sayıyla göreceğiz.</p>
+  <p><strong>Parametre.</strong> Evrişim ağırlıkları: \(d'\cdot t d' + t d'\cdot k^2 + t d'\cdot d''\). Her BatchNorm kanal başına \(\gamma\) ve \(\beta\) ekler: \(2(t d' + t d' + d'')\). Evrişimlerde sapma yoktur; BN'nin \(\beta\)'sı onun işini görür.</p>
+  <p><strong>Bellek.</strong> Bloklar arasında yalnız ince tensör saklanır. Geniş iç tensör (\(t d'\) kanal) blok içinde parça parça hesaplanabilir; bu yüzden çıkarımda tepe bellek küçüktür (MobileNetV2 §5.1 ve Tablo 3: 16 bit aktivasyonla tepe 400K, MobileNetV1'de 1600K). Klasik artık blokta kısayol geniş tensörleri birleştirdiği için geniş tensörün tamamı bellekte durmak zorundadır.</p>
+  <p><strong>Bilgi akışı yorumu.</strong> MobileNetV2 §3.4: darboğaz kanal sayısı ağın <em>kapasitesi</em>, iç katmanın dönüşümü <em>ifade gücü</em>dür. Ters artık blok ikisini ayırır. İç derinlik 0 olursa blok kısayol sayesinde özdeşliktir. \(t &lt; 1\) olursa klasik artık bloğa döner.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: ters artık blok</span>\(\mathrm{MAC} = h w d' t\,(d' + (k^2 + d'')/s^2)\). Kısayol ince uçlarda; son 1×1 doğrusal; ReLU6 yalnız geniş katmanlarda.</div>
+
+  <h3>3. Doğrusal darboğaz: ReLU düşük boyutta neden bilgi kaybettirir</h3>
+  <p>MobileNetV2 Ek A, \(x\in\mathbb{R}^n\) (bir pikselin \(n\) kanalı) ve \(B\in\mathbb{R}^{m\times n}\) için \(\mathrm{ReLU}(Bx)\) işlecini inceler. \(m\) genişletilmiş boyuttur.</p>
+  <p><strong>Önerme 1 (Ek A, Lemma 1).</strong> \(S(X) = \{\mathrm{ReLU}(x) : x\in X\}\) kümesinin hacmi sıfırdan büyükse, \(S(X)\)'in iç bölgesi \(X\)'in alt kümesidir.</p>
+  <ol class="adim">
+    <li>\(y\), \(S(X)\)'in bir iç noktası olsun. ReLU'nun görüntüsünde negatif koordinat yoktur.</li>
+    <li>Bir koordinatı tam 0 olan nokta iç nokta olamaz: o koordinatta az negatif yöne gidince küme dışına çıkılır. O hâlde bütün \(y_i &gt; 0\).</li>
+    <li>\(y\in S(X)\) olduğundan \(y = \mathrm{ReLU}(x)\) olan bir \(x\in X\) vardır. Her \(i\) için \(y_i &gt; 0\); ReLU yalnız pozitif girdiye pozitif değer verir, o hâlde \(x_i &gt; 0\) ve \(x_i = y_i\). Demek ki \(x = y\), yani \(y\in X\). \(\blacksquare\)</li>
+  </ol>
+  <p>Yorum: ReLU'dan sonra "hacim koruyan" kısım aslında doğrusal dönüşümden geçmiştir. Doğrusal olmayanlık yalnız sıfırlanan, yani çöken kısımda iş görür. Çöken kısım ise bilgi kaybıdır.</p>
+  <p><strong>Önerme 2 (Ek A, Lemma 2, ReLU'nun tersinirliği).</strong> \(y_0 = \mathrm{ReLU}(Bx_0)\) olsun. \(y_0 = \mathrm{ReLU}(Bx)\) denkleminin \(x\)'e göre tek çözümü olması için gerek ve yeter koşul: \(y_0\)'ın en az \(n\) sıfırdan farklı koordinatı olması ve bu koordinatlara karşılık gelen satırlar arasında \(n\) doğrusal bağımsız satır bulunması. "Gerek" yönü için bir varsayım gerekir: \(y_0\)'ın sıfır koordinatlarında \((Bx_0)_i &lt; 0\) olsun, yani \((Bx_0)_i = 0\) olmasın. Gauss \(B\)'de ve \(x_0 \ne 0\) için bu olasılık 1 ile sağlanır.</p>
+  <ol class="adim">
+    <li>\(T\): \(y_0\)'ın pozitif koordinatlarının indis kümesi. \(B_T\): \(B\)'nin bu satırları. Bu koordinatlarda ReLU özdeşliktir: \(y_T = B_T x_0\).</li>
+    <li><strong>\(\mathrm{rank}(B_T) &lt; n\) ise (özellikle \(|T| &lt; n\)).</strong> \(B_T\)'nin sıfır uzayında bir \(v \ne 0\) vardır. \(x_\epsilon = x_0 + \epsilon v\) olsun. \(T\)'de \(B_T x_\epsilon = B_T x_0 = y_T\); bu koordinatlar pozitif kalır. \(T\) dışında varsayım gereği \((Bx_0)_i &lt; 0\); küçük \(|\epsilon|\) için \((Bx_\epsilon)_i\) da negatif kalır ve ReLU onu 0 yapar. O hâlde her küçük \(\epsilon\) için \(x_\epsilon\) da çözümdür. Sonsuz çözüm vardır: bilgi kaybı.</li>
+    <li><strong>Varsayım neden gerekir.</strong> \((Bx_0)_i = 0\) olan koordinat \(\epsilon (Bv)_i\) olur. Tek böyle koordinat varsa \(\epsilon\)'un işaretini \(\epsilon (Bv)_i \le 0\) olacak biçimde seçeriz; sonuç değişmez. İki koordinat zıt yönde sınırlarsa hiçbir \(\epsilon \ne 0\) uymaz. Örnek: \(n=2\), \(x_0 = (1, 0)\), \(B\)'nin satırları \((1,0)\), \((0,1)\), \((0,-1)\). \(T = \{1\}\), \(\mathrm{rank}(B_T) = 1 &lt; 2\); ama \(v = (0,1)\) yönünde her \(\epsilon \ne 0\) bir koordinatı pozitif yapar ve çözüm tektir. Bu durumun Gauss \(B\)'de olasılığı 0'dır.</li>
+    <li><strong>\(|T| \ge n\) ve \(\mathrm{rank}(B_T) = n\) ise.</strong> İkinci bir çözüm \(x_1\) olsun. \(T\)'deki koordinatlar pozitif kalmalıdır, o yüzden \(B_T x_1 = y_T = B_T x_0\). \(B_T(x_1 - x_0) = 0\) ve tam sütun rütbesi \(x_1 = x_0\) verir. \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Çökme olasılığı (Ek A, Teorem 1'in nokta başına biçimi).</strong> Varsayımlar: \(x\ne 0\) sabit; \(B\)'nin elemanları bağımsız \(\mathcal{N}(0,1)\).</p>
+  <ol class="adim">
+    <li>\((Bx)_i = \sum_j B_{ij} x_j\). Bağımsız Gauss'ların doğrusal birleşimi Gauss'tur: \((Bx)_i \sim \mathcal{N}(0, \|x\|^2)\).</li>
+    <li>Farklı \(i\)'ler farklı satırları kullanır; satırlar bağımsızdır. O hâlde \((Bx)_1,\dots,(Bx)_m\) bağımsızdır.</li>
+    <li>Sıfır ortalamalı Gauss simetriktir: her koordinat 1/2 olasılıkla pozitiftir. Pozitif koordinat sayısı \(P \sim \mathrm{Binom}(m, 1/2)\).</li>
+    <li>Önerme 2'ye göre nokta \(P &lt; n\) iken çöker (rütbe koşulu Gauss \(B\)'de olasılık 1 ile sağlanır):
+    \[ \Pr(\text{çökme}) = \Pr(P &lt; n) = \frac{1}{2^m}\sum_{j=0}^{n-1}\binom{m}{j} \]</li>
+    <li>Teorem 1 ile karşılaştır: ortalama çöken hacim \(V - N_{m,n}V/2^m\), \(N_{m,n} = \sum_{k=0}^{m-n}\binom{m}{k}\). \(N_{m,n}\), en az \(n\) pozitif koordinatlı işaret desenlerinin sayısıdır (\(k\) negatif sayısı). \(1 - N_{m,n}/2^m\) tam olarak yukarıdaki olasılıktır.</li>
+    <li><strong>\(n=2\).</strong> \(\binom{m}{0}+\binom{m}{1} = 1+m\). \(\Pr(\text{çökme}) = (1+m)/2^m\): \(m=2\) için 0,75; \(m=3\) için 0,5; \(m=5\) için 0,1875; \(m=15\) için \(4{,}9\times10^{-4}\); \(m=30\) için \(2{,}9\times10^{-8}\).</li>
+  </ol>
+  <p>Sonuç: girdi boyutu \(n\)'ye göre çok geniş bir uzayda (\(m \gg n\)) ReLU neredeyse hiç bilgi kaybettirmez. Dar uzayda (\(m \approx n\)) ise noktaların çoğu çöker. Bu yüzden ReLU geniş katmana konur; \(t d' \to d''\) izdüşümü ince uzaya iner ve doğrusal kalır. Makalenin deneyi (§6.4, Şekil 6a): darboğazda doğrusal olmayanlık birkaç puan doğruluk kaybettirir. Makale bir noktayı da yazar: doğrusal darboğazlı model ifade gücü bakımından kesin olarak <em>daha zayıftır</em>; buna rağmen daha iyi sonuç verir. Kodun 2. bölümü olasılığı ve geri kurmayı ölçer.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: doğrusal darboğaz</span>\(n\) boyutlu nokta \(\mathrm{ReLU}(Bx)\) ile \(m\) boyuta gidince çökme olasılığı \(2^{-m}\sum_{j&lt;n}\binom{m}{j}\). Küçük \(m\)'de yüksek, büyük \(m\)'de sıfıra yakın. ReLU'yu genişte kullan, inceye doğrusal in.</div>
+
+  <h3>4. ReLU6</h3>
+  \[ \mathrm{ReLU6}(x) = \min(\max(0, x), 6) \]
+  <p>MobileNetV2 §4 bunu düşük duyarlıklı hesapta sağlamlık (robustness) için seçer. Gerekçe: çıktı aralığı sabittir, \([0, 6]\). 8 bitlik sabit noktalı (fixed-point) gösterimde aralık 256 düzeye bölünür; adım \(6/255 \approx 0{,}0235\) olur ve bütün katmanlar aynı ölçeği kullanabilir. Sınırsız ReLU'da tek bir büyük aktivasyon ölçeği büyütür ve küçük değerlerin çözünürlüğü kaybolur. Türev: \(0 &lt; x &lt; 6\) iken 1, dışında 0.</p>
+
+  <h3>5. SE bloğu: formül ve kanal dikkati</h3>
+  <p>Girdi \(X\in\mathbb{R}^{C\times H\times W}\). Azaltma oranı \(r_{\text{SE}}\) (makaleler \(r\) der; bu derste \(r\) çözünürlük katsayısıdır). \(\delta\) iç aktivasyon (ReLU ya da SiLU), \(g\) kapı (sigmoid ya da h-sigmoid).</p>
+  <ol class="adim">
+    <li><strong>Sıkıştır (squeeze).</strong> Kanal başına küresel ortalama: \(z_c = \dfrac{1}{HW}\sum_{i=1}^{H}\sum_{j=1}^{W} X_{c,i,j}\), \(z\in\mathbb{R}^C\).</li>
+    <li><strong>Uyar (excitation).</strong> \(s = g\big(W_2\,\delta(W_1 z + b_1) + b_2\big)\); \(W_1\in\mathbb{R}^{(C/r_{\text{SE}})\times C}\), \(W_2\in\mathbb{R}^{C\times (C/r_{\text{SE}})}\). Sigmoid kapıda \(s_c\in(0,1)\).</li>
+    <li><strong>Ölçekle.</strong> \(Y_{c,i,j} = s_c\,X_{c,i,j}\). Kanal \(c\)'nin her pikseli aynı sayıyla çarpılır.</li>
+  </ol>
+  <p><strong>Maliyet.</strong> Parametre: \(W_1\) için \(C\cdot C/r_{\text{SE}}\), \(W_2\) için \(C/r_{\text{SE}}\cdot C\), sapmalar \(C/r_{\text{SE}} + C\). Toplam \(2C^2/r_{\text{SE}} + C/r_{\text{SE}} + C\) (D2L §7.5.2.3: yaklaşık \(2C^2/r_{\text{SE}}\)). MAC: görüntü başına \(2C^2/r_{\text{SE}}\); piksel sayısından bağımsızdır. Ölçekleme \(CHW\) çarpma ekler ama ağırlık okumaz.</p>
+  <p><strong>Kanal dikkati yorumu.</strong> \(s\), girdinin bütününden hesaplanır ve kanalları yeniden ağırlıklandırır. Bu bir dikkat (attention) biçimidir: dikkat ağırlıkları uzamsal konum yerine kanal üzerindedir (UDL Böl. 10 notları; Böl. 12 notları SE'yi "dikkate benzer mekanizma" diye anar). BatchNorm'un \(\gamma\)'sı da kanalı ölçekler; ama \(\gamma\) eğitimden sonra sabittir. SE'nin ölçeği her görüntüde farklıdır: dinamiktir.</p>
+  <p><strong>Yerleşim.</strong> ResNet tabanlı SE bloğun sonuna konur. MobileNetV3 (§3, Şekil 4) ve MnasNet SE'yi derinlik evrişiminden sonra, geniş temsile koyar. MobileNetV3 §5.3: SE iç boyu genişletilmiş kanal sayısının 1/4'üdür. torchvision'ın EfficientNet uygulamasında iç boy <em>blok girdisinin</em> 1/4'üdür (\(t=6\) iken genişletilmiş kanalın 1/24'ü). Kodun 3. bölümü ikisini de birebir doğrular.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: SE</span>\(Y = X\odot g(W_2\delta(W_1\bar X + b_1)+b_2)\); parametre \(2C^2/r_{\text{SE}} + C/r_{\text{SE}} + C\), MAC \(2C^2/r_{\text{SE}}\). Girdiye bağlı kanal ağırlıklandırması.</div>
+
+  <h3>6. MobileNetV3: h-swish ve SE'nin yerleşimi</h3>
+  <p>Swish \(x\,\sigma(x)\) ReLU yerine konunca doğruluk artar; ama sigmoid mobil cihazda pahalıdır (MobileNetV3 §5.2). Çözüm parçalı doğrusal yaklaşımdır:</p>
+  \[ \text{h-sigmoid}(x) = \frac{\mathrm{ReLU6}(x+3)}{6}, \qquad \text{h-swish}(x) = x\,\frac{\mathrm{ReLU6}(x+3)}{6} \]
+  <p>h-swish'i parça parça açalım.</p>
+  <ol class="adim">
+    <li>\(x \le -3\): \(x+3\le 0\), ReLU6 sıfır verir. h-swish \(=0\).</li>
+    <li>\(-3 &lt; x &lt; 3\): \(0 &lt; x+3 &lt; 6\), ReLU6 özdeşlik. h-swish \(= x(x+3)/6\). Bu bir paraboldür.</li>
+    <li>\(x \ge 3\): ReLU6 6'da doyar. h-swish \(= x\).</li>
+    <li><strong>Süreklilik.</strong> \(x=-3\): \((-3)(0)/6 = 0\). \(x = 3\): \(3\cdot 6/6 = 3\). Parçalar birleşir.</li>
+    <li><strong>Türev.</strong> Ortada \((2x+3)/6\). \(x=-3\)'te soldan 0, sağdan \(-0{,}5\); \(x=3\)'te soldan 1,5, sağdan 1. Türev bu iki noktada sıçrar (ReLU'nun 0'daki köşesi gibi).</li>
+    <li><strong>En küçük değer.</strong> \((2x+3)/6 = 0 \Rightarrow x = -1{,}5\); değer \((-1{,}5)(1{,}5)/6 = -0{,}375\). Swish'in en küçüğü yaklaşık \(-0{,}278\)'dir.</li>
+  </ol>
+  <p>Makaledeki gerekçeler: ReLU6 her yazılım ve donanımda vardır; nicemlenmiş (quantized) kipte sigmoid yaklaşımlarının farklılığından doğan duyarlık kaybı olmaz; parçalı uygulama bellek erişimini azaltır. Ayrıca aktivasyonun maliyeti derinlikte azalır (çözünürlük düşer); swish'in faydasının çoğu derin katmanlardan gelir. Bu yüzden V3 h-swish'i yalnız ağın ikinci yarısında ve kökte kullanır (Tablo 1: HS ve RE sütunu).</p>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="Swish, h-swish, sigmoid ve h-sigmoid eğrileri">
+<path class="ince" d="M60,250.0 L600,250.0"/><text class="kucuk soluk" x="54" y="254.0" text-anchor="end">-1</text>
+<path class="ince" d="M60,217.1 L600,217.1"/><text class="kucuk soluk" x="54" y="221.1" text-anchor="end">0</text>
+<path class="ince" d="M60,184.3 L600,184.3"/><text class="kucuk soluk" x="54" y="188.3" text-anchor="end">1</text>
+<path class="ince" d="M60,151.4 L600,151.4"/><text class="kucuk soluk" x="54" y="155.4" text-anchor="end">2</text>
+<path class="ince" d="M60,118.6 L600,118.6"/><text class="kucuk soluk" x="54" y="122.6" text-anchor="end">3</text>
+<path class="ince" d="M60,85.7 L600,85.7"/><text class="kucuk soluk" x="54" y="89.7" text-anchor="end">4</text>
+<path class="ince" d="M60,52.9 L600,52.9"/><text class="kucuk soluk" x="54" y="56.9" text-anchor="end">5</text>
+<path class="ince" d="M60,20.0 L600,20.0"/><text class="kucuk soluk" x="54" y="24.0" text-anchor="end">6</text>
+<path class="ince" d="M60.0,20 L60.0,250"/><text class="kucuk soluk" x="60.0" y="265" text-anchor="middle">-6</text>
+<path class="ince" d="M195.0,20 L195.0,250"/><text class="kucuk soluk" x="195.0" y="265" text-anchor="middle">-3</text>
+<path class="ince" d="M330.0,20 L330.0,250"/><text class="kucuk soluk" x="330.0" y="265" text-anchor="middle">0</text>
+<path class="ince" d="M465.0,20 L465.0,250"/><text class="kucuk soluk" x="465.0" y="265" text-anchor="middle">3</text>
+<path class="ince" d="M600.0,20 L600.0,250"/><text class="kucuk soluk" x="600.0" y="265" text-anchor="middle">6</text>
+<path class="eksen" d="M60,217.1 L600,217.1"/>
+<path class="s3" d="M60.0,216.7 L64.5,216.6 L69.0,216.5 L73.5,216.5 L78.0,216.4 L82.5,216.3 L87.0,216.3 L91.5,216.2 L96.0,216.1 L100.5,215.9 L105.0,215.8 L109.5,215.7 L114.0,215.5 L118.5,215.4 L123.0,215.2 L127.5,215.0 L132.0,214.8 L136.5,214.5 L141.0,214.2 L145.5,213.9 L150.0,213.6 L154.5,213.2 L159.0,212.8 L163.5,212.4 L168.0,211.9 L172.5,211.4 L177.0,210.8 L181.5,210.1 L186.0,209.4 L190.5,208.6 L195.0,207.8 L199.5,206.9 L204.0,205.8 L208.5,204.7 L213.0,203.5 L217.5,202.2 L222.0,200.7 L226.5,199.2 L231.0,197.5 L235.5,195.6 L240.0,193.6 L244.5,191.5 L249.0,189.2 L253.5,186.7 L258.0,184.0 L262.5,181.2 L267.0,178.1 L271.5,174.9 L276.0,171.5 L280.5,167.9 L285.0,164.1 L289.5,160.2 L294.0,156.0 L298.5,151.7 L303.0,147.3 L307.5,142.7 L312.0,138.0 L316.5,133.2 L321.0,128.4 L325.5,123.5 L330.0,118.6 L334.5,113.6 L339.0,108.7 L343.5,103.9 L348.0,99.1 L352.5,94.4 L357.0,89.9 L361.5,85.4 L366.0,81.1 L370.5,77.0 L375.0,73.0 L379.5,69.2 L384.0,65.6 L388.5,62.2 L393.0,59.0 L397.5,56.0 L402.0,53.1 L406.5,50.5 L411.0,48.0 L415.5,45.6 L420.0,43.5 L424.5,41.5 L429.0,39.7 L433.5,38.0 L438.0,36.4 L442.5,35.0 L447.0,33.6 L451.5,32.4 L456.0,31.3 L460.5,30.3 L465.0,29.3 L469.5,28.5 L474.0,27.7 L478.5,27.0 L483.0,26.4 L487.5,25.8 L492.0,25.2 L496.5,24.8 L501.0,24.3 L505.5,23.9 L510.0,23.5 L514.5,23.2 L519.0,22.9 L523.5,22.6 L528.0,22.4 L532.5,22.2 L537.0,22.0 L541.5,21.8 L546.0,21.6 L550.5,21.5 L555.0,21.3 L559.5,21.2 L564.0,21.1 L568.5,21.0 L573.0,20.9 L577.5,20.8 L582.0,20.7 L586.5,20.7 L591.0,20.6 L595.5,20.5 L600.0,20.5"/>
+<path class="s4" d="M60.0,217.1 L64.5,217.1 L69.0,217.1 L73.5,217.1 L78.0,217.1 L82.5,217.1 L87.0,217.1 L91.5,217.1 L96.0,217.1 L100.5,217.1 L105.0,217.1 L109.5,217.1 L114.0,217.1 L118.5,217.1 L123.0,217.1 L127.5,217.1 L132.0,217.1 L136.5,217.1 L141.0,217.1 L145.5,217.1 L150.0,217.1 L154.5,217.1 L159.0,217.1 L163.5,217.1 L168.0,217.1 L172.5,217.1 L177.0,217.1 L181.5,217.1 L186.0,217.1 L190.5,217.1 L195.0,217.1 L199.5,213.9 L204.0,210.6 L208.5,207.3 L213.0,204.0 L217.5,200.7 L222.0,197.4 L226.5,194.1 L231.0,190.9 L235.5,187.6 L240.0,184.3 L244.5,181.0 L249.0,177.7 L253.5,174.4 L258.0,171.1 L262.5,167.9 L267.0,164.6 L271.5,161.3 L276.0,158.0 L280.5,154.7 L285.0,151.4 L289.5,148.1 L294.0,144.9 L298.5,141.6 L303.0,138.3 L307.5,135.0 L312.0,131.7 L316.5,128.4 L321.0,125.1 L325.5,121.9 L330.0,118.6 L334.5,115.3 L339.0,112.0 L343.5,108.7 L348.0,105.4 L352.5,102.1 L357.0,98.9 L361.5,95.6 L366.0,92.3 L370.5,89.0 L375.0,85.7 L379.5,82.4 L384.0,79.1 L388.5,75.9 L393.0,72.6 L397.5,69.3 L402.0,66.0 L406.5,62.7 L411.0,59.4 L415.5,56.1 L420.0,52.9 L424.5,49.6 L429.0,46.3 L433.5,43.0 L438.0,39.7 L442.5,36.4 L447.0,33.1 L451.5,29.9 L456.0,26.6 L460.5,23.3 L465.0,20.0 L469.5,20.0 L474.0,20.0 L478.5,20.0 L483.0,20.0 L487.5,20.0 L492.0,20.0 L496.5,20.0 L501.0,20.0 L505.5,20.0 L510.0,20.0 L514.5,20.0 L519.0,20.0 L523.5,20.0 L528.0,20.0 L532.5,20.0 L537.0,20.0 L541.5,20.0 L546.0,20.0 L550.5,20.0 L555.0,20.0 L559.5,20.0 L564.0,20.0 L568.5,20.0 L573.0,20.0 L577.5,20.0 L582.0,20.0 L586.5,20.0 L591.0,20.0 L595.5,20.0 L600.0,20.0"/>
+<path class="s1" d="M60.0,217.6 L64.5,217.7 L69.0,217.7 L73.5,217.8 L78.0,217.8 L82.5,217.9 L87.0,217.9 L91.5,218.0 L96.0,218.1 L100.5,218.2 L105.0,218.2 L109.5,218.3 L114.0,218.4 L118.5,218.5 L123.0,218.6 L127.5,218.8 L132.0,218.9 L136.5,219.0 L141.0,219.2 L145.5,219.3 L150.0,219.5 L154.5,219.7 L159.0,219.9 L163.5,220.1 L168.0,220.3 L172.5,220.5 L177.0,220.8 L181.5,221.0 L186.0,221.3 L190.5,221.5 L195.0,221.8 L199.5,222.1 L204.0,222.4 L208.5,222.7 L213.0,223.0 L217.5,223.4 L222.0,223.7 L226.5,224.0 L231.0,224.4 L235.5,224.7 L240.0,225.0 L244.5,225.3 L249.0,225.5 L253.5,225.8 L258.0,226.0 L262.5,226.1 L267.0,226.2 L271.5,226.3 L276.0,226.3 L280.5,226.2 L285.0,226.0 L289.5,225.7 L294.0,225.3 L298.5,224.8 L303.0,224.1 L307.5,223.3 L312.0,222.4 L316.5,221.3 L321.0,220.1 L325.5,218.7 L330.0,217.1 L334.5,215.4 L339.0,213.5 L343.5,211.5 L348.0,209.3 L352.5,206.9 L357.0,204.4 L361.5,201.8 L366.0,199.0 L370.5,196.1 L375.0,193.1 L379.5,190.0 L384.0,186.8 L388.5,183.6 L393.0,180.2 L397.5,176.8 L402.0,173.4 L406.5,169.9 L411.0,166.4 L415.5,162.8 L420.0,159.3 L424.5,155.7 L429.0,152.1 L433.5,148.5 L438.0,144.8 L442.5,141.2 L447.0,137.6 L451.5,134.0 L456.0,130.4 L460.5,126.8 L465.0,123.2 L469.5,119.7 L474.0,116.1 L478.5,112.6 L483.0,109.0 L487.5,105.5 L492.0,102.0 L496.5,98.5 L501.0,95.0 L505.5,91.5 L510.0,88.1 L514.5,84.6 L519.0,81.2 L523.5,77.7 L528.0,74.3 L532.5,70.9 L537.0,67.5 L541.5,64.1 L546.0,60.7 L550.5,57.3 L555.0,54.0 L559.5,50.6 L564.0,47.2 L568.5,43.9 L573.0,40.5 L577.5,37.2 L582.0,33.8 L586.5,30.5 L591.0,27.1 L595.5,23.8 L600.0,20.5"/>
+<path class="s2" d="M60.0,217.1 L64.5,217.1 L69.0,217.1 L73.5,217.1 L78.0,217.1 L82.5,217.1 L87.0,217.1 L91.5,217.1 L96.0,217.1 L100.5,217.1 L105.0,217.1 L109.5,217.1 L114.0,217.1 L118.5,217.1 L123.0,217.1 L127.5,217.1 L132.0,217.1 L136.5,217.1 L141.0,217.1 L145.5,217.1 L150.0,217.1 L154.5,217.1 L159.0,217.1 L163.5,217.1 L168.0,217.1 L172.5,217.1 L177.0,217.1 L181.5,217.1 L186.0,217.1 L190.5,217.1 L195.0,217.1 L199.5,218.7 L204.0,220.2 L208.5,221.6 L213.0,222.8 L217.5,224.0 L222.0,225.0 L226.5,226.0 L231.0,226.8 L235.5,227.5 L240.0,228.1 L244.5,228.6 L249.0,229.0 L253.5,229.2 L258.0,229.4 L262.5,229.5 L267.0,229.4 L271.5,229.2 L276.0,229.0 L280.5,228.6 L285.0,228.1 L289.5,227.5 L294.0,226.8 L298.5,226.0 L303.0,225.0 L307.5,224.0 L312.0,222.8 L316.5,221.6 L321.0,220.2 L325.5,218.7 L330.0,217.1 L334.5,215.4 L339.0,213.6 L343.5,211.7 L348.0,209.7 L352.5,207.6 L357.0,205.3 L361.5,203.0 L366.0,200.5 L370.5,197.9 L375.0,195.2 L379.5,192.4 L384.0,189.5 L388.5,186.5 L393.0,183.4 L397.5,180.2 L402.0,176.8 L406.5,173.4 L411.0,169.8 L415.5,166.2 L420.0,162.4 L424.5,158.5 L429.0,154.5 L433.5,150.4 L438.0,146.2 L442.5,141.8 L447.0,137.4 L451.5,132.9 L456.0,128.2 L460.5,123.4 L465.0,118.6 L469.5,115.3 L474.0,112.0 L478.5,108.7 L483.0,105.4 L487.5,102.1 L492.0,98.9 L496.5,95.6 L501.0,92.3 L505.5,89.0 L510.0,85.7 L514.5,82.4 L519.0,79.1 L523.5,75.9 L528.0,72.6 L532.5,69.3 L537.0,66.0 L541.5,62.7 L546.0,59.4 L550.5,56.1 L555.0,52.9 L559.5,49.6 L564.0,46.3 L568.5,43.0 L573.0,39.7 L577.5,36.4 L582.0,33.1 L586.5,29.9 L591.0,26.6 L595.5,23.3 L600.0,20.0"/>
+<text class="kucuk" x="330" y="290" text-anchor="middle">x</text>
+<rect class="kutu" x="70" y="28" width="230" height="78" rx="4"/>
+<path class="s1" d="M80,42 L102,42"/><text class="kucuk" x="108" y="46">swish x·σ(x)</text>
+<path class="s2" d="M80,60 L102,60"/><text class="kucuk" x="108" y="64">h-swish x·ReLU6(x+3)/6</text>
+<path class="s3" d="M80,78 L102,78"/><text class="kucuk" x="108" y="82">6·σ(x)</text>
+<path class="s4" d="M80,96 L102,96"/><text class="kucuk" x="108" y="100">6·h-sigmoid = ReLU6(x+3)</text>
+</svg>
+<figcaption>Şekil 3. Swish (mavi) ve h-swish (turuncu) çok yakındır; en büyük fark \(x=\pm 3\)'te 0,142'dir (kodun 1. bölümü yalnız ilk noktayı, \(-3\)'ü basar; \(\mathrm{swish}(x) - x = -\mathrm{swish}(-x)\) olduğundan fark iki noktada eşittir). Kapılar ölçek için 6 ile çarpılarak çizildi: h-sigmoid, \(x=0\)'da sigmoid'le aynı değeri (0,5) alan, eğimi 1/6 olan bir doğru ve iki doyma parçasıdır (sigmoid'in \(x=0\)'daki eğimi 1/4). Kaynak: MobileNetV3 §5.2 ve Şekil 6.</figcaption>
+</figure>
+  <p><strong>Diğer V3 değişiklikleri (§4–5.1).</strong> Blok yapısı platforma duyarlı NAS (mimari arama) ile, katman genişlikleri NetAdapt ile bulundu. Son aşamada 1×1 genişletme katmanı ortalama havuzlamanın <em>arkasına</em> taşındı: 7×7 yerine 1×1 çözünürlükte çalışır. Bu, 30 milyon MAdd ve Pixel 1'de 7 ms (%11) kazandırır. Kök 32 yerine 16 süzgeç ve h-swish kullanır: 2 ms ve 10 milyon MAdd kazanç. V3-Large: 219 milyon MAdd, 5,4 milyon parametre, ImageNet top-1 %75,2 (Tablo 3).</p>
+
+  <h3>7. EfficientNet: bileşik ölçekleme</h3>
+  <p><strong>Problem (EfficientNet §3.1).</strong> Bir CNN aşamalardan oluşur; aşama \(i\)'de katman \(\hat F_i\), \(\hat M_i\) kez tekrarlanır ve girdi şekli \(\langle \hat H_i, \hat W_i, \hat C_i\rangle\)'dir (Denklem 1). Katman tipini sabit tutup yalnız \(M_i\), \(C_i\), \(H_i, W_i\)'yi büyütmek "ölçekleme"dir. Katman sayısı burada \(M_i\)'dir; makale aynı sayıya \(L_i\) der. Tasarım uzayını küçültmek için bütün katmanlar aynı oranla büyür:</p>
+  \[ \max_{d,w,r}\ \mathrm{Doğruluk}\big(\mathcal{N}(d,w,r)\big) \quad \text{öyle ki}\quad \mathcal{N}(d,w,r) = \bigodot_{i=1\dots s} \hat F_i^{\,d\cdot \hat M_i}\big(X_{\langle r\hat H_i,\, r\hat W_i,\, w\hat C_i\rangle}\big),\ \ \mathrm{Bellek} \le \text{hedef},\ \mathrm{FLOPS} \le \text{hedef} \]
+  <p>Bu, makalenin Denklem 2'sidir. İki gözlem (§3.2–3.3): tek bir boyutu büyütmek doğruluğu artırır ama kazanç çabuk doyar; boyutlar arasında denge kurmak gerekir.</p>
+  <p><strong>Adım 1: tek katmanın maliyeti.</strong> Standart evrişim: \(\mathrm{MAC} = H\,W\,C_{in}\,C_{out}\,k^2\).</p>
+  <p><strong>Adım 2: genişlik ve çözünürlük.</strong> \(H, W \to rH, rW\) ve \(C_{in}, C_{out} \to wC_{in}, wC_{out}\):</p>
+  \[ (rH)(rW)(wC_{in})(wC_{out})k^2 = r^2 w^2 \cdot H W C_{in} C_{out} k^2 \]
+  <p><strong>Adım 3: derinlik.</strong> Her aşamada katman sayısı \(M_i \to d M_i\). Ağın toplam maliyeti katmanların toplamıdır; her aşamanın toplamı \(d\) ile çarpılır.</p>
+  <p><strong>Adım 4: toplam.</strong> Bütün katmanlar aynı biçimde ölçeklendiği için:</p>
+  \[ \mathrm{FLOPS}(d, w, r) \approx d\,w^2\,r^2\cdot \mathrm{FLOPS}(1,1,1) \]
+  <p>Makale bunu şöyle yazar: derinliği iki katına çıkarmak FLOPS'u iki katına, genişliği ya da çözünürlüğü iki katına çıkarmak dört katına çıkarır (§3.3).</p>
+  <p><strong>Adım 5: bileşik katsayı.</strong> Tek bir \(\phi\) ile (Denklem 3):</p>
+  \[ d = \alpha^\phi,\quad w = \beta^\phi,\quad r = \gamma^\phi,\qquad \alpha\ge1,\ \beta\ge1,\ \gamma\ge1 \]
+  <p>Adım 4'e koy: \(\mathrm{FLOPS} \propto \alpha^\phi(\beta^\phi)^2(\gamma^\phi)^2 = (\alpha\beta^2\gamma^2)^\phi\).</p>
+  <p><strong>Adım 6: kısıt.</strong> İstek: \(\phi\) bir birim artınca kaynak iki katına çıksın; yani \(\mathrm{FLOPS}(\phi) = 2^\phi\,\mathrm{FLOPS}(0)\). Her \(\phi\) için \((\alpha\beta^2\gamma^2)^\phi = 2^\phi\) olmalı; iki tarafın \(\phi\). kökü:</p>
+  \[ \alpha\,\beta^2\,\gamma^2 \approx 2 \]
+  <p>Böylece \(\phi\), "kaç kez iki katı kaynak" sayacıdır. \(\alpha,\beta,\gamma \ge 1\): hiçbir boyut küçülmez.</p>
+  <p><strong>Adım 7: katsayıların bulunması (§4).</strong> 1. adım: \(\phi = 1\) sabit, kısıt altında küçük ızgara araması; B0 için \(\alpha = 1{,}2\), \(\beta = 1{,}1\), \(\gamma = 1{,}15\). 2. adım: bu sabitlerle \(\phi\) büyütülerek B1–B7 elde edilir. Arama yalnız küçük ağda yapılır; büyük ağda arama çok pahalıdır.</p>
+  <p><strong>Neden "≈".</strong> (a) \(1{,}2\cdot 1{,}1^2\cdot 1{,}15^2 = 1{,}920\); tam 2 değil. (b) Katman sayısı tamsayıdır (yukarı yuvarlanır), kanal sayısı 8'in katına yuvarlanır (makalenin 3. dipnotu: yuvarlama yüzünden FLOPS kuramdan sapabilir). (c) <strong>Derinlik evrişimi \(w^2\) ile değil \(w\) ile büyür</strong>: maliyeti \(HWCk^2\)'dir, tek bir \(C\) içerir. Toplam MAC'in \(f\) kesri derinlik evrişimindeyse çarpan \(d\,r^2\,(f\,w + (1-f)\,w^2)\) olur. B0'da \(f \approx 0{,}09\) (kodun 4. bölümü); etkisi küçüktür. (d) Tam bağlı baş ve kök tüm ölçeklemeye uymaz.</p>
+  <p>Kod, yuvarlamanın küçük ağda büyük etki yaptığını gösterir. B0'ın aşama başına blok sayısı \([1,2,2,3,3,4,1]\)'dir. \(\phi=1\)'de her biri \(1{,}2\) ile çarpılıp yukarı yuvarlanır: \([2,3,3,4,4,5,2]\). Blok sayısı 16'dan 23'e çıkar; etkin \(d = 1{,}44\), \(1{,}2\) değil. Ölçülen MAC oranı 2,57'dir, kuram 1,92.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: bileşik ölçekleme</span>\(\mathrm{FLOPS} \propto d\,w^2\,r^2 = (\alpha\beta^2\gamma^2)^\phi\). \(\alpha\beta^2\gamma^2 \approx 2\) seçilince her \(\phi\) adımı kaynağı yaklaşık iki katına çıkarır. B0: \(\alpha,\beta,\gamma = 1{,}2;\ 1{,}1;\ 1{,}15\).</div>
+
+  <h3>8. MBConv bloğu</h3>
+  <p>EfficientNet-B0'ın yapı taşı mobil ters darboğaz MBConv'dur (§4): MobileNetV2 ters artık bloğu + SE + Swish (PyTorch'ta <code>nn.SiLU</code>). "MBConv6, k5x5": genişletme \(t = 6\), derinlik çekirdeği 5×5. MBConv1'de \(t=1\); genişletme 1×1'i yoktur. Eğitimde bloğa stokastik derinlik (stochastic depth) eklenir; çıkarımda etkisizdir. B0 (Tablo 1):</p>
+  <table>
+    <tr><th>Aşama</th><th>İşlem</th><th>Çözünürlük</th><th>Kanal</th><th>Katman</th></tr>
+    <tr><td>1</td><td>Conv3x3</td><td>224×224</td><td>32</td><td>1</td></tr>
+    <tr><td>2</td><td>MBConv1, k3×3</td><td>112×112</td><td>16</td><td>1</td></tr>
+    <tr><td>3</td><td>MBConv6, k3×3</td><td>112×112</td><td>24</td><td>2</td></tr>
+    <tr><td>4</td><td>MBConv6, k5×5</td><td>56×56</td><td>40</td><td>2</td></tr>
+    <tr><td>5</td><td>MBConv6, k3×3</td><td>28×28</td><td>80</td><td>3</td></tr>
+    <tr><td>6</td><td>MBConv6, k5×5</td><td>14×14</td><td>112</td><td>3</td></tr>
+    <tr><td>7</td><td>MBConv6, k5×5</td><td>14×14</td><td>192</td><td>4</td></tr>
+    <tr><td>8</td><td>MBConv6, k3×3</td><td>7×7</td><td>320</td><td>1</td></tr>
+    <tr><td>9</td><td>Conv1x1, havuzlama, FC</td><td>7×7</td><td>1280</td><td>1</td></tr>
+  </table>
+  <p>Çözünürlük sütunu aşamanın <em>girdi</em> çözünürlüğüdür; aşamanın ilk bloğu adım 2 olabilir. B0 aramada FLOPS hedefi 400M ile bulundu; amaç \(\mathrm{ACC}(m)\times[\mathrm{FLOPS}(m)/T]^{w}\), \(w = -0{,}07\). Bu \(w\) genişlik katsayısı değil, ödünleşim üssüdür. Makale gecikme yerine FLOPS'u eniyiler, çünkü belirli bir donanımı hedeflemez.</p>
+
+  <h3>9. FLOP, parametre ve gecikme farklı şeylerdir</h3>
+  <ul>
+    <li><strong>Parametre</strong>: depolama ve ağırlık belleği. Hızı doğrudan belirlemez. SE ve tam bağlı katman çok parametre, az MAC taşır.</li>
+    <li><strong>MAC / FLOP</strong>: aritmetik iş. Aktivasyon fonksiyonları, BatchNorm, toplama, havuzlama ve SE'nin ölçeklemesi genelde sayılmaz; hepsi bellekten okuyup yazar.</li>
+    <li><strong>Gecikme</strong>: tek girdinin uçtan uca süresi. Donanım, kitaplık, sayı duyarlığı, bellek düzeni ve batch boyutuna bağlıdır.</li>
+  </ul>
+  <p>Bir katmanın süresi için kaba bir alt sınır (tavan modeli, roofline):</p>
+  \[ t \gtrsim \max\left(\frac{\text{FLOP}}{\text{tepe FLOP/s}},\ \frac{\text{bayt}}{\text{bellek bant genişliği}}\right) + t_{\text{başlatma}} \]
+  <p>\(t_{\text{başlatma}}\): her GPU çekirdeğinin (kernel) başlatma ve CPU tarafı yükü; batch 1'de onlarca mikrosaniyelik katman sayısı kadar birikir. MobileNetV3 ve EfficientNet-B0'da evrişim katmanı sayısı ResNet-50'den fazladır (62 ve 81'e karşı 53), SE'ler ve aktivasyonlar ayrı çekirdek ister. Bu yüzden MAC 10–19 kat azken GPU batch 1 gecikmesi azalmaz.</p>
+
+  <h3>10. Derinlik evrişiminin GPU'da düşük aritmetik yoğunluğu</h3>
+  <p><strong>Aritmetik yoğunluk (arithmetic intensity)</strong> = FLOP / bellek trafiği (bayt). Varsayım: girdi ve çıktı bir kez okunup yazılır (en iyi durum), float32 (4 bayt), batch \(B\) (§3'teki \(B\) matrisi değil), \(C_{in}=C_{out}=C\), dolgu "same".</p>
+  <ol class="adim">
+    <li><strong>Bayt.</strong> Girdi \(BHWC\) ve çıktı \(BHWC\) eleman; ağırlık \(W_{\text{say}}\). Trafik \(4\,(2BHWC + W_{\text{say}})\). Aktivasyon büyükse ağırlık terimi küçüktür: \(\approx 8\,BHWC\).</li>
+    <li><strong>Standart \(k\times k\).</strong> FLOP \(2BHWC^2k^2\). Yoğunluk \(\approx 2BHWC^2k^2/(8BHWC) = Ck^2/4\). \(C=128, k=3\): 288.</li>
+    <li><strong>1×1.</strong> FLOP \(2BHWC^2\). Yoğunluk \(\approx C/4\) = 32.</li>
+    <li><strong>Derinlik \(k\times k\).</strong> FLOP \(2BHWCk^2\). Yoğunluk \(\approx 2BHWCk^2/(8BHWC) = k^2/4\) = 2,25. <em>Kanal sayısından bağımsızdır</em>: kanal artınca hem iş hem trafik aynı oranda artar.</li>
+  </ol>
+  <p>Bir GPU, tepe FLOP/s'ini bellek bant genişliğine bölen "kırılma noktası"nın üstündeki yoğunlukta hesap sınırlı (compute-bound), altında bellek sınırlıdır (memory-bound). Modern GPU'larda bu nokta onlarca FLOP/bayttır. 2,25 FLOP/bayt ile derinlik evrişimi her zaman bellek sınırlıdır: MAC'i 128 kat azaltmak süreyi ancak trafik kadar azaltır. D2L §7.5.1.5 aynı sonucu yazar: yoğun 3×3 her girdi okumasında \(9c_o\), derinlik 3×3 yalnız 9 çarpma-toplama yapar. Kodun 6. bölümü bunu ölçer.</p>
+
+  <h3>11. EfficientNetV2'de Fused-MBConv gerekçesi</h3>
+  <p>Fused-MBConv, MBConv'un ilk iki katmanını (1×1 genişletme + \(k\times k\) derinlik) tek bir yoğun \(k\times k\) evrişimle değiştirir: \(k\times k\) evrişim \(C \to tC\), ardından 1×1 izdüşüm \(tC \to C\). Piksel başına MAC'i karşılaştıralım (\(s=1\)):</p>
+  <ol class="adim">
+    <li>MBConv: \(C\cdot tC + tC\cdot k^2 + tC\cdot C = tC\,(2C + k^2)\).</li>
+    <li>Fused: \(C\cdot tC\cdot k^2 + tC\cdot C = tC\cdot C\,(k^2 + 1)\).</li>
+    <li>Oran: \(\dfrac{\text{Fused}}{\text{MBConv}} = \dfrac{C(k^2+1)}{2C + k^2}\). \(k=3\): \(C=48\) için \(480/105 = 4{,}57\); \(C = 160\) için \(1600/329 = 4{,}86\). Büyük \(C\)'de oran \((k^2+1)/2 = 5\)'e gider.</li>
+  </ol>
+  <p>Fused-MBConv her zaman yaklaşık 5 kat <em>fazla</em> MAC yapar. Yine de erken aşamalarda (az kanal, büyük çözünürlük) daha hızlıdır: yoğun evrişim GPU'nun matris birimlerini doldurur; derinlik evrişimi bellek sınırlıdır ve ara geniş tensörü bir kez daha yazıp okumak gerekir. Geç aşamada (çok kanal, küçük çözünürlük) 5 kat MAC baskın olur ve MBConv kazanır. D2L §7.5.2.2'ye göre EfficientNetV2, aramada MAC yerine ölçülen eğitim hızını kullandı ve arama erken aşamalardaki derinlik bloklarını kendiliğinden yoğun 3×3 ile değiştirdi. torchvision'ın <code>efficientnet_v2_s</code> ayarında ilk üç aşama Fused-MBConv, son üç aşama MBConv'dur. Kodun 7. bölümü iki aşamayı ölçer.</p>
+
+  <h3>12. Mobil ve kenar hedefinde seçim ölçütü</h3>
+  <ol>
+    <li><strong>Hedef cihazda ölç.</strong> Aynı çalışma zamanı (runtime), aynı duyarlık (fp16, int8), aynı batch ve aynı girdi boyu. MAC ve parametre yalnız ön elemedir.</li>
+    <li><strong>Gecikme bütçesinde en iyi doğruluk.</strong> Modelleri doğruluk-gecikme düzleminde karşılaştır; aynı gecikmede daha doğru olanı seç (MobileNetV3 Şekil 1 böyle çizilir).</li>
+    <li><strong>Tepe bellek.</strong> Aktivasyon belleği çoğu zaman ağırlık belleğinden önce sınırdır (MobileNetV2 Tablo 3).</li>
+    <li><strong>İşleç desteği ve nicemleme.</strong> ReLU6 ve h-swish nicemlemeye dosttur; SiLU ve sigmoid bazı hızlandırıcılarda yavaş ya da desteksizdir. SE küresel havuzlama gerektirir; akış (pipeline) donanımında pahalı olabilir.</li>
+    <li><strong>Batch ve kullanım biçimi.</strong> Sunucuda yüksek batch ile verim (throughput) önemlidir; kamerada batch 1 gecikmesi önemlidir. Sıralama ikisinde farklı çıkabilir (kodun 5. bölümü).</li>
+  </ol>
+  <p>MobileNetV4 ve damıtmada (distillation) öğrenci modeli seçimi Aşama 8, Ders 0011'dedir.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>A. Ters artık blok: \(h=w=56\), \(d'=24\), \(t=6\), \(k=3\)</h3>
+  <p>Genişletilmiş kanal \(td' = 144\). Konum sayısı \(56^2 = 3136\).</p>
+  <p><strong>\(s = 1\), \(d'' = 24\).</strong></p>
+  <ul>
+    <li>Genişletme: \(3136\cdot 24\cdot 144 = 3136\cdot 3456 = 10\,838\,016\).</li>
+    <li>Derinlik: \(3136\cdot 144\cdot 9 = 3136\cdot 1296 = 4\,064\,256\).</li>
+    <li>İzdüşüm: \(3136\cdot 144\cdot 24 = 10\,838\,016\).</li>
+    <li>Toplam: \(25\,740\,288\). Makale formülü: \(3136\cdot 24\cdot 6\cdot(24+9+24) = 3136\cdot 144\cdot 57 = 25\,740\,288\). Aynı.</li>
+    <li>Evrişim ağırlığı: \(24\cdot144 + 144\cdot 9 + 144\cdot 24 = 3456 + 1296 + 3456 = 8208\). BN: \(2(144+144+24) = 624\). Toplam 8832.</li>
+  </ul>
+  <p><strong>\(s = 2\), \(d'' = 32\).</strong> Derinlik ve izdüşüm \(28^2 = 784\) konumda çalışır.</p>
+  <ul>
+    <li>Genişletme: yine \(10\,838\,016\) (56×56'da).</li>
+    <li>Derinlik: \(784\cdot 144\cdot 9 = 1\,016\,064\).</li>
+    <li>İzdüşüm: \(784\cdot 144\cdot 32 = 3\,612\,672\).</li>
+    <li>Toplam: \(15\,466\,752\). Makale formülü \(3136\cdot 144\cdot(24+9+32) = 29\,352\,960\) verir; neredeyse iki kat fazla.</li>
+    <li>Ağırlık: \(3456 + 1296 + 144\cdot 32 = 9360\); BN \(2(144+144+32) = 640\); toplam 10 000.</li>
+  </ul>
+  <p><strong>Karşılaştırma.</strong> 24→24 standart 3×3: \(3136\cdot 24\cdot 24\cdot 9 = 16\,257\,024\). 144→144 standart 3×3: \(585\,252\,864\). Ters artık blok, 144 kanallı iç uzayda çalıştığı hâlde geniş standart evrişimin \(0{,}044\)'ü kadar MAC yapar.</p>
+
+  <h3>B. SE: 2 kanal, 2×2 uzam, \(C/r_{\text{SE}} = 1\)</h3>
+  <p>\(X_1 = \begin{pmatrix}1&amp;2\\3&amp;6\end{pmatrix}\), \(X_2 = \begin{pmatrix}0&amp;-2\\2&amp;4\end{pmatrix}\). \(W_1 = (0{,}5\ \ -1)\), \(b_1 = 0\); \(W_2 = (2\ \ -2)^\top\), \(b_2 = 0\).</p>
+  <ol class="adim">
+    <li>Sıkıştır: \(z_1 = (1+2+3+6)/4 = 3\); \(z_2 = (0-2+2+4)/4 = 1\).</li>
+    <li>Azalt: \(W_1 z = 0{,}5\cdot 3 - 1\cdot 1 = 0{,}5\). ReLU: \(u = 0{,}5\).</li>
+    <li>Genişlet: \(a = W_2 u = (1,\ -1)\).</li>
+    <li>Kapı (sigmoid): \(\sigma(1) = 1/(1+e^{-1}) = 0{,}731059\); \(\sigma(-1) = 0{,}268941\).</li>
+    <li>Ölçekle: \(Y_1 = 0{,}731059\,X_1 = \begin{pmatrix}0{,}731&amp;1{,}462\\2{,}193&amp;4{,}386\end{pmatrix}\); \(Y_2 = 0{,}268941\,X_2 = \begin{pmatrix}0&amp;-0{,}538\\0{,}538&amp;1{,}076\end{pmatrix}\).</li>
+    <li>h-sigmoid ile: \(\mathrm{ReLU6}(1+3)/6 = 4/6 = 0{,}666667\); \(\mathrm{ReLU6}(-1+3)/6 = 2/6 = 0{,}333333\).</li>
+  </ol>
+  <p>Okuma: ortalaması büyük olan kanal 1 güçlenir, kanal 2 bastırılır. Kapı uzamsal deseni değiştirmez; yalnız kanalın ölçeğini değiştirir.</p>
+
+  <h3>C. h-swish ve swish</h3>
+  <table>
+    <tr><th>\(x\)</th><th>−4</th><th>−3</th><th>−1</th><th>0</th><th>1</th><th>3</th><th>4</th></tr>
+    <tr><td>\(\mathrm{ReLU6}(x+3)\)</td><td>0</td><td>0</td><td>2</td><td>3</td><td>4</td><td>6</td><td>6</td></tr>
+    <tr><td>h-swish</td><td>0</td><td>0</td><td>−0,333333</td><td>0</td><td>0,666667</td><td>3</td><td>4</td></tr>
+    <tr><td>swish</td><td>−0,071945</td><td>−0,142278</td><td>−0,268941</td><td>0</td><td>0,731059</td><td>2,857722</td><td>3,928055</td></tr>
+  </table>
+  <p>Örnek: \(x=1\): \(1\cdot 4/6 = 0{,}666667\); swish \(1\cdot\sigma(1) = 0{,}731059\). En büyük fark \(x=\pm 3\)'tedir: \(|0 - (-0{,}142278)| = |3 - 2{,}857722| = 0{,}142278\).</p>
+
+  <h3>D. Bileşik ölçekleme sayıları</h3>
+  <ul>
+    <li>\(\alpha\beta^2\gamma^2 = 1{,}2\cdot 1{,}21\cdot 1{,}3225 = 1{,}452\cdot 1{,}3225 = 1{,}92027\).</li>
+    <li>\(\phi=1\): \(d = 1{,}2\), \(w = 1{,}1\), \(r = 1{,}15\) (224 → 258). FLOPS çarpanı 1,920. Yayımlanan B1 bu değerleri kullanmaz: \(w = 1{,}0\), \(d = 1{,}1\), çözünürlük 240.</li>
+    <li>\(\phi=2\): \(d = 1{,}44\), \(w = 1{,}21\), \(r = 1{,}3225\) (224 → 296). Çarpan \(1{,}92027^2 = 3{,}687\).</li>
+    <li>\(\phi=3\): \(d = 1{,}728\), \(w = 1{,}331\), \(r = 1{,}5209\) (224 → 341). Çarpan \(7{,}081\); hedef \(2^3 = 8\).</li>
+  </ul>
+
+  <h3>E. Çökme olasılığı, \(n=2\)</h3>
+  <ul>
+    <li>\(m=2\): \((1+2)/4 = 0{,}75\). Dört işaret deseninden yalnız \((+,+)\) tersinir.</li>
+    <li>\(m=3\): \(4/8 = 0{,}5\). En az iki pozitifli desenler: \(\binom{3}{2}+\binom{3}{3} = 4\).</li>
+    <li>\(m=5\): \(6/32 = 0{,}1875\).</li>
+  </ul>
+  <p>Kodun 1. ve 2. bölümü bu sayıların hepsini basar.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve ölçüm</h2>
+  <p>Dosya: <code>asama-5/kod/0006_verimli_cnn.py</code>. Çalıştırma (GPU sarmalayıcısıyla):</p>
+<pre><code>asama-5/.venv-gpu/Scripts/python.exe araclar/gpu_calistir.py asama-5/.venv-gpu/Scripts/python.exe asama-5/kod/0006_verimli_cnn.py</code></pre>
+  <p>Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, NumPy 2.5.4, Matplotlib 3.11.2; GPU: RTX 5070 Ti. Süre yaklaşık iki dakika. Tohum sabit. Ağırlıklar rastgeledir; hiçbir şey indirilmez. Parametre, MAC ve gecikme ağırlığın değerine bağlı değildir. Tepe GPU belleği 2,36 GB.</p>
+  <p><strong>Yardımcılar ve sınıflar.</strong></p>
+  <ul>
+    <li><code>mac_say(model, x)</code>: <code>FlopCounterMode</code> evrişim ve matris çarpımının FLOP'unu sayar; 2'ye bölünce MAC çıkar. Gruplu evrişimi doğru sayar (ağırlık şekli \(C_{out}\times C_{in}/g\times k\times k\)).</li>
+    <li><code>SikistirUyar</code>: SE formülünün satır satır karşılığı. <code>x.mean(dim=(2, 3))</code> sıkıştırır; <code>azalt</code> = \(W_1, b_1\); <code>genislet</code> = \(W_2, b_2\); <code>s[:, :, None, None]</code> kapıyı \((B, C, 1, 1)\) şekline getirip yayınla (broadcast) her piksele uygular.</li>
+    <li><code>kna(...)</code>: evrişim + BatchNorm + isteğe bağlı aktivasyon. <code>groups=c_gen</code> derinlik evrişimini kurar. <code>eps</code> parametresi BN'nin \(\epsilon\)'udur (aşağıda neden gerektiğini göreceğiz).</li>
+    <li><code>TersArtik</code>: Tablo 1. <code>c_gen != c_in</code> değilse genişletme katmanı atlanır (\(t=1\)). İzdüşümde <code>akt=None</code>: doğrusal darboğaz. <code>kisayol</code> yalnız <code>s == 1 and c_in == c_out</code>. <code>se_ara &gt; 0</code> ise SE derinlik evrişiminden sonra eklenir (V3 ve MBConv).</li>
+    <li><code>agirlik_kopyala</code>: torchvision bloğunun ağırlıklarını sırayla bizim bloğa kopyalar. torchvision SE'de 1×1 <code>Conv2d</code> kullanır, biz <code>Linear</code>; \((C', C, 1, 1)\) şekli \((C', C)\) yapılır. İki işlem aynıdır: 1×1 evrişim her piksele aynı doğrusal katmanı uygular; SE'de tek "piksel" vardır.</li>
+    <li><code>rastgele_bn</code>: BN istatistiklerini 0 ve 1'den uzaklaştırır; aksi hâlde \(\epsilon\) farkı gibi hatalar görünmez.</li>
+    <li><code>mac_dagilimi</code>: her <code>Conv2d</code>/<code>Linear</code> çıkışına kanca (hook) takar. MAC = çıkış eleman sayısı × <code>m.weight[0].numel()</code> (bir çıkış elemanının okuduğu ağırlık sayısı, \(C_{in}/g\cdot k^2\)). Katmanı derinlik, 1×1, standart ya da tam bağlı diye ayırır. Evrişim çıkışlarının toplam eleman sayısı aktivasyon trafiğinin vekilidir.</li>
+    <li><code>gecikme(model, x, isinma, tekrar)</code>: önce <code>isinma</code> kez çalıştırır (cuDNN algoritma seçimi, bellek ayırıcı, önbellek). Sonra her tekrarda saati başlatır, ileri geçişi yapar, <code>torch.cuda.synchronize()</code> ile GPU'nun bitirmesini bekler ve saati durdurur. Ortanca (median) ve 10./90. yüzdelik döner. CUDA çekirdekleri eşzamansızdır; senkronizasyon olmadan saat yalnız işin kuyruğa eklenme süresini ölçer.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Elle örnek: A–E'nin sayıları; MAC'ler ayrıca <code>FlopCounterMode</code> ile sayılır.</li>
+    <li>Sarmal deneyi (MobileNetV2 Şekil 1'in yeniden üretimi): 400 noktalı 2B sarmal, rastgele \(T\in\mathbb{R}^{m\times 2}\), ReLU, sözde ters \(T^+\) ile geri izdüşüm. Sonra her \(m\) için 2000 rastgele \(B\) ile çöken nokta oranı ölçülür ve \((1+m)/2^m\) ile karşılaştırılır. Çökmeyen noktalarda Önerme 2'nin ispatındaki sistem \(B_T x = y_T\) en küçük kareler ile çözülür ve \(x\) birebir geri bulunur mu bakılır.</li>
+    <li>Bloklar: altı torchvision bloğu (V2 adım 1 ve 2, V3 ReLU+SE ve h-swish+SE, B0 MBConv6 ve MBConv1) ile parametre sayısı ve çıktı karşılaştırması; SE'nin <code>torchvision.ops.SqueezeExcitation</code> ile karşılaştırması. Eşik: en büyük mutlak fark \(10^{-5}\).</li>
+    <li>Model tablosu ve MAC dağılımı; B0–B3 ve Denklem 3'ün birebir uygulanması (<code>_efficientnet_conf</code> ile \(w = 1{,}1^\phi\), \(d = 1{,}2^\phi\)).</li>
+    <li>Gecikme: CPU 4 iş parçacığı, batch 1, 10 ısınma, 50 tekrar; GPU batch 1 fp32, 30 ısınma, 100 tekrar; GPU batch 64 fp16 <code>channels_last</code>, 10 ısınma, 50 tekrar. Ayrıca senkronizasyonsuz yanlış ölçüm.</li>
+    <li>Aritmetik yoğunluk: \(32\times128\times56\times56\) girdi; standart 3×3, 1×1 ve derinlik 3×3.</li>
+    <li>Fused-MBConv ile MBConv: erken aşama (48 kanal, 112×112, \(t=4\)) ve geç aşama (160 kanal, 14×14, \(t=6\)).</li>
+  </ol>
+<pre><code>"""Ders 0006 — MobileNet ve EfficientNet: verimli CNN'ler.
+
+Bölümler:
+  1. Elle örnek sayıları: ters artık blok MAC ve parametre, SE, h-swish, bileşik ölçekleme
+  2. ReLU'nun düşük boyutta bilgi kaybı: sarmal deneyi ve "çöken nokta" olasılığı (1+m)/2^m
+  3. Ters artık blok, SE bloğu ve MBConv sıfırdan; torchvision bloklarıyla sayısal karşılaştırma
+  4. ResNet-50, MobileNetV3-Large, EfficientNet-B0: parametre, MAC, MAC dağılımı;
+     EfficientNet-B0..B3 ile bileşik ölçeklemenin MAC denetimi
+  5. Gecikme: CPU ve GPU, ısınma, torch.cuda.synchronize, tekrar, ortanca
+  6. GPU'da aritmetik yoğunluk: standart, derinlik (depthwise) ve 1x1 evrişim
+  7. Fused-MBConv ile MBConv: erken ve geç aşamada MAC ve GPU süresi
+GPU bölümleri araclar/gpu_calistir.py ile çalıştırılır. Ağırlıklar rastgele (indirme yok):
+parametre, MAC ve gecikme ağırlığın değerine bağlı değildir. Tohum sabit.
+"""
+import math
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")                          # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+import torchvision
+from torch.utils.flop_counter import FlopCounterMode
+from torchvision.ops import SqueezeExcitation
+
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+torch.manual_seed(0)                           # tohum sabit
+torch.set_num_threads(4)                       # CPU süresi için sabit iş parçacığı sayısı
+GPU = torch.cuda.is_available()
+print(f"torch {torch.__version__}, torchvision {torchvision.__version__}, "
+      f"GPU: {torch.cuda.get_device_name(0) if GPU else 'yok'}")
+
+
+def mac_say(model, x):
+    """FlopCounterMode evrişim ve matris çarpımı FLOP'unu sayar; 1 MAC = 2 FLOP."""
+    with FlopCounterMode(display=False) as sayac, torch.inference_mode():
+        model(x)
+    return sayac.get_total_flops() // 2
+
+
+def param_say(model):
+    return sum(p.numel() for p in model.parameters())
+
+
+# ---------------------------------------------------------------------------
+# 1. Elle örnek sayıları
+# ---------------------------------------------------------------------------
+print("\n=== 1. Elle örnek ===")
+# 1a. Ters artık blok: h = w = 56, d' = 24, t = 6, k = 3
+h, d1, t, k = 56, 24, 6, 3
+for s, d2 in [(1, 24), (2, 32)]:
+    ic = d1 * t                                # genişletilmiş kanal sayısı (144)
+    ho = h // s                                # derinlik evrişimi ve izdüşüm bu boyda çalışır
+    m_gen = h * h * d1 * ic                    # 1x1 genişletme: h*w*d'*(t d')
+    m_der = ho * ho * ic * k * k               # kxk derinlik: (h/s)(w/s)*(t d')*k^2
+    m_izd = ho * ho * ic * d2                  # 1x1 izdüşüm: (h/s)(w/s)*(t d')*d''
+    makale = h * h * d1 * t * (d1 + k * k + d2)  # makale formülü h w d' t (d' + k^2 + d'')
+    blok = nn.Sequential(nn.Conv2d(d1, ic, 1, bias=False), nn.Conv2d(ic, ic, k, s, 1, groups=ic, bias=False),
+                         nn.Conv2d(ic, d2, 1, bias=False))
+    sayac = mac_say(blok, torch.zeros(1, d1, h, h))
+    print(f"s={s}, d''={d2}: genişletme {m_gen}, derinlik {m_der}, izdüşüm {m_izd}, toplam {m_gen + m_der + m_izd}, "
+          f"sayaç {sayac}, makale formülü {makale}, ağırlık {param_say(blok)}")
+print(f"standart 3x3, 24-&gt;24, 56x56: MAC {h * h * 24 * 24 * 9}; standart 3x3, 144-&gt;144: MAC {h * h * 144 * 144 * 9}")
+print(f"blok / geniş standart = {25740288 / (h * h * 144 * 144 * 9):.5f}")
+
+# 1b. SE: 2 kanal, 2x2 uzam; gizli boy 1
+X = torch.tensor([[[[1., 2.], [3., 6.]], [[0., -2.], [2., 4.]]]])
+z = X.mean(dim=(2, 3))                         # sıkıştır: küresel ortalama havuzlama
+W1, b1 = torch.tensor([[0.5, -1.0]]), torch.zeros(1)
+W2, b2 = torch.tensor([[2.0], [-2.0]]), torch.zeros(2)
+u = torch.relu(z @ W1.T + b1)                  # azaltma katmanı + ReLU
+a = u @ W2.T + b2                             # genişletme katmanı (kapı öncesi)
+for ad, kapi in [("sigmoid", torch.sigmoid), ("h-sigmoid", nn.functional.hardsigmoid)]:
+    g = kapi(a)
+    print(f"SE ({ad}): z={z.tolist()}, u={u.tolist()}, a={a.tolist()}, kapı={[round(v, 6) for v in g[0].tolist()]}, "
+          f"çıkış kanal1={(X[0, 0] * g[0, 0]).flatten().tolist()}, kanal2={[round(v, 6) for v in (X[0, 1] * g[0, 1]).flatten().tolist()]}")
+
+# 1c. h-swish ve swish
+xs = torch.tensor([-4., -3., -1., 0., 1., 3., 4.])
+print("x       :", xs.tolist())
+print("swish   :", [round(v, 6) for v in (xs * torch.sigmoid(xs)).tolist()])
+print("h-swish :", [round(v, 6) for v in (xs * torch.clamp(xs + 3, 0, 6) / 6).tolist()])
+print("nn.Hardswish eşit mi:", torch.equal(nn.functional.hardswish(xs), xs * torch.clamp(xs + 3, 0, 6) / 6))
+izgara = torch.linspace(-6, 6, 120001, dtype=torch.float64)
+fark = (izgara * torch.sigmoid(izgara) - nn.functional.hardswish(izgara)).abs()
+print(f"[-6, 6] aralığında en büyük |swish - h-swish| = {fark.max():.6f}, x = {izgara[fark.argmax()]:.4f}")
+
+# 1d. Bileşik ölçekleme
+al, be, ga = 1.2, 1.1, 1.15
+c = al * be ** 2 * ga ** 2
+print(f"alpha*beta^2*gamma^2 = {c:.5f}")
+for phi in [1, 2, 3]:
+    print(f"phi={phi}: d={al ** phi:.4f}, w={be ** phi:.4f}, r={ga ** phi:.4f}, FLOP çarpanı {c ** phi:.4f} (2^phi={2 ** phi})")
+
+# ---------------------------------------------------------------------------
+# 2. ReLU'nun düşük boyutta bilgi kaybı (MobileNetV2 Şekil 1 ve Ek A)
+# ---------------------------------------------------------------------------
+print("\n=== 2. ReLU ile bilgi kaybı: sarmal R^2 -&gt; R^m -&gt; ReLU -&gt; geri ===")
+rng = np.random.default_rng(0)
+ts = np.linspace(0.5, 4 * np.pi, 400)
+sarmal = np.stack([ts * np.cos(ts), ts * np.sin(ts)], 1) / (4 * np.pi)   # 400 x 2, n = 2
+boylar = [2, 3, 5, 15, 30]
+fig, eks = plt.subplots(1, 6, figsize=(16, 2.9))
+eks[0].scatter(sarmal[:, 0], sarmal[:, 1], c=ts, s=4, cmap="viridis")
+eks[0].set_title("girdi (n=2)")
+for e_, m in zip(eks[1:], boylar):
+    T = rng.standard_normal((m, 2))            # rastgele gömme matrisi B (m x n)
+    Y = np.maximum(sarmal @ T.T, 0)            # ReLU(Bx)
+    geri = Y @ np.linalg.pinv(T).T             # makaledeki gibi T^{-1} (sözde ters) ile geri izdüşüm
+    e_.scatter(geri[:, 0], geri[:, 1], c=ts, s=4, cmap="viridis")
+    e_.set_title(f"m={m}")                     # T+ geri izdüşümü bükülmeyi de hata sayar; kayıp ölçüsü aşağıdaki tablo
+for e_ in eks:
+    e_.set_xticks([]); e_.set_yticks([]); e_.set_aspect("equal")
+fig.tight_layout()
+fig.savefig(CIKTI / "0006_relu_sarmal.png", dpi=110)
+plt.close(fig)
+
+# Önerme 2 koşulu: en az n pozitif koordinat (ve o satırların rütbesi n) -&gt; ReLU(Bx) tersinir.
+# Gauss B için (Bx)_i bağımsız ve simetrik: P(çöker) = sum_{j&lt;n} C(m, j) / 2^m. n = 2 için (1 + m)/2^m.
+print("   m | çöken oran (deney, 2000 B) | kuram (1+m)/2^m | tam geri kurulan oran (deney)")
+for m in boylar:
+    coken, kurulan = 0, 0
+    for _ in range(2000):
+        B = rng.standard_normal((m, 2))
+        Z = sarmal @ B.T
+        poz = Z &gt; 0
+        az = poz.sum(1) &lt; 2                    # 2'den az pozitif koordinat: bilgi kaybı
+        coken += az.sum()
+        # Önerme 2'nin ispatındaki çözüm: pozitif koordinatların sistemi B_T x = y_T
+        for i in np.flatnonzero(~az)[:5]:      # her B için ilk 5 uygun noktada çöz
+            xg = np.linalg.lstsq(B[poz[i]], np.maximum(Z[i], 0)[poz[i]], rcond=None)[0]
+            kurulan += np.allclose(xg, sarmal[i], atol=1e-10)
+    print(f"  {m:2d} | {coken / (2000 * len(sarmal)):.6f}                   | {(1 + m) / 2 ** m:.6f}        | "
+          f"{kurulan}/{2000 * 5}")
+
+# ---------------------------------------------------------------------------
+# 3. Bloklar sıfırdan
+# ---------------------------------------------------------------------------
+print("\n=== 3. Ters artık blok, SE ve MBConv sıfırdan; torchvision ile karşılaştırma ===")
+
+
+class SikistirUyar(nn.Module):
+    """SE: s = kapı(W2 akt(W1 z + b1) + b2), z_c = kanal c'nin uzamsal ortalaması; çıkış X_c * s_c."""
+
+    def __init__(self, c, c_ara, akt=nn.ReLU, kapi=nn.Sigmoid):
+        super().__init__()
+        self.azalt = nn.Linear(c, c_ara)       # W1: c -&gt; c_ara
+        self.genislet = nn.Linear(c_ara, c)    # W2: c_ara -&gt; c
+        self.akt, self.kapi = akt(), kapi()
+
+    def forward(self, x):
+        z = x.mean(dim=(2, 3))                 # sıkıştır: (B, C, H, W) -&gt; (B, C)
+        s = self.kapi(self.genislet(self.akt(self.azalt(z))))  # uyar: (B, C), her biri (0, 1)
+        return x * s[:, :, None, None]         # kanal başına ölçekle (broadcast)
+
+
+def kna(c_in, c_out, k, s, gruplar, akt, eps=1e-5):
+    """Evrişim + BatchNorm (+ aktivasyon). Evrişimde sapma yok: BN'nin beta'sı onun işini görür."""
+    katmanlar = [nn.Conv2d(c_in, c_out, k, s, k // 2, groups=gruplar, bias=False), nn.BatchNorm2d(c_out, eps=eps)]
+    if akt is not None:
+        katmanlar.append(akt())
+    return nn.Sequential(*katmanlar)
+
+
+class TersArtik(nn.Module):
+    """MobileNetV2 Tablo 1: 1x1 genişlet (akt) -&gt; kxk derinlik (akt) -&gt; [SE] -&gt; 1x1 izdüşüm (DOĞRUSAL).
+    Kısayol yalnız s = 1 ve c_in = c_out iken. se_ara &gt; 0 ise SE eklenir (MobileNetV3 / MBConv)."""
+
+    def __init__(self, c_in, c_out, c_gen, k=3, s=1, akt=nn.ReLU6, se_ara=0, se_akt=nn.ReLU, se_kapi=nn.Sigmoid,
+                 eps=1e-5):
+        super().__init__()
+        katmanlar = []
+        if c_gen != c_in:                      # t = 1 ise genişletme katmanı yok
+            katmanlar.append(kna(c_in, c_gen, 1, 1, 1, akt, eps))
+        katmanlar.append(kna(c_gen, c_gen, k, s, c_gen, akt, eps))   # gruplar = kanal sayısı: derinlik evrişimi
+        if se_ara:
+            katmanlar.append(SikistirUyar(c_gen, se_ara, se_akt, se_kapi))  # SE geniş temsilde
+        katmanlar.append(kna(c_gen, c_out, 1, 1, 1, None, eps))       # doğrusal darboğaz: aktivasyon yok
+        self.govde = nn.Sequential(*katmanlar)
+        self.kisayol = s == 1 and c_in == c_out
+
+    def forward(self, x):
+        y = self.govde(x)
+        return x + y if self.kisayol else y
+
+
+def agirlik_kopyala(benim, onun):
+    """İki modülün state_dict'i aynı sıradadır; SE'de torchvision 1x1 Conv kullanır, biz Linear:
+    (C', C, 1, 1) şekli (C', C) yapılır."""
+    hedef = benim.state_dict()
+    for (ad, v), (_, w) in zip(hedef.items(), onun.state_dict().items()):
+        assert v.numel() == w.numel(), (ad, v.shape, w.shape)
+        hedef[ad] = w.reshape(v.shape).clone()
+    benim.load_state_dict(hedef)
+
+
+def rastgele_bn(model):
+    """BN istatistiklerini 0/1'den uzaklaştır; karşılaştırma her terimi sınasın."""
+    g = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        for m in model.modules():
+            if isinstance(m, nn.BatchNorm2d):
+                m.running_mean.copy_(torch.randn(m.num_features, generator=g) * 0.1)
+                m.running_var.copy_(torch.rand(m.num_features, generator=g) + 0.5)
+                m.weight.copy_(torch.rand(m.num_features, generator=g) + 0.5)
+                m.bias.copy_(torch.randn(m.num_features, generator=g) * 0.1)
+
+
+mv2 = torchvision.models.mobilenet_v2()
+mv3 = torchvision.models.mobilenet_v3_large()
+eb0 = torchvision.models.efficientnet_b0()
+for m in (mv2, mv3, eb0):
+    rastgele_bn(m)
+    m.eval()
+hs, hsig = nn.Hardswish, nn.Hardsigmoid
+karsilastir = [
+    ("MobileNetV2 features[3] (24-&gt;24, t=6, s=1)", mv2.features[3], TersArtik(24, 24, 144, 3, 1), 56),
+    ("MobileNetV2 features[4] (24-&gt;32, t=6, s=2)", mv2.features[4], TersArtik(24, 32, 144, 3, 2), 56),
+    ("MobileNetV3 features[5] (40-&gt;40, exp 120, k5, SE, ReLU)", mv3.features[5],
+     TersArtik(40, 40, 120, 5, 1, nn.ReLU, se_ara=32, se_kapi=hsig, eps=1e-3), 28),
+    ("MobileNetV3 features[13] (112-&gt;160, exp 672, k5, s2, SE, h-swish)", mv3.features[13],
+     TersArtik(112, 160, 672, 5, 2, hs, se_ara=168, se_kapi=hsig, eps=1e-3), 14),
+    ("EfficientNet-B0 features[2][1] MBConv6 (24-&gt;24, k3, SE, SiLU)", eb0.features[2][1],
+     TersArtik(24, 24, 144, 3, 1, nn.SiLU, se_ara=6, se_akt=nn.SiLU), 56),
+    ("EfficientNet-B0 features[1][0] MBConv1 (32-&gt;16, k3, SE)", eb0.features[1][0],
+     TersArtik(32, 16, 32, 3, 1, nn.SiLU, se_ara=8, se_akt=nn.SiLU), 112),
+]
+x_g = torch.Generator().manual_seed(2)
+for ad, onun, benim, boy in karsilastir:
+    agirlik_kopyala(benim, onun)
+    benim.eval()
+    c_in = benim.govde[0][0].in_channels
+    x = torch.randn(2, c_in, boy, boy, generator=x_g)
+    with torch.inference_mode():
+        fark = (benim(x) - onun(x)).abs().max().item()
+    print(f"{ad}: parametre benim {param_say(benim)} / torchvision {param_say(onun)}, "
+          f"en büyük fark {fark:.2e} -&gt; {'TUTTU' if fark &lt; 1e-5 and param_say(benim) == param_say(onun) else 'TUTMADI'}")
+
+se_b = SikistirUyar(144, 36)
+se_t = SqueezeExcitation(144, 36)
+agirlik_kopyala(se_b, se_t)
+x = torch.randn(2, 144, 14, 14, generator=x_g)
+with torch.inference_mode():
+    print(f"SE (144, 36) ops.SqueezeExcitation ile: parametre {param_say(se_b)} (formül 2*144*36+36+144 = "
+          f"{2 * 144 * 36 + 36 + 144}), en büyük fark {(se_b(x) - se_t(x)).abs().max():.2e}")
+    s = torch.sigmoid(se_b.genislet(torch.relu(se_b.azalt(x.mean(dim=(2, 3))))))
+    print(f"kapı aralığı [{s.min():.4f}, {s.max():.4f}]; SE MAC 2*144*36 = {2 * 144 * 36}, "
+          f"14x14 derinlik 3x3 MAC = {14 * 14 * 144 * 9}")
+
+# ---------------------------------------------------------------------------
+# 4. Model tablosu: parametre, MAC, MAC dağılımı
+# ---------------------------------------------------------------------------
+print("\n=== 4. Parametre ve MAC (224x224, batch 1) ===")
+
+
+def mac_dagilimi(model, x):
+    """Her Conv2d/Linear için MAC = çıkış eleman sayısı * (C_in/g * k_h * k_w). Türlere ayır;
+    ayrıca evrişim çıkışlarının toplam eleman sayısı (aktivasyon trafiği vekili) ve katman sayısı."""
+    tur = {"standart kxk": 0, "1x1": 0, "derinlik": 0, "tam bağlı": 0}
+    akt = [0, 0]
+
+    def kanca(m, girdi, cikti):
+        mac = cikti.numel() * m.weight[0].numel()   # her çıkış elemanı bir çekirdek dilimini okur
+        if isinstance(m, nn.Linear):
+            tur["tam bağlı"] += mac
+            return
+        akt[0] += cikti.numel()
+        akt[1] += 1
+        if m.groups == m.in_channels and m.groups &gt; 1:
+            tur["derinlik"] += mac
+        elif m.kernel_size == (1, 1):
+            tur["1x1"] += mac
+        else:
+            tur["standart kxk"] += mac
+
+    kancalar = [m.register_forward_hook(kanca) for m in model.modules() if isinstance(m, (nn.Conv2d, nn.Linear))]
+    with torch.inference_mode():
+        model(x)
+    for kc in kancalar:
+        kc.remove()
+    return tur, akt[0], akt[1]
+
+
+modeller = {"ResNet-50": torchvision.models.resnet50(), "MobileNetV3-Large": mv3, "EfficientNet-B0": eb0}
+makale = {"ResNet-50": "26M, 4.1B (EfficientNet Tablo 2)", "MobileNetV3-Large": "5.4M, 219M (V3 Tablo 3)",
+          "EfficientNet-B0": "5.3M, 0.39B (EfficientNet Tablo 2)"}
+x224 = torch.randn(1, 3, 224, 224)
+tablo = {}
+for ad, m in modeller.items():
+    m.eval()
+    p, mac = param_say(m), mac_say(m, x224)
+    tur, akt, katman = mac_dagilimi(m, x224)
+    toplam = sum(tur.values())
+    tablo[ad] = {"param": p, "mac": mac}
+    print(f"{ad:18s} parametre {p:10,d}  MAC {mac:13,d}  (makale: {makale[ad]})  kanca toplamı {toplam:13,d}")
+    print("   MAC payı: " + ", ".join(f"{k} %{100 * v / toplam:.1f}" for k, v in tur.items())
+          + f" | evrişim katmanı {katman}, evrişim çıkış elemanı {akt:,d}, MAC/çıkış elemanı {toplam / akt:.0f}")
+
+print("-- EfficientNet B0..B3: bileşik ölçekleme denetimi (torchvision çarpanları, makale çözünürlüğü)")
+from torchvision.models.efficientnet import EfficientNet, _efficientnet_conf
+
+
+def blok_sayisi(model):
+    return sum(len(asama) for asama in model.features[1:-1])   # kök ve son 1x1 hariç MBConv blokları
+
+
+ebler = [("b0", torchvision.models.efficientnet_b0, 1.0, 1.0, 224), ("b1", torchvision.models.efficientnet_b1, 1.0, 1.1, 240),
+         ("b2", torchvision.models.efficientnet_b2, 1.1, 1.2, 260), ("b3", torchvision.models.efficientnet_b3, 1.2, 1.4, 300)]
+mac0 = None
+for ad, f, w, d, r in ebler:
+    m = f().eval()
+    mac = mac_say(m, torch.zeros(1, 3, r, r))
+    mac0 = mac0 or mac
+    tur, _, _ = mac_dagilimi(m, torch.zeros(1, 3, r, r))
+    print(f"{ad}: w={w}, d={d}, r={r}: parametre {param_say(m):10,d}, MAC {mac:13,d}, B0'a oran {mac / mac0:.3f}, "
+          f"d*w^2*(r/224)^2 = {d * w * w * (r / 224) ** 2:.3f}, blok {blok_sayisi(m)} (etkin d {blok_sayisi(m) / 16:.3f}), "
+          f"derinlik payı %{100 * tur['derinlik'] / sum(tur.values()):.1f}")
+print("-- Denklem (3) birebir: d = 1.2^phi, w = 1.1^phi, r = round(224 * 1.15^phi)")
+for phi in [0, 1, 2, 3]:
+    ayar, son_kanal = _efficientnet_conf("efficientnet_b0", width_mult=1.1 ** phi, depth_mult=1.2 ** phi)
+    m = EfficientNet(ayar, dropout=0.2, last_channel=son_kanal).eval()
+    r = round(224 * 1.15 ** phi)
+    mac = mac_say(m, torch.zeros(1, 3, r, r))
+    mac_phi0 = mac if phi == 0 else mac_phi0
+    print(f"phi={phi}: r={r}, blok {blok_sayisi(m)}, parametre {param_say(m):10,d}, MAC {mac:13,d}, "
+          f"oran {mac / mac_phi0:.3f}, kuram 1.92027^phi = {1.92027 ** phi:.3f}, 2^phi = {2 ** phi}")
+
+# ---------------------------------------------------------------------------
+# 5. Gecikme ölçümü
+# ---------------------------------------------------------------------------
+print("\n=== 5. Gecikme (batch 1, 224x224; ortanca) ===")
+
+
+def gecikme(model, x, isinma, tekrar):
+    """Her tekrarda: senkronize et, saati başlat, ileri geçiş, senkronize et, saati durdur.
+    CUDA çekirdekleri eşzamansızdır; synchronize olmadan saat yalnız kuyruğa ekleme süresini ölçer."""
+    cuda = x.is_cuda
+    sureler = []
+    with torch.inference_mode():
+        for _ in range(isinma):                # ısınma: cuDNN algoritma seçimi, önbellek, bellek ayırıcı
+            model(x)
+        if cuda:
+            torch.cuda.synchronize()
+        for _ in range(tekrar):
+            t0 = time.perf_counter()
+            model(x)
+            if cuda:
+                torch.cuda.synchronize()
+            sureler.append(time.perf_counter() - t0)
+    s = np.array(sureler) * 1e3
+    return float(np.median(s)), float(np.percentile(s, 10)), float(np.percentile(s, 90))
+
+
+torch.backends.cudnn.benchmark = True          # sabit girdi şekli: en hızlı cuDNN algoritmasını seç
+for ad, m in modeller.items():
+    ort, p10, p90 = gecikme(m, x224, 10, 50)
+    tablo[ad]["cpu"] = ort
+    print(f"CPU (4 iş parçacığı) {ad:18s}: ortanca {ort:7.2f} ms  [p10 {p10:.2f}, p90 {p90:.2f}]  50 tekrar")
+if GPU:
+    for ad, m in modeller.items():
+        mg = m.cuda()
+        xg = x224.cuda()
+        ort, p10, p90 = gecikme(mg, xg, 30, 100)
+        tablo[ad]["gpu1"] = ort
+        print(f"GPU batch 1 fp32     {ad:18s}: ortanca {ort:7.2f} ms  [p10 {p10:.2f}, p90 {p90:.2f}]  100 tekrar")
+    for ad, m in modeller.items():
+        mg = m.cuda().to(memory_format=torch.channels_last)
+        xg = torch.randn(64, 3, 224, 224, device="cuda").to(memory_format=torch.channels_last)
+        with torch.autocast("cuda", dtype=torch.float16):
+            ort, p10, p90 = gecikme(mg, xg, 10, 50)
+        tablo[ad]["gpu64"] = ort
+        print(f"GPU batch 64 fp16 CL {ad:18s}: ortanca {ort:7.2f} ms -&gt; {64 / ort * 1e3:7.0f} görüntü/s  50 tekrar")
+    print(f"tepe GPU belleği: {torch.cuda.max_memory_allocated() / 2 ** 30:.2f} GB")
+
+    # Yanlış ölçüm: synchronize yok
+    m = modeller["ResNet-50"].float().to(memory_format=torch.contiguous_format)
+    xg = torch.randn(64, 3, 224, 224, device="cuda")
+    with torch.inference_mode():
+        for _ in range(5):
+            m(xg)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter(); m(xg); t1 = time.perf_counter()
+        torch.cuda.synchronize(); t2 = time.perf_counter()
+    print(f"ResNet-50 batch 64 fp32 tek çağrı: synchronize olmadan {1e3 * (t1 - t0):.2f} ms, "
+          f"synchronize ile {1e3 * (t2 - t0):.2f} ms")
+
+    fig, eks = plt.subplots(1, 4, figsize=(15, 3.4))
+    adlar = list(tablo)
+    renk = ["#1f5fbf", "#c2571a", "#2e8b57"]
+    for e_, (anahtar, baslik) in zip(eks, [("mac", "MAC (milyar)"), ("cpu", "CPU batch 1 (ms)"),
+                                           ("gpu1", "GPU batch 1 fp32 (ms)"), ("gpu64", "GPU batch 64 fp16 (ms)")]):
+        deger = [tablo[a][anahtar] / (1e9 if anahtar == "mac" else 1) for a in adlar]
+        e_.bar(range(3), deger, color=renk)
+        e_.set_xticks(range(3), ["ResNet-50", "MNv3-L", "EffNet-B0"])
+        e_.set_title(baslik)
+        for i, v in enumerate(deger):
+            e_.text(i, v, f"{v:.2f}", ha="center", va="bottom", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0006_mac_gecikme.png", dpi=110)
+    plt.close(fig)
+
+# ---------------------------------------------------------------------------
+# 6. GPU'da aritmetik yoğunluk
+# ---------------------------------------------------------------------------
+if GPU:
+    print("\n=== 6. Aritmetik yoğunluk (GPU, fp32, x: 32x128x56x56) ===")
+    Bt, C, H = 32, 128, 56
+    x = torch.randn(Bt, C, H, H, device="cuda")
+    katmanlar = [("standart 3x3", nn.Conv2d(C, C, 3, padding=1, bias=False)),
+                 ("1x1", nn.Conv2d(C, C, 1, bias=False)),
+                 ("derinlik 3x3", nn.Conv2d(C, C, 3, padding=1, groups=C, bias=False))]
+    yog = []
+    for ad, m in katmanlar:
+        m = m.cuda()
+        mac = Bt * H * H * m.weight[0].numel() * C
+        bayt = 4 * (2 * x.numel() + m.weight.numel())     # en az trafik: girdi oku + çıkış yaz + ağırlık
+        ort, _, _ = gecikme(m, x, 20, 100)
+        yog.append((ad, mac, bayt, ort))
+        print(f"{ad:13s}: MAC {mac:13,d}, en az bayt {bayt:11,d}, FLOP/bayt {2 * mac / bayt:7.1f}, "
+              f"süre {ort:7.3f} ms, {2 * mac / ort / 1e9:7.2f} TFLOP/s, {bayt / ort / 1e6:7.1f} GB/s")
+    print(f"derinlik / standart: MAC oranı {yog[2][1] / yog[0][1]:.4f}, süre oranı {yog[2][3] / yog[0][3]:.4f}")
+
+# ---------------------------------------------------------------------------
+# 7. Fused-MBConv ile MBConv
+# ---------------------------------------------------------------------------
+if GPU:
+    print("\n=== 7. Fused-MBConv ile MBConv (GPU, fp16 autocast, channels_last, SE yok) ===")
+
+    def mbconv(c, t, k=3):
+        return nn.Sequential(kna(c, c * t, 1, 1, 1, nn.SiLU), kna(c * t, c * t, k, 1, c * t, nn.SiLU),
+                             kna(c * t, c, 1, 1, 1, None))
+
+    def fused(c, t, k=3):
+        return nn.Sequential(kna(c, c * t, k, 1, 1, nn.SiLU), kna(c * t, c, 1, 1, 1, None))
+
+    # geç aşamada iş küçüktür; gürültüyü azaltmak için batch 256 ve üç tur x 200 tekrarın ortancası
+    for asama, c, t, boy, bt in [("erken: 48 kanal, 112x112, batch 32", 48, 4, 112, 32),
+                                 ("geç: 160 kanal, 14x14, batch 256", 160, 6, 14, 256)]:
+        x = torch.randn(bt, c, boy, boy, device="cuda").to(memory_format=torch.channels_last)
+        sonuc = []
+        for ad, f in [("MBConv", mbconv), ("Fused-MBConv", fused)]:
+            m = f(c, t).cuda().eval().to(memory_format=torch.channels_last)
+            mac = mac_say(m, x)
+            with torch.autocast("cuda", dtype=torch.float16):
+                ort = float(np.median([gecikme(m, x, 20, 200)[0] for _ in range(3)]))
+            sonuc.append((ad, param_say(m), mac, ort))
+        for ad, p, mac, ort in sonuc:
+            print(f"{asama:34s} {ad:12s}: parametre {p:8,d}, MAC {mac:14,d}, süre {ort:7.3f} ms, "
+                  f"{2 * mac / ort / 1e9:6.2f} TFLOP/s")
+        print(f"   Fused / MBConv: MAC {sonuc[1][2] / sonuc[0][2]:.2f} kat, süre {sonuc[1][3] / sonuc[0][3]:.2f} kat")</code></pre>
+  <p>Çıktı (bu makinede gerçek çalıştırma):</p>
+<pre class="cikti"><code>torch 2.15.0+cu132, torchvision 0.29.2+cu132, GPU: NVIDIA GeForce RTX 5070 Ti
+
+=== 1. Elle örnek ===
+s=1, d''=24: genişletme 10838016, derinlik 4064256, izdüşüm 10838016, toplam 25740288, sayaç 25740288, makale formülü 25740288, ağırlık 8208
+s=2, d''=32: genişletme 10838016, derinlik 1016064, izdüşüm 3612672, toplam 15466752, sayaç 15466752, makale formülü 29352960, ağırlık 9360
+standart 3x3, 24-&gt;24, 56x56: MAC 16257024; standart 3x3, 144-&gt;144: MAC 585252864
+blok / geniş standart = 0.04398
+SE (sigmoid): z=[[3.0, 1.0]], u=[[0.5]], a=[[1.0, -1.0]], kapı=[0.731059, 0.268941], çıkış kanal1=[0.7310585975646973, 1.4621171951293945, 2.193175792694092, 4.386351585388184], kanal2=[0.0, -0.537883, 0.537883, 1.075766]
+SE (h-sigmoid): z=[[3.0, 1.0]], u=[[0.5]], a=[[1.0, -1.0]], kapı=[0.666667, 0.333333], çıkış kanal1=[0.6666666865348816, 1.3333333730697632, 2.0, 4.0], kanal2=[0.0, -0.666667, 0.666667, 1.333333]
+x       : [-4.0, -3.0, -1.0, 0.0, 1.0, 3.0, 4.0]
+swish   : [-0.071945, -0.142278, -0.268941, 0.0, 0.731059, 2.857722, 3.928055]
+h-swish : [-0.0, -0.0, -0.333333, 0.0, 0.666667, 3.0, 4.0]
+nn.Hardswish eşit mi: True
+[-6, 6] aralığında en büyük |swish - h-swish| = 0.142278, x = -3.0000
+alpha*beta^2*gamma^2 = 1.92027
+phi=1: d=1.2000, w=1.1000, r=1.1500, FLOP çarpanı 1.9203 (2^phi=2)
+phi=2: d=1.4400, w=1.2100, r=1.3225, FLOP çarpanı 3.6874 (2^phi=4)
+phi=3: d=1.7280, w=1.3310, r=1.5209, FLOP çarpanı 7.0809 (2^phi=8)
+
+=== 2. ReLU ile bilgi kaybı: sarmal R^2 -&gt; R^m -&gt; ReLU -&gt; geri ===
+   m | çöken oran (deney, 2000 B) | kuram (1+m)/2^m | tam geri kurulan oran (deney)
+   2 | 0.748809                   | 0.750000        | 9889/10000
+   3 | 0.500295                   | 0.500000        | 10000/10000
+   5 | 0.187974                   | 0.187500        | 10000/10000
+  15 | 0.000628                   | 0.000488        | 10000/10000
+  30 | 0.000000                   | 0.000000        | 10000/10000
+
+=== 3. Ters artık blok, SE ve MBConv sıfırdan; torchvision ile karşılaştırma ===
+MobileNetV2 features[3] (24-&gt;24, t=6, s=1): parametre benim 8832 / torchvision 8832, en büyük fark 0.00e+00 -&gt; TUTTU
+MobileNetV2 features[4] (24-&gt;32, t=6, s=2): parametre benim 10000 / torchvision 10000, en büyük fark 0.00e+00 -&gt; TUTTU
+MobileNetV3 features[5] (40-&gt;40, exp 120, k5, SE, ReLU): parametre benim 20992 / torchvision 20992, en büyük fark 2.38e-07 -&gt; TUTTU
+MobileNetV3 features[13] (112-&gt;160, exp 672, k5, s2, SE, h-swish): parametre benim 429224 / torchvision 429224, en büyük fark 1.19e-07 -&gt; TUTTU
+EfficientNet-B0 features[2][1] MBConv6 (24-&gt;24, k3, SE, SiLU): parametre benim 10710 / torchvision 10710, en büyük fark 2.38e-07 -&gt; TUTTU
+EfficientNet-B0 features[1][0] MBConv1 (32-&gt;16, k3, SE): parametre benim 1448 / torchvision 1448, en büyük fark 1.19e-07 -&gt; TUTTU
+SE (144, 36) ops.SqueezeExcitation ile: parametre 10548 (formül 2*144*36+36+144 = 10548), en büyük fark 2.38e-07
+kapı aralığı [0.4528, 0.5455]; SE MAC 2*144*36 = 10368, 14x14 derinlik 3x3 MAC = 254016
+
+=== 4. Parametre ve MAC (224x224, batch 1) ===
+ResNet-50          parametre 25,557,032  MAC 4,089,184,256  (makale: 26M, 4.1B (EfficientNet Tablo 2))  kanca toplamı 4,089,184,256
+   MAC payı: standart kxk %48.1, 1x1 %51.8, derinlik %0.0, tam bağlı %0.1 | evrişim katmanı 53, evrişim çıkış elemanı 11,113,984, MAC/çıkış elemanı 368
+MobileNetV3-Large  parametre  5,483,032  MAC   216,589,760  (makale: 5.4M, 219M (V3 Tablo 3))  kanca toplamı   216,589,760
+   MAC payı: standart kxk %2.5, 1x1 %87.8, derinlik %8.5, tam bağlı %1.2 | evrişim katmanı 62, evrişim çıkış elemanı 4,404,888, MAC/çıkış elemanı 49
+EfficientNet-B0    parametre  5,288,548  MAC   385,814,752  (makale: 5.3M, 0.39B (EfficientNet Tablo 2))  kanca toplamı   385,814,752
+   MAC payı: standart kxk %2.8, 1x1 %87.9, derinlik %9.0, tam bağlı %0.3 | evrişim katmanı 81, evrişim çıkış elemanı 6,747,036, MAC/çıkış elemanı 57
+-- EfficientNet B0..B3: bileşik ölçekleme denetimi (torchvision çarpanları, makale çözünürlüğü)
+b0: w=1.0, d=1.0, r=224: parametre  5,288,548, MAC   385,814,752, B0'a oran 1.000, d*w^2*(r/224)^2 = 1.000, blok 16 (etkin d 1.000), derinlik payı %9.0
+b1: w=1.0, d=1.1, r=240: parametre  7,794,184, MAC   686,802,832, B0'a oran 1.780, d*w^2*(r/224)^2 = 1.263, blok 23 (etkin d 1.438), derinlik payı %8.8
+b2: w=1.1, d=1.2, r=260: parametre  9,109,994, MAC   993,561,872, B0'a oran 2.575, d*w^2*(r/224)^2 = 1.956, blok 23 (etkin d 1.438), derinlik payı %8.0
+b3: w=1.2, d=1.4, r=300: parametre 12,233,232, MAC 1,827,141,392, B0'a oran 4.736, d*w^2*(r/224)^2 = 3.616, blok 26 (etkin d 1.625), derinlik payı %7.3
+-- Denklem (3) birebir: d = 1.2^phi, w = 1.1^phi, r = round(224 * 1.15^phi)
+phi=0: r=224, blok 16, parametre  5,288,548, MAC   385,814,752, oran 1.000, kuram 1.92027^phi = 1.000, 2^phi = 1
+phi=1: r=258, blok 23, parametre  9,109,994, MAC   992,629,472, oran 2.573, kuram 1.92027^phi = 1.920, 2^phi = 2
+phi=2: r=296, blok 26, parametre 12,233,232, MAC 1,809,892,064, oran 4.691, kuram 1.92027^phi = 3.687, 2^phi = 4
+phi=3: r=341, blok 31, parametre 16,338,888, MAC 3,250,498,024, oran 8.425, kuram 1.92027^phi = 7.081, 2^phi = 8
+
+=== 5. Gecikme (batch 1, 224x224; ortanca) ===
+CPU (4 iş parçacığı) ResNet-50         : ortanca   75.40 ms  [p10 58.28, p90 247.48]  50 tekrar
+CPU (4 iş parçacığı) MobileNetV3-Large : ortanca   23.47 ms  [p10 18.64, p90 32.46]  50 tekrar
+CPU (4 iş parçacığı) EfficientNet-B0   : ortanca   25.53 ms  [p10 20.91, p90 35.54]  50 tekrar
+GPU batch 1 fp32     ResNet-50         : ortanca    4.35 ms  [p10 3.98, p90 9.57]  100 tekrar
+GPU batch 1 fp32     MobileNetV3-Large : ortanca    4.46 ms  [p10 4.00, p90 11.97]  100 tekrar
+GPU batch 1 fp32     EfficientNet-B0   : ortanca    6.63 ms  [p10 5.48, p90 21.77]  100 tekrar
+GPU batch 64 fp16 CL ResNet-50         : ortanca   17.03 ms -&gt;    3758 görüntü/s  50 tekrar
+GPU batch 64 fp16 CL MobileNetV3-Large : ortanca    6.86 ms -&gt;    9335 görüntü/s  50 tekrar
+GPU batch 64 fp16 CL EfficientNet-B0   : ortanca    8.46 ms -&gt;    7566 görüntü/s  50 tekrar
+tepe GPU belleği: 2.36 GB
+ResNet-50 batch 64 fp32 tek çağrı: synchronize olmadan 5.32 ms, synchronize ile 40.74 ms
+
+=== 6. Aritmetik yoğunluk (GPU, fp32, x: 32x128x56x56) ===
+standart 3x3 : MAC 14,797,504,512, en az bayt 103,350,272, FLOP/bayt   286.4, süre   0.988 ms,   29.95 TFLOP/s,   104.6 GB/s
+1x1          : MAC 1,644,167,168, en az bayt 102,825,984, FLOP/bayt    32.0, süre   0.262 ms,   12.57 TFLOP/s,   393.1 GB/s
+derinlik 3x3 : MAC   115,605,504, en az bayt 102,765,056, FLOP/bayt     2.2, süre   0.322 ms,    0.72 TFLOP/s,   319.4 GB/s
+derinlik / standart: MAC oranı 0.0078, süre oranı 0.3256
+
+=== 7. Fused-MBConv ile MBConv (GPU, fp16 autocast, channels_last, SE yok) ===
+erken: 48 kanal, 112x112, batch 32 MBConv      : parametre   21,024, MAC  8,092,385,280, süre   3.206 ms,   5.05 TFLOP/s
+erken: 48 kanal, 112x112, batch 32 Fused-MBConv: parametre   92,640, MAC 36,993,761,280, süre   2.358 ms,  31.38 TFLOP/s
+   Fused / MBConv: MAC 4.57 kat, süre 0.74 kat
+geç: 160 kanal, 14x14, batch 256   MBConv      : parametre  320,000, MAC 15,847,587,840, süre   1.872 ms,  16.93 TFLOP/s
+geç: 160 kanal, 14x14, batch 256   Fused-MBConv: parametre 1,538,240, MAC 77,070,336,000, süre   2.399 ms,  64.24 TFLOP/s
+   Fused / MBConv: MAC 4.86 kat, süre 1.28 kat</code></pre>
+  <p><strong>Okuma.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> elle örneğin bütün sayıları birebir çıkar. Sayaç MAC'i elle hesapla aynıdır. \(s=2\) blokta makale formülü 29 352 960, gerçek 15 466 752.</li>
+    <li><strong>2. bölüm:</strong> ölçülen çöken oran kuramı izler: \(m=2\) için 0,7488 (kuram 0,75), \(m=3\) için 0,5003 (0,5), \(m=5\) için 0,1880 (0,1875). \(m=15\)'te 0,000628 ile 0,000488 arasındaki fark gürültüdür: sarmalın komşu noktaları aynı \(B\) ile birlikte çöker, örnekler bağımsız değildir; beklenen çöken nokta yalnız yaklaşık 390'dır ve 2000 \(B\)'nin azı bunu üretir. Çökmeyen noktaların hepsi birebir geri kurulur; yalnız \(m=2\)'de 10 000 noktanın 111'i \(10^{-10}\) eşiğini geçemez: iki satır neredeyse paralelse \(B_T\) kötü koşulludur. Şekil 4'te \(m=2, 3\) sarmalı parçalar, \(m=15, 30\) sarmalı korur.</li>
+    <li><strong>3. bölüm:</strong> altı bloğun hepsi TUTTU: parametre sayısı aynı, fark \(10^{-7}\) düzeyinde ya da 0. İlk çalıştırmada iki MobileNetV3 bloğu \(9\times10^{-4}\) farkla TUTMADI. Neden: torchvision MobileNetV3'te BN \(\epsilon = 0{,}001\), bizde varsayılan \(10^{-5}\) idi. <code>eps</code> parametresi eklenince fark kayboldu. SE parametresi formülle aynı: 10 548. SE'nin MAC'i (10 368) aynı bloktaki 14×14 derinlik evrişiminin (254 016) yüzde 4'ü.</li>
+    <li><strong>4. bölüm:</strong> sayılar makaleyle uyumlu: ResNet-50 25,6M / 4,09 milyar MAC (makale 26M, 4,1B), MobileNetV3-Large 5,48M / 217M (5,4M, 219M), EfficientNet-B0 5,29M / 386M (5,3M, 0,39B). EfficientNet'in "FLOPS" dediği sayı aslında MAC'tir: 0,39B bizim MAC sayımıza eşittir; FLOP olsaydı 0,77B olurdu. İki mobil ağda MAC'in %88'i 1×1 evrişimde, yalnız %9'u derinlik evrişiminde. ResNet-50'de evrişim çıkışı başına 368 MAC, MobileNetV3'te 49, B0'da 57: mobil ağlar her yazdığı aktivasyon elemanı için çok daha az iş yapar.</li>
+    <li><strong>4. bölüm, bileşik ölçekleme:</strong> Denklem 3'ü birebir uygulayınca MAC oranları 2,573 / 4,691 / 8,425; kuram 1,920 / 3,687 / 7,081. Fark yuvarlamadan: blok sayısı 16 → 23 → 26 → 31, yani etkin \(d\) 1,44 / 1,63 / 1,94; kanal 8'in katına yuvarlanır. Yayımlanan B1–B3 (resmî sürüm ve torchvision aynı katsayıları kullanır) Denklem 3'ü birebir izlemez: B1 için \(w = 1{,}0\), \(d = 1{,}1\), \(r = 240\). B2 aynı genişlik ve derinliği \(\phi = 1\) ile paylaşır (parametre ikisinde de 9 109 994).</li>
+    <li><strong>5. bölüm:</strong> CPU'da sıralama MAC'i kabaca izler: ResNet-50 75,4 ms, MobileNetV3-Large 23,5 ms, EfficientNet-B0 25,5 ms. MAC 19 ve 10,6 kat azdır; süre yalnız 3,2 ve 3,0 kat. GPU batch 1 fp32'de sıralama tersine döner: ResNet-50 4,35 ms, MobileNetV3-Large 4,46 ms, B0 6,63 ms. Batch 64, fp16, <code>channels_last</code> ile mobil ağlar yeniden öndedir: saniyede 3758, 9335 ve 7566 görüntü; kazanç yalnız 2,5 ve 2,0 kat. Senkronizasyonsuz ölçüm 5,32 ms, doğru ölçüm 40,74 ms: yedi kattan fazla yanılgı. CPU ölçümleri makinede başka işler çalışırken alındı (ResNet-50'de p90 247 ms); aynı kodun önceki bir çalıştırmasında CPU ortancaları yarı yarıya düşük çıktı (ResNet-50 37,4 ms), sıralama değişmedi. Gecikme sayıları bu makineye özgüdür; başka makinede farklı çıkar.</li>
+    <li><strong>6. bölüm:</strong> Derinlik 3×3, standart 3×3'ün 0,0078'i kadar MAC yapar ama 0,326'sı kadar süre alır. Ulaşılan hız: standart 30,0 TFLOP/s, 1×1 12,6 TFLOP/s, derinlik 0,72 TFLOP/s; yani 42 kat düşük. Derinlik ve 1×1 katmanı bellekten saniyede yaklaşık 320–390 GB taşır ve süreleri birbirine yakındır (0,322 ve 0,262 ms): ikisi de bellek sınırlıdır ve aynı miktarda veri okuyup yazar. Yoğunluk sütunu türetmeyle aynıdır: 286,4 ≈ \(Ck^2/4 = 288\); 32,0 = \(C/4\); 2,2 ≈ \(k^2/4 = 2{,}25\) (küçük fark ağırlık teriminden). Not: bu sürümde <code>torch.backends.cudnn.allow_tf32</code> varsayılanı <code>True</code>'dur; fp32 evrişim TF32 matris birimlerini kullanabilir.</li>
+    <li><strong>7. bölüm:</strong> Erken aşamada Fused-MBConv 4,57 kat fazla MAC yaptığı hâlde 0,74 kat sürede biter: yoğun 3×3 31 TFLOP/s'e ulaşır, MBConv 5,1 TFLOP/s'te kalır. Geç aşamada 4,86 kat MAC farkı baskındır: Fused 1,28 kat yavaştır. Oranlar \(C(k^2+1)/(2C+k^2)\) formülüyle aynıdır. Geç aşamada iş küçük olduğu için batch 32 ile yapılan ilk ölçüm gürültülüydü (iki çalıştırmada 1,52 ve 0,87 kat); batch 256 ve üç turun ortancası kararlı sonuç verdi (ayrı bir denemede fp32 ve fp16'da 1,28–1,6 kat). EfficientNetV2'nin Fused-MBConv'u yalnız erken aşamalarda kullanması bu ölçümle uyumludur.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0006_relu_sarmal.png" alt="ReLU ile genişletilip geri izdüşürülen sarmal, m = 2, 3, 5, 15, 30" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. MobileNetV2 Şekil 1'in yeniden üretimi. Sarmal \(\mathbb{R}^2\)'den rastgele \(T\) ile \(\mathbb{R}^m\)'ye gömülür, ReLU uygulanır, \(T^+\) ile geri izdüşürülür. \(m = 2, 3\): sarmalın parçaları tek doğruya ya da noktaya çöker; bilgi kaybolur. \(m = 15, 30\): sarmal biçimini korur ama doğrusal olmayan biçimde bükülür. Panellerde hata sayısı yoktur: \(T^+\) ile geri izdüşüm bu bükülmeyi de hata sayar, bu yüzden çökme olmasa bile hata sıfır olmaz. Bilgi kaybının ölçüsü kodun 2. bölümündeki tablodur: çöken oran ve \(B_T x = y_T\) ile geri kurulan oran.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0006_mac_gecikme.png" alt="Üç modelin MAC sayısı ile CPU ve GPU gecikmeleri" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Soldan sağa: MAC (milyar), CPU batch 1, GPU batch 1 fp32, GPU batch 64 fp16 süresi (ms). MAC sıralaması ile GPU batch 1 sıralaması terstir; batch 64'te mobil ağlar yeniden öne geçer. Sıralama donanıma ve kullanım biçimine bağlıdır.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: GPU süresini senkronizasyonsuz ölçmek</span>Belirti: model şaşırtıcı derecede hızlı görünür; batch büyüdükçe süre değişmez. Neden: CUDA çağrıları eşzamansızdır; <code>model(x)</code> işi kuyruğa ekleyip hemen döner. Kodda ResNet-50, batch 64 için senkronizasyonsuz 5,32 ms, senkronizasyonla 40,74 ms. Düzeltme: saati durdurmadan önce <code>torch.cuda.synchronize()</code>; ya da <code>torch.cuda.Event(enable_timing=True)</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Isınmasız ve tek tekrarla ölçmek</span>Belirti: ilk çağrı onlarca kat yavaş; iki çalıştırma arasında büyük fark. Neden: ilk çağrıda cuDNN algoritma seçer (<code>cudnn.benchmark</code>), bellek ayırıcı bellek alır, CPU önbellekleri dolar. Ayrıca makinedeki başka işler gürültü ekler (bu makinede CPU'da 90. yüzdelik ortancanın ResNet-50 için 3,3 katı). Düzeltme: ısınma turu, en az 50 tekrar, ortanca ve yüzdelik; aynı iş parçacığı sayısı ve aynı batch.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: MAC ile FLOP'u ve MAC ile gecikmeyi karıştırmak</span>Belirti: iki makaleden alınan sayılar 2 kat farklı; "10 kat az FLOP" diye seçilen model cihazda daha yavaş. Neden: bazı makaleler (EfficientNet dahil) çarpma-toplamayı "FLOPS" diye yazar; bazı araçlar 2×MAC basar. Gecikme ise bellek trafiğine, katman sayısına ve donanıma bağlıdır. Düzeltme: hangi birimin kullanıldığını yaz; seçimden önce hedef cihazda gecikme ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: İzdüşüm katmanına ReLU koymak</span>Belirti: ters artık bloklu ağ beklenenden birkaç puan kötü. Neden: ince uzayda ReLU koordinatların çoğunu sıfırlar; \(n\) boyutlu girdide çökme olasılığı \(2^{-m}\sum_{j&lt;n}\binom{m}{j}\) dar uzayda yüksektir. Düzeltme: son 1×1'den sonra yalnız BatchNorm; aktivasyon yok (torchvision'da <code>Conv2dNormActivation(..., activation_layer=None)</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Önceden eğitilmiş ağırlığı yüklerken BN \(\epsilon\)'unu gözden kaçırmak</span>Belirti: kendi yazdığın blok, torchvision bloğuyla \(10^{-3}\) düzeyinde farklı çıktı verir; derin ağda fark birikir. Neden: torchvision MobileNetV3'te <code>BatchNorm2d(eps=0.001)</code>, varsayılan \(10^{-5}\). Düzeltme: \(\epsilon\)'u ve <code>momentum</code>'u kaynak uygulamadan kopyala; karşılaştırmadan önce BN istatistiklerini rastgele yap (kodun 3. bölümü).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Makale MAC formülünü adım 2 blokta kullanmak</span>Belirti: elle hesaplanan MAC sayaçtan neredeyse iki kat büyük. Neden: \(hwd't(d'+k^2+d'')\) bütün katmanları \(h\times w\)'de varsayar; adım 2'de derinlik ve izdüşüm \(hw/4\) konumda çalışır. Düzeltme: \(hwd't\,(d' + (k^2+d'')/s^2)\).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Ters artık blok: \(h=w=28\), \(d'=d''=40\), \(t=6\), \(k=3\), \(s=1\). MAC kaçtır?</p>
+    <button>\(11\,289\,600\) (\(784\cdot 40\cdot 40\cdot 9\), standart 3×3)</button>
+    <button>\(7\,526\,400\) (\(784\cdot 240\cdot 40\), yalnız iki 1×1)</button>
+    <button>\(16\,746\,240\) (\(784\cdot 240\cdot 89\))</button>
+    <button>\(15\,052\,800\) (derinlik terimi unutulmuş)</button>
+    <p class="aciklama">Doğru: \(hwd't(d'+k^2+d'') = 784\cdot 40\cdot 6\cdot(40+9+40) = 784\cdot 240\cdot 89 = 16\,746\,240\). Parçalar: genişletme \(784\cdot 40\cdot 240 = 7\,526\,400\), derinlik \(784\cdot 240\cdot 9 = 1\,693\,440\), izdüşüm \(7\,526\,400\). Son seçenek derinlik terimini atlar: \(15\,052\,800\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. MobileNetV2'de son 1×1 izdüşüm katmanından sonra neden ReLU yoktur?</p>
+    <button>Hesap tasarrufu için; doğruluk etkilenmez</button>
+    <button>İnce uzayda ReLU koordinatların çoğunu sıfırlar ve noktalar çöker</button>
+    <button>Kısayolla toplanınca değerler negatif olamayacağı için</button>
+    <button>BatchNorm ReLU ile birlikte kullanılamadığı için</button>
+    <p class="aciklama">Doğru: \(n\) boyutlu bilgi dar bir uzayda tutulur; ReLU'dan sonra en az \(n\) pozitif koordinat kalmazsa farklı girdiler aynı çıktıya düşer. Olasılık \(2^{-m}\sum_{j&lt;n}\binom{m}{j}\) dar uzayda yüksektir. Makalenin ablasyonu (§6.4) doğrusal darboğazın birkaç puan iyi olduğunu gösterir. ReLU'nun hesap maliyeti önemsizdir; bu yüzden ilk seçenek yanlıştır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. h-swish\((-1)\) kaçtır?</p>
+    <button>\(-0{,}333\)</button>
+    <button>\(-0{,}269\)</button>
+    <button>\(0\)</button>
+    <button>\(-0{,}375\)</button>
+    <p class="aciklama">Doğru: \(-1\cdot\mathrm{ReLU6}(2)/6 = -2/6 = -0{,}333\). \(-0{,}269\) swish\((-1)\)'dir. \(0\), \(x\le -3\) bölgesi içindir. \(-0{,}375\) h-swish'in en küçük değeridir; \(x=-1{,}5\)'te alınır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(\alpha = 1{,}2\), \(\beta = 1{,}1\), \(\gamma = 1{,}15\), \(\phi = 2\). Yuvarlama yokken FLOPS kaç katına çıkar?</p>
+    <button>\(4\) (tam \(2^\phi\))</button>
+    <button>\(2{,}30\) (\(\alpha\beta\gamma\) karesi)</button>
+    <button>\(1{,}92\) (\(\phi\) üssü unutulmuş)</button>
+    <button>\(3{,}69\) (\((\alpha\beta^2\gamma^2)^2\))</button>
+    <p class="aciklama">Doğru: \(\mathrm{FLOPS}\propto d w^2 r^2 = (\alpha\beta^2\gamma^2)^\phi = 1{,}92027^2 = 3{,}687\). Kısıt "≈ 2" olduğu için tam 4 değildir. \(\alpha\beta\gamma\)'nın karesi genişlik ve çözünürlüğün karesel etkisini yanlış ele alır. Gerçek ağda yuvarlama bunu 4,69'a çıkarır (kodun 4. bölümü).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Bu makinenin GPU'sunda batch 1'de MobileNetV3-Large, ResNet-50'den 19 kat az MAC yaptığı hâlde hızlı değildir. Ana neden nedir?</p>
+    <button>MobileNetV3'ün parametresi daha fazladır</button>
+    <button>FlopCounterMode derinlik evrişimini yanlış sayar</button>
+    <button>Süre aritmetikle değil; katman başına başlatma yükü ve bellek trafiğiyle sınırlıdır</button>
+    <button>h-swish GPU'da hesaplanamaz, CPU'ya düşer</button>
+    <p class="aciklama">Doğru: batch 1'de GPU'nun hesap birimleri boştur; süre çoğunlukla katman sayısı × çekirdek başlatma ve bellek okuma-yazma ile belirlenir. Derinlik evrişiminin yoğunluğu \(k^2/4\) FLOP/bayttır. Parametre MobileNetV3'te 4,7 kat azdır. Sayaç derinlik evrişimini doğru sayar (kodun 1. bölümü). h-swish GPU'da çalışır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>SE'yi taşı.</strong> MobileNetV3 <code>features[5]</code> bloğunda (40 → 120 → 40) SE'yi izdüşümden sonraya, ince temsile taşı; iç boy yine kanalın 1/4'ü olsun. Parametre ve MAC farkını hesapla ve <code>TersArtik</code>'i değiştirerek doğrula.
+      <details><summary>Cevap</summary><p>Geniş temsilde: \(C=120\), iç boy 32: \(2\cdot120\cdot32 + 32 + 120 = 7832\) parametre, MAC \(7680\). İnce temsilde: \(C = 40\), iç boy 10: \(2\cdot 40\cdot 10 + 10 + 40 = 850\) parametre, MAC \(800\). SE dokuz kat ucuzlar; ama kapı yalnız 40 kanalı seçebilir. MobileNetV3 §3 SE'yi "en büyük temsile dikkat uygulamak" için genişte tutar; MobileNetV3 §5.3'e göre bu sabit 1/4 oranı doğruluğu artırır ve ölçülebilir gecikme eklemez.</p></details></li>
+    <li><strong>Genişlik çarpanını tahmin et.</strong> <code>torchvision.models.mobilenet_v2(width_mult=0.5)</code> için MAC ve parametre oranını önce \(\omega^2\) ile tahmin et, sonra ölç. Tahmin neden sapıyor?
+      <details><summary>Cevap</summary><p>Tahmin: \(0{,}5^2 = 0{,}25\). Ölçüm (bu makinede): MAC 300 774 272 → 97 131 840, oran 0,323; parametre 3 504 872 → 1 968 680, oran 0,562. MAC sapması: derinlik terimi \(\omega\) ile ölçeklenir; kök ve 8'e yuvarlama da payı artırır. Parametre sapması daha büyük: son 1×1 katmanı (1280 kanal) \(\omega &lt; 1\)'de küçültülmez (MobileNetV2 §4), sınıflandırıcı \(1280\times1000\) = 1,28 milyon parametre olarak sabit kalır.</p></details></li>
+    <li><strong>Fused-MBConv'un kırılma noktasını bul.</strong> Kodun 7. bölümünü \(C\in\{24, 48, 96, 160, 256\}\) ve çözünürlüğü \(C\) ile ters orantılı (ör. \(C\cdot\text{boy} \approx 5400\)) seçerek çalıştır. Hangi kanalda Fused-MBConv yavaşlamaya başlıyor? MAC oranını formülle önceden yaz.
+      <details><summary>Cevap</summary><p>MAC oranı \(C(k^2+1)/(2C+k^2)\): \(C=24\): \(240/57 = 4{,}21\); 48: 4,57; 96: 4,78; 160: 4,86; 256: 4,92. Oran neredeyse sabittir; değişen, MBConv'un bellek sınırlı derinlik katmanının toplam süredeki payıdır. Bu makinede 48 kanal/112×112'de (batch 32) Fused 0,74 kat süre aldı, 160 kanal/14×14'te (batch 256) 1,28 kat. Kırılma bu ikisinin arasındadır; tam yer GPU'ya, duyarlığa ve batch'e bağlıdır. EfficientNetV2-S'in Fused/MBConv sınırı da 64 → 128 kanal geçişindedir (torchvision ayarı).</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "10 kat az FLOP, aynı gecikme: verimli CNN'lerin gizli maliyeti". Üç şekil: (1) Şekil 1 gibi klasik ve ters darboğaz karşılaştırması, (2) \((1+m)/2^m\) eğrisi ve sarmal deneyi, (3) MAC ile CPU/GPU gecikmesinin yan yana çubukları.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1801.04381">MobileNetV2: Inverted Residuals and Linear Bottlenecks (Sandler ve ark., 2018)</a> — §3.1 Denklem 1 (derinlik ayrık maliyet ve dipnot 1), §3.2 doğrusal darboğaz ve Şekil 1, §3.3 ters artık ve MAC formülü, §3.4 bilgi akışı yorumu, §4 Tablo 1–2 (ReLU6, \(t=6\), genişlik çarpanı), §5.1 bellek, §6.4 ablasyon, Ek A Lemma 1–2 ve Teorem 1.</li>
+    <li><a href="https://arxiv.org/abs/1905.02244">Searching for MobileNetV3 (Howard ve ark., 2019)</a> — §3 Şekil 3–4 (SE'nin yerleşimi), §4 NAS ve NetAdapt, §5.1 pahalı katmanların yeniden tasarımı, §5.2 h-sigmoid ve h-swish, §5.3 büyük SE (1/4), Tablo 1 ve Tablo 3.</li>
+    <li><a href="https://arxiv.org/abs/1905.11946">EfficientNet: Rethinking Model Scaling for Convolutional Neural Networks (Tan ve Le, 2019)</a> — §3.1 Denklem 1–2, §3.2–3.3 gözlemler ve Denklem 3, dipnot 3 (yuvarlama), §4 Tablo 1 (B0) ve iki adımlı arama, Tablo 2 ve Tablo 4.</li>
+    <li><a href="https://d2l.ai/">Dive into Deep Learning</a> — §7.5 "Efficient Convnets": 7.5.1 derinlik ayrık ağlar, Denklem 7.6, MobileNet, ters darboğaz ve GPU zaman ölçümü; 7.5.2 bileşik ölçekleme, mimari arama (EfficientNetV2) ve SE kapıları.</li>
+    <li><a href="https://udlbook.github.io/udlbook/">Understanding Deep Learning (Prince)</a> — Böl. 10 notları: derinlik evrişimi ve SE; Böl. 12 notları: SE'nin dikkatle ilişkisi.</li>
+  </ul>
+  <p>MobileNetV1 (Howard ve ark., 2017), SE ağları (Hu ve ark., 2018) ve EfficientNetV2 (Tan ve Le, 2021) adlarıyla anılır; bu derste metinleri yukarıdaki kaynaklar üzerinden kullanıldı.</p>
+</section>
+
+<nav class="alt">
+  <a href="0005-resnet-ailesi.html">← ResNet ailesi: ResNet, ResNet-D, ResNeXt</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0007-convnext.html">ConvNeXt: CNN'i yeniden tasarlamak →</a>
+</nav>
+
+</main>
+</body>
+</html>
