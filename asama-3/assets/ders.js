@@ -4,6 +4,9 @@ window.MathJax = {
   svg: { fontCache: 'global' }
 };
 
+// Kayıt anahtarı aşamaya göre: asama1, asama3, … (dosya adları aşamalar arasında çakışır).
+var KAYIT = 'asama' + ((location.pathname.match(/asama-(\d)/) || [0, '3'])[1]);
+
 function saklaOku(anahtar) {
   try { return JSON.parse(localStorage.getItem(anahtar)); } catch (e) { return null; }
 }
@@ -39,16 +42,16 @@ document.addEventListener('DOMContentLoaded', function () {
         if (s.cevap === s.toplam) {
           var ad = location.pathname.split('/').pop();
           if (bolumler.length > 1 && kap.id) ad += '#' + kap.id;
-          var kayit = saklaOku('asama3') || {};
+          var kayit = saklaOku(KAYIT) || {};
           kayit[ad] = { dogru: s.dogru, toplam: s.toplam };
-          saklaYaz('asama3', kayit);
+          saklaYaz(KAYIT, kayit);
         }
       });
     });
   });
 
   // Dizin sayfası: tamamlanan dersleri işaretle.
-  var kayit = saklaOku('asama3') || {};
+  var kayit = saklaOku(KAYIT) || {};
   document.querySelectorAll('ul.dersler a').forEach(function (a) {
     var ad = a.getAttribute('href').split('/').pop();
     if (kayit[ad]) {

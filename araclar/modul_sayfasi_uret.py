@@ -177,10 +177,13 @@ def bolum_sayfasi(a: dict, mo: dict, harita: dict) -> str:
         if kazanim:
             kazanimlar.append(kazanim)
         govde = baslik_indir(id_onekle(govde, f"k{k}"))
+        # Konu sayfası lessons/ altında; modül sayfası bir üst klasörde: göreli kaynak yollarını düzelt.
+        govde = re.sub(r'(src|href)="\.\./(?!\.\./)', r'\1="', govde)
         konular.append(f'<section id="k{k}">\n<h2>{k}. {html.escape(d["ad"])}</h2>\n{govde}\n</section>')
 
     onceki = next((x for x in a["moduller"] if x["no"] == mo["no"] - 1), None)
-    sonraki = next((x for x in a["moduller"] if x["no"] == mo["no"] + 1), None)
+    sonraki = next((x for x in a["moduller"] if x["no"] == mo["no"] + 1
+                    and x["dersler"] and all(d["hazir"] for d in x["dersler"])), None)  # yazılmamışa bağlanma
     gez = [f'<a href="index.html">← Aşama {asama_no} sayfası</a>']
     gez.append(f'<a href="{onceki["sayfa"]}">← Ders {asama_no}.{onceki["no"]}: {html.escape(onceki["ad"])}</a>'
                if onceki else "<span></span>")
@@ -192,15 +195,16 @@ def bolum_sayfasi(a: dict, mo: dict, harita: dict) -> str:
                           for k, d in enumerate(mo["dersler"], 1))
     kaz = "".join(f"<li>{x}</li>" for x in kazanimlar)
     baslik = f"Ders {no} — {mo['ad']}"
+    varlik = "assets" if asama_no == 3 else "../asama-3/assets"  # ortak biçim dosyaları Aşama 3'te
     return f"""<!doctype html>
 <html lang="tr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(baslik)}</title>
-<link rel="stylesheet" href="assets/ders.css">
+<link rel="stylesheet" href="{varlik}/ders.css">
 <style>{MODUL_CSS}</style>
-<script src="assets/ders.js"></script>
+<script src="{varlik}/ders.js"></script>
 <script defer src="{MATHJAX}"></script>
 </head>
 <body>

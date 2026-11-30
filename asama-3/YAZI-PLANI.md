@@ -118,6 +118,16 @@ Sınırlar (denendi):
 - Taslakta var olan bir paragrafı seçip üstüne yazmak kaydı bozar ("cannot save your story"); yalnız satır sonuna gidip Enter'a basmak güvenlidir.
 - Medium yazının sonuna "Originally published at rose-omer.github.io" satırı ekler.
 - Pages yeni sürümü yaklaşık 30-40 saniyede yayımlar; aktarmadan önce adres denetlenmeli.
+- Medium her başlığın ardına boş bir başlık ekler (h2/h3/h4 hepsi). Kaynakta önlenmez; taslakta silinir.
+- Günlük sınır: 24 saatte 5 yazı (zamanlama da sayılır).
+
+Uzun modül yazısı (2026-11-30, Ders 3.1 ve 3.2):
+- Medium uzun yazıyı sunucuya dakikalarca parça parça kaydeder. Bu sürede yapılan düzenleme kaybolur, başlık boşalır.
+1. Aktar. Sayfayı yeniden yükleyip bekle: bütün görseller `cdn-images` adresinde ve kelime sayısı tam olmalı.
+2. Boş başlıkları yavaş sil: her silmede 300 ms; her 15 silmede "Saved" yazısını bekle.
+3. Boş `.graf--title` alanına tıkla, başlığı yaz.
+4. Gist adreslerini göm: adresin sonunda Enter, her biri arasında 7 sn.
+5. "Saved" bekle, sayfayı yeniden yükle; başlık, görsel sayısı, iframe sayısı ve boş başlık (0) denetlenir.
 
 Tamamlandı (2026-11-30, `donustur.py`):
 - Kod ve çıktı blokları: 8 satır ve üstü her `<pre>` `yazilar/dersler/<ders>/gist/` altına dosya olur (`ders-3-02-<kisa-ad>.py`, `...-cikti.txt`; birden çok blok varsa `-1`, `-2`). `gist/gistler.json`: `[{"dosya", "aciklama", "url"}]`. Parçada yalnız `<p>URL</p>`; `url` boşken `<p>GIST:<dosya></p>`. Betik yeniden çalışınca dolu `url` değerlerini korur ve parçaya koyar. 8 satırdan kısa blok Gist olmaz: her satır `<p><code>…</code></p>`. `.md` kopyasında kod tam metin kalır.
