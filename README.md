@@ -113,6 +113,32 @@ Temel kural: az kaynak, çok üretim. Zamanın üçte biri okuma ve izleme, üç
 | Cmt | Yazı taslağı: "Geri Yayılımı Sıfırdan Yazmak" |
 | Paz | Yayımla; ilerleme tablosuna ekle |
 
+## Yardımcı skill'ler
+
+Çalışma döngüsünde Claude Code ile dört skill kullanılır. Hepsi ücretsizdir ve `npx skills add <ad> -g -y` ile kurulur.
+
+| İş | Skill | Ne üretir |
+|----|-------|-----------|
+| Konu çalışma | `mattpocock/skills@teach` | Hedef dosyası, ilerleme kaydı, HTML dersler |
+| Makale okuma | `huggingface/skills@huggingface-papers` | arXiv makalesinin metni, özeti, bağlı model ve kod |
+| Medium yazısı | `samber/cc-skills@technical-article-writer` | Dört aşamada yazı; her aşamada onay ister |
+| Görsel | `cathrynlavery/diagram-design@diagram-design` | SVG içeren HTML diyagram |
+
+Bir konuda sıra:
+
+1. `teach` ile konuyu çalış.
+2. `huggingface-papers` ile konunun makalesini oku.
+3. Kodu kendin yaz ve ölç.
+4. `diagram-design` ile şekilleri üret.
+5. `technical-article-writer` ile yazıyı yaz.
+
+Notlar:
+
+- Skill kodu senin yerine yazmaz; kodu kendin yaz, skill'e denetlet.
+- Medium HTML kabul etmez. Diyagramı ekran görüntüsü ya da PNG olarak ekle.
+- `diagram-design` PNG dışa aktarımı için Python ister.
+- `huggingface-papers` okuma için jeton istemez.
+
 ## Haftalık düzen
 
 | Gün | İş | Süre |
