@@ -1,0 +1,1314 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 09 — Swin: pencereli hiyerarşik transformer</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0008-oz-dikkat-ve-vit.html">← Öz-dikkat ve Vision Transformer</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0010-goru-modellerini-yorumlama.html">Görü modellerini yorumlama: Grad-CAM ve dikkat haritaları →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 09 / 41</p>
+  <h1>Swin: pencereli hiyerarşik transformer</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> küresel öz-dikkatin maliyetini \(4hwC^2 + 2(hw)^2C\), pencere içi dikkatinkini \(4hwC^2 + 2M^2hwC\) olarak matris çarpımlarından türetirsin; kaydırılmış pencerenin pencereler arası bilgi akışını nasıl sağladığını açıklarsın; döngüsel kaydırma ile dikkat maskesinin, kaydırılmış pencerelerde doğrudan dikkatle aynı sonucu verdiğini ispatlarsın; göreli konum sapması tablosunu ve indeksini kurarsın; yama birleştirmenin 2×2, adım 2 evrişim olduğunu gösterirsin; Swin-T/S/B'nin parametre ve MAC sayısını formülle çıkarırsın; dört aşamalı öznitelik haritasının FPN'e neden uyduğunu söylersin; Swin ile ConvNeXt'i aynı FLOP'ta karşılaştırırsın ve bir omurgayı doğruluk, gecikme, bellek ve ağırlık lisansıyla seçersin. Pencereye bölmeyi, maskeyi ve bloğu sıfırdan yazıp <code>timm</code> ile sayısal olarak doğrularsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: <a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>, <a href="0007-convnext.html">Ders 0007</a> ve <a href="0001-evrisim-dolgu-adim-genisletme.html">Ders 0001</a>. Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>): ViT-S/16 \(224\times224\) girdide kaç belirteç (token) işler? Girdi \(1024\times1024\) olunca bir başın dikkat matrisi kaç kat büyür?</summary>
+  <p>Yama sayısı \((224/16)^2 = 14^2 = 196\); sınıf belirteciyle \(N = 197\). \(1024\) girdide \((1024/16)^2 = 4096\) yama, \(N = 4097\). Dikkat matrisi \(N\times N\)'dir. Oran \((4097/197)^2 \approx 20{,}80^2 \approx 432\). Girdi kenarı 4{,}6 kat büyüdü; matris 432 kat büyüdü. Bu dersin başlangıç noktası bu kare büyümedir.</p></details>
+  <details><summary>Soru 2 (<a href="0007-convnext.html">Ders 0007</a>): ConvNeXt-T'nin kökü (stem) ve aşamalar arası örnek seyreltme katmanı nedir? \(224\times224\) girdide dört aşamanın çıkış şekli nedir?</summary>
+  <p>Kök: \(4\times4\), adım 4 evrişim ("patchify") ve LayerNorm; çıkış \(56\times56\times96\). Aşamalar arasında ayrı bir örnek seyreltme katmanı vardır: LayerNorm ve \(2\times2\), adım 2 evrişim. Çıkışlar \(56^2\times96\), \(28^2\times192\), \(14^2\times384\), \(7^2\times768\). Aşama oranı 3:3:9:3'tür. ConvNeXt bu düzeni Swin'den aldı (Swin-T: 2:2:6:2, yani 1:1:3:1). Bu derste aynı şekilleri Swin'de türeteceğiz.</p></details>
+  <details><summary>Soru 3 (<a href="0001-evrisim-dolgu-adim-genisletme.html">Ders 0001</a>): \(C\) kanaldan \(2C\) kanala, çekirdek \(2\times2\), adım 2, dolgu 0 evrişim. \(H\times W\) girdide çıkış boyu, sapmasız parametre sayısı ve çıkış konumu başına MAC nedir? Bir girdi pikseli kaç pencereye girer?</summary>
+  <p>Çıkış boyu \(\lfloor (H - 2)/2\rfloor + 1 = H/2\) (\(H\) çiftse). Parametre \(2\cdot2\cdot C\cdot 2C = 8C^2\). Çıkış konumu başına MAC da \(8C^2\): her çıkış kanalı \(4C\) girdiyi tartar. Adım = çekirdek boyu olduğu için pencereler örtüşmez. Her piksel tam bir pencereye girer. Bölüm 7'de Swin'in yama birleştirmesinin tam bu evrişim olduğunu göstereceğiz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <ul>
+    <li><strong>Yüksek çözünürlük.</strong> Tespit ve bölütleme \(800\times1344\) gibi girdilerle çalışır. \(4\times4\) yamayla bu 67 200 belirteç eder. Tek bir küresel dikkat katmanının dikkat matrisi 3 başta, fp16'da 25 GiB tutar (kod 7. bölüm; Çıktıyı okuma 7. madde). ViT bu çözünürlükte çalışamaz.</li>
+    <li><strong>Çok ölçek.</strong> Tespit başlıkları (FPN, Ders 0015) adımı 4, 8, 16, 32 olan dört öznitelik haritası ister. ViT tek ölçekte, adım 16'da kalır. Swin, ResNet ile aynı dört haritayı verir; omurgayı değiştirmek için başlığa dokunmazsın.</li>
+    <li><strong>Doğrusal maliyet.</strong> Pencere içi dikkat, maliyeti belirteç sayısıyla doğrusal yapar. Görüntü kenarı iki katına çıkınca Swin-T'nin MAC'i 4{,}00 kat, ViT-S'ninki 4{,}91 kat artar (Kendin yap 2).</li>
+    <li><strong>Mühendislik ayrıntısı.</strong> Döngüsel kaydırma, maske ve göreli konum indeksi kısa ama hataya açık kodlardır. Yanlış bir <code>permute</code> ya da unutulmuş bir maske sessiz hata üretir: ağ eğitilir ama yanlış komşulara bakar.</li>
+    <li><strong>Omurga seçimi.</strong> Swin ile ConvNeXt aynı FLOP'ta benzer doğruluk verir; gecikme, bellek ve ağırlık lisansı farklıdır. Seçimi ölçerek yaparsın (Bölüm 13).</li>
+  </ul>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Swin (Shifted windows), ViT'nin dikkat bloğunu korur, ama CNN'in iki alışkanlığını geri getirir: yerellik ve hiyerarşi (Swin §1; UDL §12.10.3).</p>
+  <ul>
+    <li><strong>Pencere içi dikkat (window attention).</strong> Görüntü \(M\times M\) yamalık örtüşmeyen pencerelere bölünür. Her belirteç yalnız kendi penceresindeki \(M^2\) belirtece bakar. Evrişimin \(k\times k\) çekirdeği gibi düşün; fark şu: ağırlıklar sabit değil, içeriğe göre dikkatle hesaplanır.</li>
+    <li><strong>Kaydırılmış pencere (shifted window).</strong> Yalnız sabit pencere kullanırsan pencereler hiç konuşmaz. Bir sonraki blokta pencere ızgarası \((\lfloor M/2\rfloor, \lfloor M/2\rfloor)\) kaydırılır. Yeni pencereler eski sınırların üzerine biner; bilgi komşu pencereye geçer (Şekil 1). İki blokta bir bu değişim, örtüşen evrişim pencerelerinin işini görür.</li>
+    <li><strong>Döngüsel kaydırma (cyclic shift).</strong> Kaydırılmış ızgarada kenar pencereleri küçüktür ve pencere sayısı artar. Hile: görüntüyü sola-yukarı döndür (<code>torch.roll</code>), sonra yine düzenli böl. Sayı aynı kalır. Kenardan sarılan parçalar birbirine komşu değildir; bir maske onları ayırır (Şekil 2).</li>
+    <li><strong>Göreli konum sapması (relative position bias).</strong> Dikkat logitine, iki belirteç arasındaki <em>göreli</em> konuma bağlı öğrenilen bir sayı eklenir. Aynı yer değiştirme her yerde aynı sapmayı alır. Evrişim çekirdeğinin öteleme eşdeğişirliğine benzer bir önyargıdır.</li>
+    <li><strong>Yama birleştirme (patch merging).</strong> Her aşama sonunda \(2\times2\) komşu belirteç kanal ekseninde birleşir ve doğrusal katmanla \(2C\)'ye iner. Çözünürlük yarıya, kanal iki katına çıkar. Bu, CNN'deki adımlı örnek seyreltmedir (Şekil 3).</li>
+  </ul>
+  <p>Sonuç: \(H/4, H/8, H/16, H/32\) çözünürlükte dört öznitelik haritası ve görüntü boyuyla doğrusal maliyet. Swin bu iki özelliği ViT'ye ekleyen ilk genel amaçlı omurgalardan biridir.</p>
+
+<figure>
+<svg viewBox="0 0 640 250" role="img" aria-label="8x8 yama ızgarasında düzenli ve kaydırılmış pencere bölmesi">
+<g>
+<rect class="kutu" x="40" y="30" width="176" height="176"/>
+<path class="ince" d="M62 30V206M84 30V206M106 30V206M150 30V206M172 30V206M194 30V206M40 52H216M40 74H216M40 96H216M40 140H216M40 162H216M40 184H216"/>
+<rect class="s1" x="40" y="30" width="88" height="88"/><rect class="s1" x="128" y="30" width="88" height="88"/>
+<rect class="s1" x="40" y="118" width="88" height="88"/><rect class="s1" x="128" y="118" width="88" height="88"/>
+<text x="128" y="228" text-anchor="middle">a) Blok l: W-MSA, 2×2 pencere</text>
+<text class="kucuk soluk" x="128" y="20" text-anchor="middle">8×8 yama, M = 4</text>
+</g>
+<g>
+<rect class="kutu" x="400" y="30" width="176" height="176"/>
+<path class="ince" d="M422 30V206M444 30V206M466 30V206M510 30V206M532 30V206M554 30V206M400 52H576M400 74H576M400 96H576M400 140H576M400 162H576M400 184H576"/>
+<rect class="zemin2" x="400" y="30" width="44" height="44"/><rect class="zemin2" x="444" y="30" width="88" height="44"/><rect class="zemin2" x="532" y="30" width="44" height="44"/>
+<rect class="zemin2" x="400" y="74" width="44" height="88"/><rect class="zemin1" x="444" y="74" width="88" height="88"/><rect class="zemin2" x="532" y="74" width="44" height="88"/>
+<rect class="zemin2" x="400" y="162" width="44" height="44"/><rect class="zemin2" x="444" y="162" width="88" height="44"/><rect class="zemin2" x="532" y="162" width="44" height="44"/>
+<path class="ince" d="M422 30V206M466 30V206M510 30V206M554 30V206M400 52H576M400 96H576M400 140H576M400 184H576"/>
+<path class="s1" d="M488 30V206M400 118H576" stroke-dasharray="4 3"/>
+<text x="488" y="228" text-anchor="middle">b) Blok l+1: SW-MSA, 3×3 pencere</text>
+<text class="kucuk soluk" x="488" y="20" text-anchor="middle">kaydırma (2, 2); kesikli: eski sınır</text>
+</g>
+<path class="cizgi" d="M240 118H376"/><path class="ok" d="M376 118l-8 -4v8z"/>
+<text class="kucuk" x="308" y="108" text-anchor="middle">ızgarayı</text>
+<text class="kucuk" x="308" y="136" text-anchor="middle">(⌊M/2⌋, ⌊M/2⌋) kaydır</text>
+</svg>
+<figcaption>Şekil 1. Swin makalesinin Şekil 2'sindeki düzen. Sol: \(8\times8\) yamalık haritada \(M = 4\) ile dört pencere; dikkat yalnız pencere içinde. Sağ: sonraki blokta ızgara 2 yama kaydırılır ve 9 pencere çıkar. Ortadaki mavi pencere, soldaki dört pencerenin köşelerini içerir; kesikli eski sınırları geçer. Kenardaki turuncu pencereler küçüktür (\(2\times2\), \(2\times4\), \(4\times2\)).</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Bir aşamanın girdisi \(h\times w\) yamalık bir ızgaradır; her yama \(C\) boyutlu bir belirteçtir. Belirteç dizisi \(X\in\mathbb{R}^{hw\times C}\). Pencere kenarı \(M\) yama (Swin'de 7). Kaydırma \(s = \lfloor M/2\rfloor\). Baş sayısı \(n_h\), baş boyu \(d = C/n_h\) (Swin'de \(d = 32\)). Bu derste \(h\) yükseklik, \(n_h\) baş sayısıdır; karışmasın. Bu derste \(M\) pencere kenarı, \(C\) kanal sayısıdır (Swin makalesinin gösterimi); blok sayısı için "blok" kelimesini kullanıyoruz. Sayım birimi MAC'tir: bir çarpma ve bir toplama. Swin makalesindeki "FLOPs" sütunu da MAC sayar: Swin-T için 4,5G; bizim sayımımız 4,49G (Bölüm 10). Softmax, ölçekleme ve sapma eklemeleri sayılmaz (Swin §3.2, dipnot 3). İndisler 0'dan başlar.</p>
+  <p><strong>Temel kural (K).</strong> \((n\times k)\) bir matrisi \((k\times m)\) bir matrisle çarpmak \(n\,k\,m\) MAC ister: \(nm\) çıkış elemanının her biri \(k\) çarpımın toplamıdır.</p>
+
+  <h3>1. Küresel öz-dikkatin maliyeti: denklem (1)</h3>
+  <p>Öz-dikkat (Attention §3.2.1, denklem (1); Ders 0008): \(\mathrm{Attention}(Q,K,V) = \mathrm{softmax}(QK^\top/\sqrt{d})\,V\). Çok başlı dikkat (multi-head self-attention, MSA) bunu her başta ayrı yapar ve çıkışları birleştirir (Attention §3.2.2).</p>
+  <ol class="adim">
+    <li><strong>İzdüşümler.</strong> \(Q = XW_Q\), \(K = XW_K\), \(V = XW_V\); her \(W\in\mathbb{R}^{C\times C}\) bütün başları birlikte tutar. (K) ile her biri \(hw\cdot C\cdot C\) MAC. Üçü: \(3hwC^2\).</li>
+    <li><strong>Benzerlik.</strong> Her başta \(Q_b K_b^\top\): \((hw\times d)(d\times hw)\), (K) ile \((hw)^2 d\) MAC. \(n_h\) baş: \(n_h (hw)^2 d = (hw)^2 C\). Baş sayısı maliyeti değiştirmez; yalnız \(C\)'yi böler.</li>
+    <li><strong>Ağırlıklı toplam.</strong> Her başta \(A_b V_b\): \((hw\times hw)(hw\times d)\), \((hw)^2 d\) MAC. Toplam yine \((hw)^2 C\).</li>
+    <li><strong>Çıkış izdüşümü.</strong> Birleştirilmiş başlar \((hw\times C)\) ile \(W_O\in\mathbb{R}^{C\times C}\): \(hwC^2\).</li>
+    <li><strong>Topla.</strong>
+      \[ \Omega(\mathrm{MSA}) = \underbrace{3hwC^2 + hwC^2}_{\text{izdüşümler}} + \underbrace{(hw)^2C + (hw)^2C}_{QK^\top \text{ ve } AV} = 4hwC^2 + 2(hw)^2C. \]
+      Bu, Swin makalesinin denklem (1)'idir. İlk terim belirteç sayısıyla doğrusal, ikincisi karesel büyür. \(hw\) büyüdükçe ikinci terim baskın olur: \(2(hw)^2C &gt; 4hwC^2 \iff hw &gt; 2C\). \(C = 96\) için eşik 192 belirteçtir; \(224\) girdinin ilk aşaması 3136 belirteçtir.</li>
+  </ol>
+
+  <h3>2. Pencere içi dikkatin maliyeti: denklem (2)</h3>
+  <ol class="adim">
+    <li><strong>Varsayım.</strong> \(h\) ve \(w\), \(M\)'ye bölünür. Bölünmezse harita sağ alttan dolgulanır (Swin dipnot 4); maliyet dolgulu boyla hesaplanır.</li>
+    <li><strong>Pencere sayısı.</strong> \(n_W = (h/M)(w/M) = hw/M^2\).</li>
+    <li><strong>Bir pencere.</strong> Pencere \(M^2\) belirteçli küçük bir görüntüdür. Bölüm 1'in sonucunu \(hw \to M^2\) koyarak kullan: \(4M^2C^2 + 2(M^2)^2C\).</li>
+    <li><strong>Bütün pencereler.</strong> \(n_W\) ile çarp:
+      \[ \Omega(\mathrm{W\text{-}MSA}) = \frac{hw}{M^2}\big(4M^2C^2 + 2M^4C\big) = 4hwC^2 + 2M^2hwC. \]
+      Bu, denklem (2)'dir. \(M\) sabitken iki terim de \(hw\) ile doğrusaldır.</li>
+    <li><strong>Oran.</strong> İzdüşüm terimi iki yöntemde aynıdır. Dikkat terimlerinin oranı
+      \[ \frac{2(hw)^2C}{2M^2hwC} = \frac{hw}{M^2} = n_W . \]
+      Küresel dikkat, pencere sayısı kadar daha pahalıdır. \(224\) girdinin ilk aşamasında \(56^2/49 = 64\).</li>
+    <li><strong>Pencere içinde hangi terim baskın?</strong> \(2M^2hwC &lt; 4hwC^2 \iff M^2 &lt; 2C\). Swin'de \(M^2 = 49\), \(2C \ge 192\). Pencereli dikkatte maliyetin çoğu artık izdüşümlerdedir; dikkat matrisi ucuzdur.</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: maliyet</span>\(\Omega(\mathrm{MSA}) = 4hwC^2 + 2(hw)^2C\), \(\Omega(\mathrm{W\text{-}MSA}) = 4hwC^2 + 2M^2hwC\). Fark yalnız dikkat matrisinin boyundadır: \(hw\times hw\) yerine \(n_W\) tane \(M^2\times M^2\).</div>
+
+  <h3>3. Swin bloğu ve aşama başına maliyet</h3>
+  <p>Swin bloğu, ViT'nin ön-normalizasyonlu (pre-norm) bloğudur; yalnız MSA yerine W-MSA ya da SW-MSA gelir (Swin §3.1, Şekil 3b). İki ardışık blok (Swin denklem (3)):</p>
+  \[ \begin{aligned} \hat z^{l} &amp;= \mathrm{W\text{-}MSA}\big(\mathrm{LN}(z^{l-1})\big) + z^{l-1}, &amp; z^{l} &amp;= \mathrm{MLP}\big(\mathrm{LN}(\hat z^{l})\big) + \hat z^{l},\\ \hat z^{l+1} &amp;= \mathrm{SW\text{-}MSA}\big(\mathrm{LN}(z^{l})\big) + z^{l}, &amp; z^{l+1} &amp;= \mathrm{MLP}\big(\mathrm{LN}(\hat z^{l+1})\big) + \hat z^{l+1}. \end{aligned} \]
+  <p>LN, LayerNorm'dur (<a href="../../asama-3/lessons/0017-layernorm-groupnorm-rmsnorm.html">Aşama 3, Ders 0017</a>); \(+\,z\) artık bağlantıdır (<a href="../../asama-3/lessons/0018-artik-baglantilar.html">Aşama 3, Ders 0018</a>). MLP iki doğrusal katman ve aradaki GELU'dur; genişletme oranı \(\alpha = 4\) (Swin §3.3).</p>
+  <ol class="adim">
+    <li><strong>MLP maliyeti.</strong> \(C\to4C\) ve \(4C\to C\): (K) ile \(4hwC^2 + 4hwC^2 = 8hwC^2\).</li>
+    <li><strong>Blok maliyeti.</strong> Denklem (2) + MLP: \(12hwC^2 + 2M^2hwC\). SW-MSA da aynı sayıdır: döngüsel kaydırma pencere sayısını değiştirmez (Bölüm 5).</li>
+    <li><strong>Aşamalar arası değişmezlik.</strong> Yama birleştirme \(hw\)'yi 4'e böler, \(C\)'yi 2 ile çarpar. \(hwC^2\) değişmez: \(\frac{hw}{4}(2C)^2 = hwC^2\). Yani izdüşüm ve MLP maliyeti her aşamada blok başına aynıdır. Swin-T'de bu sayı \(12\cdot 3136\cdot 96^2 = 346\,816\,512\) MAC'tir. Dikkat terimi \(2M^2hwC\) ise her aşamada yarıya iner (\(hw/4\cdot 2C\)).</li>
+  </ol>
+
+  <h3>4. Kaydırılmış pencere: neden ve ne kadar</h3>
+  <ol class="adim">
+    <li><strong>Sorun.</strong> Yalnız W-MSA kullanan bir ağda belirteç, aşama boyunca kendi penceresinin dışını hiç görmez. Pencereler arası bağlantı yalnız yama birleştirmede, çok kaba biçimde olur.</li>
+    <li><strong>Çözüm.</strong> Ardışık bloklar iki bölme arasında gider gelir. Blok \(l\) düzenli ızgarayı kullanır (sol üst köşeden başlar). Blok \(l+1\) ızgarayı \((\lfloor M/2\rfloor,\lfloor M/2\rfloor)\) kaydırır (Swin §3.2). Kaydırılmış pencere, önceki bloğun dört penceresinden parça içerir. Böylece bilgi bir blokta komşu pencereye geçer.</li>
+    <li><strong>Etkisi.</strong> Swin Tablo 4: kaydırmasız Swin-T ImageNet'te %80,2, kaydırmalı %81,3; COCO kutu AP 47,7'ye karşı 50,5; ADE20K mIoU 43,3'e karşı 46,1. Tespit ve bölütlemede kazanç daha büyüktür; bu görevler uzak bağlamı daha çok ister.</li>
+    <li><strong>Naif bedel.</strong> Kaydırılmış ızgarada pencere sayısı \(\lceil h/M\rceil\times\lceil w/M\rceil\)'den \((\lceil h/M\rceil+1)\times(\lceil w/M\rceil+1)\)'e çıkar ve kenar pencereleri \(M\times M\)'den küçüktür. Küçük pencereleri \(M\times M\)'ye dolgulayıp maskelemek işe yarar ama pahalıdır: \(2\times2\) pencere ızgarası \(3\times3\) ızgaraya çıkar; her pencere \(M\times M\)'ye dolgulandığı için iş \(9/4 = 2{,}25\) kat artar (Swin §3.2). Swin Tablo 5: dolgulu kaydırma Swin-T'de 670 görüntü/s, döngüsel kaydırma 755 görüntü/s.</li>
+  </ol>
+
+  <h3>5. Döngüsel kaydırma ve maske: denkliğin ispatı</h3>
+  <p>Bir eksende çalışalım; iki eksen bağımsızdır ve sonuç çarpımla 2B'ye geçer. \(h\), \(M\)'ye bölünsün, \(1\le s &lt; M\).</p>
+  <ol class="adim">
+    <li><strong>Kaydırılmış pencere kimliği.</strong> Kaydırılmış ızgarada sınırlar \(s, s+M, s+2M, \dots\) satırlarındadır. Satır \(i\)'nin penceresi
+      \[ g(i) = \left\lfloor \frac{i - s}{M} \right\rfloor \in \{-1, 0, \dots, h/M - 1\}. \]
+      \(g = -1\): satır \([0, s)\), boy \(s\). \(g = h/M - 1\): satır \([h - M + s, h)\), boy \(M - s\). Aradakiler tam \(M\) boyludur. Pencere sayısı \(h/M + 1\): Adım 4'teki naif sayı.</li>
+    <li><strong>Döngüsel kaydırma.</strong> <code>torch.roll(x, -s)</code> şunu yapar: \(x'_{i'} = x_{(i'+s) \bmod h}\). Tersten: orijinal satır \(i\), kaydırılmış dizide \(i' = (i - s) \bmod h\) konumuna gider.</li>
+    <li><strong>İki durum.</strong> Kaydırılmış diziyi düzenli böl: \(i'\) satırının penceresi \(\lfloor i'/M\rfloor\).
+      <ul>
+        <li>\(i \ge s\) ise \(i' = i - s\) ve \(\lfloor i'/M\rfloor = \lfloor (i-s)/M\rfloor = g(i)\).</li>
+        <li>\(i &lt; s\) ise \(i' = h - s + i \in [h - s, h)\). \(s &lt; M\) olduğu için \(h - s &gt; h - M\); öyleyse \(\lfloor i'/M\rfloor = h/M - 1\). Oysa \(g(i) = -1\).</li>
+      </ul></li>
+    <li><strong>Sonuç (önerme).</strong> Kaydırılmış dizinin düzenli pencereleri \(0, \dots, h/M-2\), naif kaydırılmış pencerelerle birebir aynıdır. Son düzenli pencere iki naif pencereyi birleştirir: \(g = h/M - 1\) (boy \(M - s\)) ve \(g = -1\) (boy \(s\)). Boylar toplamı \(M\)'dir. Her naif pencere tam olarak bir düzenli pencerenin içindedir. 2B'de bir düzenli pencere en çok \(2\times2 = 4\) naif pencere parçası içerir. Düzenli pencere sayısı \(h/M\) kalır.</li>
+    <li><strong>Maske.</strong> Düzenli pencere içinde iki belirteç \(p, q\) için
+      \[ \mathcal{M}_{pq} = \begin{cases} 0 &amp; g_{\text{satır}}(p) = g_{\text{satır}}(q) \text{ ve } g_{\text{sütun}}(p) = g_{\text{sütun}}(q),\\ -\infty &amp; \text{değilse.} \end{cases} \]
+      Logit \(\ell_{pq} = q_p\cdot k_q/\sqrt d + B_{pq} + \mathcal{M}_{pq}\) olur.</li>
+    <li><strong>Softmax adımı.</strong> \(\exp(-\infty) = 0\). Satır \(p\)'nin softmax'ı
+      \[ a_{pq} = \frac{\exp(\ell_{pq})}{\sum_{r} \exp(\ell_{pr})} = \frac{[q \sim p]\,\exp(\ell_{pq})}{\sum_{r \sim p} \exp(\ell_{pr})}, \]
+      burada \(r\sim p\) "aynı naif pencere" demektir. Payda ve pay yalnız izinli belirteçleri içerir. Bu, \(p\)'nin naif penceresinde yapılan dikkatin tam tanımıdır. Satırda en az bir izinli eleman vardır (\(p\) kendisi); payda sıfır olmaz.</li>
+    <li><strong>Göreli konum korunur.</strong> Aynı naif penceredeki iki satır \(i, j\) için ya ikisi de \(\ge s\) (\(i' - j' = i - j\)) ya da ikisi de \(&lt; s\) (\(i' - j' = (h-s+i) - (h-s+j) = i - j\)). Fark değişmez. O hâlde pencere içi koordinatla okunan göreli sapma \(B_{pq}\), naif penceredeki sapmanın aynısıdır (Bölüm 6).</li>
+    <li><strong>Ters kaydırma.</strong> Çıkışlar <code>torch.roll(y, +s)</code> ile yerine döner; her belirteç kendi orijinal konumuna gider. \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Maskenin kod tarifi.</strong> Orijinal kod (ve <code>timm</code>) kimlik yerine bant etiketi kullanır: kaydırılmış dizide satırları <code>slice(0, -M)</code>, <code>slice(-M, -s)</code>, <code>slice(-s, None)</code> diye üç banda böler, sütunlara da aynısını yapar ve 9 etiket verir. Birinci bant birçok pencereyi kapsar ama aynı etiketi taşır. Bu sorun değildir: maske yalnız <em>aynı pencere içindeki</em> belirteçleri karşılaştırır. Son düzenli pencerede \([h-M, h-s)\) ve \([h-s, h)\) bantları, Adım 4'teki iki parçadır. İki tarif aynı maskeyi üretir; kod bunu denetler.</p>
+  <p><strong>\(-\infty\) yerine \(-100\).</strong> <code>timm</code> ve orijinal kod \(-100\) ekler. \(e^{-100}\approx 3{,}7\times10^{-44}\): float32'de bile softmax ağırlığı pratikte sıfırdır. Sonlu sayı, bütün satır maskeli olursa doğacak \(0/0 = \text{NaN}\)'ı önler. Bu dersin kodu \(-\infty\) kullanır; satırda her zaman en az bir izinli eleman vardır (Adım 6).</p>
+
+<figure>
+<svg viewBox="0 0 680 270" role="img" aria-label="4x4 haritada döngüsel kaydırma, pencere kimlikleri ve maske">
+<text class="kucuk soluk" x="88" y="18" text-anchor="middle">orijinal: kaydırılmış pencere kimliği g</text>
+<g>
+<rect class="zemin2" x="20" y="30" width="34" height="34"/><rect class="zemin2" x="54" y="30" width="34" height="34"/><rect class="zemin2" x="88" y="30" width="34" height="34"/><rect class="zemin2" x="122" y="30" width="34" height="34"/>
+<rect class="zemin2" x="20" y="64" width="34" height="34"/><rect class="kutu" x="54" y="64" width="34" height="34"/><rect class="kutu" x="88" y="64" width="34" height="34"/><rect class="kutu" x="122" y="64" width="34" height="34"/>
+<rect class="zemin2" x="20" y="98" width="34" height="34"/><rect class="kutu" x="54" y="98" width="34" height="34"/><rect class="kutu" x="88" y="98" width="34" height="34"/><rect class="kutu" x="122" y="98" width="34" height="34"/>
+<rect class="zemin2" x="20" y="132" width="34" height="34"/><rect class="kutu" x="54" y="132" width="34" height="34"/><rect class="kutu" x="88" y="132" width="34" height="34"/><rect class="kutu" x="122" y="132" width="34" height="34"/>
+<path class="s1" d="M54 30V166M122 30V166M20 64H156M20 132H156" stroke-dasharray="4 3"/>
+<text x="37" y="52" text-anchor="middle">0</text><text x="71" y="52" text-anchor="middle">1</text><text x="105" y="52" text-anchor="middle">1</text><text x="139" y="52" text-anchor="middle">2</text>
+<text x="37" y="86" text-anchor="middle">3</text><text x="71" y="86" text-anchor="middle">4</text><text x="105" y="86" text-anchor="middle">4</text><text x="139" y="86" text-anchor="middle">5</text>
+<text x="37" y="120" text-anchor="middle">3</text><text x="71" y="120" text-anchor="middle">4</text><text x="105" y="120" text-anchor="middle">4</text><text x="139" y="120" text-anchor="middle">5</text>
+<text x="37" y="154" text-anchor="middle">6</text><text x="71" y="154" text-anchor="middle">7</text><text x="105" y="154" text-anchor="middle">7</text><text x="139" y="154" text-anchor="middle">8</text>
+</g>
+<path class="cizgi" d="M168 98H218"/><path class="ok" d="M218 98l-8 -4v8z"/>
+<text class="kucuk" x="193" y="88" text-anchor="middle">roll(−1, −1)</text>
+<text class="kucuk soluk" x="298" y="18" text-anchor="middle">kaydırılmış dizi + düzenli 2×2 bölme</text>
+<g>
+<rect class="kutu" x="230" y="30" width="34" height="34"/><rect class="kutu" x="264" y="30" width="34" height="34"/><rect class="kutu" x="298" y="30" width="34" height="34"/><rect class="zemin2" x="332" y="30" width="34" height="34"/>
+<rect class="kutu" x="230" y="64" width="34" height="34"/><rect class="kutu" x="264" y="64" width="34" height="34"/><rect class="kutu" x="298" y="64" width="34" height="34"/><rect class="zemin2" x="332" y="64" width="34" height="34"/>
+<rect class="kutu" x="230" y="98" width="34" height="34"/><rect class="kutu" x="264" y="98" width="34" height="34"/><rect class="kutu" x="298" y="98" width="34" height="34"/><rect class="zemin2" x="332" y="98" width="34" height="34"/>
+<rect class="zemin2" x="230" y="132" width="34" height="34"/><rect class="zemin2" x="264" y="132" width="34" height="34"/><rect class="zemin2" x="298" y="132" width="34" height="34"/><rect class="zemin2" x="332" y="132" width="34" height="34"/>
+<rect class="s1" x="230" y="30" width="68" height="68"/><rect class="s1" x="298" y="30" width="68" height="68"/><rect class="s1" x="230" y="98" width="68" height="68"/><rect class="s1" x="298" y="98" width="68" height="68"/>
+<text x="247" y="52" text-anchor="middle">4</text><text x="281" y="52" text-anchor="middle">4</text><text x="315" y="52" text-anchor="middle">5</text><text x="349" y="52" text-anchor="middle">3</text>
+<text x="247" y="86" text-anchor="middle">4</text><text x="281" y="86" text-anchor="middle">4</text><text x="315" y="86" text-anchor="middle">5</text><text x="349" y="86" text-anchor="middle">3</text>
+<text x="247" y="120" text-anchor="middle">7</text><text x="281" y="120" text-anchor="middle">7</text><text x="315" y="120" text-anchor="middle">8</text><text x="349" y="120" text-anchor="middle">6</text>
+<text x="247" y="154" text-anchor="middle">1</text><text x="281" y="154" text-anchor="middle">1</text><text x="315" y="154" text-anchor="middle">2</text><text x="349" y="154" text-anchor="middle">0</text>
+<text class="kucuk" x="264" y="184" text-anchor="middle">P0</text><text class="kucuk" x="332" y="184" text-anchor="middle">P1</text>
+</g>
+<text class="kucuk soluk" x="528" y="18" text-anchor="middle">P3'ün maskesi (kimlikler 8, 6, 2, 0)</text>
+<g>
+<rect class="zemin3" x="460" y="30" width="34" height="34"/><rect class="kutu" x="494" y="30" width="34" height="34"/><rect class="kutu" x="528" y="30" width="34" height="34"/><rect class="kutu" x="562" y="30" width="34" height="34"/>
+<rect class="kutu" x="460" y="64" width="34" height="34"/><rect class="zemin3" x="494" y="64" width="34" height="34"/><rect class="kutu" x="528" y="64" width="34" height="34"/><rect class="kutu" x="562" y="64" width="34" height="34"/>
+<rect class="kutu" x="460" y="98" width="34" height="34"/><rect class="kutu" x="494" y="98" width="34" height="34"/><rect class="zemin3" x="528" y="98" width="34" height="34"/><rect class="kutu" x="562" y="98" width="34" height="34"/>
+<rect class="kutu" x="460" y="132" width="34" height="34"/><rect class="kutu" x="494" y="132" width="34" height="34"/><rect class="kutu" x="528" y="132" width="34" height="34"/><rect class="zemin3" x="562" y="132" width="34" height="34"/>
+<text x="477" y="52" text-anchor="middle">0</text><text class="kucuk" x="511" y="52" text-anchor="middle">−∞</text><text class="kucuk" x="545" y="52" text-anchor="middle">−∞</text><text class="kucuk" x="579" y="52" text-anchor="middle">−∞</text>
+<text class="kucuk" x="477" y="86" text-anchor="middle">−∞</text><text x="511" y="86" text-anchor="middle">0</text><text class="kucuk" x="545" y="86" text-anchor="middle">−∞</text><text class="kucuk" x="579" y="86" text-anchor="middle">−∞</text>
+<text class="kucuk" x="477" y="120" text-anchor="middle">−∞</text><text class="kucuk" x="511" y="120" text-anchor="middle">−∞</text><text x="545" y="120" text-anchor="middle">0</text><text class="kucuk" x="579" y="120" text-anchor="middle">−∞</text>
+<text class="kucuk" x="477" y="154" text-anchor="middle">−∞</text><text class="kucuk" x="511" y="154" text-anchor="middle">−∞</text><text class="kucuk" x="545" y="154" text-anchor="middle">−∞</text><text x="579" y="154" text-anchor="middle">0</text>
+</g>
+<text class="kucuk" x="20" y="212">Turuncu: orijinalde satır 0 ya da sütun 0; kaydırmadan sonra son satıra/sütuna sarılır.</text>
+<text class="kucuk" x="20" y="232">P0 tek kimlik (4): maske yok. P1: {5, 3}. P2: {7, 1}. P3: dört köşe {8, 6, 2, 0}, hepsi ayrı.</text>
+<text class="kucuk" x="20" y="252">Naif kaydırılmış bölme 9 pencere ister; döngüsel kaydırma 4 pencerede aynı sonucu verir.</text>
+</svg>
+<figcaption>Şekil 2. Elle örnek: \(4\times4\) harita, \(M = 2\), \(s = 1\). Sol: her belirtecin naif kaydırılmış penceresinin kimliği, \((g_{\text{satır}}+1)\cdot 3 + (g_{\text{sütun}}+1)\); kesikli çizgiler naif pencere sınırları. Orta: <code>roll(-1, -1)</code> sonrası dizi ve düzenli pencereler P0-P3. Sağ: P3, orijinal görüntünün dört köşesini toplar. Köşeler birbirine komşu değildir; maske her belirteci yalnız kendisine baktırır. Bu, Swin makalesinin Şekil 4'ündeki A, B, C parçalarının küçük hâlidir.</figcaption>
+</figure>
+
+  <h3>6. Göreli konum sapması ve indeksi: denklem (4)</h3>
+  <ol class="adim">
+    <li><strong>Formül.</strong> Her başta (Swin denklem (4)):
+      \[ \mathrm{Attention}(Q, K, V) = \mathrm{SoftMax}\big(QK^\top/\sqrt{d} + B\big)V, \qquad Q, K, V\in\mathbb{R}^{M^2\times d},\; B\in\mathbb{R}^{M^2\times M^2}. \]</li>
+    <li><strong>Göreli konum.</strong> Pencere içi belirteç \(p\)'nin konumu \((y_p, x_p)\), \(0 \le y_p, x_p \le M-1\). Göreli konum \(\Delta = (y_p - y_q,\; x_p - x_q)\). Her bileşen \([-(M-1), M-1]\) aralığındadır: \(2M - 1\) değer.</li>
+    <li><strong>Küçük tablo.</strong> \(B\)'yi serbest bırakmak yerine \(\hat B\in\mathbb{R}^{(2M-1)\times(2M-1)}\) öğrenilir ve \(B_{pq} = \hat B_{\Delta y + M - 1,\;\Delta x + M - 1}\) (Swin §3.2). \(M = 7\): \(B\)'de \(49^2 = 2401\) giriş, \(\hat B\)'de \(13^2 = 169\) parametre (baş ve blok başına).</li>
+    <li><strong>Düzleştirilmiş indeks.</strong> Tablo kodda tek boyutludur. \(u = \Delta y + M - 1\), \(v = \Delta x + M - 1\), ikisi de \(\{0, \dots, 2M-2\}\)'dedir. İndeks
+      \[ \iota(p, q) = u\,(2M-1) + v . \]
+      Bu, \((u, v)\)'yi \(2M-1\) tabanında iki basamaklı bir sayı olarak yazmaktır. Taban gösterimi tektir: \(\iota\), \(\{0..2M-2\}^2\)'den \(\{0, \dots, (2M-1)^2 - 1\}\)'e birebir ve örtendir. Çarpan \(2M - 1\) olmalıdır; \(M\) ya da yanlış eksenin boyu kullanılırsa farklı \(\Delta\)'lar aynı indekse düşer (Hata 4, Kendin yap 3).</li>
+    <li><strong>Öteleme eşdeğişirliği.</strong> \(B_{pq}\) yalnız \(\Delta\)'ya bağlıdır. \((0,0)\to(0,1)\) ile \((5,5)\to(5,6)\) çifti aynı sapmayı alır (kodda ikisi de indeks 83). Evrişim çekirdeğinin ağırlığı da yalnız göreli konuma bağlıdır; benzer bir tümevarımsal önyargıdır.</li>
+    <li><strong>Etkisi.</strong> Swin Tablo 4 (Swin-T): konum bilgisi yok %80,1; mutlak konum gömmesi %80,5; göreli sapma %81,3. COCO'da kutu AP 49,2 / 49,0 / 50,5. Mutlak gömmeyi göreli sapmaya <em>eklemek</em> sınıflandırmayı değiştirmez ama tespit ve bölütlemeyi düşürür (50,2 ve 44,0). Swin bu yüzden mutlak gömme kullanmaz.</li>
+    <li><strong>Pencere boyu değişince.</strong> \(\hat B\), ince ayarda yeni \(M\) için çift kübik ara değerlemeyle büyütülür (Swin §3.2). ViT'nin konum gömmesindeki 2B ara değerlemeyle aynı fikirdir (Ders 0008).</li>
+  </ol>
+
+  <h3>7. Yama birleştirme: örnek seyreltme</h3>
+  <ol class="adim">
+    <li><strong>Tanım.</strong> \((H, W, C)\) haritadan dört alt ızgara: \(x_0 = x[0{::}2, 0{::}2]\) (sol üst), \(x_1 = x[1{::}2, 0{::}2]\) (sol alt), \(x_2 = x[0{::}2, 1{::}2]\) (sağ üst), \(x_3 = x[1{::}2, 1{::}2]\) (sağ alt). Kanal ekseninde birleştir: \((H/2, W/2, 4C)\). LayerNorm(\(4C\)), sonra sapmasız doğrusal \(4C\to2C\) (Swin §3.1; Ek A1, Tablo 7 "concat 2×2").</li>
+    <li><strong>Parametre.</strong> LN: \(2\cdot4C = 8C\). Doğrusal: \(4C\cdot2C = 8C^2\). Toplam \(8C^2 + 8C\).</li>
+    <li><strong>Evrişimle denklik.</strong> LN'yi bir an çıkar. Çıkış konumu \((i,j)\), \(2\times2\) bloğun dört belirtecini tartıp toplar: \(y_{ij,o} = \sum_{c}\sum_{dy, dx\in\{0,1\}} W_{o,\;\pi(dy,dx)C + c}\; x_{2i+dy,\,2j+dx,\,c}\), burada \(\pi(0,0) = 0\), \(\pi(1,0) = 1\), \(\pi(0,1) = 2\), \(\pi(1,1) = 3\) birleştirme sırasıdır, yani \(\pi(dy, dx) = 2\,dx + dy\). Bu, Ders 0001'deki çapraz korelasyonun tanımıdır: çekirdek \(K_{o,c,dy,dx} = W_{o,\,(2dx+dy)C + c}\), boy 2, adım 2. Soru 3'teki evrişimle aynı parametre sayısı: \(8C^2\). \(\blacksquare\)</li>
+    <li><strong>LN nerede?</strong> LN birleştirilmiş \(4C\) vektörü üzerinde çalışır; dört belirteci birlikte normalleştirir. ConvNeXt'in ayrı örnek seyreltme katmanı LN'yi evrişimden <em>önce</em>, her belirteçte ayrı (\(C\) üzerinde) uygular (Ders 0007). İkisi yakın akrabadır ama birebir aynı değildir.</li>
+    <li><strong>Sonuç.</strong> Belirteç sayısı 4'e bölünür, kanal 2 ile çarpılır. Bölüm 3'e göre izdüşüm maliyeti aşamadan aşamaya sabit kalır. Bu, VGG'den beri CNN'lerin "çözünürlük yarı, kanal iki kat" kuralıdır.</li>
+  </ol>
+
+  <h3>8. Dört aşamalı hiyerarşi ve FPN'e uygunluk</h3>
+  <p>Yama bölme (patch partition) \(4\times4\) piksel yamaları \(4\cdot4\cdot3 = 48\) boyutlu vektöre çevirir; doğrusal gömme \(48\to C\) yapar. İkisi birlikte \(4\times4\), adım 4 evrişimdir. Swin-T'de (Swin §3.1, Şekil 3a, Ek Tablo 7):</p>
+  <table>
+    <tr><th>aşama</th><th>adım (downsampling)</th><th>ızgara (224 girdi)</th><th>kanal</th><th>baş</th><th>blok</th><th>giriş</th></tr>
+    <tr><td>1</td><td>4×</td><td>56×56</td><td>96</td><td>3</td><td>2</td><td>yama bölme + doğrusal gömme</td></tr>
+    <tr><td>2</td><td>8×</td><td>28×28</td><td>192</td><td>6</td><td>2</td><td>yama birleştirme</td></tr>
+    <tr><td>3</td><td>16×</td><td>14×14</td><td>384</td><td>12</td><td>6</td><td>yama birleştirme</td></tr>
+    <tr><td>4</td><td>32×</td><td>7×7</td><td>768</td><td>24</td><td>2</td><td>yama birleştirme</td></tr>
+  </table>
+  <ul>
+    <li><strong>Baş sayısı.</strong> \(d = 32\) sabittir (Swin §3.3); \(n_h = C/32\): 3, 6, 12, 24.</li>
+    <li><strong>Son aşamada tek pencere.</strong> 224 girdide 4. aşama \(7\times7\)'dir: harita tek penceredir. Kaydırma anlamsızdır; uygulama kaydırmayı kapatır (<code>timm</code>: harita \(\le M\) ise kaydırma 0). Bu aşamadaki dikkat fiilen küreseldir.</li>
+    <li><strong>FPN'e uygunluk.</strong> FPN (Ders 0015) ResNet'in C2-C5 haritalarını alır: adım 4, 8, 16, 32. Swin'in dört çıkışı aynı adımlardadır. Tespit kütüphaneleri omurgayı değiştirir, başlığa dokunmaz (Swin §3.1; §4.2). ViT ve DeiT tek ölçekte (adım 16) kalır; Swin makalesi DeiT-S'yi tespitte kullanmak için ters evrişim katmanlarıyla yapay bir hiyerarşi kurar (Tablo 2, † işareti).</li>
+    <li><strong>Sınıflandırma.</strong> Sınıf belirteci yoktur. Son haritanın küresel ortalaması ve doğrusal sınıflandırıcı kullanılır (Swin Ek A2.1; UDL §12.10.3).</li>
+  </ul>
+
+<figure>
+<svg viewBox="0 0 700 300" role="img" aria-label="Swin-T'nin dört aşamalı hiyerarşisi, FPN'e giden çıkışlar ve ViT'nin tek ölçeği">
+<rect class="kutu" x="10" y="60" width="70" height="70"/>
+<text class="kucuk" x="45" y="92" text-anchor="middle">görüntü</text><text class="kucuk" x="45" y="108" text-anchor="middle">224²×3</text>
+<path class="cizgi" d="M82 95H108"/><path class="ok" d="M108 95l-7 -4v8z"/>
+<text class="kucuk soluk" x="95" y="148" text-anchor="middle">4×4 yama</text><text class="kucuk soluk" x="95" y="162" text-anchor="middle">+ gömme</text>
+<rect class="zemin1" x="112" y="40" width="110" height="110"/>
+<text x="167" y="85" text-anchor="middle">Aşama 1</text><text class="kucuk" x="167" y="102" text-anchor="middle">56²×96</text><text class="kucuk soluk" x="167" y="118" text-anchor="middle">2 blok</text>
+<path class="cizgi" d="M224 95H260"/><path class="ok" d="M260 95l-7 -4v8z"/>
+<text class="kucuk soluk" x="242" y="160" text-anchor="middle">birleştir</text>
+<rect class="zemin1" x="264" y="58" width="76" height="76"/>
+<text x="302" y="90" text-anchor="middle">Aşama 2</text><text class="kucuk" x="302" y="106" text-anchor="middle">28²×192</text><text class="kucuk soluk" x="302" y="122" text-anchor="middle">2 blok</text>
+<path class="cizgi" d="M342 95H378"/><path class="ok" d="M378 95l-7 -4v8z"/>
+<text class="kucuk soluk" x="360" y="160" text-anchor="middle">birleştir</text>
+<rect class="zemin1" x="382" y="68" width="60" height="56"/>
+<text class="kucuk" x="412" y="90" text-anchor="middle">Aşama 3</text><text class="kucuk" x="412" y="106" text-anchor="middle">14²×384</text><text class="kucuk soluk" x="412" y="120" text-anchor="middle">6 blok</text>
+<path class="cizgi" d="M444 95H480"/><path class="ok" d="M480 95l-7 -4v8z"/>
+<text class="kucuk soluk" x="462" y="160" text-anchor="middle">birleştir</text>
+<rect class="zemin1" x="484" y="72" width="56" height="46"/>
+<text class="kucuk" x="512" y="92" text-anchor="middle">Aşama 4</text><text class="kucuk" x="512" y="108" text-anchor="middle">7²×768</text>
+<path class="cizgi" d="M542 95H578"/><path class="ok" d="M578 95l-7 -4v8z"/>
+<rect class="kutu" x="582" y="74" width="108" height="42"/>
+<text class="kucuk" x="636" y="92" text-anchor="middle">ortalama havuz</text><text class="kucuk" x="636" y="108" text-anchor="middle">+ doğrusal</text>
+<path class="s3" d="M167 152V196M302 136V196M412 126V196M512 120V196"/>
+<rect class="zemin3" x="130" y="196" width="420" height="30"/>
+<text x="340" y="216" text-anchor="middle">FPN / tespit başlığı: adım 4, 8, 16, 32 (C2-C5)</text>
+<rect class="zemin2" x="130" y="244" width="420" height="30"/>
+<text x="340" y="264" text-anchor="middle">ViT-S/16: 12 blok, hep 14²×384, tek adım 16</text>
+<text class="kucuk soluk" x="10" y="24">Swin-T, 224×224 girdi</text>
+</svg>
+<figcaption>Şekil 3. Swin-T'nin hiyerarşisi (Swin Şekil 3a ve Ek Tablo 7). Her yama birleştirme ızgarayı yarıya, kanalı iki katına çıkarır. Dört aşamanın çıkışı (yeşil çizgiler) ResNet'in C2-C5 haritalarıyla aynı adımdadır; FPN'e doğrudan bağlanır. Alttaki ViT tek ölçek üretir.</figcaption>
+</figure>
+
+  <h3>9. Swin-T/S/B yapılandırması ve parametre sayımı</h3>
+  <p>Swin §3.3: hepsinde \(M = 7\), \(d = 32\), \(\alpha = 4\).</p>
+  <table>
+    <tr><th>model</th><th>\(C\)</th><th>blok sayısı</th><th>baş</th><th>parametre (bu kod)</th><th>GMAC 224² (bu kod)</th><th>makale: param / FLOPs / top-1</th></tr>
+    <tr><td>Swin-T</td><td>96</td><td>2, 2, 6, 2</td><td>3, 6, 12, 24</td><td>28 288 354</td><td>4,4906</td><td>29M / 4,5G / %81,3</td></tr>
+    <tr><td>Swin-S</td><td>96</td><td>2, 2, 18, 2</td><td>3, 6, 12, 24</td><td>49 606 258</td><td>8,7409</td><td>50M / 8,7G / %83,0</td></tr>
+    <tr><td>Swin-B</td><td>128</td><td>2, 2, 18, 2</td><td>4, 8, 16, 32</td><td>87 768 224</td><td>15,4309</td><td>88M / 15,4G / %83,5</td></tr>
+  </table>
+  <p>Swin-L: \(C = 192\), blok 2, 2, 18, 2; yalnız ImageNet-22K ön eğitimiyle verilir (197M, 103,9G, 384² girdide %87,3; Swin Tablo 1b). Swin-T ve Swin-S'nin karmaşıklığı ResNet-50 (DeiT-S) ve ResNet-101'e yakındır (Swin §3.3).</p>
+  <ol class="adim">
+    <li><strong>Blok başına parametre.</strong> qkv: \(C\cdot3C + 3C\); izdüşüm: \(C^2 + C\); MLP: \(C\cdot4C + 4C + 4C\cdot C + C\); iki LN: \(4C\); sapma tablosu: \((2M-1)^2 n_h\). Topla: \(12C^2 + 13C + 169\,n_h\).</li>
+    <li><strong>Swin-T, aşama 1.</strong> \(12\cdot96^2 = 110\,592\); \(13\cdot96 = 1\,248\); \(169\cdot3 = 507\). Blok: \(112\,347\); iki blok \(224\,694\).</li>
+    <li><strong>Diğer aşamalar.</strong> Aşama 2 (\(C = 192\), \(n_h = 6\)): blok \(445\,878\), iki blok \(891\,756\). Aşama 3 (\(384\), 12): blok \(1\,776\,492\), altı blok \(10\,658\,952\). Aşama 4 (\(768\), 24): blok \(7\,091\,928\), iki blok \(14\,183\,856\).</li>
+    <li><strong>Birleştirmeler.</strong> \(8C^2 + 8C\), \(C = 96, 192, 384\): \(74\,496\), \(296\,448\), \(1\,182\,720\).</li>
+    <li><strong>Uçlar.</strong> Yama gömme: \(48\cdot96 + 96 = 4\,704\) ve LN \(192\); son LN \(1\,536\); sınıflandırıcı \(768\cdot1000 + 1000 = 769\,000\).</li>
+    <li><strong>Toplam.</strong> \(224\,694 + 74\,496 + 891\,756 + 296\,448 + 10\,658\,952 + 1\,182\,720 + 14\,183\,856 + 4\,896 + 1\,536 + 769\,000 = 28\,288\,354\). <code>timm</code> aynı sayıyı verir. Parametrelerin yarısı aşama 4'tedir: \(C^2\) terimi orada \(64\) kat büyüktür.</li>
+  </ol>
+
+  <h3>10. Swin-T'nin MAC sayısı</h3>
+  <ol class="adim">
+    <li><strong>Bloklar.</strong> Blok başına \(12hwC^2 + 2M^2hwC\) (Bölüm 3). İlk terim her aşamada \(346\,816\,512\). İkinci terim: aşama 1 \(2\cdot49\cdot3136\cdot96 = 29\,503\,488\); aşama 2 \(14\,751\,744\); aşama 3 \(7\,375\,872\); aşama 4 \(3\,687\,936\).</li>
+    <li><strong>Aşama toplamları.</strong> \(2\times376\,320\,000 = 752\,640\,000\); \(2\times361\,568\,256 = 723\,136\,512\); \(6\times354\,192\,384 = 2\,125\,154\,304\); \(2\times350\,504\,448 = 701\,008\,896\).</li>
+    <li><strong>Diğerleri.</strong> Yama gömme \(3136\cdot48\cdot96 = 14\,450\,688\). Her birleştirme \(\tfrac{hw}{4}\cdot4C\cdot2C = 2hwC^2 = 57\,802\,752\) (üç kez). Sınıflandırıcı \(768\,000\).</li>
+    <li><strong>Toplam.</strong> \(4\,490\,566\,656 \approx 4{,}49\) GMAC. Makale 4,5G der. Hesabın %47'si 3. aşamadadır: en çok blok orada.</li>
+  </ol>
+
+  <h3>11. Tespit ve bölütleme omurgası olarak kullanım</h3>
+  <ul>
+    <li><strong>Değiştirilen tek şey omurga.</strong> Swin makalesi dört tespit çerçevesinde (Cascade Mask R-CNN, ATSS, RepPoints v2, Sparse R-CNN) yalnız ResNet-50'yi Swin-T ile değiştirir. Kutu AP her çerçevede 3,4-4,2 puan artar (Swin Tablo 2a). Cascade Mask R-CNN'de R-50 46,3, Swin-T 50,5 kutu AP; DeiT-S† 48,0 (Tablo 2b). ADE20K'de UperNet ile Swin-T 46,1, Swin-S 49,3 mIoU; DeiT-S† 44,0 (Tablo 3).</li>
+    <li><strong>Girdi boyu.</strong> COCO eğitiminde kısa kenar 480-800, uzun kenar en çok 1333 (Swin §4.2). \(800\times1344\) girdide aşama 1, \(200\times336 = 67\,200\) belirteçtir. Pencereli dikkat terimi \(2\cdot49\cdot67\,200\cdot96 \approx 0{,}63\) GMAC; küresel olsaydı \(2\cdot67\,200^2\cdot96 \approx 867\) GMAC olurdu. Swin'in tespitte kullanılabilmesinin nedeni budur.</li>
+    <li><strong>Dolgu.</strong> \(200\), 7'ye bölünmez; harita 203'e dolgulanır (Swin dipnot 4). Yama birleştirme de tek boyda dolgu ister. Tespit kütüphaneleri girdiyi 32'nin katına dolgular.</li>
+    <li><strong>Sistem düzeyi.</strong> En iyi COCO sonucu: Swin-L, HTC++, ImageNet-22K ön eğitimi, son aşamaya ek küresel dikkat katmanı ve çok ölçekli testle test-dev'de 58,7 kutu AP (Swin Tablo 2c; Ek A2.2). Bu dersin konusu omurgadır; tespit başlıkları Ders 0015-0020'de, bölütleme Ders 0024-0026'da anlatılır.</li>
+  </ul>
+
+  <h3>12. Swin ile ConvNeXt: aynı FLOP'ta karşılaştırma</h3>
+  <p>ConvNeXt makalesi, ResNet-50'yi Swin-T'nin FLOP düzeyinde (4,5G) adım adım modernleştirir ve dikkat eklemeden Swin'i geçer (ConvNeXt §2; D2L §7.7). Aynı FLOP'ta sonuçlar:</p>
+  <table>
+    <tr><th>ölçüt</th><th>Swin-T</th><th>ConvNeXt-T</th><th>kaynak</th></tr>
+    <tr><td>parametre / FLOPs</td><td>28M / 4,5G</td><td>29M / 4,5G</td><td>ConvNeXt Tablo 1</td></tr>
+    <tr><td>ImageNet-1K top-1</td><td>%81,3</td><td>%82,1</td><td>ConvNeXt Tablo 1</td></tr>
+    <tr><td>V100 verim (görüntü/s)</td><td>757,9</td><td>774,7</td><td>ConvNeXt Tablo 1</td></tr>
+    <tr><td>COCO Mask R-CNN 3×: kutu / maske AP</td><td>46,0 / 41,6</td><td>46,2 / 41,7</td><td>ConvNeXt Tablo 3</td></tr>
+    <tr><td>COCO Cascade Mask R-CNN 3×: kutu / maske AP</td><td>50,4 / 43,7</td><td>50,4 / 43,7</td><td>ConvNeXt Tablo 3</td></tr>
+    <tr><td>ADE20K UperNet mIoU</td><td>45,8</td><td>46,7</td><td>ConvNeXt Tablo 4</td></tr>
+  </table>
+  <ul>
+    <li><strong>ADE20K notu.</strong> ConvNeXt Tablo 4 değerleri çok ölçekli testle ve Swin GitHub deposundan alınmıştır; Swin makalesi Swin-T için 46,1 verir (Swin Tablo 3; Bölüm 11).</li>
+    <li><strong>Yorum.</strong> Aynı FLOP'ta doğruluk farkı küçüktür ve ConvNeXt lehinedir. ConvNeXt makalesine göre Swin ve ConvNeXt'in ViT'ye göre daha iyi doğruluk-FLOP dengesi dikkatten değil, evrişimsel önyargıdan (yerellik, hiyerarşi) gelir (ConvNeXt §4 "Remarks on model efficiency"; D2L §7.7). Eğitim reçetesinin payı ConvNeXt §2.1'de ölçülür.</li>
+    <li><strong>Bellek.</strong> Cascade Mask R-CNN eğitiminde, GPU başına batch 2 ile tepe bellek ConvNeXt-B için 17,4 GB, Swin-B için 18,5 GB (ConvNeXt §4).</li>
+    <li><strong>Swin'in avantajı.</strong> Swin bir transformer'dır: ConvNeXt Ek F'ye göre çok kipli öğrenmede çapraz dikkatle kipler arası etkileşimi modellemeye ve ayrık, seyrek ya da yapılandırılmış çıktılı görevlere daha esnek uyar. Bu ders kodunda iki modelin gecikme ve belleği aynı GPU'da ölçülür (kod 9. bölüm çıktısı).</li>
+  </ul>
+
+  <h3>13. Omurga seçimi: doğruluk, gecikme, bellek, lisans</h3>
+  <ol class="adim">
+    <li><strong>Doğruluk.</strong> Görevdeki ölçütle karşılaştır (sınıflandırma top-1 değil, COCO AP ya da mIoU). Yukarıdaki tablolar aynı eğitim reçetesiyle elde edildi; farklı reçeteli sayıları karşılaştırma.</li>
+    <li><strong>Gecikme.</strong> FLOP gecikme değildir (Ders 0006). Hedef donanımda, hedef çözünürlükte, hedef batch'te ve hedef duyarlıkta ölç. Pencere bölme, <code>roll</code> ve <code>permute</code> bellek taşır; FLOP'ta görünmez.</li>
+    <li><strong>Bellek.</strong> Eğitim belleğini saklanan aktivasyonlar belirler (Ders 0003). Pencere dikkati her blokta \(n_W\cdot n_h\cdot M^2\cdot M^2\) boyutlu bir dikkat tensörü saklar; büyük girdide bu, evrişimden fazladır.</li>
+    <li><strong>Ağırlık lisansı.</strong> <code>timm</code> her ağırlığın lisansını <code>pretrained_cfg.license</code> alanında tutar. Bu kod dört omurga için okur: Swin ağırlıkları MIT, ResNet-50 (a1_in1k), ConvNeXt-T (fb_in1k) ve ViT-S (augreg) Apache-2.0. Lisans ağırlık dosyasının lisansıdır; eğitim verisinin (ImageNet) kullanım koşulu ayrıdır. Ticari üründe ikisine de bak.</li>
+    <li><strong>Uygulama kolaylığı.</strong> Swin sabit girdi boyuyla kurulur (<code>timm</code>'de <code>img_size</code>); öznitelikleri NHWC döner. ConvNeXt ve ResNet her boyu kabul eder ve NCHW döner. Dışa aktarmada (ONNX, TensorRT) <code>roll</code> ve maske ek iş çıkarabilir (Aşama 8).</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>\(4\times4\) yamalık harita, \(M = 2\), \(s = 1\), \(C = 1\). Belirteç numarası \(4\cdot\text{satır} + \text{sütun}\). Her sonuç kodun 1-7. bölümünde aynen basılır.</p>
+  <ol class="adim">
+    <li><strong>Pencereye bölme.</strong> Harita \(\begin{pmatrix}0&amp;1&amp;2&amp;3\\4&amp;5&amp;6&amp;7\\8&amp;9&amp;10&amp;11\\12&amp;13&amp;14&amp;15\end{pmatrix}\). Pencereler satır sırasıyla: P0 \(= (0, 1, 4, 5)\), P1 \(= (2, 3, 6, 7)\), P2 \(= (8, 9, 12, 13)\), P3 \(= (10, 11, 14, 15)\). Bellekte ardışık dört sayıyı almak (\(0, 1, 2, 3\)) bir satırı verir, pencereyi değil: <code>permute</code> gerekir (Hata 1).</li>
+    <li><strong>Kaydırılmış pencere kimliği.</strong> \(g(i) = \lfloor (i-1)/2\rfloor\): \(i = 0, 1, 2, 3 \Rightarrow g = -1, 0, 0, 1\). Kimlik \((g_{\text{satır}}+1)\cdot3 + (g_{\text{sütun}}+1)\):
+      \[ \begin{pmatrix}0&amp;1&amp;1&amp;2\\3&amp;4&amp;4&amp;5\\3&amp;4&amp;4&amp;5\\6&amp;7&amp;7&amp;8\end{pmatrix}. \]
+      Dokuz kimlik: naif bölmenin dokuz penceresi (\(1\times1\), \(1\times2\), \(2\times2\), ...).</li>
+    <li><strong>Döngüsel kaydırma.</strong> <code>roll(-1, -1)</code>: yeni \((i', j')\) konumuna eski \(((i'+1)\bmod 4, (j'+1)\bmod4)\) gelir. Kimlikler \(\begin{pmatrix}4&amp;4&amp;5&amp;3\\4&amp;4&amp;5&amp;3\\7&amp;7&amp;8&amp;6\\1&amp;1&amp;2&amp;0\end{pmatrix}\). Düzenli \(2\times2\) bölme: P0 \((4,4,4,4)\), P1 \((5,3,5,3)\), P2 \((7,7,1,1)\), P3 \((8,6,2,0)\).</li>
+    <li><strong>Maske.</strong> İzin \([\,\text{kimlik}_p = \text{kimlik}_q\,]\).
+      P0: hepsi 1 (maske yok). P1: \(\begin{pmatrix}1&amp;0&amp;1&amp;0\\0&amp;1&amp;0&amp;1\\1&amp;0&amp;1&amp;0\\0&amp;1&amp;0&amp;1\end{pmatrix}\): orijinal sütun 3 (kimlik 5) ile sütun 0 (kimlik 3) ayrılır. P2: \(\begin{pmatrix}1&amp;1&amp;0&amp;0\\1&amp;1&amp;0&amp;0\\0&amp;0&amp;1&amp;1\\0&amp;0&amp;1&amp;1\end{pmatrix}\). P3: birim matris; dört köşe birbirine bakmaz. İzinli çift sayısı \(16 + 8 + 8 + 4 = 36\), toplam \(64\).</li>
+    <li><strong>Maskeli softmax.</strong> P1'de ilk sorgunun logitleri \(\ell = (1, 2, 0, 1)\) olsun. İzinli: 0 ve 2. Maskesiz: \(e^1 + e^2 + e^0 + e^1 = 2{,}7183 + 7{,}3891 + 1 + 2{,}7183 = 13{,}8256\); ağırlıklar \((0{,}1966;\ 0{,}5344;\ 0{,}0723;\ 0{,}1966)\). Maskeli: payda \(e^1 + e^0 = 3{,}7183\); ağırlıklar \((0{,}7311;\ 0;\ 0{,}2689;\ 0)\). Maskesiz durumda en büyük ağırlık (0,5344), görüntünün öbür kenarındaki bir belirtece gider: yanlış komşu. \(-100\) ile ağırlıklar \(7{,}39\times10^{-44}\) ve \(2{,}72\times10^{-44}\) çıkar: pratikte sıfır.</li>
+    <li><strong>Göreli konum indeksi, \(M = 2\).</strong> Konumlar \((0,0), (0,1), (1,0), (1,1)\). \(\iota = (\Delta y + 1)\cdot 3 + (\Delta x + 1)\). Örnek: \(p = (0,0)\), \(q = (1,1)\): \(\Delta = (-1,-1)\), \(\iota = 0\). \(p = (1,0)\), \(q = (0,1)\): \(\Delta = (1, -1)\), \(\iota = 2\cdot3 + 0 = 6\). Bütün matris
+      \[ \begin{pmatrix}4&amp;3&amp;1&amp;0\\5&amp;4&amp;2&amp;1\\7&amp;6&amp;4&amp;3\\8&amp;7&amp;5&amp;4\end{pmatrix}. \]
+      Köşegen hep 4'tür (\(\Delta = 0\), tablonun ortası). \(3^2 = 9\) tablo girişinden 9'u da kullanılır.</li>
+    <li><strong>Yama birleştirme.</strong> Çıkış \((0,0)\): \(x_0 = 0\) (sol üst), \(x_1 = 4\) (sol alt), \(x_2 = 1\) (sağ üst), \(x_3 = 5\) (sağ alt) \(\Rightarrow (0, 4, 1, 5)\). Çıkış \((0,1)\): \((2, 6, 3, 7)\). Çıkış \((1,0)\): \((8, 12, 9, 13)\). Çıkış \((1,1)\): \((10, 14, 11, 15)\). Sıra önce sütun içinde aşağı, sonra sağa gider: \(\pi(dy,dx) = 2dx + dy\).</li>
+    <li><strong>Maliyet, aşama 1, \(224\) girdi.</strong> \(h = w = 56\), \(hw = 3136\), \(C = 96\), \(M = 7\).
+      <ul>
+        <li>\(4hwC^2 = 4\cdot3136\cdot9216 = 115\,605\,504\).</li>
+        <li>\(2(hw)^2C = 2\cdot9\,834\,496\cdot96 = 1\,888\,223\,232\).</li>
+        <li>\(2M^2hwC = 2\cdot49\cdot3136\cdot96 = 29\,503\,488\).</li>
+        <li>MSA: \(2\,003\,828\,736\); W-MSA: \(145\,108\,992\); oran \(13{,}81\). Dikkat terimlerinin oranı \(3136/49 = 64\).</li>
+      </ul>
+      \(448\) girdide (\(hw = 12\,544\)): MSA \(462\,422\,016 + 30\,211\,571\,712 = 30\,673\,993\,728\); W-MSA \(462\,422\,016 + 118\,013\,952 = 580\,435\,968\); oran \(52{,}85\). Çözünürlük iki katına çıktı, oran 3,8 kat büyüdü.</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0009_swin_pencere.py</code>. GPU kullandığı için tek GPU süreci kilidiyle çalışır: <code>asama-5\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe asama-5\kod\0009_swin_pencere.py</code>. Tek çalıştırma birkaç dakikanın altındadır; sürecin tepe GPU ayrımı 3,35 GB. Tohum sabit (<code>torch.manual_seed(0)</code>, <code>np.random.seed(0)</code>). Ortam: Python 3.12.10, PyTorch 2.15.0+cu132, timm 1.0.31, NumPy 2.5.4, OpenCV 5.1.0, Matplotlib 3.11.2; GPU RTX 5070 Ti. Ağırlık indirilmez: parametre, MAC, gecikme ve bellek ağırlığın değerine bağlı değildir; lisans <code>timm</code>'in ağırlık kaydından okunur. Görüntü: <code>asama-4/veri/opencv/fruits.jpg</code>.</p>
+  <p><strong>Yardımcı fonksiyonlar ve sınıflar.</strong></p>
+  <ul>
+    <li><code>mac_say(model, *girdi)</code>: <code>torch.utils.flop_counter.FlopCounterMode</code> matris çarpımı ve evrişim FLOP'larını sayar (1 MAC = 2 FLOP); ikiye bölünür. Softmax, LN, sapma eklemesi sayılmaz; denklem (1)-(2) de saymaz.</li>
+    <li><code>pencere_bol(x, M)</code>: \((B, H, W, C)\to(B, H/M, M, W/M, M, C)\) <code>view</code>; <code>permute(0, 1, 3, 2, 4, 5)</code> iki pencere indisini öne alır; <code>reshape(-1, M, M, C)</code>. Pencereler satır sırasıyla, batch dışta dizilir.</li>
+    <li><code>pencere_birlestir(w, M, H, W)</code>: aynı <code>permute</code>'un tersi. Bu permütasyon kendi tersidir (2. ve 3. ekseni takas eder).</li>
+    <li><code>kaydirma_maskesi(H, W, M, s)</code>: Bölüm 5'in tarifi. \(g(i) = \lfloor (i-s)/M\rfloor\) her eksende (<code>rounding_mode="floor"</code>, negatif için doğru taban); kimlik \((g_y+1)(W/M+1) + (g_x+1)\); <code>roll(-s, -s)</code>; pencereye böl; izin \(=\) kimlik eşitliği. <code>timm</code>'in bant-etiketi tarifinden bağımsız yazıldı; ikisi karşılaştırılır.</li>
+    <li><code>goreli_indeks(M)</code>: pencere içi konumlar \(p\in\{0..M-1\}^2\), \(\Delta = p_i - p_j\), \(\iota = (\Delta y + M - 1)(2M-1) + (\Delta x + M - 1)\).</li>
+    <li><code>PencereDikkati</code>: qkv doğrusal katmanı, \(QK^\top/\sqrt d\), sapma tablosundan \(B\) (<code>tablo[indeks].view(N, N, h).permute(2, 0, 1)</code>), isteğe bağlı maske (<code>masked_fill(~izin, -inf)</code>), softmax, \(AV\), çıkış izdüşümü. Maske \((n_W, N, N)\) şeklindedir; logit \((B\cdot n_W, h, N, N)\)'den \((B, n_W, h, N, N)\)'ye açılıp yayılır (broadcast). Parametre adları <code>timm</code> ile aynıdır; böylece <code>load_state_dict(strict=True)</code> çalışır.</li>
+    <li><code>SwinBlok</code>: denklem (3)'ün yarısı. <code>dikkat</code>: LN sonrası <code>roll(-s)</code>, böl, dikkat, birleştir, <code>roll(+s)</code>. <code>maske=False</code> seçeneği Hata 2'yi üretmek içindir.</li>
+    <li><code>dogrudan_kaydirilmis(y, att, M, s)</code>: denetim yolu. Kaydırma, roll ve pencere bölme <em>yoktur</em>: bütün \(HW\) belirteç arasında küresel dikkat hesaplanır; yalnız aynı naif kaydırılmış penceredeki çiftlere izin verilir. Sapma orijinal koordinattaki \(\Delta\)'dan okunur. Bölüm 5'in önermesine göre bu yol, <code>SwinBlok.dikkat</code> ile aynı sonucu vermelidir.</li>
+    <li><code>YamaBirlestir</code>: \(x_0, x_1, x_2, x_3\) dilimleri, <code>cat</code>, LN(\(4C\)), sapmasız doğrusal \(4C\to2C\).</li>
+    <li><code>KureselDikkat</code>, <code>omega_msa</code>, <code>omega_wmsa</code>: maliyet ölçümü için küresel dikkat ve denklem (1)-(2).</li>
+    <li><code>swin_param</code>, <code>swin_mac</code>: Bölüm 9-10'un formülleri. Son aşamada pencere \(\min(M, n)\) alınır.</li>
+    <li><code>gecikme(fn, isinma, tekrar)</code>: ısınma, her tekrarda <code>torch.cuda.synchronize</code>, ortanca (Ders 0006). <code>tepe_bellek(fn)</code>: çağrı öncesi ayrılmış belleği düşerek <code>max_memory_allocated</code> farkı.</li>
+  </ul>
+  <p><strong>Bölümler ve eşikler.</strong></p>
+  <ol>
+    <li>Pencere bölme ve birleştirme: elle \(4\times4\) örnek, permute'süz yanlış bölme; <code>torch.equal</code> ile birebir eşitlik (gidiş-dönüş ve <code>timm</code>).</li>
+    <li>Maske: elle örnek (\(4\times4\), \(M = 2\), \(s = 1\)); <code>timm</code> maskesiyle birebir (\(4\times4\) ve \(56\times56\)); maskeli softmax sayıları.</li>
+    <li>Göreli indeks: \(M = 2\) matrisi, <code>timm</code> ile birebir; \(M = 7\)'de farklı indeks sayısı 169.</li>
+    <li>Denklik (float64, \(8\times8\), \(M = 4\), \(s = 2\), Swin Şekil 2 ayarı; sapma tablosu \(\mathcal{N}(0,1)\) ile büyütüldü ki etkisi görünsün): döngüsel kaydırma + maske ile doğrudan yol. Eşik \(10^{-12}\). Maskesiz sürüm yanlış belirteçleri sayar.</li>
+    <li>Tam blok (float64, \(56\times56\times96\), \(s = 0\) ve \(s = 3\)): <code>timm.SwinTransformerBlock</code> ağırlıkları sıfırdan bloğa yüklenir. Eşik \(10^{-10}\).</li>
+    <li>Yama birleştirme: sıra <code>timm</code> ile birebir; çıkış farkı; LN'siz kısım <code>F.conv2d(k=2, s=2)</code> ile (float32, eşik \(10^{-4}\)).</li>
+    <li>Maliyet: <code>FlopCounterMode</code> ile denklem (1)-(2) (\(56\) ve \(112\)); COCO tipi girdi; Swin-T/S/B parametre ve MAC formülü <code>timm</code> ile birebir.</li>
+    <li>GPU: küresel ve pencereli dikkat, fp16, batch 1, 10 ısınma, 50 tekrar.</li>
+    <li>Omurgalar: parametre, MAC, öznitelik adımları, ağırlık lisansı; batch 1 fp32 gecikme (20 ısınma, 100 tekrar), batch 32 fp16 gecikme, çıkarım ve eğitim (ileri + geri) tepe belleği; 224/512/1024 taraması (batch 8, fp16).</li>
+    <li>Şekiller (PNG).</li>
+  </ol>
+<pre><code>"""Ders 0009 — Swin: pencereli hiyerarşik transformer.
+
+Bölümler:
+  1. Pencereye bölme ve geri birleştirme (view/permute); elle 4x4 örnek; timm ile karşılaştırma
+  2. Döngüsel kaydırma ve dikkat maskesi sıfırdan; elle 4x4 örnek; timm maskesiyle karşılaştırma
+  3. Göreli konum sapması: indeks tablosu sıfırdan; timm ile karşılaştırma
+  4. Denklik: döngüsel kaydırma + maske = kaydırılmış pencerelerle doğrudan (küresel, maskeli) dikkat
+  5. Tam Swin bloğu sıfırdan; timm bloğuyla aynı ağırlıkla karşılaştırma
+  6. Yama birleştirme sıfırdan; timm ile ve 2x2 adım 2 evrişimle karşılaştırma
+  7. Maliyet: denklem (1)-(2) ile FlopCounterMode; Swin-T/S/B parametre ve MAC formülü
+  8. GPU: küresel ve pencereli dikkatin gecikme ve tepe belleği, belirteç sayısına göre
+  9. Omurga tablosu: ResNet-50, ConvNeXt-T, ViT-S/16, Swin-T (parametre, MAC, gecikme, bellek, lisans)
+  10. Şekiller: pencere ve kaydırma (fruits.jpg), maliyet, omurga
+
+Çalıştırma (GPU, tek süreç kilidiyle):
+  asama-5/.venv-gpu/Scripts/python.exe araclar/gpu_calistir.py asama-5/.venv-gpu/Scripts/python.exe asama-5/kod/0009_swin_pencere.py
+"""
+import math
+import os
+import time
+
+import cv2
+import matplotlib
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import timm  # noqa: E402
+from timm.models import swin_transformer as ts  # noqa: E402
+from torch.utils.flop_counter import FlopCounterMode  # noqa: E402
+
+torch.manual_seed(0)
+np.random.seed(0)
+torch.set_printoptions(precision=4, linewidth=120)
+KOK = os.path.dirname(os.path.abspath(__file__))
+CIKTI = os.path.join(KOK, "cikti")
+GORUNTU = os.path.join(KOK, "..", "..", "asama-4", "veri", "opencv", "fruits.jpg")
+GPU = torch.cuda.is_available()
+print(f"torch {torch.__version__}, timm {timm.__version__}, numpy {np.__version__}, "
+      f"GPU: {torch.cuda.get_device_name(0) if GPU else 'yok'}")
+
+
+def mac_say(model, *girdi):
+    """FlopCounterMode FLOP sayar (1 çarpma + 1 toplama = 2 FLOP); MAC = FLOP / 2."""
+    with torch.no_grad(), FlopCounterMode(display=False) as fc:
+        model(*girdi)
+    return fc.get_total_flops() // 2
+
+
+def param_say(model):
+    return sum(p.numel() for p in model.parameters())
+
+
+# ---------------------------------------------------------------------------
+# 1. Pencereye bölme ve geri birleştirme
+# ---------------------------------------------------------------------------
+print("\n=== 1. Pencereye bölme ve geri birleştirme ===")
+
+
+def pencere_bol(x, M):
+    """(B, H, W, C) -&gt; (B*nW, M, M, C). nW = (H/M)(W/M); pencereler satır sırasıyla, B dışta."""
+    B, H, W, C = x.shape
+    x = x.view(B, H // M, M, W // M, M, C)      # (B, pencere satırı, iç satır, pencere sütunu, iç sütun, C)
+    x = x.permute(0, 1, 3, 2, 4, 5)             # (B, pencere satırı, pencere sütunu, iç satır, iç sütun, C)
+    return x.reshape(-1, M, M, C)
+
+
+def pencere_birlestir(w, M, H, W):
+    """pencere_bol'un tersi: (B*nW, M, M, C) -&gt; (B, H, W, C)."""
+    C = w.shape[-1]
+    x = w.view(-1, H // M, W // M, M, M, C)     # (B, pencere satırı, pencere sütunu, iç satır, iç sütun, C)
+    x = x.permute(0, 1, 3, 2, 4, 5)             # iç satırı pencere satırının yanına geri koy
+    return x.reshape(-1, H, W, C)
+
+
+x = torch.arange(16).view(1, 4, 4, 1)
+print("girdi 4x4 (C=1):\n", x[0, :, :, 0])
+w = pencere_bol(x, 2)
+print("M=2 pencereleri (her satır bir pencere, satır sırasıyla):\n", w.view(4, 4))
+yanlis = x.reshape(-1, 2, 2, 1)                 # permute'süz: bellekteki ardışık 4 sayıyı pencere sanar
+print("permute'süz yanlış bölme:\n", yanlis.view(4, 4))
+print("geri birleştirme birebir:", torch.equal(pencere_birlestir(w, 2, 4, 4), x))
+xr = torch.randn(2, 56, 56, 96)
+wr = pencere_bol(xr, 7)
+print(f"(2, 56, 56, 96), M=7 -&gt; {tuple(wr.shape)}; geri birleştirme birebir: "
+      f"{torch.equal(pencere_birlestir(wr, 7, 56, 56), xr)}; timm window_partition ile birebir: "
+      f"{torch.equal(wr, ts.window_partition(xr, (7, 7)))}; timm window_reverse ile birebir: "
+      f"{torch.equal(pencere_birlestir(wr, 7, 56, 56), ts.window_reverse(wr, (7, 7), 56, 56))}")
+
+# ---------------------------------------------------------------------------
+# 2. Döngüsel kaydırma ve dikkat maskesi
+# ---------------------------------------------------------------------------
+print("\n=== 2. Döngüsel kaydırma ve dikkat maskesi ===")
+
+
+def kaydirma_maskesi(H, W, M, s):
+    """Kaydırılmış bölmede her belirtecin pencere kimliği, orijinal koordinatta:
+    g(i) = floor((i - s) / M) in {-1, 0, ..., H/M - 1}. Kimlik = (g_satır + 1) * (W/M + 1) + (g_sütun + 1).
+    Döngüsel kaydırmadan (roll -s) sonra kimlik haritası da kayar; aynı pencereye düşen iki belirteç
+    yalnız kimlikleri eşitse birbirine bakabilir. Dönüş: kimlik, kaydırılmış kimlik, izin (nW, M², M²)."""
+    gi = torch.div(torch.arange(H) - s, M, rounding_mode="floor")
+    gj = torch.div(torch.arange(W) - s, M, rounding_mode="floor")
+    kimlik = (gi[:, None] + 1) * (W // M + 1) + (gj[None, :] + 1)          # (H, W)
+    kimlik_k = torch.roll(kimlik, shifts=(-s, -s), dims=(0, 1))            # pencereye bölünecek dizi
+    pk = pencere_bol(kimlik_k.view(1, H, W, 1), M).reshape(-1, M * M)      # (nW, M²)
+    izin = pk[:, :, None] == pk[:, None, :]                                # (nW, M², M²)
+    return kimlik, kimlik_k, izin
+
+
+kim, kim_k, izin = kaydirma_maskesi(4, 4, 2, 1)
+print("H=W=4, M=2, s=1. Orijinal koordinatta kaydırılmış pencere kimliği:\n", kim)
+print("roll(-1, -1) sonrası kimlik (pencereye bölünen dizi):\n", kim_k)
+print("pencere başına kimlikler (satır sırasıyla):\n", pencere_bol(kim_k.view(1, 4, 4, 1), 2).view(4, 4))
+for n in range(4):
+    print(f"pencere {n} izin matrisi (1 = bakabilir):\n", izin[n].int())
+blok = ts.SwinTransformerBlock(dim=4, input_resolution=(4, 4), num_heads=1, window_size=2, shift_size=1)
+print("timm maskesi (0 / -100) ile izin aynı:", torch.equal(blok.attn_mask == 0, izin))
+_, _, izin56 = kaydirma_maskesi(56, 56, 7, 3)
+blok56 = ts.SwinTransformerBlock(dim=96, input_resolution=(56, 56), num_heads=3, window_size=7, shift_size=3)
+print(f"56x56, M=7, s=3: izin şekli {tuple(izin56.shape)}; timm ile aynı: "
+      f"{torch.equal(blok56.attn_mask == 0, izin56)}")
+karisik = (~izin56).flatten(1).any(1)
+print(f"maske içeren pencere: {int(karisik.sum())} / {izin56.shape[0]}; "
+      f"engellenen çift oranı: {float((~izin56).float().mean()):.4f}")
+# Elle örnekteki softmax: logitler [1, 2, 0, 1], yalnız 0 ve 2 izinli
+lg = torch.tensor([1.0, 2.0, 0.0, 1.0], dtype=torch.float64)
+iz = torch.tensor([True, False, True, False])
+print("maskeli softmax (-inf):", lg.masked_fill(~iz, float("-inf")).softmax(0))
+print("maskeli softmax (-100):", (lg + torch.where(iz, 0.0, -100.0)).softmax(0))
+print("maskesiz softmax       :", lg.softmax(0))
+
+# ---------------------------------------------------------------------------
+# 3. Göreli konum sapması, pencere dikkati, Swin bloğu
+# ---------------------------------------------------------------------------
+print("\n=== 3. Göreli konum indeksi ===")
+
+
+def goreli_indeks(M):
+    """B_ij = B̂[Δy + M - 1, Δx + M - 1]; düzleştirilmiş indeks (Δy + M - 1)(2M - 1) + (Δx + M - 1)."""
+    y, xx = torch.meshgrid(torch.arange(M), torch.arange(M), indexing="ij")
+    p = torch.stack([y.flatten(), xx.flatten()], 1)          # (M², 2): pencere içi konumlar, satır sırasıyla
+    d = p[:, None, :] - p[None, :, :]                         # (M², M², 2): Δ = p_i - p_j
+    return (d[..., 0] + M - 1) * (2 * M - 1) + (d[..., 1] + M - 1)
+
+
+print("M=2 indeks matrisi:\n", goreli_indeks(2))
+print("timm ile aynı (M=2, M=7):", torch.equal(goreli_indeks(2), ts.get_relative_position_index(2, 2)),
+      torch.equal(goreli_indeks(7), ts.get_relative_position_index(7, 7)))
+i7 = goreli_indeks(7)
+print(f"M=7: B girdi sayısı {i7.numel()}, farklı indeks {i7.unique().numel()} = (2M-1)^2 = {13 ** 2}, "
+      f"aralık [{int(i7.min())}, {int(i7.max())}]")
+print(f"öteleme: ((0,0),(0,1)) indeksi {int(i7[0, 1])}, ((5,5),(5,6)) indeksi {int(i7[5 * 7 + 5, 5 * 7 + 6])}")
+
+
+class PencereDikkati(nn.Module):
+    """W-MSA: pencere içinde çok başlı öz-dikkat + göreli konum sapması. Adlar timm ile aynı."""
+
+    def __init__(self, C, h, M):
+        super().__init__()
+        self.h, self.d = h, C // h
+        self.qkv = nn.Linear(C, 3 * C)
+        self.proj = nn.Linear(C, C)
+        self.relative_position_bias_table = nn.Parameter(torch.randn((2 * M - 1) ** 2, h) * 0.02)
+        self.register_buffer("indeks", goreli_indeks(M), persistent=False)
+
+    def sapma(self):
+        N = self.indeks.shape[0]
+        return self.relative_position_bias_table[self.indeks.view(-1)].view(N, N, self.h).permute(2, 0, 1)
+
+    def forward(self, x, izin=None):              # x: (B*nW, N, C); izin: (nW, N, N) bool
+        Bn, N, C = x.shape
+        q, k, v = self.qkv(x).view(Bn, N, 3, self.h, self.d).permute(2, 0, 3, 1, 4)   # her biri (Bn, h, N, d)
+        a = q @ k.transpose(-2, -1) / math.sqrt(self.d) + self.sapma()                # (Bn, h, N, N)
+        if izin is not None:
+            nW = izin.shape[0]
+            a = a.view(-1, nW, self.h, N, N).masked_fill(~izin[None, :, None], float("-inf")).view(-1, self.h, N, N)
+        a = a.softmax(-1)
+        return self.proj((a @ v).transpose(1, 2).reshape(Bn, N, C))
+
+
+class Mlp(nn.Module):
+    def __init__(self, C, oran=4):
+        super().__init__()
+        self.fc1, self.act, self.fc2 = nn.Linear(C, oran * C), nn.GELU(), nn.Linear(oran * C, C)
+
+    def forward(self, x):
+        return self.fc2(self.act(self.fc1(x)))
+
+
+class SwinBlok(nn.Module):
+    """Denklem (3)'ün bir yarısı: z^ = (S)W-MSA(LN(z)) + z, z' = MLP(LN(z^)) + z^."""
+
+    def __init__(self, C, h, M, s, H, W):
+        super().__init__()
+        self.M, self.s = M, s
+        self.norm1, self.attn = nn.LayerNorm(C), PencereDikkati(C, h, M)
+        self.norm2, self.mlp = nn.LayerNorm(C), Mlp(C)
+        self.register_buffer("izin", kaydirma_maskesi(H, W, M, s)[2] if s else None, persistent=False)
+
+    def dikkat(self, y, maske=True):
+        B, H, W, C = y.shape
+        M, s = self.M, self.s
+        if s:
+            y = torch.roll(y, shifts=(-s, -s), dims=(1, 2))         # döngüsel kaydırma (sola-yukarı)
+        yw = pencere_bol(y, M).reshape(-1, M * M, C)                 # (B*nW, M², C)
+        yw = self.attn(yw, self.izin if maske else None)
+        y = pencere_birlestir(yw.view(-1, M, M, C), M, H, W)
+        if s:
+            y = torch.roll(y, shifts=(s, s), dims=(1, 2))           # ters kaydırma
+        return y
+
+    def forward(self, x):                                            # x: (B, H, W, C)
+        x = x + self.dikkat(self.norm1(x))
+        return x + self.mlp(self.norm2(x))
+
+
+print("\n=== 4. Denklik: döngüsel kaydırma + maske = kaydırılmış pencerelerde doğrudan dikkat ===")
+torch.manual_seed(0)
+H = W = 8
+M, s, C, h = 4, 2, 8, 2
+bl = SwinBlok(C, h, M, s, H, W).double()
+with torch.no_grad():
+    bl.attn.relative_position_bias_table.normal_(0, 1.0)         # sapma etkisi görünsün
+y = torch.randn(2, H, W, C, dtype=torch.float64)
+
+
+def dogrudan_kaydirilmis(y, att, M, s):
+    """Küresel dikkat; belirteç i yalnız aynı kaydırılmış penceredeki j'ye bakar (g(i) eşitliği).
+    Sapma: orijinal koordinatta Δ ile aynı tablodan. Kaydırma, roll, pencere bölme yok."""
+    B, H, W, C = y.shape
+    g = torch.div(torch.arange(H) - s, M, rounding_mode="floor")
+    gy, gx = torch.meshgrid(g, g, indexing="ij")
+    ky, kx = torch.meshgrid(torch.arange(H), torch.arange(W), indexing="ij")
+    grup = torch.stack([gy.flatten(), gx.flatten()], 1)
+    konum = torch.stack([ky.flatten(), kx.flatten()], 1)
+    izin = (grup[:, None] == grup[None, :]).all(-1)                          # (HW, HW)
+    d = (konum[:, None] - konum[None, :]).clamp(-(M - 1), M - 1)             # izinli çiftte zaten aralıkta
+    ind = (d[..., 0] + M - 1) * (2 * M - 1) + (d[..., 1] + M - 1)
+    sap = att.relative_position_bias_table[ind.view(-1)].view(H * W, H * W, att.h).permute(2, 0, 1)
+    z = y.reshape(B, H * W, C)
+    q, k, v = att.qkv(z).view(B, H * W, 3, att.h, att.d).permute(2, 0, 3, 1, 4)
+    a = (q @ k.transpose(-2, -1) / math.sqrt(att.d) + sap).masked_fill(~izin, float("-inf")).softmax(-1)
+    return att.proj((a @ v).transpose(1, 2).reshape(B, H * W, C)).view(B, H, W, C), izin
+
+
+with torch.no_grad():
+    yd, izin_d = dogrudan_kaydirilmis(y, bl.attn, M, s)
+    yk = bl.dikkat(y)
+    ym = bl.dikkat(y, maske=False)
+naif = (math.ceil(H / M) + 1) ** 2
+print(f"H=W=8, M=4, s=2: düzenli pencere {(H // M) ** 2}, naif kaydırılmış pencere {naif} "
+      f"(oran {naif / (H // M) ** 2:.2f}), döngüsel kaydırmada {(H // M) ** 2}")
+print(f"en büyük fark (kaydırma+maske vs doğrudan): {float((yk - yd).abs().max()):.2e}  [eşik 1e-12]")
+fark = (ym - yd).abs().amax(-1)
+print(f"maskesiz döngüsel kaydırma: en büyük fark {float(fark.max()):.3f}; yanlış belirteç "
+      f"{int((fark &gt; 1e-9).sum())} / {fark.numel()}")
+print("doğrudan yöntemde her belirtecin izinli komşu sayısı (8x8):\n", izin_d.sum(1).view(8, 8))
+
+print("\n=== 5. Tam Swin bloğu: sıfırdan ile timm ===")
+torch.manual_seed(0)
+for s_ in (0, 3):
+    tb = ts.SwinTransformerBlock(dim=96, input_resolution=(56, 56), num_heads=3, window_size=7,
+                                 shift_size=s_).double().eval()
+    with torch.no_grad():
+        tb.attn.relative_position_bias_table.normal_(0, 1.0)
+    bz = SwinBlok(96, 3, 7, s_, 56, 56).double().eval()
+    sonuc = bz.load_state_dict(tb.state_dict(), strict=True)
+    xx = torch.randn(2, 56, 56, 96, dtype=torch.float64)
+    with torch.no_grad():
+        fk = float((bz(xx) - tb(xx)).abs().max())
+    print(f"kaydırma s={s_}: state_dict birebir yüklendi ({sonuc}); en büyük fark {fk:.2e}  [eşik 1e-10]")
+
+# ---------------------------------------------------------------------------
+# 6. Yama birleştirme
+# ---------------------------------------------------------------------------
+print("\n=== 6. Yama birleştirme ===")
+
+
+class YamaBirlestir(nn.Module):
+    """2x2 komşu belirteci kanal ekseninde birleştir (4C), LN, doğrusal 4C -&gt; 2C (sapmasız)."""
+
+    def __init__(self, C):
+        super().__init__()
+        self.norm = nn.LayerNorm(4 * C)
+        self.reduction = nn.Linear(4 * C, 2 * C, bias=False)
+
+    @staticmethod
+    def birlestir(x):                                  # (B, H, W, C) -&gt; (B, H/2, W/2, 4C)
+        x0 = x[:, 0::2, 0::2]                          # sol üst
+        x1 = x[:, 1::2, 0::2]                          # sol alt
+        x2 = x[:, 0::2, 1::2]                          # sağ üst
+        x3 = x[:, 1::2, 1::2]                          # sağ alt
+        return torch.cat([x0, x1, x2, x3], -1)
+
+    def forward(self, x):
+        return self.reduction(self.norm(self.birlestir(x)))
+
+
+torch.set_grad_enabled(False)                   # bundan sonra yalnız ileri geçiş (eğitim adımı açıkça açar)
+x = torch.arange(16.0).view(1, 4, 4, 1)
+print("4x4 girdi -&gt; 2x2 çıkış, her konumda birleştirilen 4 sayı:\n", YamaBirlestir.birlestir(x)[0])
+torch.manual_seed(0)
+tp = ts.PatchMerging(dim=96)
+with torch.no_grad():
+    tp.norm.weight.normal_(1, 0.1)
+    tp.norm.bias.normal_(0, 0.1)
+yb = YamaBirlestir(96)
+yb.load_state_dict(tp.state_dict(), strict=True)
+xx = torch.randn(2, 56, 56, 96)
+B_, H_, W_, C_ = xx.shape
+timm_sira = xx.reshape(B_, H_ // 2, 2, W_ // 2, 2, C_).permute(0, 1, 3, 4, 2, 5).flatten(3)
+print(f"birleştirme sırası timm ile birebir: {torch.equal(YamaBirlestir.birlestir(xx), timm_sira)}; "
+      f"çıkış şekli {tuple(yb(xx).shape)}; timm ile en büyük fark {float((yb(xx) - tp(xx)).abs().max()):.2e}")
+# LN'siz kısım = 2x2, adım 2 evrişim: ağırlık[o, c, dy, dx] = W[o, (2*dx + dy)*C + c]
+Wl = yb.reduction.weight.detach().view(192, 2, 2, 96)        # (o, dx, dy, c)
+Wc = Wl.permute(0, 3, 2, 1).contiguous()                     # (o, c, dy, dx)
+evr = F.conv2d(xx.permute(0, 3, 1, 2), Wc, stride=2).permute(0, 2, 3, 1)
+dogr = yb.reduction(YamaBirlestir.birlestir(xx))
+print(f"normalizasyonsuz yama birleştirme = Conv2d(96, 192, k=2, s=2): en büyük fark "
+      f"{float((evr - dogr).abs().max()):.2e}  [eşik 1e-4, float32]")
+
+# ---------------------------------------------------------------------------
+# 7. Maliyet: denklem (1)-(2), Swin-T/S/B
+# ---------------------------------------------------------------------------
+print("\n=== 7. Maliyet: denklem (1) ve (2) ===")
+
+
+class KureselDikkat(nn.Module):
+    """MSA: bütün hw belirteç birbirine bakar (ViT'deki gibi)."""
+
+    def __init__(self, C, h):
+        super().__init__()
+        self.h, self.d = h, C // h
+        self.qkv, self.proj = nn.Linear(C, 3 * C), nn.Linear(C, C)
+
+    def forward(self, x):                               # (B, N, C)
+        B, N, C = x.shape
+        q, k, v = self.qkv(x).view(B, N, 3, self.h, self.d).permute(2, 0, 3, 1, 4)
+        a = (q @ k.transpose(-2, -1) / math.sqrt(self.d)).softmax(-1)
+        return self.proj((a @ v).transpose(1, 2).reshape(B, N, C))
+
+
+def omega_msa(h_, w_, C):
+    return 4 * h_ * w_ * C ** 2 + 2 * (h_ * w_) ** 2 * C
+
+
+def omega_wmsa(h_, w_, C, M):
+    return 4 * h_ * w_ * C ** 2 + 2 * M ** 2 * h_ * w_ * C
+
+
+C, hb, M = 96, 3, 7
+for n in (56, 112):
+    km = KureselDikkat(C, hb)
+    pm = PencereDikkati(C, hb, M)
+    m1 = mac_say(km, torch.randn(1, n * n, C))
+    m2 = mac_say(pm, torch.randn((n // M) ** 2, M * M, C))
+    print(f"h=w={n} (girdi {4 * n}x{4 * n}), C={C}: MSA ölçülen {m1:,} formül {omega_msa(n, n, C):,} | "
+          f"W-MSA ölçülen {m2:,} formül {omega_wmsa(n, n, C, M):,} | oran {m1 / m2:.2f}; "
+          f"dikkat terimleri oranı hw/M^2 = {n * n / M ** 2:.0f}")
+hd, wd = 200, 336                                   # COCO tipi 800x1344 girdi, aşama 1 (yalnız formül)
+print(f"800x1344 girdi, aşama 1 (h={hd}, w={wd}, hw={hd * wd:,}): 4hwC^2 = {4 * hd * wd * C ** 2:,}; "
+      f"2(hw)^2C = {2 * (hd * wd) ** 2 * C:,}; 2M^2hwC = {2 * M ** 2 * hd * wd * C:,}; "
+      f"küresel dikkat matrisi (3 baş, fp16) {(hd * wd) ** 2 * 3 * 2 / 2 ** 30:.1f} GiB")
+
+
+def swin_param(C, derinlik, baslar, M=7, sinif=1000, yama=4):
+    p = yama * yama * 3 * C + C + 2 * C                       # yama gömme (evrişim + sapma) + LN
+    for i, (dn, hh) in enumerate(zip(derinlik, baslar)):
+        c = C * 2 ** i
+        if i &gt; 0:
+            p += 8 * (c // 2) ** 2 + 2 * 2 * c                # yama birleştirme: LN(4C') + doğrusal 4C' -&gt; 2C'
+        p += dn * (12 * c * c + 13 * c + (2 * M - 1) ** 2 * hh)
+    c = C * 2 ** (len(derinlik) - 1)
+    return p + 2 * c + c * sinif + sinif                      # son LN + sınıflandırıcı
+
+
+def swin_mac(C, derinlik, M=7, girdi=224, sinif=1000, yama=4):
+    n = girdi // yama
+    m = n * n * yama * yama * 3 * C                           # yama gömme
+    for i, dn in enumerate(derinlik):
+        c = C * 2 ** i
+        if i &gt; 0:
+            n //= 2
+            m += n * n * 4 * (c // 2) * c                     # yama birleştirme
+        mm = min(M, n)                                        # son aşamada pencere = harita (7x7)
+        m += dn * (12 * n * n * c * c + 2 * mm * mm * n * n * c)
+    return m + c * sinif
+
+
+print("\nSwin yapılandırmaları (224x224, M=7):")
+print(f"{'model':8s} {'C':&gt;4s} {'derinlik':&gt;14s} {'başlar':&gt;16s} {'parametre (timm)':&gt;17s} "
+      f"{'formül':&gt;12s} {'GMAC (ölçülen)':&gt;15s} {'formül':&gt;14s}")
+for ad, tn, Cc, dr, bs in [("Swin-T", "swin_tiny_patch4_window7_224", 96, (2, 2, 6, 2), (3, 6, 12, 24)),
+                           ("Swin-S", "swin_small_patch4_window7_224", 96, (2, 2, 18, 2), (3, 6, 12, 24)),
+                           ("Swin-B", "swin_base_patch4_window7_224", 128, (2, 2, 18, 2), (4, 8, 16, 32))]:
+    mdl = timm.create_model(tn, pretrained=False).eval()
+    pt, mt = param_say(mdl), mac_say(mdl, torch.randn(1, 3, 224, 224))
+    print(f"{ad:8s} {Cc:4d} {str(dr):&gt;14s} {str(bs):&gt;16s} {pt:17,d} {swin_param(Cc, dr, bs):12,d} "
+          f"{mt / 1e9:15.4f} {swin_mac(Cc, dr) / 1e9:14.4f}  eşit: {pt == swin_param(Cc, dr, bs)}, "
+          f"{mt == swin_mac(Cc, dr)}")
+    if ad == "Swin-T":
+        tablo_p = sum(m.relative_position_bias_table.numel() for m in mdl.modules()
+                      if hasattr(m, "relative_position_bias_table"))
+        print(f"         Swin-T göreli sapma tablolarının toplamı: {tablo_p:,} = 169 x 138 = {169 * 138:,}")
+        for i, st in enumerate(mdl.layers):
+            b0 = st.blocks[0]
+            print(f"         aşama {i + 1}: pencere {b0.window_size}, kaydırma blok0 {b0.shift_size}, "
+                  f"blok1 {st.blocks[1].shift_size}")
+
+# ---------------------------------------------------------------------------
+# 8. GPU: küresel ve pencereli dikkat
+# ---------------------------------------------------------------------------
+
+
+def gecikme(fn, isinma, tekrar):
+    """synchronize ile duvar saati; ortanca ms."""
+    with torch.inference_mode():
+        for _ in range(isinma):
+            fn()
+        torch.cuda.synchronize()
+        s_ = []
+        for _ in range(tekrar):
+            t0 = time.perf_counter()
+            fn()
+            torch.cuda.synchronize()
+            s_.append(time.perf_counter() - t0)
+    return float(np.median(s_) * 1e3)
+
+
+def tepe_bellek(fn):
+    """fn'in bu çağrıda ayırdığı tepe bellek (GB), çağrı öncesi ayrılmış bellek düşülür."""
+    torch.cuda.synchronize()
+    taban = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    fn()
+    torch.cuda.synchronize()
+    return (torch.cuda.max_memory_allocated() - taban) / 2 ** 30
+
+
+dikkat_olc = []
+if GPU:
+    print("\n=== 8. GPU: küresel ve pencereli dikkat (C=96, 3 baş, M=7, batch 1, fp16, açık matris çarpımı) ===")
+    torch.backends.cudnn.benchmark = True
+    km = KureselDikkat(96, 3).cuda().half().eval()
+    pm = PencereDikkati(96, 3, 7).cuda().half().eval()
+    for n in (28, 42, 56, 84, 112):
+        xk = torch.randn(1, n * n, 96, device="cuda", dtype=torch.half)
+        xp = pencere_bol(xk.view(1, n, n, 96), 7).reshape(-1, 49, 96)
+        with torch.inference_mode():
+            tk = gecikme(lambda: km(xk), 10, 50)
+            tp_ = gecikme(lambda: pm(xp), 10, 50)
+            bk = tepe_bellek(lambda: km(xk))
+            bp = tepe_bellek(lambda: pm(xp))
+        dikkat_olc.append((n, tk, tp_, bk, bp))
+        print(f"h=w={n:3d} (hw={n * n:6d}, görüntü {4 * n}px): küresel {tk:7.3f} ms {bk:6.3f} GB | "
+              f"pencereli {tp_:6.3f} ms {bp:6.3f} GB | süre oranı {tk / tp_:6.1f}")
+    del km, pm
+    torch.cuda.empty_cache()
+
+# ---------------------------------------------------------------------------
+# 9. Omurga tablosu
+# ---------------------------------------------------------------------------
+print("\n=== 9. Omurga tablosu (ağırlıksız yapı; gecikme ve bellek ağırlıktan bağımsız) ===")
+OMURGA = {"ResNet-50": ("resnet50", "a1_in1k"),
+          "ConvNeXt-T": ("convnext_tiny", "fb_in1k"),
+          "ViT-S/16": ("vit_small_patch16_224", "augreg_in21k_ft_in1k"),
+          "Swin-T": ("swin_tiny_patch4_window7_224", "ms_in1k")}
+omurga = {}
+for ad, (tn, etiket) in OMURGA.items():
+    mdl = timm.create_model(tn, pretrained=False).eval()
+    cfg = timm.models.get_pretrained_cfg(f"{tn}.{etiket}")
+    ozn = timm.create_model(tn, pretrained=False, features_only=True)
+    omurga[ad] = {"p": param_say(mdl), "mac": mac_say(mdl, torch.randn(1, 3, 224, 224))}
+    print(f"{ad:11s} parametre {omurga[ad]['p'] / 1e6:6.2f} M, GMAC {omurga[ad]['mac'] / 1e9:5.2f}, "
+          f"öznitelik adımları {ozn.feature_info.reduction()}, kanallar {ozn.feature_info.channels()}, "
+          f"ağırlık {cfg.hf_hub_id} lisans {cfg.license}")
+ozn = timm.create_model("swin_tiny_patch4_window7_224", pretrained=False, features_only=True).eval()
+with torch.no_grad():
+    cik = ozn(torch.randn(1, 3, 224, 224))
+print("Swin-T features_only çıkış şekilleri (NHWC):", [tuple(c.shape) for c in cik])
+try:
+    ozn(torch.randn(1, 3, 256, 256))
+except Exception as e:  # sabit girdi boyu
+    print("Swin-T 224 modeline 256x256 girdi:", type(e).__name__, "-", str(e).split("\n")[0])
+
+if GPU:
+    print("\nGPU ölçümü: batch 1 fp32 ortanca gecikme; batch 32 fp16 (autocast) çıkarım ve eğitim tepe belleği")
+    for ad, (tn, _) in OMURGA.items():
+        mdl = timm.create_model(tn, pretrained=False).cuda().eval()
+        x1 = torch.randn(1, 3, 224, 224, device="cuda")
+        x32 = torch.randn(32, 3, 224, 224, device="cuda")
+        g1 = gecikme(lambda: mdl(x1), 20, 100)
+        with torch.autocast("cuda", dtype=torch.float16):
+            g32 = gecikme(lambda: mdl(x32), 10, 30)
+            with torch.inference_mode():
+                bc = tepe_bellek(lambda: mdl(x32))
+        mdl.train()
+
+        def adim():
+            with torch.enable_grad(), torch.autocast("cuda", dtype=torch.float16):
+                kayip = mdl(x32).float().logsumexp(-1).mean()
+                kayip.backward()
+
+        adim()
+        mdl.zero_grad(set_to_none=True)
+        be = tepe_bellek(adim)
+        mdl.zero_grad(set_to_none=True)
+        omurga[ad].update(g1=g1, g32=g32, bc=bc, be=be)
+        print(f"{ad:11s} b1 fp32 {g1:6.2f} ms | b32 fp16 {g32:6.2f} ms ({32 / g32 * 1e3:6.0f} görüntü/s) | "
+              f"çıkarım belleği {bc:5.2f} GB | eğitim belleği {be:5.2f} GB")
+        del mdl
+        torch.cuda.empty_cache()
+
+    print("\nÇözünürlük taraması: batch 8, fp16 (autocast), ortanca gecikme ve çıkarım tepe belleği")
+    cozunurluk = (224, 512, 1024)
+    for ad, (tn, _) in OMURGA.items():
+        satir = []
+        omurga[ad]["coz"] = []
+        for r in cozunurluk:
+            ek = {"img_size": r} if ("vit" in tn or "swin" in tn) else {}
+            mdl = timm.create_model(tn, pretrained=False, **ek).cuda().eval()
+            xr_ = torch.randn(8, 3, r, r, device="cuda")
+            with torch.autocast("cuda", dtype=torch.float16):
+                gr = gecikme(lambda: mdl(xr_), 5, 30)
+                with torch.inference_mode():
+                    br = tepe_bellek(lambda: mdl(xr_))
+            omurga[ad]["coz"].append((gr, br))
+            satir.append(f"{r}: {gr:6.2f} ms {br:5.3f} GB")
+            del mdl
+            torch.cuda.empty_cache()
+        print(f"{ad:11s} " + " | ".join(satir))
+    print(f"tepe GPU belleği (süreç): {torch.cuda.max_memory_reserved() / 2 ** 30:.2f} GB ayrılmış")
+
+# ---------------------------------------------------------------------------
+# 10. Şekiller
+# ---------------------------------------------------------------------------
+os.makedirs(CIKTI, exist_ok=True)
+img = cv2.cvtColor(cv2.imread(GORUNTU), cv2.COLOR_BGR2RGB)
+hh_, ww_ = img.shape[:2]
+k_ = min(hh_, ww_)
+img = cv2.resize(img[(hh_ - k_) // 2:(hh_ + k_) // 2, (ww_ - k_) // 2:(ww_ + k_) // 2], (224, 224),
+                 interpolation=cv2.INTER_AREA)
+P, M, s = 4, 7, 3                      # yama 4 px, pencere 7 belirteç = 28 px, kaydırma 3 belirteç = 12 px
+fig, eks = plt.subplots(1, 4, figsize=(16, 4.3))
+eks[0].imshow(img)
+for t in range(0, 225, M * P):
+    eks[0].axhline(t - 0.5, color="w", lw=1.2)
+    eks[0].axvline(t - 0.5, color="w", lw=1.2)
+eks[0].set_title("a) Düzenli bölme: 8x8 pencere\n(1 pencere = 7x7 yama = 28x28 px)")
+eks[1].imshow(img)
+for t in range(s * P, 225, M * P):
+    eks[1].axhline(t - 0.5, color="yellow", lw=1.2)
+    eks[1].axvline(t - 0.5, color="yellow", lw=1.2)
+eks[1].set_title("b) Kaydırılmış bölme: 9x9 pencere\n(kenarda küçük pencereler)")
+kayik = np.roll(img, shift=(-s * P, -s * P), axis=(0, 1))
+kim, kim_k, izin56 = kaydirma_maskesi(56, 56, M, s)
+eks[2].imshow(kayik)
+# Kaydırılmış dizide son s*P piksel, karşı kenardan sarılarak gelmiştir: tür = 2*(satır sarıldı) + (sütun sarıldı)
+sarili_s = np.arange(224)[:, None] &gt;= 224 - s * P
+sarili_k = np.arange(224)[None, :] &gt;= 224 - s * P
+tur = 2 * sarili_s.astype(int) + sarili_k.astype(int)
+renkli = np.ma.masked_where(tur == 0, tur)
+eks[2].imshow(renkli, cmap="brg", vmin=1, vmax=3, alpha=0.45, interpolation="nearest")
+for t in range(0, 225, M * P):
+    eks[2].axhline(t - 0.5, color="w", lw=1.2)
+    eks[2].axvline(t - 0.5, color="w", lw=1.2)
+eks[2].set_title("c) roll(-12 px) + düzenli bölme: 8x8 pencere\n(renkli: karşı kenardan sarılan şeritler)")
+eks[3].imshow(izin56[-1].numpy(), cmap="gray", interpolation="nearest")
+eks[3].set_title("d) Sağ alt pencerenin maskesi (49x49)\nbeyaz: bakabilir, siyah: -inf")
+eks[3].set_xlabel("anahtar j")
+eks[3].set_ylabel("sorgu i")
+for e in eks[:3]:
+    e.set_xticks([])
+    e.set_yticks([])
+fig.tight_layout()
+fig.savefig(os.path.join(CIKTI, "0009_pencere_kaydirma.png"), dpi=110)
+plt.close(fig)
+
+fig, eks = plt.subplots(1, 2, figsize=(12, 4.2))
+kenar = np.arange(224, 2049, 32)
+n_ = kenar // 4
+eks[0].semilogy(kenar, [omega_msa(n, n, 96) / 1e9 for n in n_], label="MSA, denklem (1)", color="#c2571a")
+eks[0].semilogy(kenar, [omega_wmsa(n, n, 96, 7) / 1e9 for n in n_], label="W-MSA, denklem (2)", color="#1f5fbf")
+eks[0].set_xlabel("görüntü kenarı (px); aşama 1: h = w = kenar/4")
+eks[0].set_ylabel("tek dikkat katmanı, GMAC (log)")
+eks[0].set_title("Aşama 1 (C=96, M=7): kuramsal maliyet")
+eks[0].grid(alpha=0.3)
+eks[0].legend()
+if dikkat_olc:
+    a_ = np.array(dikkat_olc)
+    hw_ = a_[:, 0] ** 2
+    eks[1].loglog(hw_, a_[:, 1], "o-", color="#c2571a", label="küresel: gecikme (ms)")
+    eks[1].loglog(hw_, a_[:, 2], "o-", color="#1f5fbf", label="pencereli: gecikme (ms)")
+    eks[1].loglog(hw_, a_[:, 3] * 1e3, "s--", color="#c2571a", alpha=0.6, label="küresel: tepe bellek (MB)")
+    eks[1].loglog(hw_, a_[:, 4] * 1e3, "s--", color="#1f5fbf", alpha=0.6, label="pencereli: tepe bellek (MB)")
+    eks[1].set_xlabel("belirteç sayısı hw (log)")
+    eks[1].set_title("RTX GPU, fp16, batch 1: ölçülen")
+    eks[1].grid(alpha=0.3, which="both")
+    eks[1].legend(fontsize=8)
+fig.tight_layout()
+fig.savefig(os.path.join(CIKTI, "0009_maliyet.png"), dpi=110)
+plt.close(fig)
+
+if GPU:
+    fig, eks = plt.subplots(1, 2, figsize=(12, 4.2))
+    renk = {"ResNet-50": "#555555", "ConvNeXt-T": "#2e8b57", "ViT-S/16": "#c2571a", "Swin-T": "#1f5fbf"}
+    for ad in OMURGA:
+        g = [c[0] for c in omurga[ad]["coz"]]
+        b = [c[1] * 1e3 for c in omurga[ad]["coz"]]
+        eks[0].plot(cozunurluk, g, "o-", color=renk[ad], label=ad)
+        eks[1].plot(cozunurluk, b, "o-", color=renk[ad], label=ad)
+    eks[0].set_title("Gecikme, batch 8, fp16 (ms)")
+    eks[1].set_title("Çıkarım tepe belleği, batch 8, fp16 (MB)")
+    for e in eks:
+        e.set_xlabel("girdi kenarı (px)")
+        e.set_xticks(cozunurluk)
+        e.set_yscale("log")
+        e.grid(alpha=0.3, which="both")
+        e.legend()
+    fig.tight_layout()
+    fig.savefig(os.path.join(CIKTI, "0009_omurga.png"), dpi=110)
+    plt.close(fig)
+print("\nŞekiller yazıldı:", sorted(f for f in os.listdir(CIKTI) if f.startswith("0009_")))</code></pre>
+<pre class="cikti">torch 2.15.0+cu132, timm 1.0.31, numpy 2.5.4, GPU: NVIDIA GeForce RTX 5070 Ti
+
+=== 1. Pencereye bölme ve geri birleştirme ===
+girdi 4x4 (C=1):
+ tensor([[ 0,  1,  2,  3],
+        [ 4,  5,  6,  7],
+        [ 8,  9, 10, 11],
+        [12, 13, 14, 15]])
+M=2 pencereleri (her satır bir pencere, satır sırasıyla):
+ tensor([[ 0,  1,  4,  5],
+        [ 2,  3,  6,  7],
+        [ 8,  9, 12, 13],
+        [10, 11, 14, 15]])
+permute'süz yanlış bölme:
+ tensor([[ 0,  1,  2,  3],
+        [ 4,  5,  6,  7],
+        [ 8,  9, 10, 11],
+        [12, 13, 14, 15]])
+geri birleştirme birebir: True
+(2, 56, 56, 96), M=7 -&gt; (128, 7, 7, 96); geri birleştirme birebir: True; timm window_partition ile birebir: True; timm window_reverse ile birebir: True
+
+=== 2. Döngüsel kaydırma ve dikkat maskesi ===
+H=W=4, M=2, s=1. Orijinal koordinatta kaydırılmış pencere kimliği:
+ tensor([[0, 1, 1, 2],
+        [3, 4, 4, 5],
+        [3, 4, 4, 5],
+        [6, 7, 7, 8]])
+roll(-1, -1) sonrası kimlik (pencereye bölünen dizi):
+ tensor([[4, 4, 5, 3],
+        [4, 4, 5, 3],
+        [7, 7, 8, 6],
+        [1, 1, 2, 0]])
+pencere başına kimlikler (satır sırasıyla):
+ tensor([[4, 4, 4, 4],
+        [5, 3, 5, 3],
+        [7, 7, 1, 1],
+        [8, 6, 2, 0]])
+pencere 0 izin matrisi (1 = bakabilir):
+ tensor([[1, 1, 1, 1],
+        [1, 1, 1, 1],
+        [1, 1, 1, 1],
+        [1, 1, 1, 1]], dtype=torch.int32)
+pencere 1 izin matrisi (1 = bakabilir):
+ tensor([[1, 0, 1, 0],
+        [0, 1, 0, 1],
+        [1, 0, 1, 0],
+        [0, 1, 0, 1]], dtype=torch.int32)
+pencere 2 izin matrisi (1 = bakabilir):
+ tensor([[1, 1, 0, 0],
+        [1, 1, 0, 0],
+        [0, 0, 1, 1],
+        [0, 0, 1, 1]], dtype=torch.int32)
+pencere 3 izin matrisi (1 = bakabilir):
+ tensor([[1, 0, 0, 0],
+        [0, 1, 0, 0],
+        [0, 0, 1, 0],
+        [0, 0, 0, 1]], dtype=torch.int32)
+timm maskesi (0 / -100) ile izin aynı: True
+56x56, M=7, s=3: izin şekli (64, 49, 49); timm ile aynı: True
+maske içeren pencere: 15 / 64; engellenen çift oranı: 0.1187
+maskeli softmax (-inf): tensor([0.7311, 0.0000, 0.2689, 0.0000], dtype=torch.float64)
+maskeli softmax (-100): tensor([7.3106e-01, 7.3926e-44, 2.6894e-01, 2.7196e-44], dtype=torch.float64)
+maskesiz softmax       : tensor([0.1966, 0.5344, 0.0723, 0.1966], dtype=torch.float64)
+
+=== 3. Göreli konum indeksi ===
+M=2 indeks matrisi:
+ tensor([[4, 3, 1, 0],
+        [5, 4, 2, 1],
+        [7, 6, 4, 3],
+        [8, 7, 5, 4]])
+timm ile aynı (M=2, M=7): True True
+M=7: B girdi sayısı 2401, farklı indeks 169 = (2M-1)^2 = 169, aralık [0, 168]
+öteleme: ((0,0),(0,1)) indeksi 83, ((5,5),(5,6)) indeksi 83
+
+=== 4. Denklik: döngüsel kaydırma + maske = kaydırılmış pencerelerde doğrudan dikkat ===
+H=W=8, M=4, s=2: düzenli pencere 4, naif kaydırılmış pencere 9 (oran 2.25), döngüsel kaydırmada 4
+en büyük fark (kaydırma+maske vs doğrudan): 2.22e-16  [eşik 1e-12]
+maskesiz döngüsel kaydırma: en büyük fark 0.804; yanlış belirteç 96 / 128
+doğrudan yöntemde her belirtecin izinli komşu sayısı (8x8):
+ tensor([[ 4,  4,  8,  8,  8,  8,  4,  4],
+        [ 4,  4,  8,  8,  8,  8,  4,  4],
+        [ 8,  8, 16, 16, 16, 16,  8,  8],
+        [ 8,  8, 16, 16, 16, 16,  8,  8],
+        [ 8,  8, 16, 16, 16, 16,  8,  8],
+        [ 8,  8, 16, 16, 16, 16,  8,  8],
+        [ 4,  4,  8,  8,  8,  8,  4,  4],
+        [ 4,  4,  8,  8,  8,  8,  4,  4]])
+
+=== 5. Tam Swin bloğu: sıfırdan ile timm ===
+kaydırma s=0: state_dict birebir yüklendi (&lt;All keys matched successfully&gt;); en büyük fark 1.11e-15  [eşik 1e-10]
+kaydırma s=3: state_dict birebir yüklendi (&lt;All keys matched successfully&gt;); en büyük fark 8.88e-16  [eşik 1e-10]
+
+=== 6. Yama birleştirme ===
+4x4 girdi -&gt; 2x2 çıkış, her konumda birleştirilen 4 sayı:
+ tensor([[[ 0.,  4.,  1.,  5.],
+         [ 2.,  6.,  3.,  7.]],
+
+        [[ 8., 12.,  9., 13.],
+         [10., 14., 11., 15.]]])
+birleştirme sırası timm ile birebir: True; çıkış şekli (2, 28, 28, 192); timm ile en büyük fark 0.00e+00
+normalizasyonsuz yama birleştirme = Conv2d(96, 192, k=2, s=2): en büyük fark 2.62e-06  [eşik 1e-4, float32]
+
+=== 7. Maliyet: denklem (1) ve (2) ===
+h=w=56 (girdi 224x224), C=96: MSA ölçülen 2,003,828,736 formül 2,003,828,736 | W-MSA ölçülen 145,108,992 formül 145,108,992 | oran 13.81; dikkat terimleri oranı hw/M^2 = 64
+h=w=112 (girdi 448x448), C=96: MSA ölçülen 30,673,993,728 formül 30,673,993,728 | W-MSA ölçülen 580,435,968 formül 580,435,968 | oran 52.85; dikkat terimleri oranı hw/M^2 = 256
+800x1344 girdi, aşama 1 (h=200, w=336, hw=67,200): 4hwC^2 = 2,477,260,800; 2(hw)^2C = 867,041,280,000; 2M^2hwC = 632,217,600; küresel dikkat matrisi (3 baş, fp16) 25.2 GiB
+
+Swin yapılandırmaları (224x224, M=7):
+model       C       derinlik           başlar  parametre (timm)       formül  GMAC (ölçülen)         formül
+Swin-T     96   (2, 2, 6, 2)   (3, 6, 12, 24)        28,288,354   28,288,354          4.4906         4.4906  eşit: True, True
+         Swin-T göreli sapma tablolarının toplamı: 23,322 = 169 x 138 = 23,322
+         aşama 1: pencere (7, 7), kaydırma blok0 (0, 0), blok1 (3, 3)
+         aşama 2: pencere (7, 7), kaydırma blok0 (0, 0), blok1 (3, 3)
+         aşama 3: pencere (7, 7), kaydırma blok0 (0, 0), blok1 (3, 3)
+         aşama 4: pencere (7, 7), kaydırma blok0 (0, 0), blok1 (0, 0)
+Swin-S     96  (2, 2, 18, 2)   (3, 6, 12, 24)        49,606,258   49,606,258          8.7409         8.7409  eşit: True, True
+Swin-B    128  (2, 2, 18, 2)   (4, 8, 16, 32)        87,768,224   87,768,224         15.4309        15.4309  eşit: True, True
+
+=== 8. GPU: küresel ve pencereli dikkat (C=96, 3 baş, M=7, batch 1, fp16, açık matris çarpımı) ===
+h=w= 28 (hw=   784, görüntü 112px): küresel   0.216 ms  0.035 GB | pencereli  0.192 ms  0.032 GB | süre oranı    1.1
+h=w= 42 (hw=  1764, görüntü 168px): küresel   0.174 ms  0.050 GB | pencereli  0.292 ms  0.033 GB | süre oranı    0.6
+h=w= 56 (hw=  3136, görüntü 224px): küresel   0.685 ms  0.112 GB | pencereli  0.323 ms  0.035 GB | süre oranı    2.1
+h=w= 84 (hw=  7056, görüntü 336px): küresel   2.685 ms  0.560 GB | pencereli  0.327 ms  0.040 GB | süre oranı    8.2
+h=w=112 (hw= 12544, görüntü 448px): küresel   7.887 ms  1.765 GB | pencereli  0.344 ms  0.046 GB | süre oranı   22.9
+
+=== 9. Omurga tablosu (ağırlıksız yapı; gecikme ve bellek ağırlıktan bağımsız) ===
+ResNet-50   parametre  25.56 M, GMAC  4.09, öznitelik adımları [2, 4, 8, 16, 32], kanallar [64, 256, 512, 1024, 2048], ağırlık timm/resnet50.a1_in1k lisans apache-2.0
+ConvNeXt-T  parametre  28.59 M, GMAC  4.46, öznitelik adımları [4, 8, 16, 32], kanallar [96, 192, 384, 768], ağırlık timm/convnext_tiny.fb_in1k lisans apache-2.0
+ViT-S/16    parametre  22.05 M, GMAC  4.60, öznitelik adımları [16, 16, 16], kanallar [384, 384, 384], ağırlık timm/vit_small_patch16_224.augreg_in21k_ft_in1k lisans apache-2.0
+Swin-T      parametre  28.29 M, GMAC  4.49, öznitelik adımları [4, 8, 16, 32], kanallar [96, 192, 384, 768], ağırlık timm/swin_tiny_patch4_window7_224.ms_in1k lisans mit
+Swin-T features_only çıkış şekilleri (NHWC): [(1, 56, 56, 96), (1, 28, 28, 192), (1, 14, 14, 384), (1, 7, 7, 768)]
+Swin-T 224 modeline 256x256 girdi: AssertionError - Input height (256) doesn't match model (224).
+
+GPU ölçümü: batch 1 fp32 ortanca gecikme; batch 32 fp16 (autocast) çıkarım ve eğitim tepe belleği
+ResNet-50   b1 fp32   5.03 ms | b32 fp16  10.90 ms (  2937 görüntü/s) | çıkarım belleği  0.18 GB | eğitim belleği  1.41 GB
+ConvNeXt-T  b1 fp32   5.63 ms | b32 fp16  12.12 ms (  2640 görüntü/s) | çıkarım belleği  0.25 GB | eğitim belleği  1.92 GB
+ViT-S/16    b1 fp32   4.20 ms | b32 fp16   7.75 ms (  4128 görüntü/s) | çıkarım belleği  0.07 GB | eğitim belleği  1.10 GB
+Swin-T      b1 fp32   9.60 ms | b32 fp16  18.35 ms (  1744 görüntü/s) | çıkarım belleği  0.40 GB | eğitim belleği  2.19 GB
+
+Çözünürlük taraması: batch 8, fp16 (autocast), ortanca gecikme ve çıkarım tepe belleği
+ResNet-50   224:   6.47 ms 0.046 GB | 512:  13.84 ms 0.234 GB | 1024:  67.34 ms 0.938 GB
+ConvNeXt-T  224:   7.49 ms 0.063 GB | 512:  16.91 ms 0.328 GB | 1024:  58.26 ms 1.312 GB
+ViT-S/16    224:   5.63 ms 0.018 GB | 512:  12.15 ms 0.094 GB | 1024:  74.32 ms 0.375 GB
+Swin-T      224:  12.49 ms 0.124 GB | 512:  24.93 ms 0.543 GB | 1024:  89.54 ms 1.994 GB
+tepe GPU belleği (süreç): 3.35 GB ayrılmış
+
+Şekiller yazıldı: ['0009_maliyet.png', '0009_omurga.png', '0009_pencere_kaydirma.png']</pre>
+  <p><strong>Çıktıyı okuma.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> pencereler \((0, 1, 4, 5)\), \((2, 3, 6, 7)\), ...: Elle örnek 1. Permute'süz bölme satırları verir (Hata 1). \((2, 56, 56, 96)\) girdiden \(2\cdot64 = 128\) pencere çıkar; dört eşitlik de <code>True</code>.</li>
+    <li><strong>2. bölüm:</strong> kimlik haritaları ve dört izin matrisi Elle örnek 2-4 ile aynı. Bağımsız iki tarif (kimlik ve bant etiketi) \(4\times4\)'te ve \(56\times56\)'da aynı maskeyi verir. \(56\times56\)'da 64 pencerenin 15'i maske içerir: son satır ve son sütun, \(8 + 8 - 1\). Engellenen çift oranı 0,1187. Softmax sayıları Elle örnek 5'tir.</li>
+    <li><strong>3. bölüm:</strong> \(M = 2\) indeks matrisi Elle örnek 6 ile aynı; \(M = 7\)'de 2401 girişte 169 farklı indeks, aralık \([0, 168]\). Öteleme: iki farklı çift aynı indeks 83'ü alır.</li>
+    <li><strong>4. bölüm:</strong> naif bölme 9 pencere, döngüsel kaydırma 4 pencere (oran 2,25; Swin §3.2). İki yolun en büyük farkı \(2{,}2\times10^{-16}\): float64'ün yuvarlama düzeyi. Bölüm 5'in önermesi sayısal olarak doğrulandı. Maskesiz sürüm 128 belirtecin 96'sında 0,804'e varan fark verir. İzinli komşu sayısı haritası naif pencerelerin boyunu gösterir: köşede \(2\times2 = 4\), kenarda 8, ortada 16.</li>
+    <li><strong>5. bölüm:</strong> sıfırdan blok <code>timm</code> bloğunun ağırlıklarını hatasız yükler ve kaydırmalı ile kaydırmasız durumda \(10^{-15}\) düzeyinde aynı çıkışı verir. <code>timm</code>'in \(-100\) maskesiyle bizim \(-\infty\) maskemiz arasındaki fark (\(e^{-100}\)) görünmez.</li>
+    <li><strong>6. bölüm:</strong> birleştirme sırası \((0, 4, 1, 5)\): Elle örnek 7. Çıkış \(28\times28\times192\). LN'siz kısım \(2\times2\), adım 2 evrişimle float32 düzeyinde (\(2{,}6\times10^{-6}\)) aynı: Bölüm 7, Adım 3.</li>
+    <li><strong>7. bölüm:</strong> denklem (1) ve (2), <code>FlopCounterMode</code> ile birebir aynı. Oran \(13{,}81\) (224) ve \(52{,}85\) (448): Elle örnek 8. \(800\times1344\) girdide küresel dikkat terimi 867 GMAC ve dikkat matrisi 25,2 GiB; pencereli terim 0,63 GMAC. Swin-T/S/B'nin parametre ve MAC formülleri <code>timm</code> ile tam sayı olarak eşit; makaledeki 29M/4,5G, 50M/8,7G, 88M/15,4G ile uyumlu. Göreli sapma tablolarının toplamı \(169\cdot138 = 23\,322\) parametre: modelin %0,08'i. 4. aşamada iki blokta da kaydırma \((0, 0)\): harita tek penceredir.</li>
+    <li><strong>8. bölüm:</strong> küresel dikkatin belleği \(hw\) 16 kat artınca (784'ten 12 544'e) 0,035 GB'tan 1,765 GB'a çıkar: dikkat matrisi \(\propto (hw)^2\). Pencereli dikkatin belleği 0,032-0,046 GB'ta kalır. Süre oranı 448 piksel karşılığı 112 ızgarada 22,9'dur. Küçük haritada (28, 42) iki yol da çekirdek başlatma ek yüküyle sınırlıdır; süreler 0,2-0,3 ms'dir ve sıralama gürültülüdür. GPU canlı bir uygulamayla paylaşıldığı için milisaniyeler birkaç on yüzde oynayabilir; eğilim kararlıdır.</li>
+    <li><strong>9. bölüm, yapı:</strong> ConvNeXt-T ve Swin-T aynı dört adımı (4, 8, 16, 32) ve kanalları (96-768) verir. ResNet-50 aynı adımlara ek olarak adım 2'de bir harita verir. ViT-S yalnız adım 16'da üç ara katman çıkışı verir. Swin <code>features_only</code> çıkışı NHWC'dir; 256 girdiyi reddeder (Hata 5). Lisanslar: Swin MIT, diğer üçü Apache-2.0.</li>
+    <li><strong>9. bölüm, ölçüm:</strong> 224'te Swin-T bu GPU'da en yavaştır: batch 32 fp16'da 1744 görüntü/s; ConvNeXt-T 2640, ResNet-50 2937, ViT-S 4128. MAC'ler yakın (4,09-4,60 G); fark bellek hareketinden ve çekirdek sayısından gelir (Hata 6). <code>timm</code> Swin'de birleşik dikkat çekirdeğini (<code>scaled_dot_product_attention</code>) varsayılan olarak kapalı tutar (deneysel), ViT'de açıktır; bu da farkın bir parçasıdır. Eğitim belleği batch 32'de Swin-T 2,19 GB, ConvNeXt-T 1,92 GB: ConvNeXt makalesindeki "ConvNeXt daha az bellek ister" gözlemiyle aynı yönde.</li>
+    <li><strong>Çözünürlük taraması:</strong> 512'den 1024'e piksel sayısı 4 kat artar. Süre ResNet-50'de 4,9, ConvNeXt-T'de 3,4, Swin-T'de 3,6, ViT-S'de 6,1 kat artar. GPU paylaşımlı olduğu için milisaniyeler ve bu oranlar çalıştırmadan çalıştırmaya oynar; 1024'te ResNet-50, ConvNeXt-T ve ViT-S'nin sırası değişebilir. Kararlı olan iki şey: Swin-T her çözünürlükte en yavaş ve en çok bellek kullanan modeldir; ViT-S'nin oranı en büyüktür. ViT'nin fazlası \(N^2\) teriminden gelir; Swin doğrusala yakındır. ViT'nin belleği düşük kalır, çünkü birleşik dikkat çekirdeği dikkat matrisini belleğe yazmaz; maliyet hesapta kalır, bellekte değil. Swin-T'nin çıkarım belleği 1024'te 1,99 GB ile en yüksektir: pencere bölme ve <code>roll</code> kopyaları, açık dikkat matrisleri. Sonuç: "pencereli dikkat hızlıdır" mutlak bir iddia değildir; kazanç, küresel dikkatin \(N^2\) terimi baskın olduğunda görünür.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0009_pencere_kaydirma.png" alt="Meyve görüntüsü üzerinde düzenli pencere ızgarası, kaydırılmış ızgara, döngüsel kaydırılmış görüntü ve sağ alt pencerenin 49x49 maskesi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. \(224\times224\) görüntü, yama 4 piksel, \(M = 7\) (28 piksel), \(s = 3\) (12 piksel). a) Düzenli bölme: \(8\times8\) pencere. b) Kaydırılmış bölme: \(9\times9\) pencere, kenardakiler küçük. c) Görüntü 12 piksel sola-yukarı döndürülür ve yine \(8\times8\) bölünür; mavi şerit soldan, kırmızı şerit üstten, yeşil köşe çapraz köşeden sarılmıştır. d) Sağ alt pencerenin maskesi: belirteçler satır sırasıyla dizildiği için (önce 7 sütun, sonra alt satır) izinli bloklar çizgili görünür; dört alt bölge vardır: \(4\times4\), \(4\times3\), \(3\times4\), \(3\times3\).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0009_maliyet.png" alt="Solda görüntü kenarına göre MSA ve W-MSA kuramsal GMAC, sağda belirteç sayısına göre ölçülen gecikme ve bellek" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Sol: aşama 1'de tek dikkat katmanının MAC'i, denklem (1) ve (2). 2048 piksel kenarda MSA yaklaşık \(1{,}3\times10^4\) GMAC'tir, W-MSA 12 GMAC civarındadır. Sağ: ölçülen gecikme ve tepe bellek (log-log). Küresel dikkatin belleği eğimi 2 olan bir doğruya yaklaşır (\(\propto (hw)^2\)); pencereli dikkatinki neredeyse düzdür.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0009_omurga.png" alt="Dört omurganın 224, 512 ve 1024 girdide batch 8 fp16 gecikmesi ve çıkarım tepe belleği" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Dört omurga, batch 8, fp16, ağırlıksız. Sol: gecikme; ViT-S 224 ve 512'de en hızlıdır; 512'den 1024'e süresi en çok artan model odur. 1024'teki sıralama (ResNet-50, ConvNeXt-T, ViT-S) çalıştırmadan çalıştırmaya değişir. Sağ: çıkarım tepe belleği; Swin-T her çözünürlükte en çok belleği kullanır. Bu ölçüm tek bir GPU'da, tek bir çalıştırmadır; seçimden önce kendi donanımında yinele.</figcaption>
+</figure>
+</section>
+
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Pencereye bölmede <code>permute</code>'u atlamak</span>Belirti: kod çalışır, şekiller doğrudur, model öğrenir ama doğruluk düşüktür. Neden: <code>x.reshape(-1, M, M, C)</code> bellekteki ardışık \(M^2\) belirteci bir pencere sanır; bunlar \(M\) satırın parçalarıdır, kare değildir. Elle örnekte "pencere" \((0, 1, 2, 3)\) çıkar, doğrusu \((0, 1, 4, 5)\) (kod 1. bölüm). Düzeltme: \((B, H/M, M, W/M, M, C)\)'ye <code>view</code>, eksenleri \((0, 1, 3, 2, 4, 5)\) sırasına <code>permute</code>, sonra <code>reshape</code>. Testi: <code>pencere_birlestir(pencere_bol(x))</code> birebir \(x\) olmalı ve küçük bir tamsayı haritasında pencereleri gözle oku.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Döngüsel kaydırmayı maskesiz kullanmak ya da ters kaydırmayı unutmak</span>Belirti: kenardaki belirteçler görüntünün öbür kenarına bakar; tespitte kenar nesnelerinde hata artar. Ters kaydırma unutulursa öznitelik haritası her SW-MSA bloğunda \(s\) yama kayar. Neden: <code>roll</code> karşı kenarları komşu yapar (Bölüm 5, Adım 3). Kodda maskesiz sürüm 128 belirtecin 96'sında doğru sonuçtan ayrılır (\(8\times8\), \(M = 4\)). Düzeltme: maskeyi kimlikten kur, <code>roll(+s)</code> ile geri al ve sonucu doğrudan maskeli küresel dikkatle karşılaştır (kod 4. bölüm).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Maskede \(-\infty\)'u düşük duyarlıkta ya da tamamen maskeli satırda kullanmak</span>Belirti: kayıp NaN olur. Neden: bir satırın bütün elemanları \(-\infty\) ise softmax \(0/0\) üretir. Dolgulu pencerede (görüntü \(M\)'ye bölünmediğinde) yalnız dolgu belirteçlerinden oluşan bir satır bu durumu yaratabilir. fp16'da \(-\infty + \) büyük sayı işlemleri de taşmaya açıktır. Düzeltme: <code>timm</code> gibi \(-100\) ekle ya da <code>masked_fill</code> öncesi her satırda en az bir izinli eleman olduğunu doğrula. <code>F.scaled_dot_product_attention</code>'a ek (float) maske ver; mantıksal maskede <code>True</code>'nun "izinli" demek olduğunu unutma.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Göreli konum indeksinde yanlış çarpan</span>Belirti: hata yok, ama model konuma duyarsız kalır ya da farklı yer değiştirmeler aynı sapmayı paylaşır. Neden: \(\iota = (\Delta y + M_h - 1)(2M_w - 1) + (\Delta x + M_w - 1)\)'de çarpan, <em>ikinci</em> eksenin aralık boyudur. Kare pencerede \(M\) ile \(2M - 1\)'i karıştırmak, dikdörtgen pencerede eksenleri karıştırmak çakışma yaratır: \(3\times5\) pencerede yanlış çarpanla 45 yerine 29 farklı indeks kalır (Kendin yap 3). Düzeltme: farklı indeks sayısının \((2M_h-1)(2M_w-1)\) olduğunu ve <code>timm.models.swin_transformer.get_relative_position_index</code> ile aynı olduğunu test et.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>timm</code> Swin'ine farklı boyda girdi vermek ve NHWC çıkışı NCHW sanmak</span>Belirti: \(256\times256\) girdide <code>AssertionError: Input height (256) doesn't match model (224)</code> (kod 9. bölüm). Ya da FPN'e verilen öznitelik \((1, 56, 56, 96)\) şeklindedir ve evrişim 56 kanallı sanar. Neden: Swin, maskeyi ve pencere boyunu kuruluşta girdi boyuna göre hesaplar; <code>features_only</code> çıkışı kanal-sonda (NHWC) döner. Düzeltme: <code>timm.create_model(..., img_size=(H, W))</code> ile kur (ağırlık yüklenirken sapma tabloları korunur); başlığa vermeden önce <code>permute(0, 3, 1, 2)</code> uygula. Değişken boy için <code>timm</code>'in <code>strict_img_size</code> ve dinamik maske seçeneklerine bak.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Swin'i FLOP'a bakarak hızlı sanmak</span>Belirti: aynı GMAC'teki ConvNeXt-T ya da ResNet-50'den belirgin yavaş çalışır. Neden: pencere bölme, <code>roll</code>, <code>permute</code> ve <code>contiguous</code> kopyaları FLOP'ta görünmez ama bellek bant genişliği harcar; batch 1'de çekirdek başlatma ek yükü baskındır. Düzeltme: gecikmeyi hedef donanımda, ısınmayla, <code>torch.cuda.synchronize</code> ile ve hedef batch'te ölç (Ders 0006). Bu dersin kodu ölçümü dört omurgada yapar.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Aşama 1'de \(h = w = 112\) (448 girdi), \(C = 96\), \(M = 7\). Küresel dikkatin dikkat terimi \(2(hw)^2C\), pencereli dikkatinkinin kaç katıdır?</p>
+    <button>7</button>
+    <button>49</button>
+    <button>256</button>
+    <button>12 544</button>
+    <p class="aciklama">Doğru: oran \(hw/M^2 = 12\,544/49 = 256\), yani pencere sayısı (Bölüm 2, Adım 5). 49, \(M^2\)'dir; 12 544 belirteç sayısıdır. Bütün katmanın oranı ise izdüşüm terimi ortak olduğu için daha küçüktür: 52,85 (Elle örnek 8).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Döngüsel kaydırmanın naif kaydırılmış bölmeye göre kazancı nedir?</p>
+    <button>Pencere sayısı \((h/M)(w/M)\) kalır; her pencere \(M\times M\) olur, maske alt pencereleri ayırır</button>
+    <button>Maske gerekmez; kenar parçaları zaten komşudur</button>
+    <button>Pencere sayısı yarıya iner</button>
+    <button>Göreli konum sapmasına gerek kalmaz</button>
+    <p class="aciklama">Doğru: naif bölme \((h/M+1)(w/M+1)\) pencere ve küçük kenar pencereleri üretir; dolgu ile \(2\times2\) pencere ızgarası \(3\times3\) ızgaraya çıkar, 2,25 kat iş (Bölüm 4). Döngüsel kaydırmada pencere sayısı aynıdır, ama sarılan parçalar komşu değildir: maske şarttır (Bölüm 5). Sapma yine gerekir ve kaydırmadan etkilenmez (Bölüm 5, Adım 7).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. \(M = 7\) için göreli konum sapma tablosunda baş başına kaç parametre vardır ve \((\Delta y, \Delta x) = (-1, 2)\) hangi indekse düşer?</p>
+    <button>49 parametre; indeks 15</button>
+    <button>2401 parametre; indeks 73</button>
+    <button>169 parametre; indeks 109</button>
+    <button>169 parametre; indeks 73</button>
+    <p class="aciklama">Doğru: tablo \((2M-1)^2 = 13^2 = 169\) girdilidir (Bölüm 6, Adım 3). \(u = \Delta y + 6 = 5\), \(v = \Delta x + 6 = 8\); \(\iota = 5\cdot13 + 8 = 73\). 2401, tam \(B\) matrisinin giriş sayısıdır; parametre değildir. 109, eksenleri karıştırınca çıkar: \(8\cdot13 + 5\) (Hata 4).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. Swin-T'de yama birleştirmeden sonra blok başına izdüşüm ve MLP maliyeti (\(12hwC^2\)) nasıl değişir?</p>
+    <button>4 kat azalır, çünkü belirteç sayısı 4'e bölünür</button>
+    <button>Değişmez: \(hw\) 4'e bölünür, \(C^2\) 4 ile çarpılır</button>
+    <button>2 kat artar, çünkü kanal 2 katına çıkar</button>
+    <button>Yarıya iner, dikkat terimi gibi</button>
+    <p class="aciklama">Doğru: \(\tfrac{hw}{4}(2C)^2 = hwC^2\) (Bölüm 3, Adım 3). Swin-T'de her aşamada blok başına \(346\,816\,512\) MAC. Yarıya inen, dikkat terimi \(2M^2hwC\)'dir: \(\tfrac{hw}{4}\cdot2C = \tfrac{hwC}{2}\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Bir tespit projesinde ViT-S/16 yerine Swin-T seçmenin en doğrudan teknik gerekçesi hangisidir?</p>
+    <button>Swin-T'nin parametresi daha azdır</button>
+    <button>Swin-T her girdi boyunu ek ayar olmadan kabul eder</button>
+    <button>Swin-T adımı 4, 8, 16, 32 olan dört öznitelik haritası verir ve maliyeti belirteç sayısıyla doğrusal büyür</button>
+    <button>Swin-T'nin ağırlık lisansı her ticari kullanıma izin verir, ViT'ninki vermez</button>
+    <p class="aciklama">Doğru: FPN dört ölçek ister; ViT tek ölçek (adım 16) verir ve dikkat maliyeti kareseldir (Bölüm 8, 11). Swin-T'nin parametresi ViT-S'den fazladır (28,3M'ye 22,1M). <code>timm</code> Swin'i sabit boyla kurulur (Hata 5). Lisanslar: Swin ağırlıkları MIT, ViT-S augreg Apache-2.0; ikisi de izin verici, ama eğitim verisinin koşulu ayrıca incelenir (Bölüm 13).</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Maskeyi elle kur.</strong> \(H = W = 6\), \(M = 3\), \(s = 1\). Her belirtecin \(g\) değerini, <code>roll</code> sonrası pencere başına kimlikleri ve her penceredeki izinli çift sayısını bul. Engellenen çiftlerin oranı nedir? <code>timm.models.swin_transformer.SwinTransformerBlock(dim=4, input_resolution=(6, 6), num_heads=1, window_size=3, shift_size=1).attn_mask</code> ile doğrula.
+      <details><summary>Cevap</summary>
+      <p>\(g(i) = \lfloor (i-1)/3\rfloor\): \(i = 0 \Rightarrow -1\); \(i = 1, 2, 3 \Rightarrow 0\); \(i = 4, 5 \Rightarrow 1\). Naif parçaların boyu 1, 3, 2. <code>roll(-1)</code> sonrası satırlar orijinal \(1, 2, 3 \mid 4, 5, 0\) olur: ilk düzenli pencere tek kimlik (0), ikinci pencere iki kimlik (1 iki satır, \(-1\) bir satır).</p>
+      <p>2B: P(0,0) tek parça \(3\times3\): \(81\) izinli çift. P(0,1): sütunda \(2 + 1\): parçalar \(3\times2\) ve \(3\times1\): \(36 + 9 = 45\). P(1,0): aynı, 45. P(1,1): \(\{2,1\}\times\{2,1\}\): parçalar 4, 2, 2, 1 belirteç: \(16 + 4 + 4 + 1 = 25\). Toplam \(196\) / \(4\cdot81 = 324\). Engellenen oran \(128/324 = 0{,}3951\). Bu makinede <code>timm</code> maskesi aynı sayıları verdi: pencere başına \([81, 45, 45, 25]\), oran 0,3951. Küçük haritada maske çok iş "boşa" harcar; \(56\times56\)'da oran 0,1187'ye iner (kod 2. bölüm).</p></details></li>
+    <li><strong>Çözünürlük iki katına çıkınca.</strong> Girdi \(224\)'ten \(448\)'e çıkıyor. Swin-T ve ViT-S/16'nın MAC sayısı kaç kat artar? Swin için Bölüm 10'un formülünü, ViT için blok başına \(12ND^2 + 2N^2D\) formülünü kullan (\(D = 384\), 12 blok, \(N\) sınıf belirteci dahil). <code>FlopCounterMode</code> ile <code>timm.create_model(ad, img_size=448)</code> üzerinde doğrula.
+      <details><summary>Cevap</summary>
+      <p><strong>Swin-T.</strong> Sınıflandırıcı (\(768\,000\)) dışındaki her terim \(hw\) ile doğrusaldır; \(448\)'de 4. aşama \(14\times14\)'tür, pencere yine 7. Yeni toplam \(4\cdot(4\,490\,566\,656 - 768\,000) + 768\,000 = 17\,959\,962\,624\); oran \(3{,}999\).</p>
+      <p><strong>ViT-S.</strong> \(224\): \(N = 197\); blok \(12\cdot197\cdot384^2 + 2\cdot197^2\cdot384 = 348\,585\,984 + 29\,805\,312\); 12 blok \(4\,540\,695\,552\); yama gömme \(196\cdot768\cdot384 = 57\,802\,752\); sınıflandırıcı \(384\,000\). Toplam \(4\,598\,882\,304\). \(448\): \(N = 785\); blok \(1\,389\,035\,520 + 473\,260\,800 = 1\,862\,296\,320\); 12 blok \(22\,347\,555\,840\); gömme \(231\,211\,008\); toplam \(22\,579\,150\,848\); oran \(4{,}910\).</p>
+      <p>Bu makinede <code>FlopCounterMode</code> dört sayıyı da birebir verdi. ViT'de ek \(0{,}91\)'lik pay, \(N^2\) teriminden gelir; çözünürlük arttıkça bu pay büyür.</p></details></li>
+    <li><strong>Dikdörtgen pencerenin göreli indeksi.</strong> \(M_h = 3\), \(M_w = 5\) pencere için <code>goreli_indeks</code>'i genelleştir. Tablo kaç girdilidir? Doğru çarpanla ve yanlış çarpanla (\(2M_h - 1\)) farklı indeks sayısını say; çakışan iki \(\Delta\) bul. <code>get_relative_position_index(3, 5)</code> ile karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>\(\Delta y\in[-2, 2]\) (5 değer), \(\Delta x\in[-4, 4]\) (9 değer); tablo \(5\cdot9 = 45\) girdi. Doğru indeks \((\Delta y + 2)\cdot9 + (\Delta x + 4)\), aralık \([0, 44]\), 45 farklı değer; <code>timm</code> ile birebir aynı.</p>
+<pre><code>def ind(Mh, Mw, carpan):
+    y, x = torch.meshgrid(torch.arange(Mh), torch.arange(Mw), indexing="ij")
+    p = torch.stack([y.flatten(), x.flatten()], 1)       # (Mh*Mw, 2)
+    d = p[:, None] - p[None]                              # (N, N, 2)
+    return (d[..., 0] + Mh - 1) * carpan + (d[..., 1] + Mw - 1)
+
+dogru = ind(3, 5, 2 * 5 - 1)     # 45 farklı, timm ile aynı
+yanlis = ind(3, 5, 2 * 3 - 1)    # 29 farklı, aralık [0, 28]</code></pre>
+      <p>Yanlış çarpan 5 ile \((\Delta y, \Delta x) = (-2, 1)\): \(0\cdot5 + 5 = 5\); \((-1, -4)\): \(1\cdot5 + 0 = 5\). İki farklı yer değiştirme aynı sapmayı paylaşır. Bu makinede yanlış çarpan 29 farklı indeks verdi. Kare pencerede (\(M_h = M_w\)) eksen karışıklığı görünmez; hata yalnız dikdörtgen pencerede ortaya çıkar (Hata 4).</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Swin'in üç hilesi: pencere, kaydırma ve <code>torch.roll</code>." Üç şekil: (1) Şekil 1 gibi düzenli ve kaydırılmış ızgara; (2) Şekil 2 gibi \(4\times4\) örnekte döngüsel kaydırma ve köşeleri ayıran maske; (3) kodun maliyet grafiği: belirteç sayısına göre küresel ve pencereli dikkatin süresi ve belleği.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2103.14030">Liu ve ark. — Swin Transformer: Hierarchical Vision Transformer using Shifted Windows</a> (arXiv 2103.14030v2). §3.1 genel mimari, yama bölme ve yama birleştirme, Şekil 3; §3.2 pencere içi dikkat, denklem (1)-(2) ve dipnot 3 (softmax sayılmaz), kaydırılmış pencere ve denklem (3), Şekil 2; döngüsel kaydırma ve maske, Şekil 4, dipnot 4 (sağ alt dolgu); göreli konum sapması, denklem (4); §3.3 Swin-T/S/B/L yapılandırması; Tablo 1 (ImageNet), Tablo 2 (COCO), Tablo 3 (ADE20K), Tablo 4 (kaydırma ve konum ablasyonu), Tablo 5 (gerçek hız); Ek A1 Tablo 7 (ayrıntılı mimari), Ek A2.1-A2.2 (eğitim ayarları).</li>
+    <li><a href="https://arxiv.org/abs/2201.03545">Liu ve ark. — A ConvNet for the 2020s</a> (arXiv 2201.03545). Tablo 1 (ImageNet-1K, Swin-T ile ConvNeXt-T aynı FLOP'ta), Tablo 3 (COCO Mask R-CNN ve Cascade Mask R-CNN), Tablo 4 (ADE20K UperNet), §4 "Remarks on model efficiency" (eğitim belleği 17,4 GB ve 18,5 GB), Ek F (sınırlılıklar).</li>
+    <li><a href="https://arxiv.org/abs/1706.03762">Vaswani ve ark. — Attention Is All You Need</a> (arXiv 1706.03762). §3.2.1 ölçekli nokta çarpım dikkati, denklem (1); §3.2.2 çok başlı dikkat.</li>
+    <li><a href="https://udlbook.github.io/udlbook/">Prince — Understanding Deep Learning</a> (MIT Press 2023; PDF sürümü 2026-09-02). §12.10.3 Multi-scale vision transformers (s. 230-232); Şekil 12.18 (kaydırılmış pencere, yama birleştirme ve son aşamada tek pencere, s. 231).</li>
+    <li><a href="https://d2l.ai">Zhang, Lipton, Li, Smola — Dive into Deep Learning</a> (PDF sürümü). §7.7 ConvNeXt: Modernizing a ResNet Step by Step, giriş (Swin-T %81,3 ve ConvNeXt'in kontrollü deneyi; PDF s. 554).</li>
+    <li><code>timm</code> 1.0.31 kaynak kodu: <code>timm/models/swin_transformer.py</code> (<code>window_partition</code>, <code>window_reverse</code>, <code>get_relative_position_index</code>, <code>SwinTransformerBlock.get_attn_mask</code>, <code>PatchMerging</code>). Bu dersin sıfırdan kodu bu fonksiyonlarla birebir karşılaştırıldı.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 09, şu adımı anlamadım". Bölüm 5'teki iki durumlu ispatı ve Elle örnek 3-4'teki maskeyi kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0008-oz-dikkat-ve-vit.html">← Öz-dikkat ve Vision Transformer</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0010-goru-modellerini-yorumlama.html">Görü modellerini yorumlama: Grad-CAM ve dikkat haritaları →</a>
+</nav>
+
+</main>
+</body>
+</html>

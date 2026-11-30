@@ -1,0 +1,1417 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 10 — Görü modellerini yorumlama: Grad-CAM ve dikkat haritaları</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0009-swin-transformer.html">← Swin: pencereli hiyerarşik transformer</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0011-kontrastif-ogrenme-simclr.html">Kontrastif öğrenme: SimCLR ve MoCo →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 10 / 41</p>
+  <h1>Görü modellerini yorumlama: Grad-CAM ve dikkat haritaları</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> yorumlamayı hata ayıklama, kestirme öğrenme ve sızıntı bulma için kullanırsın; girdi gradyanı haritasının neden gürültülü olduğunu ve SmoothGrad'ın neyi ortaladığını gösterirsin; bütünleşik gradyanları yol integrali olarak tanımlar, tamlık özelliğini ispatlar ve taban çizgisini seçersin; CAM'i ve Grad-CAM'i türetir, Grad-CAM'in CAM'i özel durum olarak içerdiğini gösterirsin; hedef katmanın harita çözünürlüğünü nasıl belirlediğini açıklarsın; ViT'de dikkat haritasını ve dikkat yayılımını hesaplar, sınırlarını sayarsın; haritanın sadakatini silme ve ekleme eğrileriyle, güvenilirliğini ağırlık rastgeleleştirme denetimiyle ölçersin. Grad-CAM'i ve bütünleşik gradyanları PyTorch hook'larıyla sıfırdan yazar, <code>pytorch-grad-cam</code> ile karşılaştırırsın; zaman damgasına bakan bir modeli haritayla yakalarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: <a href="0005-resnet-ailesi.html">Ders 0005</a> ve <a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>. Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0005-resnet-ailesi.html">Ders 0005</a>): ResNet-50'ye \(224\times224\) girdi verilir. Son aşamanın (<code>layer4</code>) çıkış şekli nedir? Ondan sonra hangi iki katman gelir?</summary>
+  <p>Toplam adım 32'dir: kök 4 kat küçültür (adım 2'li \(7\times7\) evrişim ve adım 2'li havuzlama), 2., 3. ve 4. aşama başında birer adım 2 daha gelir: \(4\cdot2\cdot2\cdot2 = 32\). \(224/32 = 7\). Son aşama 2048 kanal üretir: çıkış \((2048, 7, 7)\). Ardından küresel ortalama havuzlama (global average pooling) 2048 sayılık vektör, sonra 1000 çıkışlı doğrusal katman gelir. Bu "evrişim → küresel ortalama → doğrusal" düzeni, bu dersteki CAM'in tam istediği yapıdır.</p></details>
+  <details><summary>Soru 2 (<a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>): ViT-S/16'ya \(224\times224\) girdi verilir. Kaç belirteç (token) vardır? Bir başın dikkat matrisinin şekli nedir? Her satırın toplamı kaçtır?</summary>
+  <p>\(224/16 = 14\); \(14\cdot14 = 196\) yama, artı bir sınıf belirteci (CLS): 197 belirteç. Her baş için dikkat matrisi \(A = \mathrm{softmax}(QK^\top/\sqrt{d_k})\), şekli \(197\times197\). Softmax satır satır uygulanır; her satırın elemanları negatif değildir ve toplamı 1'dir. Yani her satır bir olasılık dağılımıdır: "bu belirteç, diğer belirteçlerin değerlerini hangi oranda karıştırıyor". ViT-S'de 12 blok ve blok başına 6 baş vardır.</p></details>
+  <details><summary>Soru 3 (<a href="../../asama-3/lessons/0024-pytorch-tensor-ve-autograd.html">Aşama 3, Ders 0024</a>): <code>y = model(x)</code> çalıştı. Ağın ortasındaki bir ara tensörün \(\partial y/\partial A\) gradyanını nasıl alırsın? <code>A.grad</code> neden <code>None</code> döner?</summary>
+  <p>Autograd yalnız yaprak (leaf) tensörlerin <code>.grad</code>'ını saklar; ara tensörün gradyanı geri geçişte hesaplanır ve hemen atılır. İki yol var: (1) ileri geçişte <code>A.retain_grad()</code> çağır; (2) <code>A.register_hook(f)</code> ile geri geçişte gradyan geçerken <code>f(grad)</code> çağrılsın. Ara tensöre kod içinden ulaşmak için modüle ileri kanca (forward hook) takılır: <code>modul.register_forward_hook(lambda m, girdi, cikti: ...)</code>. Kanca <code>None</code> dışında bir şey döndürürse modülün çıkışını değiştirir; bu yüzden kancada yalnız kayıt yap. Bu dersin Grad-CAM kodu tam bu iki adımı kullanır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Doğruluk yüksek diye model doğru şeye bakıyor demek değildir. Yorumlama (interpretability) haritası "bu karar için girdinin hangi bölgesi önemliydi?" sorusuna yaklaşık bir cevap verir. Üç kullanım var:</p>
+  <ul>
+    <li><strong>Hata ayıklama.</strong> Model bir görüntüyü yanlış sınıflandırdı. Harita yanlış nesneye mi bakıyor, yoksa doğru nesneye bakıp yanlış mı karar veriyor? Grad-CAM makalesi VGG-16'nın hatalarını bu yolla inceler (Grad-CAM §6.1).</li>
+    <li><strong>Kestirme öğrenme (shortcut learning).</strong> Model, etiketle tesadüfen ilişkili ama asıl nesneyle ilgisiz bir ipucunu öğrenir: arka plan, filigran, zaman damgası, kamera modeli. Eğitim ve test aynı kaynaktan geldiği için doğruluk yüksek görünür; sahada çöker. Grad-CAM makalesi "doktor ya da hemşire" sınıflandırıcısının kişinin yüzüne ve saçına bakarak cinsiyet önyargısı öğrendiğini haritayla gösterir; eğitim verisini dengeleyince harita doğru bölgeye kayar (Grad-CAM §6.3).</li>
+    <li><strong>Sızıntı (leakage) bulma.</strong> Etiket bilgisi veri toplama sürecinden girdiye sızar (<a href="../../asama-2/lessons/0011-veri-sizintisi-dogru-bolme.html">Aşama 2, Ders 0011</a>). Görüntüde bu çoğu zaman piksellerdedir: olay kayıtları başka bir kayıt cihazından gelir ve o cihaz köşeye zaman damgası basar. Bu dersin 7. kod bölümü bu durumu kurar ve haritayla yakalar.</li>
+  </ul>
+  <p>Bir uyarıyla başlayalım. Harita bir <em>açıklama</em> değil, bir <em>ölçümdür</em>. Her yöntem farklı bir soruyu cevaplar: "girdi biraz değişirse skor ne kadar değişir?" (gradyan), "taban çizgisinden buraya gelirken skor nereden kazanıldı?" (bütünleşik gradyanlar), "hangi öznitelik haritası bu sınıfa oy verdi?" (Grad-CAM), "bilgi hangi belirteçlerden aktı?" (dikkat yayılımı). Haritanın modele sadık olup olmadığı ayrıca ölçülür (silme eğrisi, akıl sağlığı denetimi). Güzel görünen harita yanlış olabilir.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Sınıf skoru \(y^c\) (softmax öncesi logit), girdinin çok boyutlu bir fonksiyonudur. Yorumlama yöntemleri dört aileye ayrılır:</p>
+  <ul>
+    <li><strong>Gradyan.</strong> \(\partial y^c/\partial x\): pikseli biraz değiştirirsen skor ne kadar değişir? Yerel ve ucuzdur; tek bir geri geçiş yeter. Ama yerel duyarlılık önem değildir: doygun (saturated) bir özellik çok önemli olabilir ve gradyanı yine 0 olabilir.</li>
+    <li><strong>Yol üzerinden toplam.</strong> Bütünleşik gradyanlar (Integrated Gradients), bilgisiz bir taban çizgisinden (baseline) görüntüye düz bir yol çizer ve yol boyunca gradyanı toplar. Toplam atıf, skor farkına tam eşittir.</li>
+    <li><strong>Aktivasyon × önem.</strong> Son evrişim katmanının her kanalı bir "kavram dedektörü" gibidir ve konum bilgisini hâlâ taşır. CAM ve Grad-CAM bu kanalları sınıfa göre ağırlıklandırıp toplar. Harita kaba (\(7\times7\)) ama sınıfa özgüdür (class-discriminative): limon için limonu, portakal için portakalı gösterir.</li>
+    <li><strong>Dikkat.</strong> ViT'de CLS belirtecinin hangi yamalardan bilgi topladığı dikkat matrisinde yazılıdır. Tek katmanın dikkati yanıltır; dikkat yayılımı katmanları çarparak bilgi akışını izler. Ama sınıfa özgü değildir.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 680 270" role="img" aria-label="Grad-CAM akışı: ileri geçiş, geri geçiş, kanal ağırlığı ve harita">
+<defs><marker id="ok1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ok" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<rect class="kutu" x="15" y="40" width="80" height="54" rx="4"/>
+<text x="55" y="63" text-anchor="middle">girdi x</text>
+<text class="kucuk soluk" x="55" y="81" text-anchor="middle">3×224×224</text>
+<rect class="kutu" x="125" y="40" width="110" height="54" rx="4"/>
+<text x="180" y="63" text-anchor="middle">evrişim</text>
+<text class="kucuk soluk" x="180" y="81" text-anchor="middle">katmanları</text>
+<rect class="zemin1" x="275" y="32" width="70" height="56"/>
+<rect class="zemin1" x="283" y="38" width="70" height="56"/>
+<rect class="zemin1" x="291" y="44" width="70" height="56"/>
+<text x="326" y="71" text-anchor="middle">Aᵏ</text>
+<text class="kucuk soluk" x="318" y="116" text-anchor="middle">K × u × v</text>
+<rect class="kutu" x="395" y="40" width="120" height="54" rx="4"/>
+<text x="455" y="63" text-anchor="middle">baş</text>
+<text class="kucuk soluk" x="455" y="81" text-anchor="middle">GAP+fc ya da başka</text>
+<rect class="zemin3" x="555" y="44" width="100" height="46" rx="4"/>
+<text x="605" y="72" text-anchor="middle">yᶜ (logit)</text>
+<line class="cizgi" x1="95" y1="67" x2="123" y2="67" marker-end="url(#ok1)"/>
+<line class="cizgi" x1="235" y1="67" x2="273" y2="67" marker-end="url(#ok1)"/>
+<line class="cizgi" x1="361" y1="67" x2="393" y2="67" marker-end="url(#ok1)"/>
+<line class="cizgi" x1="515" y1="67" x2="553" y2="67" marker-end="url(#ok1)"/>
+<path class="s2" d="M605,92 C605,140 470,140 370,108" stroke-dasharray="5 4" marker-end="url(#ok1)"/>
+<text class="kucuk" x="500" y="150" text-anchor="middle">geri geçiş: ∂yᶜ/∂Aᵏᵢⱼ</text>
+<rect class="zemin2" x="20" y="180" width="190" height="60" rx="4"/>
+<text class="kucuk" x="115" y="203" text-anchor="middle">uzamsal ortalama (GAP)</text>
+<text class="kucuk" x="115" y="223" text-anchor="middle">αᵏᶜ = (1/Z) Σᵢⱼ ∂yᶜ/∂Aᵏᵢⱼ</text>
+<rect class="kutu" x="245" y="180" width="170" height="60" rx="4"/>
+<text class="kucuk" x="330" y="203" text-anchor="middle">ağırlıklı toplam</text>
+<text class="kucuk" x="330" y="223" text-anchor="middle">Σₖ αᵏᶜ Aᵏ  (u × v)</text>
+<rect class="zemin3" x="450" y="180" width="205" height="60" rx="4"/>
+<text class="kucuk" x="552" y="203" text-anchor="middle">ReLU → Lᶜ (u × v)</text>
+<text class="kucuk" x="552" y="223" text-anchor="middle">büyüt (ikili doğrusal) → 224×224</text>
+<line class="cizgi" x1="210" y1="210" x2="243" y2="210" marker-end="url(#ok1)"/>
+<line class="cizgi" x1="415" y1="210" x2="448" y2="210" marker-end="url(#ok1)"/>
+<path class="cizgi" d="M300,120 C300,150 200,150 140,178" marker-end="url(#ok1)"/>
+<text class="kucuk soluk" x="230" y="150" text-anchor="middle">gradyan</text>
+<path class="cizgi" d="M335,120 L335,178" marker-end="url(#ok1)"/>
+<text class="kucuk soluk" x="360" y="160">Aᵏ</text>
+</svg>
+<figcaption>Şekil 1. Grad-CAM'in akışı (Grad-CAM §3, Şekil 2'nin sadeleştirilmiş hâli). İleri geçişte hedef katmanın aktivasyonu \(A^k\) saklanır. Geri geçişte \(y^c\)'nin \(A^k\)'ye göre gradyanı alınır ve her kanal için uzamsal ortalaması kanal ağırlığı \(\alpha_k^c\) olur. Kanallar bu ağırlıklarla toplanır, ReLU'dan geçer, girdi boyuna büyütülür. Baş GAP + doğrusal katmansa \(\alpha_k^c = w_k^c/Z\) olur ve sonuç CAM'dir (Bölüm 6).</figcaption>
+</figure>
+  <p>Son bir sezgi: yorumlama haritası modeli açıklamalıdır, girdiyi değil. Kenar dedektörü de "nesneyi gösteren" güzel bir harita üretir; ama modele hiç bakmaz. Akıl sağlığı denetimi (sanity check) tam bunu yakalar: modelin ağırlıklarını rastgele yap; harita değişmiyorsa harita modeli anlatmıyordur.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Girdi \(x \in \mathbb{R}^{3\times H\times W}\), ham piksel değerleri \([0,1]\) aralığında. Normalizasyon (ortalama çıkarma, standart sapmaya bölme) modelin ilk katmanı sayılır; bütün bozmalar (gürültü, taban çizgisi, silme) ham uzayda yapılır. \(f\) model, \(y^c = f_c(x)\) sınıf \(c\)'nin softmax öncesi skoru (logit). \(C\) sınıf sayısıdır. Bir evrişim katmanının çıkışı \(K\) kanaldır; \(k\). kanal \(A^k \in \mathbb{R}^{u\times v}\), elemanı \(A^k_{ij}\). \(Z = uv\), haritadaki konum sayısıdır (Grad-CAM §3, §3.1'deki adlarla). Harita \(S \in \mathbb{R}^{H\times W}\) ya da \(L^c \in \mathbb{R}^{u\times v}\).</p>
+  <p><strong>Neden logit?</strong> Softmax olasılığı \(p_c\), diğer sınıfların skorunu düşürerek de artar. Bu yüzden \(\partial p_c/\partial x\) haritası "\(c\)'yi destekleyen" bölgeyle "başka sınıfı bastıran" bölgeyi karıştırır. Simonyan ve ark. sınıf modeli görselleştirmesinde bu gerekçeyle softmax öncesi skoru kullanır (Saliency §2); Grad-CAM de \(y^c\)'yi "softmax'tan önce" alır (Grad-CAM §3).</p>
+
+  <h3>1. Girdi gradyanı haritası (saliency)</h3>
+  <ol class="adim">
+    <li><strong>Doğrusal model.</strong> \(y^c = w_c^\top x + b_c\) olsun (Saliency denklem 2; \(x\) vektöre açılmış görüntü). Burada \(|w_{c,i}|\), \(i\). pikselin skora etkisinin büyüklüğüdür: pikseli 1 birim artırmak skoru \(w_{c,i}\) kadar değiştirir.</li>
+    <li><strong>Derin ağı yerel olarak doğrusallaştır.</strong> \(x_0\) noktasında birinci dereceden Taylor açılımı (Saliency denklem 3-4):
+      \[ y^c(x) \approx y^c(x_0) + w^\top (x - x_0), \qquad w = \left.\frac{\partial y^c}{\partial x}\right|_{x_0}. \]
+      \(w\), tek bir geri geçişle hesaplanır.</li>
+    <li><strong>Haritaya çevir.</strong> Renkli görüntüde her pikselin üç kanalı vardır. Simonyan ve ark. kanallar üzerinden mutlak değerin en büyüğünü alır (Saliency §3.1):
+      \[ S_{ij} = \max_{ch \in\{R,G,B\}} \left| w_{ch,i,j} \right| . \]</li>
+  </ol>
+  <p><strong>Neden gürültülü?</strong> ReLU'lu bir ağ parça parça doğrusaldır (piecewise linear). Her ReLU'nun açık/kapalı durumunu sabitleyen bir bölgede ağ tam olarak \(f(x) = W_{\text{bölge}}\,x + b_{\text{bölge}}\) biçimindedir ve gradyan \(W_{\text{bölge}}\)'nin ilgili satırıdır. Bölge sayısı çok büyüktür; girdiyi çok az değiştirmek bile bir sınırı geçirir ve gradyan sıçrar. En büyük havuzlama da gradyanı tek konuma yönlendirir (<a href="0003-evrisimin-geri-gecisi.html">Ders 0003</a>). Sonuç: komşu pikseller farklı bölgelerin ağırlıklarını görür, harita yüksek frekanslı "kar" gibi görünür. Kodun 3. bölümü bunu ölçer: girdiye \(\sigma = 0{,}01\) gürültü ekleyince harita büyük ölçüde değişir.</p>
+  <p><strong>Doygunluk.</strong> İkinci sorun daha temeldir. Skor bir özelliğe göre doymuşsa (özellik zaten yeterince güçlü), gradyan 0'dır; oysa özellik kararın asıl sebebidir. Elle örnekte \(f(x) = \min(1, x_1 + x_2)\), \(x = (1{,}5;\ 0{,}5)\): \(f(x) = 1\), \(f(0) = 0\), ama \(\nabla f(x) = (0, 0)\). Gradyan "hiçbir piksel önemli değil" der. Bu, gradyanın yerel duyarlılık ölçtüğünü, önem ölçmediğini gösterir.</p>
+
+  <h3>2. SmoothGrad: gürültülü kopyalarda ortalama</h3>
+  <p>SmoothGrad (Smilkov ve ark., 2017; bu ders adla anar) gradyanı tek noktada değil, noktanın çevresinde ortalar:</p>
+  \[ \hat S(x) = \frac{1}{n}\sum_{s=1}^{n} \nabla_x y^c(x + \varepsilon_s), \qquad \varepsilon_s \sim \mathcal{N}(0, \sigma^2 I). \]
+  <ol class="adim">
+    <li><strong>Beklenen değer.</strong> \(n\to\infty\) iken büyük sayılar yasasına göre \(\hat S(x) \to \mathbb{E}_\varepsilon[\nabla y^c(x+\varepsilon)]\).</li>
+    <li><strong>Türev ile beklenen değerin yer değiştirmesi.</strong> ReLU'lu ağ Lipschitz süreklidir, bu yüzden hemen her yerde türevlenebilir ve gradyanı sınırlıdır. Sınırlı yakınsama teoremi türev ile integralin yer değiştirmesine izin verir:
+      \[ \mathbb{E}_\varepsilon[\nabla y^c(x+\varepsilon)] = \nabla_x\, \mathbb{E}_\varepsilon[y^c(x+\varepsilon)] = \nabla_x (y^c * \varphi_\sigma)(x), \]
+      \(\varphi_\sigma\) Gauss yoğunluğu, \(*\) evrişim (integral).</li>
+    <li><strong>Yorum.</strong> SmoothGrad, ağın Gauss ile yumuşatılmış hâlinin gradyanını tahmin eder. Yumuşatma, bölge sınırlarındaki sıçramaları ortalar; harita düzgünleşir.</li>
+    <li><strong>Varyans.</strong> Örnekler bağımsızdır; tahminin varyansı \(\mathrm{Var}[\nabla y^c(x+\varepsilon)]/n\), standart sapması \(1/\sqrt n\) ile azalır. \(n = 50\) tipik bir değerdir. \(\sigma\) ise girdi aralığının yaklaşık %10-20'si seçilir; bu derste \(\sigma = 0{,}15\,(x_{\max} - x_{\min})\).</li>
+  </ol>
+  <p>Bedel: \(n\) kat hesap. SmoothGrad doygunluğu çözmez; yalnız gürültüyü azaltır. Doygunluk için yol boyunca toplam gerekir.</p>
+
+  <h3>3. Bütünleşik gradyanlar: yol integrali ve tamlık</h3>
+  <p>Bütünleşik gradyanlar (Integrated Gradients; Sundararajan, Taly, Yan, 2017; makale indirilmedi, formül burada türetilir) bir taban çizgisi \(x'\) seçer ve \(x'\)'ten \(x\)'e düz yolda gradyanı toplar. Yol kesri \(\kappa\in[0,1]\) ile gösterilir (Grad-CAM'in kanal ağırlığı \(\alpha_k^c\) ile karışmasın):</p>
+  \[ \mathrm{IG}_i(x) = (x_i - x'_i)\int_0^1 \frac{\partial f}{\partial x_i}\big(x' + \kappa(x - x')\big)\, d\kappa . \]
+  <p><strong>Varsayımlar.</strong> (V1) \(f\) Lipschitz süreklidir (ReLU, doğrusal katman, havuzlama, BatchNorm'un çıkarım hâli: hepsi Lipschitz; bileşkeleri de Lipschitz). (V2) Düz yol üzerinde \(f\)'nin türevlenemediği noktalar sonlu sayıdadır. Parça parça doğrusal ağda yol, sonlu sayıda doğrusal bölgeden geçer. Yol bir kırılma hiperdüzleminin içinde uzanmıyorsa (genel konum) bu varsayım sağlanır. İstisna örneği: \(f(x) = \mathrm{ReLU}(x_1 - x_2)\), \(x' = 0\), \(x = (1, 1)\); yolun tamamı \(x_1 = x_2\) kırılma çizgisinin üstündedir.</p>
+  <ol class="adim">
+    <li><strong>Yolu tanımla.</strong> \(\gamma(\kappa) = x' + \kappa(x - x')\), \(\kappa\in[0,1]\). \(\gamma(0) = x'\), \(\gamma(1) = x\), \(\gamma'(\kappa) = x - x'\).</li>
+    <li><strong>Tek değişkenli fonksiyon kur.</strong> \(g(\kappa) = f(\gamma(\kappa))\). \(g(1) - g(0) = f(x) - f(x')\).</li>
+    <li><strong>Zincir kuralı.</strong> \(f\)'nin türevlenebildiği her \(\kappa\)'da:
+      \[ g'(\kappa) = \sum_i \frac{\partial f}{\partial x_i}\big(\gamma(\kappa)\big)\,\gamma_i'(\kappa) = \sum_i \frac{\partial f}{\partial x_i}\big(\gamma(\kappa)\big)\,(x_i - x'_i). \]</li>
+    <li><strong>Analizin temel teoremi.</strong> (V1)'den \(g\) Lipschitz, dolayısıyla mutlak süreklidir. Mutlak sürekli fonksiyon için \(g(1) - g(0) = \int_0^1 g'(\kappa)\,d\kappa\) geçerlidir; \(g'\)'nin (V2)'deki sonlu sayıda noktada tanımsız olması integrali değiştirmez.</li>
+    <li><strong>Toplam ile integrali yer değiştir.</strong> Toplam sonludur:
+      \[ f(x) - f(x') = \int_0^1 \sum_i \frac{\partial f}{\partial x_i}(\gamma(\kappa))(x_i - x'_i)\,d\kappa = \sum_i (x_i - x'_i)\int_0^1 \frac{\partial f}{\partial x_i}(\gamma(\kappa))\,d\kappa = \sum_i \mathrm{IG}_i(x). \]
+      Bu tamlık (completeness) özelliğidir: atıfların toplamı, skorun taban çizgisine göre farkına tam eşittir. \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Sonuç: duyarlılık.</strong> \(x\) ve \(x'\) yalnız \(i\). özellikte farklıysa ve \(f(x)\ne f(x')\) ise, tamlıktan \(\mathrm{IG}_i = f(x) - f(x') \ne 0\) çıkar. Gradyan bu özelliği taşımaz: doygunluk örneğinde gradyan 0, IG ise \((0{,}75;\ 0{,}25)\) verir ve toplamı \(1 = f(x) - f(0)\)'dır (Elle örnek, Adım 3).</p>
+  <p><strong>Sayısal integral.</strong> İntegral \(m\) adımlı Riemann toplamıyla yaklaşılır. Orta nokta kuralı:</p>
+  \[ \mathrm{IG}_i \approx (x_i - x'_i)\,\frac{1}{m}\sum_{s=1}^{m} \frac{\partial f}{\partial x_i}\Big(x' + \tfrac{s - 1/2}{m}(x - x')\Big). \]
+  <p>Hata davranışı: \(g'\) düzgün olsaydı orta nokta kuralının hatası \(O(1/m^2)\) olurdu. ReLU'lu ağda \(g'\) parça parça sabittir ve sıçrar. Sıçrama içeren her alt aralık en çok "sıçrama büyüklüğü × \(1/m\)" kadar hata katar; toplam hata \(O(1/m)\) ve işareti düzensizdir. Bu yüzden \(m\) artarken hata tekdüze azalmayabilir. Pratik kural: tamlığı her zaman ölç. Sundararajan ve ark. 20-300 adımın integrali %5 içinde yaklaştırdığını bildirir; bu derste eşik %5'tir. Sağ uç kuralı (\(\kappa_s = s/m\)) da kullanılır; elle örnekte \(m = 4\)'te %50 hata verir, orta nokta ise tam sonuç verir.</p>
+  <p><strong>Taban çizgisi seçimi.</strong> IG, \(f(x) - f(x')\) farkını açıklar; taban çizgisi sorunun parçasıdır. İyi bir taban çizgisi "bilgi yok" durumunu temsil eder; \(f(x')\) düşük olmalıdır.</p>
+  <ul>
+    <li><strong>Siyah görüntü</strong> (\(x' = 0\)): yaygın seçim. Ama siyah piksellerde \(x_i - x'_i = 0\), atıf da 0'dır. Karanlık bir nesne (siyah araç, gece görüntüsü) hiç atıf alamaz.</li>
+    <li><strong>Bulanık görüntü</strong>: renkleri ve kaba yapıyı korur, ince ayrıntıyı siler. Atıf kenar ve dokuya gider. Soru "ayrıntı neyi ekledi?" olur.</li>
+    <li><strong>Gürültü ya da birden çok taban çizgisinin ortalaması</strong>: tek bir taban çizgisinin önyargısını azaltır; maliyeti katlar.</li>
+  </ul>
+  <p>Farklı taban çizgileri farklı haritalar verir; kodun 3. bölümü iki haritanın sıra korelasyonunu ölçer. Bu bir hata değil, farklı sorunun cevabıdır.</p>
+<figure>
+<svg viewBox="0 0 680 250" role="img" aria-label="Bütünleşik gradyanlar: taban çizgisinden girdiye düz yol ve yol boyunca skor">
+<defs><marker id="ok2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ok" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<path class="zemin2" d="M40,110 L173,210 L300,210 L300,15 L40,15 Z"/>
+<line class="eksen" x1="40" y1="210" x2="310" y2="210" marker-end="url(#ok2)"/>
+<line class="eksen" x1="40" y1="210" x2="40" y2="15" marker-end="url(#ok2)"/>
+<text class="kucuk" x="305" y="228">x₁</text><text class="kucuk" x="20" y="22">x₂</text>
+<line class="cizgi" x1="40" y1="110" x2="173" y2="210" stroke-dasharray="4 3"/>
+<circle class="d2" cx="140" cy="185" r="3"/>
+<text class="kucuk soluk" x="146" y="200">κ = 0,5</text>
+<line class="s1" x1="40" y1="210" x2="240" y2="160"/>
+<circle class="d1" cx="40" cy="210" r="4"/><circle class="d2" cx="240" cy="160" r="5"/>
+<circle class="d1" cx="52.5" cy="206.9" r="2.6"/><circle class="d1" cx="77.5" cy="200.6" r="2.6"/>
+<circle class="d1" cx="102.5" cy="194.4" r="2.6"/><circle class="d1" cx="127.5" cy="188.1" r="2.6"/>
+<circle class="d1" cx="152.5" cy="181.9" r="2.6"/><circle class="d1" cx="177.5" cy="175.6" r="2.6"/>
+<circle class="d1" cx="202.5" cy="169.4" r="2.6"/><circle class="d1" cx="227.5" cy="163.1" r="2.6"/>
+<text class="kucuk" x="46" y="226">x′ = (0, 0)</text>
+<text class="kucuk" x="205" y="150">x = (1,5; 0,5)</text>
+<text class="kucuk soluk" x="150" y="40">x₁ + x₂ ≥ 1: f = 1 (doygun)</text>
+<text class="kucuk soluk" x="44" y="172">f = x₁ + x₂</text>
+<text class="kucuk" x="180" y="246" text-anchor="middle">noktalar: orta nokta kuralı, m = 8</text>
+<line class="eksen" x1="400" y1="210" x2="660" y2="210" marker-end="url(#ok2)"/>
+<line class="eksen" x1="400" y1="210" x2="400" y2="30" marker-end="url(#ok2)"/>
+<text class="kucuk" x="650" y="228">κ</text><text class="kucuk" x="372" y="40">g(κ)</text>
+<polyline class="s1" points="400,210 520,90 640,90"/>
+<line class="ince" x1="520" y1="90" x2="520" y2="210"/>
+<line class="ince" x1="400" y1="90" x2="520" y2="90"/>
+<text class="kucuk" x="392" y="94" text-anchor="end">1</text>
+<text class="kucuk" x="520" y="226" text-anchor="middle">0,5</text>
+<text class="kucuk" x="640" y="226" text-anchor="middle">1</text>
+<text class="kucuk" x="455" y="140" text-anchor="end">g′ = 2</text>
+<text class="kucuk" x="580" y="82" text-anchor="middle">g′ = 0: x'te gradyan 0</text>
+<text class="kucuk soluk" x="530" y="160">∫₀¹ g′ dκ = 1 = f(x) − f(x′)</text>
+</svg>
+<figcaption>Şekil 2. Doygunluk ve bütünleşik gradyanlar (elle örnek). Sol: \(f = \min(1, x_1 + x_2)\); turuncu bölgede \(f = 1\) sabittir. \(x\) doygun bölgededir, orada gradyan 0'dır. Mavi çizgi taban çizgisinden \(x\)'e düz yoldur; noktalar \(m = 8\) orta nokta örnekleridir. Sağ: yol boyunca \(g(\kappa) = f(\gamma(\kappa)) = \min(1, 2\kappa)\). Skorun tamamı yolun ilk yarısında kazanılır; IG bu kazancı \(x_i - x'_i\) oranında özelliklere paylaştırır.</figcaption>
+</figure>
+
+  <h3>4. CAM: küresel ortalama havuzlamalı ağda sınıf etkinleşme haritası</h3>
+  <p>CAM (Class Activation Mapping; Zhou ve ark., Grad-CAM makalesinde [59] olarak anılır) yalnız şu yapıda tanımlıdır: son evrişim çıkışı → küresel ortalama havuzlama (GAP) → doğrusal katman (Grad-CAM §3.1). ResNet-50 tam bu yapıdadır (Soru 1).</p>
+  <ol class="adim">
+    <li><strong>Havuzlama.</strong> \(F^k = \dfrac{1}{Z}\sum_{i,j} A^k_{ij}\) (Grad-CAM denklem 4).</li>
+    <li><strong>Doğrusal katman.</strong> \(Y^c = \sum_k w_k^c F^k + b^c\) (Grad-CAM denklem 5; makale sapmayı yazmaz, biz yazıyoruz).</li>
+    <li><strong>Yerine koy ve toplamları yer değiştir.</strong> Toplamlar sonludur:
+      \[ Y^c = \sum_k w_k^c \frac1Z\sum_{i,j}A^k_{ij} + b^c = \frac1Z\sum_{i,j}\underbrace{\Big(\sum_k w_k^c A^k_{ij}\Big)}_{S^c_{ij}} + b^c . \]</li>
+    <li><strong>Tanım.</strong> \(S^c = \sum_k w_k^c A^k\) sınıf etkinleşme haritasıdır (CAM). Sınıf skoru, CAM'in uzamsal ortalaması artı sapmadır: \(Y^c = \overline{S^c} + b^c\). \((i,j)\) konumunun skora katkısı tam olarak \(S^c_{ij}/Z\)'dir.</li>
+  </ol>
+  <p>Bu bir yaklaşım değil, kesin bir ayrışımdır. Kod bunu ResNet-50'de doğrular: CAM'in ortalaması artı sapma, logite eşittir. Sınırı: yapı farklıysa (VGG'deki gibi tam bağlı katmanlar, altyazı modeli, tespit başı) CAM tanımsızdır; ağ yeniden eğitilmeden uygulanamaz (Grad-CAM §2).</p>
+
+  <h3>5. Grad-CAM: kanal ağırlığı ve ReLU'lu birleşim</h3>
+  <p>Grad-CAM (Grad-CAM §3) başın yapısını şart koşmaz. İki denklemi:</p>
+  \[ \alpha_k^c = \frac{1}{Z}\sum_{i}\sum_{j}\frac{\partial y^c}{\partial A^k_{ij}} \quad (1), \qquad L^c_{\text{Grad-CAM}} = \mathrm{ReLU}\Big(\sum_k \alpha_k^c A^k\Big) \quad (2). \]
+  <p>Bu iki denklemin nereden geldiğini adım adım kuralım.</p>
+  <ol class="adim">
+    <li><strong>Konum katkısı.</strong> Baş \(y^c = h(A)\) olsun, \(h\) türevlenebilir. Başın birinci dereceden pozitif homojen olduğunu varsayalım: \(h(tA) = t\,h(A)\), \(t &gt; 0\) (sapmasız ReLU, doğrusal katman ve havuzlamadan oluşan baş böyledir). Euler özdeşliği (<a href="0003-evrisimin-geri-gecisi.html">Ders 0003</a>, Bölüm 4'teki denetim) bu durumda
+      \[ y^c = \sum_k\sum_{i,j} \frac{\partial y^c}{\partial A^k_{ij}}\,A^k_{ij} = \sum_{i,j}\underbrace{\sum_k g^k_{ij}\,A^k_{ij}}_{r_{ij}} \]
+      verir; \(g^k_{ij} = \partial y^c/\partial A^k_{ij}\). \(r_{ij}\), \((i,j)\) konumunun skora katkısıdır ("gradyan × aktivasyon"). Homojen olmayan başta bu eşitlik birinci dereceden bir yaklaşımdır.</li>
+    <li><strong>Gradyanı kanal başına ortala.</strong> \(g^k_{ij}\) konumdan konuma gürültülü değişir (Bölüm 1'deki sebeple). Grad-CAM her kanalın gradyanını uzamsal ortalamasıyla değiştirir: \(g^k_{ij} \to \bar g^k = \frac1Z\sum_{i,j} g^k_{ij} = \alpha_k^c\). Bu, denklem (1)'dir. Konum katkısı \(r_{ij} \approx \sum_k \alpha_k^c A^k_{ij}\) olur: denklem (2)'nin ReLU'suz hâli.</li>
+    <li><strong>\(\alpha_k^c\)'nin anlamı.</strong> \(k\). kanalın bütün konumlarına aynı küçük \(t\)'yi ekle: \(A \to A + t\,\mathbf{1}_k\). Zincir kuralı: \(\frac{d}{dt}y^c(A + t\mathbf{1}_k)\big|_{t=0} = \sum_{i,j} g^k_{ij} = Z\,\alpha_k^c\). Yani \(\alpha_k^c\), "kanal \(k\) her yerde biraz daha güçlü olsaydı skor ne kadar artardı" sorusunun cevabıdır (\(1/Z\) ölçeğiyle). Makalenin deyişiyle, hedef katmandan sonraki ağın kısmi doğrusallaştırmasıdır (Grad-CAM §3).</li>
+    <li><strong>ReLU.</strong> Pozitif değerler, artırılınca \(y^c\)'yi artıran konumlardır. Negatif değerlerin başka sınıflara ait olması beklenir. ReLU'suz haritalar bazen istenen sınıftan fazlasını gösterir ve yerelleştirmede daha kötüdür (Grad-CAM §3, denklem 2'nin ardındaki açıklama; ablasyon Ek B).</li>
+    <li><strong>Büyütme ve ölçekleme.</strong> \(L^c\), \(u\times v\) boyundadır. İkili doğrusal aradeğerlemeyle girdi boyuna büyütülür ve gösterim için \([0,1]\)'e çekilir (en küçük 0, en büyük 1). Ölçekleme, mutlak büyüklüğü siler: iki görüntünün ya da iki sınıfın haritası mutlak değerle karşılaştırılamaz.</li>
+  </ol>
+  <p>Makale iki seçimi daha not eder: kanal ağırlığında uzamsal en büyük yerine ortalama deneysel olarak daha iyidir (Grad-CAM dipnot 2); \(y^c\) sınıf skoru olmak zorunda değildir, herhangi bir türevlenebilir çıkış olabilir (Grad-CAM §3).</p>
+
+  <h3>6. Grad-CAM, CAM'i özel durum olarak içerir</h3>
+  <p>Grad-CAM §3.1'deki ispatı (denklem 3-11) zincir kuralıyla daha kısa yazalım. Ağ Bölüm 4'teki yapıda olsun.</p>
+  <ol class="adim">
+    <li><strong>Bağımlılık.</strong> \(Y^c = \sum_{k'} w_{k'}^c F^{k'} + b^c\). \(A^k_{ij}\) yalnız \(F^k\)'nin içinde geçer; \(k' \ne k\) için \(F^{k'}\), \(A^k_{ij}\)'ye bağlı değildir.</li>
+    <li><strong>Zincir kuralı.</strong>
+      \[ \frac{\partial Y^c}{\partial A^k_{ij}} = \frac{\partial Y^c}{\partial F^k}\cdot\frac{\partial F^k}{\partial A^k_{ij}} = w_k^c\cdot\frac{1}{Z}. \]
+      Gradyan konumdan bağımsızdır. (Makalenin denklem 6-8'i aynı ilişkiyi \(w_k^c = Z\,\partial Y^c/\partial A^k_{ij}\) biçiminde yazar.)</li>
+    <li><strong>Kanal ağırlığı.</strong> Denklem (1): \(\alpha_k^c = \dfrac1Z\sum_{i,j}\dfrac{w_k^c}{Z} = \dfrac{Z}{Z}\cdot\dfrac{w_k^c}{Z} = \dfrac{w_k^c}{Z}\). (Makalenin denklem 11'i: \(w_k^c = \sum_{i,j}\partial Y^c/\partial A^k_{ij} = Z\alpha_k^c\).)</li>
+    <li><strong>Harita.</strong> ReLU pozitif homojendir: \(a &gt; 0\) için \(\mathrm{ReLU}(az) = a\,\mathrm{ReLU}(z)\). O hâlde
+      \[ L^c_{\text{Grad-CAM}} = \mathrm{ReLU}\Big(\sum_k \frac{w_k^c}{Z} A^k\Big) = \frac1Z\,\mathrm{ReLU}\big(S^c_{\text{CAM}}\big). \]</li>
+    <li><strong>Ölçekleme.</strong> Gösterimdeki en küçük-en büyük ölçeklemesi pozitif sabit çarpanı siler. Grad-CAM haritası, ReLU'dan geçmiş CAM ile birebir aynıdır. \(\blacksquare\)</li>
+  </ol>
+  <p>Grad-CAM daha geniştir: CAM'in tanımsız olduğu başlarda da çalışır. Elle örnekte (Adım 1b) çift doğrusal bir baş \(y = \sum_{ij}A^1_{ij}A^2_{ij}\) için Grad-CAM hesaplanır; bu başta \(w_k\) diye bir şey yoktur. Kodun 2. bölümü ResNet-50'de \(\max|Z\alpha_k^c - w_k^c|\)'yi ve CAM ile \(Z\cdot\)(ReLU öncesi Grad-CAM) farkını ölçer.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: CAM ve Grad-CAM</span>GAP + doğrusal başta \(\partial Y^c/\partial A^k_{ij} = w_k^c/Z\) sabittir; bu yüzden \(\alpha_k^c = w_k^c/Z\) ve \(L^c_{\text{Grad-CAM}} = \frac1Z\mathrm{ReLU}(S^c_{\text{CAM}})\). Genel başta Grad-CAM, konum katkısı \(\sum_k g^k_{ij}A^k_{ij}\)'deki gradyanı kanal başına uzamsal ortalamasıyla değiştirir.</div>
+
+  <h3>7. Hedef katman seçimi ve harita çözünürlüğü</h3>
+  <p>Haritanın boyu, hedef katmanın uzamsal boyudur: \(u = H/s\), \(s\) o katmana kadarki toplam adım. ResNet-50'de \(224\times224\) girdi için:</p>
+  <table>
+    <tr><th>Katman</th><th>Toplam adım \(s\)</th><th>\(A\) şekli</th><th>Bir hücrenin kapladığı alan</th></tr>
+    <tr><td><code>layer2</code></td><td>8</td><td>\((512, 28, 28)\)</td><td>\(8\times8\) piksel</td></tr>
+    <tr><td><code>layer3</code></td><td>16</td><td>\((1024, 14, 14)\)</td><td>\(16\times16\) piksel</td></tr>
+    <tr><td><code>layer4</code></td><td>32</td><td>\((2048, 7, 7)\)</td><td>\(32\times32\) piksel</td></tr>
+  </table>
+  <p>Erken katman daha ince harita verir, ama iki bedeli vardır:</p>
+  <ul>
+    <li><strong>Anlam azalır.</strong> Erken katmanın alıcı alanı (<a href="0002-alici-alan-havuzlama-derinlik-ayrik.html">Ders 0002</a>) küçüktür; kanalları kenar ve doku gibi yerel öznitelikleri kodlar. Grad-CAM haritası erken katmanlara gidildikçe kötüleşir (Grad-CAM dipnot 3).</li>
+    <li><strong>Doğrusallaştırma kabalaşır.</strong> \(\alpha_k^c\), hedef katmandan sonraki ağın doğrusal yaklaşımıdır. Katman ne kadar erkense sonrasında o kadar çok doğrusal olmayan katman vardır; gradyanın uzamsal ortalaması zıt işaretli katkıları birbirine karıştırır ve harita dağınıklaşır ya da büyük kısmı ReLU'da sıfırlanır.</li>
+  </ul>
+  <p>Pratik varsayılan: son evrişim aşaması. Daha ince sınır gerekiyorsa bir aşama önceki katman ya da birden çok katmanın ortalaması denenir; sonuç her zaman silme eğrisiyle denetlenir. Kodun 2. bölümü üç katmanın haritasını çizer (Şekil 4). ViT'de "hedef katman" bir bloğun belirteçleridir; yama ızgarası \(14\times14\)'tür ve harita her zaman bu çözünürlüktedir.</p>
+
+  <h3>8. ViT'de dikkat haritası ve dikkat yayılımı</h3>
+  <ol class="adim">
+    <li><strong>Ham dikkat haritası.</strong> \(l\). blok, \(h\). baş: \(A^{(l,h)} = \mathrm{softmax}\big(Q K^\top/\sqrt{d_k}\big) \in \mathbb{R}^{197\times197}\) (Attention §3.2.1, denklem 1; <a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>). CLS satırının yama sütunları \(A^{(l,h)}_{0,1:197}\), \(14\times14\)'e açılınca "CLS bu katmanda hangi yamalardan bilgi aldı" haritasıdır. Son katmanın CLS satırı sık kullanılır.</li>
+    <li><strong>Neden yanıltır?</strong> İlk bloktan sonra \(j\). belirteç artık \(j\). yama değildir; önceki katmanlarda bütün yamalardan karıştırılmış bir vektördür. Ayrıca artık bağlantı \(z'_l = z_{l-1} + \mathrm{MSA}(\mathrm{LN}(z_{l-1}))\) (ViT denklem 2; MSA çok başlı öz dikkat, LN katman normalizasyonu) bilginin bir kısmını dikkati hiç kullanmadan taşır. Tek katmanın dikkati bu iki etkiyi görmez.</li>
+    <li><strong>Dikkat yayılımı (attention rollout; Abnar, Zuidema, 2020; makale indirilmedi, adla anılır).</strong> Başların ortalaması \(\bar A_l = \frac1{H_b}\sum_h A^{(l,h)}\) (\(H_b\) baş sayısı). Artık bağlantıyı birim matrisle temsil et ve satırları normalize et:
+      \[ \tilde A_l = \tfrac12\,\bar A_l + \tfrac12\, I, \qquad R_0 = I, \qquad R_l = \tilde A_l\,R_{l-1}, \qquad R = \tilde A_M \cdots \tilde A_2\tilde A_1 . \]
+      (\(M\) blok sayısı; ViT-S'de 12.) Harita: \(R_{0,1:197}\), \(14\times14\).</li>
+    <li><strong>Yolların toplamı.</strong> Matris çarpımı yollar üzerinde toplamdır: \((\tilde A_2\tilde A_1)_{0j} = \sum_t (\tilde A_2)_{0t}(\tilde A_1)_{tj}\). CLS'den 2. katmanda \(t\)'ye, oradan 1. katmanda \(j\)'ye giden her yolun ağırlığı çarpılır ve bütün ara belirteçler \(t\) üzerinden toplanır. \(M\) katmanda bu, girdideki \(j\). yamadan çıkıştaki CLS'ye giden bütün yolların toplam ağırlığıdır.</li>
+    <li><strong>Önerme: \(R\) satır-stokastiktir</strong> (elemanlar negatif değil, her satırın toplamı 1).
+      <ul>
+        <li>(a) Softmax satırları negatif değil ve toplamı 1: her \(A^{(l,h)}\) satır-stokastiktir. Ortalamaları \(\bar A_l\) da öyledir: \(\bar A_l\mathbf 1 = \frac1{H_b}\sum_h A^{(l,h)}\mathbf 1 = \mathbf 1\).</li>
+        <li>(b) \(\tilde A_l\mathbf 1 = \tfrac12\bar A_l\mathbf 1 + \tfrac12 I\mathbf 1 = \tfrac12\mathbf 1 + \tfrac12\mathbf 1 = \mathbf 1\); elemanlar negatif değil. (Bu yüzden kodda satır normalizasyonu sayısal bir güvenliktir; tam aritmetikte etkisizdir.)</li>
+        <li>(c) \(P, Q\) satır-stokastikse \((PQ)\mathbf 1 = P(Q\mathbf 1) = P\mathbf 1 = \mathbf 1\) ve negatif olmayan sayıların çarpım toplamı negatif değildir. Tümevarımla \(R_l\) her \(l\) için satır-stokastiktir. \(\blacksquare\)</li>
+      </ul>
+      Yani \(R_{0,:}\) bir olasılık dağılımıdır: CLS'nin son temsilinin girdideki belirteçlere "paylaştırılması". Kod en büyük satır toplamı sapmasını yazar.</li>
+  </ol>
+  <p><strong>Sınırlar.</strong> Dikkat yayılımı kullanışlıdır ama şu varsayımlara dayanır; hepsi yaklaşımdır:</p>
+  <ul>
+    <li><strong>Dikkat ağırlığı katkı değildir.</strong> Değer vektörlerinin büyüklüğü, çıkış izdüşümü \(W^O\), MLP ve LayerNorm hesaba girmez. Büyük ağırlıkla bakılan bir belirtecin değer vektörü küçükse katkısı küçüktür.</li>
+    <li><strong>\(\tfrac12\)-\(\tfrac12\) karışım keyfidir.</strong> Artık yol ile dikkat yolunun gerçek oranı, iki yolun vektör normlarına bağlıdır ve katmandan katmana değişir.</li>
+    <li><strong>Baş ortalaması</strong>, özelleşmiş başları siler.</li>
+    <li><strong>Sınıftan bağımsızdır.</strong> \(R\) hiçbir sınıfa bakmaz; "neden portakal değil de limon?" sorusunu cevaplayamaz. Limon ve portakal için aynı haritayı verir. Sınıfa özgü harita için Grad-CAM, belirteçler \(14\times14\) ızgaraya açılarak ViT'ye uygulanır (kodun 4. bölümü).</li>
+    <li><strong>Derinlikle düzleşir.</strong> Satır-stokastik matrislerin çarpımında satırlar birbirine benzeşir (çarpım rank 1'e yaklaşır); yamalar arasındaki farklar ortalanır ve harita dağınıklaşır. Ortak satırın tekdüze dağılım olması gerekmez; bu yalnız çift-stokastik matrislerde beklenir, dikkat matrisleri ise çift-stokastik değildir. Kod bu görüntüde entropiyi en büyük değer \(\ln 196\) ile karşılaştırır.</li>
+    <li><strong>Yapay belirteçler.</strong> Büyük ViT'lerde bazı arka plan belirteçleri global bilgi deposu olur ve dikkati toplar; harita nesne dışında parlak noktalar gösterir. Kayıt belirteçleri (register tokens) bunun için önerilmiştir (<a href="0013-dino-dinov2-dinov3.html">Ders 0013</a>).</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 680 220" role="img" aria-label="Dikkat yayılımı elle örneği: iki katmanın karışım matrisleri ve çarpımı">
+<text x="95" y="22" text-anchor="middle">Ã₁ = ½A₁ + ½I</text>
+<text x="295" y="22" text-anchor="middle">Ã₂ = ½A₂ + ½I</text>
+<text x="515" y="22" text-anchor="middle">R = Ã₂ Ã₁</text>
+<rect class="kutu" x="20" y="35" width="150" height="96"/>
+<rect class="kutu" x="220" y="35" width="150" height="96"/>
+<rect class="kutu" x="440" y="35" width="150" height="96"/>
+<rect class="zemin1" x="220" y="35" width="150" height="32"/>
+<rect class="zemin3" x="440" y="35" width="150" height="32"/>
+<text class="kucuk" x="45" y="56" text-anchor="middle">0,6</text><text class="kucuk" x="95" y="56" text-anchor="middle">0,3</text><text class="kucuk" x="145" y="56" text-anchor="middle">0,1</text>
+<text class="kucuk" x="45" y="88" text-anchor="middle">0,25</text><text class="kucuk" x="95" y="88" text-anchor="middle">0,75</text><text class="kucuk" x="145" y="88" text-anchor="middle">0</text>
+<text class="kucuk" x="45" y="120" text-anchor="middle">0</text><text class="kucuk" x="95" y="120" text-anchor="middle">0,25</text><text class="kucuk" x="145" y="120" text-anchor="middle">0,75</text>
+<text class="kucuk" x="245" y="56" text-anchor="middle">0,7</text><text class="kucuk" x="295" y="56" text-anchor="middle">0,1</text><text class="kucuk" x="345" y="56" text-anchor="middle">0,2</text>
+<text class="kucuk" x="245" y="88" text-anchor="middle">0</text><text class="kucuk" x="295" y="88" text-anchor="middle">1</text><text class="kucuk" x="345" y="88" text-anchor="middle">0</text>
+<text class="kucuk" x="245" y="120" text-anchor="middle">0,25</text><text class="kucuk" x="295" y="120" text-anchor="middle">0</text><text class="kucuk" x="345" y="120" text-anchor="middle">0,75</text>
+<text class="kucuk" x="465" y="56" text-anchor="middle">0,445</text><text class="kucuk" x="515" y="56" text-anchor="middle">0,335</text><text class="kucuk" x="565" y="56" text-anchor="middle">0,22</text>
+<text class="kucuk" x="465" y="88" text-anchor="middle">0,25</text><text class="kucuk" x="515" y="88" text-anchor="middle">0,75</text><text class="kucuk" x="565" y="88" text-anchor="middle">0</text>
+<text class="kucuk" x="465" y="120" text-anchor="middle">0,15</text><text class="kucuk" x="515" y="120" text-anchor="middle">0,2625</text><text class="kucuk" x="565" y="120" text-anchor="middle">0,5875</text>
+<text x="195" y="88" text-anchor="middle">·</text>
+<text class="kucuk soluk" x="10" y="56" text-anchor="end">0</text><text class="kucuk soluk" x="10" y="88" text-anchor="end">1</text><text class="kucuk soluk" x="10" y="120" text-anchor="end">2</text>
+<text x="405" y="88" text-anchor="middle">→</text>
+<text class="kucuk" x="20" y="160">Ham son katman CLS satırı (A₂): yama 1 → 0,2; yama 2 → 0,4. "Yama 2 daha önemli."</text>
+<text class="kucuk" x="20" y="182">Yayılım CLS satırı (R): yama 1 → 0,335; yama 2 → 0,22. "Yama 1 daha önemli."</text>
+<text class="kucuk soluk" x="20" y="204">Sebep: CLS'nin 1. katmandaki dikkati yama 1'e gitmişti (0,6); 2. katman bu karışımı okur.</text>
+</svg>
+<figcaption>Şekil 3. Dikkat yayılımının elle örneği: 3 belirteç (0 = CLS), 2 katman, tek baş. Mavi satır \(\tilde A_2\)'nin CLS satırıdır; ham \(A_2\) satırı \((0{,}4;\ 0{,}2;\ 0{,}4)\)'tür ve alttaki metin bu ham satırın yama değerlerini (0,2 ve 0,4) kullanır. Yeşil satır yayılımın CLS satırıdır. Her satırın toplamı 1'dir. İki yöntem yamaların sırasını tersine çevirir: tek katmanın dikkati, belirteçlerin önceden karıştığını görmez.</figcaption>
+</figure>
+
+  <h3>9. Sadakat: silme ve ekleme eğrileri</h3>
+  <p>Bir haritanın sadakati (faithfulness), modelin gerçekten o bölgelere dayanıp dayanmadığıdır. Makul görünmek (plausibility) ayrı bir şeydir: insan için anlamlı harita modele sadık olmayabilir (Grad-CAM §5.3, sadakat ile yorumlanabilirlik ödünleşimi). Grad-CAM makalesi sadakati örtme (occlusion) haritasıyla sıra korelasyonu ile ölçer (§5.3). Silme ve ekleme eğrileri (Petsiuk ve ark., 2018, RISE makalesi; adla anılır) aynı fikrin sistematik hâlidir.</p>
+  <ol class="adim">
+    <li><strong>Sırala.</strong> Harita değerine göre pikselleri (ya da blokları) büyükten küçüğe sırala.</li>
+    <li><strong>Silme (deletion).</strong> \(t\in[0,1]\) için en önemli \(t\) oranını taban görüntüyle değiştir (bu derste siyah ve bulanık görüntü; bkz. uyarı kutusu): \(x_t = x\odot(1-m_t) + x'\odot m_t\), \(x'\) taban görüntü (siyahta \(x' = 0\)). Hedef sınıf olasılığı \(p_c(x_t)\)'yi çiz. Sadık harita önce asıl kanıtı siler; olasılık hızla düşer.</li>
+    <li><strong>Ekleme (insertion).</strong> Bulanık görüntüden başla, en önemli pikselleri sırayla gerçek değerine döndür. Sadık harita olasılığı hızla yükseltir.</li>
+    <li><strong>Eğrinin altındaki alan.</strong> \(\mathrm{AUC} = \int_0^1 p_c(x_t)\,dt\). \(N\) eşit adımda yamuk kuralı: \(\mathrm{AUC}\approx \frac1N\sum_{s=0}^{N-1}\frac{p_s + p_{s+1}}{2}\). Silmede düşük, eklemede yüksek AUC iyidir. Referans her zaman rastgele sıradır.</li>
+  </ol>
+  <div class="kutu uyari"><span class="etiket">Dağılım dışı bozma</span>Rastgele dağılmış tek tek siyah pikseller doğal görüntüde yoktur. Ağ bu "tuz-biber" deseni karşısında olasılığı sebepsiz yere düşürür; rastgele sıranın silme eğrisi yapay olarak iyi görünür. Bitişik bölge silen yöntem (Grad-CAM) ise doğal görünümlü bir görüntü bırakır. Karşılaştırma bu yüzden yönteme değil, bozmaya göre değişir. Bu derste silme \(8\times8\) bloklarla ve iki taban değerle yapılır: siyaha silme ve bulanığa silme (silinen blok, görüntünün bulanık hâliyle değiştirilir). Kod piksel düzeyindeki sonucu da yazar. Ölçüm şunu gösterir: siyaha silmede blok kullanmak bile yetmez, rastgele sıra Grad-CAM'den düşük AUC alır; bulanığa silmede ve eklemede Grad-CAM rastgeleden açıkça iyidir. Bulanık değiştirme doğal görüntüye daha yakın kalır; siyah bloklar ise ağın hiç görmediği keskin kenarlar üretir.</div>
+
+  <h3>10. Akıl sağlığı denetimi: ağırlıklar rastgeleleşince harita değişmeli</h3>
+  <p>Adebayo ve ark. (2018, "Sanity Checks for Saliency Maps"; adla anılır) basit bir şart koyar: açıklama modele bağlıysa, model değişince açıklama da değişmelidir.</p>
+  <ol class="adim">
+    <li><strong>Kademeli rastgeleleştirme.</strong> Eğitilmiş ağın katmanlarını üstten alta sırayla yeniden ilklendir: önce <code>fc</code>, sonra <code>layer4</code>, …, en son kök. Her adımda haritayı yeniden hesapla. Hedef sınıf sabit tutulur.</li>
+    <li><strong>Benzerliği ölç.</strong> Spearman sıra korelasyonu: iki haritanın değerleri sıra numarasına çevrilir, sıralar arasında Pearson korelasyonu alınır. Eşitlik yoksa \(\rho = 1 - \dfrac{6\sum_i d_i^2}{n(n^2-1)}\), \(d_i\) iki sıradaki fark. Sıra korelasyonu ölçek farkından etkilenmez.</li>
+    <li><strong>Karar.</strong> Model rastgeleleştikçe \(|\rho|\) düşmelidir. Düşmüyorsa harita girdinin kendisini (kenarları, parlaklığı) gösteriyordur. Kontrol olarak modelden bağımsız bir Sobel kenar haritası kullanılır: \(\rho = 1\) kalır, testi her zaman geçemez.</li>
+  </ol>
+  <p>Adebayo ve ark. ayrıca veri rastgeleleştirme testini önerir: aynı ağı rastgele etiketlerle eğit; harita gerçek etiketli ağınkine benziyorsa, harita etiket-girdi ilişkisini anlatmıyordur. "Gradyan × girdi" gibi girdiyle çarpılan yöntemler girdinin kenarlarını taşıdığı için kısmen başarısız olur.</p>
+
+  <h3>11. Güvenlik kamerası örneği: zaman damgası ve arka plan kestirmesi</h3>
+  <ol class="adim">
+    <li><strong>Kurulum.</strong> Görev: kare "otomobil" mi "kamyon" mu? Veri iki kaynaktan gelir. Kamyon görüntülerinin çoğu (%90) yükleme alanındaki kameradan gelir ve bu kameranın kayıt cihazı sol üst köşeye zaman damgası basar. Otomobil görüntüleri damgasız arşivden gelir. \(s\in\{0,1\}\) damganın varlığı olsun.</li>
+    <li><strong>Damga etiketi ele verir.</strong> Eğitim kümesinde \(P(s=1\mid \text{kamyon}) = 0{,}9\), \(P(s=1\mid\text{otomobil}) = 0\). Bayes kuralı: \(P(\text{kamyon}\mid s=1) = \dfrac{0{,}9\cdot P(\text{kamyon})}{0{,}9\cdot P(\text{kamyon}) + 0} = 1\). Damga görülen her kare kesin kamyondur.</li>
+    <li><strong>Neden öğrenilir?</strong> Damga sabit konumda birkaç parlak pikseldir; tek bir evrişim kanalı onu bulur. Araç biçimini ayırmak çok daha zordur. Gradyan inişi kaybı en hızlı düşüren özelliği önce öğrenir; kolay ve neredeyse kesin bir ipucu varken zor özelliğe yatırım azalır. Buna kestirme öğrenme denir.</li>
+    <li><strong>Sahada ne olur?</strong> Kurulumda bütün kameralar damga basar (ya da hiçbiri basmaz). \(P(s\mid y)\) değişir: bu bir dağılım kaymasıdır. Model damgalı otomobillere "kamyon" der. Test kümesi eğitimle aynı kaynaktan geldiği için bu hata doğrulukta görünmez.</li>
+    <li><strong>Haritayla yakala.</strong> Damga bölgesini bir kutu \(B\) ile işaretle. Grad-CAM kütlesinin kutudaki payı \(\pi = \sum_{(i,j)\in B}L_{ij}\big/\sum_{i,j}L_{ij}\), kutunun alan payı \(|B|/(HW)\) ile karşılaştırılır. Oran 1'den çok büyükse model kutuya bakıyordur. Bu oran tek başına yanıltabilir: Grad-CAM kaba bir haritadır ve büyütme kütleyi kutunun dışına da yayar. Bu yüzden kod, aynı görüntülerde damgasız veriyle eğitilmiş "temiz" modelin payını kontrol olarak ölçer. Karar kuralı: sızıntılı modelin payı temiz modelinkinin 2 katını aşarsa model damgaya bakıyordur.</li>
+    <li><strong>Düzelt.</strong> (a) Ön işlemede damga bölgesini hem eğitimde hem çıkarımda maskele ya da kırp. (b) Kümeleri kaynağa (kamera, kayıt cihazı) göre böl: test kamerası eğitimde hiç görülmesin. (c) Damgayı rastgele olarak her iki sınıfa da bas: ipucu etiketle ilişkisiz kalır. (d) Her sınıftan rastgele örneklerin haritasına düzenli bak.</li>
+  </ol>
+  <p><strong>Arka plan kestirmesi</strong> aynı mantıkla oluşur: kamyonlar hep yükleme rampasında, otomobiller hep otoparkta çekildiyse model rampayı öğrenir. Harita bu kez kutuda değil, aracın dışında yoğunlaşır. Denetim de aynıdır: nesne kutusunun içindeki kütle payı. Grad-CAM makalesindeki "doktor-hemşire" örneği (Grad-CAM §6.3) aynı olgunun insan görüntüsündeki biçimidir.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Beş küçük hesap. Her ara sonucu kâğıda yaz; kodun 1. bölümü aynı sayıları basar.</p>
+
+  <h3>Adım 1: Grad-CAM ve CAM, iki kanal, \(2\times2\) harita</h3>
+  \[ A^1 = \begin{pmatrix}1&amp;0\\2&amp;1\end{pmatrix},\quad A^2 = \begin{pmatrix}0&amp;3\\1&amp;0\end{pmatrix},\quad w^c = (2,\,-1),\quad b^c = 0,\quad Z = 4. \]
+  <ul>
+    <li>GAP: \(F^1 = (1+0+2+1)/4 = 1\), \(F^2 = (0+3+1+0)/4 = 1\). Skor: \(y^c = 2\cdot1 + (-1)\cdot1 = 1\).</li>
+    <li>Gradyan (Bölüm 6, adım 2): \(\partial y^c/\partial A^1_{ij} = w_1/Z = 2/4 = 0{,}5\); \(\partial y^c/\partial A^2_{ij} = -1/4 = -0{,}25\). Dört konumda da aynı.</li>
+    <li>Kanal ağırlığı (denklem 1): \(\alpha_1 = \frac14(0{,}5\cdot4) = 0{,}5\), \(\alpha_2 = -0{,}25\). \(Z\alpha = (2, -1) = w^c\).</li>
+    <li>ReLU öncesi: \(0{,}5A^1 - 0{,}25A^2 = \begin{pmatrix}0{,}5 - 0 &amp; 0 - 0{,}75\\ 1 - 0{,}25 &amp; 0{,}5 - 0\end{pmatrix} = \begin{pmatrix}0{,}5&amp;-0{,}75\\0{,}75&amp;0{,}5\end{pmatrix}\).</li>
+    <li>Grad-CAM (denklem 2): \(\begin{pmatrix}0{,}5&amp;0\\0{,}75&amp;0{,}5\end{pmatrix}\).</li>
+    <li>CAM: \(2A^1 - A^2 = \begin{pmatrix}2&amp;-3\\3&amp;2\end{pmatrix}\). Bu, ReLU öncesi haritanın tam \(Z = 4\) katıdır. CAM'in ortalaması \((2-3+3+2)/4 = 1 = y^c - b^c\) (Bölüm 4, adım 4).</li>
+    <li>Ölçekleme: Grad-CAM \(/0{,}75\) → \(\begin{pmatrix}0{,}667&amp;0\\1&amp;0{,}667\end{pmatrix}\); \(\mathrm{ReLU}(\text{CAM})/3\) → aynı matris. İki yöntem bu başta ayırt edilemez.</li>
+  </ul>
+
+  <h3>Adım 2: CAM'in tanımsız olduğu baş</h3>
+  <p>Aynı \(A^1, A^2\); baş çift doğrusal: \(y = \sum_{ij}A^1_{ij}A^2_{ij} = 1\cdot0 + 0\cdot3 + 2\cdot1 + 1\cdot0 = 2\). Burada \(w_k\) yoktur, CAM yazılamaz.</p>
+  <ul>
+    <li>\(\partial y/\partial A^1 = A^2\), \(\partial y/\partial A^2 = A^1\). Gradyan artık konuma bağlıdır.</li>
+    <li>\(\alpha_1 = \mathrm{ort}(A^2) = (0+3+1+0)/4 = 1\), \(\alpha_2 = \mathrm{ort}(A^1) = 1\).</li>
+    <li>Grad-CAM: \(\mathrm{ReLU}(A^1 + A^2) = \begin{pmatrix}1&amp;3\\3&amp;1\end{pmatrix}\).</li>
+    <li>Not: bu baş ikinci dereceden homojendir; Euler özdeşliği \(\sum g\odot A = 2y = 4\) verir (\(\sum A^2\odot A^1 + \sum A^1\odot A^2 = 2 + 2\)). Haritanın toplamı (8) skora eşit değildir: Grad-CAM genel başta göreli bir haritadır.</li>
+  </ul>
+
+  <h3>Adım 3: doygunluk ve bütünleşik gradyanlar</h3>
+  <p>\(f(x) = 1 - \mathrm{ReLU}(1 - x_1 - x_2) = \min(1, x_1 + x_2)\), \(x = (1{,}5;\ 0{,}5)\), taban çizgisi \(x' = (0, 0)\). Şekil 2.</p>
+  <ul>
+    <li>\(f(x) = \min(1, 2) = 1\), \(f(x') = 0\). Fark 1.</li>
+    <li>Gradyan: \(1 - x_1 - x_2 = -1 &lt; 0\), ReLU kapalı; \(\nabla f(x) = (0, 0)\). Gradyan × girdi de \((0, 0)\).</li>
+    <li>Yol: \(\gamma(\kappa) = (1{,}5\kappa;\ 0{,}5\kappa)\), toplam \(s = 2\kappa\). \(\partial f/\partial x_i = 1\) eğer \(2\kappa &lt; 1\), değilse 0. (Tam \(2\kappa = 1\) noktasında PyTorch \(\mathrm{ReLU}'(0) = 0\) alır.)</li>
+    <li>Tam integral: \(\int_0^1 [2\kappa &lt; 1]\,d\kappa = 0{,}5\). \(\mathrm{IG} = (1{,}5\cdot0{,}5;\ 0{,}5\cdot0{,}5) = (0{,}75;\ 0{,}25)\). Toplam \(1 = f(x) - f(x')\): tamlık.</li>
+    <li>Sağ uç kuralı, \(m = 4\): \(\kappa = 0{,}25;\ 0{,}5;\ 0{,}75;\ 1\) → \(s = 0{,}5;\ 1;\ 1{,}5;\ 2\) → gradyan \(1, 0, 0, 0\) → ortalama \(0{,}25\) → \(\mathrm{IG} = (0{,}375;\ 0{,}125)\), toplam \(0{,}5\): %50 tamlık hatası.</li>
+    <li>Orta nokta kuralı, \(m = 4\): \(\kappa = 0{,}125;\ 0{,}375;\ 0{,}625;\ 0{,}875\) → \(s = 0{,}25;\ 0{,}75;\ 1{,}25;\ 1{,}75\) → gradyan \(1, 1, 0, 0\) → ortalama \(0{,}5\) → \(\mathrm{IG} = (0{,}75;\ 0{,}25)\): tam sonuç. Kırılma noktası (\(\kappa = 0{,}5\)) alt aralık sınırına denk geldiği için hata 0'dır; genel durumda öyle değildir.</li>
+  </ul>
+
+  <h3>Adım 4: dikkat yayılımı, 3 belirteç, 2 katman</h3>
+  \[ A_1 = \begin{pmatrix}0{,}2&amp;0{,}6&amp;0{,}2\\0{,}5&amp;0{,}5&amp;0\\0&amp;0{,}5&amp;0{,}5\end{pmatrix},\qquad A_2 = \begin{pmatrix}0{,}4&amp;0{,}2&amp;0{,}4\\0&amp;1&amp;0\\0{,}5&amp;0&amp;0{,}5\end{pmatrix}. \]
+  <ul>
+    <li>\(\tilde A_1 = \tfrac12A_1 + \tfrac12I\): ilk satır \((0{,}1 + 0{,}5;\ 0{,}3;\ 0{,}1) = (0{,}6;\ 0{,}3;\ 0{,}1)\); ikinci \((0{,}25;\ 0{,}25+0{,}5;\ 0) = (0{,}25;\ 0{,}75;\ 0)\); üçüncü \((0;\ 0{,}25;\ 0{,}25 + 0{,}5) = (0;\ 0{,}25;\ 0{,}75)\).</li>
+    <li>\(\tilde A_2\): \((0{,}7;\ 0{,}1;\ 0{,}2)\), \((0;\ 1;\ 0)\), \((0{,}25;\ 0;\ 0{,}75)\).</li>
+    <li>\(R = \tilde A_2\tilde A_1\), ilk satır: \(0{,}7\cdot(0{,}6;\ 0{,}3;\ 0{,}1) + 0{,}1\cdot(0{,}25;\ 0{,}75;\ 0) + 0{,}2\cdot(0;\ 0{,}25;\ 0{,}75)\) \(= (0{,}42 + 0{,}025 + 0;\ 0{,}21 + 0{,}075 + 0{,}05;\ 0{,}07 + 0 + 0{,}15) = (0{,}445;\ 0{,}335;\ 0{,}22)\). Toplam 1.</li>
+    <li>Üçüncü satır: \(0{,}25\cdot(0{,}6;\ 0{,}3;\ 0{,}1) + 0{,}75\cdot(0;\ 0{,}25;\ 0{,}75) = (0{,}15;\ 0{,}2625;\ 0{,}5875)\). Toplam 1.</li>
+    <li>Karşılaştırma (Şekil 3): ham son katman CLS satırı yama 2'ye (0,4) yama 1'den (0,2) fazla bakar; yayılım yama 1'e (0,335) yama 2'den (0,22) fazla pay verir.</li>
+  </ul>
+
+  <h3>Adım 5: silme eğrisinin alanı</h3>
+  <p>Beş nokta, \(t = 0;\ 0{,}25;\ 0{,}5;\ 0{,}75;\ 1\), adım \(\Delta t = 0{,}25\). Yamuk kuralı: \(\mathrm{AUC} = \Delta t\,\big(\tfrac{p_0}{2} + p_1 + p_2 + p_3 + \tfrac{p_4}{2}\big)\).</p>
+  <ul>
+    <li>İyi harita, \(p = (0{,}9;\ 0{,}3;\ 0{,}1;\ 0{,}05;\ 0{,}02)\): \(0{,}25\,(0{,}45 + 0{,}3 + 0{,}1 + 0{,}05 + 0{,}01) = 0{,}25\cdot0{,}91 = 0{,}2275\).</li>
+    <li>Rastgele sıra, \(p = (0{,}9;\ 0{,}8;\ 0{,}6;\ 0{,}3;\ 0{,}02)\): \(0{,}25\,(0{,}45 + 0{,}8 + 0{,}6 + 0{,}3 + 0{,}01) = 0{,}25\cdot2{,}16 = 0{,}54\).</li>
+  </ul>
+  <p>İki eğri aynı noktada başlar ve aynı noktada biter; fark aradaki düşüş hızıdır. Silme AUC'u yalnız bir sıralamayı değerlendirir; haritanın mutlak değerlerine bakmaz.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0010_gradcam_yorumlama.py</code>. Çalıştırma (GPU kuralı, tek GPU süreci):</p>
+<pre><code>asama-5\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe asama-5\kod\0010_gradcam_yorumlama.py</code></pre>
+  <p>Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, timm 1.0.31, <code>grad-cam</code> 1.5.7 (bu ders için aynı ortama <code>pip install grad-cam</code> ile kuruldu; bağımlılık olarak <code>ttach</code> 0.0.3 ve <code>opencv-python-headless</code> 5.1.0.95 geldi), OpenCV 5.1, NumPy 2.5.4, SciPy, Matplotlib 3.11.2. GPU: RTX 5070 Ti. Süre 36 saniye, tepe GPU belleği 2,27 GiB. Tohum sabit. 7. bölümdeki eğitim cuDNN belirlenimci kipte koşar (<code>cudnn.deterministic = True</code>, <code>benchmark = False</code>); bu ayar olmadan GPU'da eğitim belirlenimci değildir ve sayılar koşudan koşuya birkaç yüzde değişir. Aynı makinede iki koşu 7. bölümde aynı sayıları verdi; 3. bölümdeki IG toplamları son basamakta (\(10^{-4}\)) oynayabilir. TF32 kapalıdır: iki ayrı ileri geçişin sayıları karşılaştırılabilsin.</p>
+  <p><strong>Ağırlıklar ve lisans.</strong> ResNet-50: torchvision <code>IMAGENET1K_V1</code> (resmî torchvision deposu, BSD-3 lisanslı kütüphane; ağırlıklar ImageNet üzerinde eğitilmiştir, ImageNet'in kullanım koşulları geçerlidir). Kaynak notu timm <code>resnet50</code> adını verir; bu ders torchvision sürümünü seçer, çünkü <code>fc</code> katmanı CAM denetimi için doğrudan erişilir ve <code>pytorch-grad-cam</code> belgeleri bu modeli kullanır. ViT-S/16: timm <code>vit_small_patch16_224</code> (Hugging Face <code>timm/</code> resmî deposu, Apache-2.0). İkisi de ilk çalıştırmada <code>asama-5/agirlik/</code> altına iner. Görüntüler <code>asama-4/veri/opencv/</code> örnekleridir (<code>fruits.jpg</code>, <code>messi5.jpg</code>, <code>baboon.jpg</code>); en-boy oranı korunmadan \(224\times224\)'e küçültülür. CIFAR-10: <code>asama-5/veri</code>.</p>
+  <p><strong>Yardımcı parçalar.</strong></p>
+  <ul>
+    <li><code>Normalize</code>: modeli sarar; girdi ham \([0,1]\) piksel. Bütün bozmalar ham uzayda kalır.</li>
+    <li><code>girdi_gradyani(model, x, c)</code>: batch'teki her örnek için \(\partial y^c/\partial x\). Skorları toplayıp tek <code>autograd.grad</code> çağrısı yapar; örnekler birbirini etkilemediği için toplamın gradyanı, her örneğin kendi gradyanıdır (<code>eval()</code> kipinde BatchNorm örnekleri karıştırmaz).</li>
+    <li><code>gradcam_sifirdan(model, katman, x, c)</code>: ileri kanca çıkış tensörünü \(A\) saklar ve ona <code>register_hook</code> ile gradyan kancası takar. <code>y.backward()</code> sonrası denklem (1) <code>dA.sum((1,2))/Z</code>, denklem (2) <code>(alfa*A).sum(0).clamp(min=0)</code>. Kanca <code>finally</code> içinde sökülür; yoksa sonraki her ileri geçişte yeniden çalışır.</li>
+    <li><code>kutuphane_gibi(h)</code>: <code>pytorch-grad-cam</code>'in ölçekleme yolunu taklit eder: min-max, <code>cv2.resize</code>, yeniden min-max.</li>
+    <li><code>saliency</code>, <code>smoothgrad</code>, <code>ig</code>: Bölüm 1-3'ün formülleri. <code>ig</code> orta nokta kuralını kullanır, yolu 16'lık parçalarla işler ve tamlık için \(f(x) - f(x')\)'i de döndürür.</li>
+    <li><code>yayilim(dikkatler)</code>: Bölüm 8'deki \(R_l = \tilde A_l R_{l-1}\). Dikkat matrisleri, timm'in birleşik çekirdeği kapatılarak (<code>fused_attn = False</code>) <code>attn_drop</code> modülüne takılan ileri kancayla alınır; çıkarımda dropout birim işlemdir, girdisi softmax'ın kendisidir.</li>
+    <li><code>egri(x, harita, c, baslangic, hedef, blok)</code>: harita \(8\times8\) blok ortalamasıyla küçültülür, bloklar sıralanır; 51 noktadaki görüntüler 17'lik parçalarla tek seferde değerlendirilir.</li>
+    <li><code>KucukCNN</code>: 5 evrişim + GAP + doğrusal katman; CAM'in istediği yapı. <code>damga</code>: <code>cv2.putText</code> ile sol üst köşeye "12:04".</li>
+  </ul>
+  <p><strong>Bölümler ve eşikler.</strong></p>
+  <ol>
+    <li>Elle örnekler (float64, CPU). Elle hesapla birebir aynı sayılar.</li>
+    <li>ResNet-50 Grad-CAM: \(\max|Z\alpha - w_{fc}|\) eşik \(10^{-5}\); <code>pytorch-grad-cam</code> ile en büyük fark, eşik \(10^{-4}\); sınıf ayırt ediciliği; üç hedef katman.</li>
+    <li>Girdi gradyanı ve SmoothGrad kararlılığı (Spearman); IG tamlık hatası, \(m = 256\)'da eşik %5, iki taban çizgisi.</li>
+    <li>ViT: birleşik ve açık dikkatin logit farkı, eşik \(10^{-3}\); yayılımın satır toplamı; entropi; ViT Grad-CAM ile sınıf karşılaştırması.</li>
+    <li>Silme ve ekleme: 3 görüntü, 50 adım, \(8\times8\) blok. Üç ölçü: siyaha silme, bulanığa silme, bulanıktan ekleme. Her biri için eşik: Grad-CAM'in AUC'u rastgele sıradan iyi olmalı (silmede küçük, eklemede büyük). Üç sonuç da ayrı yazılır.</li>
+    <li>Akıl sağlığı: kademeli rastgeleleştirme; bütün ağ rastgele iken Grad-CAM için \(|\rho| &lt; 0{,}5\).</li>
+    <li>Zaman damgası: iki model, üç test kümesi; sızıntılı modelin kutudaki Grad-CAM payı temiz modelinkinin 2 katını aşarsa "model damgaya bakıyor".</li>
+  </ol>
+<pre><code>"""Ders 0010 — Görü modellerini yorumlama: Grad-CAM ve dikkat haritaları.
+
+Bölümler:
+  1. Elle örnekler: Grad-CAM ve CAM (2 kanal, 2x2), doygunluk ve bütünleşik
+     gradyanlar, dikkat yayılımı (3 belirteç, 2 katman), silme eğrisinin alanı
+  2. ResNet-50'de Grad-CAM sıfırdan (hook): CAM'in özel durum olması,
+     pytorch-grad-cam ile karşılaştırma, sınıf ayırt ediciliği, hedef katman
+  3. Girdi gradyanı (saliency), SmoothGrad, bütünleşik gradyanlar:
+     tamlık hatası adım sayısına göre, iki taban çizgisi
+  4. ViT-S/16'da dikkat haritası ve dikkat yayılımı; ViT Grad-CAM ile karşılaştırma
+  5. Silme ve ekleme eğrileri (sadakat)
+  6. Akıl sağlığı denetimi: ağırlıkları üstten alta rastgeleleştirme
+  7. Güvenlik kamerası örneği: zaman damgasına bakan model (kestirme öğrenme)
+GPU, gpu_calistir.py ile çalıştırılır. Tohum sabit; 7. bölümde cuDNN belirlenimci kipte.
+Ağırlıklar asama-5/agirlik altına iner.
+"""
+import importlib.metadata
+import os
+import time
+from pathlib import Path
+
+KOK = Path(__file__).resolve().parents[2]                 # ml-yol-haritasi
+os.environ.setdefault("TORCH_HOME", str(KOK / "asama-5/agirlik/torch"))
+os.environ.setdefault("HF_HOME", str(KOK / "asama-5/agirlik/hf"))
+
+import cv2
+import matplotlib
+matplotlib.use("Agg")                                     # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+import scipy.stats
+import timm
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchvision
+from torchvision.models import ResNet50_Weights, resnet50
+from pytorch_grad_cam import GradCAM
+from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
+
+t_bas = time.time()
+CIKTI = KOK / "asama-5/kod/cikti"
+CIKTI.mkdir(exist_ok=True)
+GORUNTU = KOK / "asama-4/veri/opencv"
+CIHAZ = "cuda" if torch.cuda.is_available() else "cpu"
+torch.manual_seed(0)
+np.random.seed(0)
+# TF32 kapalı: iki ayrı ileri geçiş (bizim kod ve kütüphane) aynı float32 sonucu versin
+torch.backends.cudnn.allow_tf32 = False
+torch.backends.cuda.matmul.allow_tf32 = False
+np.set_printoptions(precision=4, suppress=True)
+print(f"torch {torch.__version__}, torchvision {torchvision.__version__}, timm {timm.__version__}, "
+      f"grad-cam {importlib.metadata.version('grad-cam')}, "
+      f"cihaz {CIHAZ}")
+
+
+# ================================================================ yardımcılar
+class Normalize(nn.Module):
+    """[0, 1] aralığındaki RGB girdiyi normalize edip modele verir.
+
+    Bütün bozmalar (gürültü, taban çizgisi, silme) ham piksel uzayında yapılır;
+    normalizasyon modelin bir parçası olur."""
+
+    def __init__(self, model, ort, ss):
+        super().__init__()
+        self.m = model
+        self.register_buffer("ort", torch.tensor(ort).view(1, 3, 1, 1))
+        self.register_buffer("ss", torch.tensor(ss).view(1, 3, 1, 1))
+
+    def forward(self, x):
+        return self.m((x - self.ort) / self.ss)
+
+
+def goruntu_oku(ad, boy=224):
+    """BGR dosyayı oku, boy x boy'a küçült (en-boy oranı korunmaz), RGB [0,1] tensör."""
+    b = cv2.imread(str(GORUNTU / ad))
+    r = cv2.cvtColor(cv2.resize(b, (boy, boy), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+    return torch.from_numpy(r).permute(2, 0, 1).float().div(255).unsqueeze(0)
+
+
+def girdi_gradyani(model, x, c):
+    """y^c'nin girdiye göre gradyanı. x: (B, 3, H, W); her örnek için aynı sınıf c."""
+    x = x.clone().requires_grad_(True)
+    y = model(x)[:, c].sum()                              # toplam: örnekler bağımsız
+    (g,) = torch.autograd.grad(y, x)
+    return g
+
+
+def olcekle(h):
+    """Haritayı [0, 1]'e çek (en küçük 0, en büyük 1). Sabit haritada sıfır döner."""
+    h = h - h.min()
+    return h / (h.max() + 1e-12)
+
+
+def spearman(a, b):
+    """İki haritanın sıra korelasyonu; biri sabitse tanımsız (nan)."""
+    a, b = np.ravel(a), np.ravel(b)
+    if a.std() == 0 or b.std() == 0:
+        return float("nan")
+    return float(scipy.stats.spearmanr(a, b).statistic)
+
+
+# ================================================================ 1. elle örnekler
+print("\n=== 1. Elle örnekler ===")
+# 1a. Grad-CAM ve CAM: iki kanal, 2x2 öznitelik haritası
+A = torch.tensor([[[1., 0.], [2., 1.]],
+                  [[0., 3.], [1., 0.]]], dtype=torch.float64, requires_grad=True)
+w = torch.tensor([2., -1.], dtype=torch.float64)          # sınıf c'nin GAP-doğrusal ağırlıkları
+y = (w * A.mean(dim=(1, 2))).sum()                        # y^c = sum_k w_k * GAP(A^k)
+(dA,) = torch.autograd.grad(y, A)
+Z = 4
+alfa = dA.sum(dim=(1, 2)) / Z                             # denklem (1)
+on_relu = (alfa.view(2, 1, 1) * A.detach()).sum(0)
+gradcam = on_relu.clamp(min=0)                            # denklem (2)
+cam = (w.view(2, 1, 1) * A.detach()).sum(0)               # CAM: sum_k w_k A^k
+print("y^c =", y.item())
+print("dy/dA^1 =", dA[0].numpy().ravel(), " dy/dA^2 =", dA[1].numpy().ravel())
+print("alfa =", alfa.numpy(), " Z * alfa =", (Z * alfa).numpy(), " w =", w.numpy())
+print("ReLU öncesi harita =", on_relu.numpy().ravel(), " Grad-CAM =", gradcam.numpy().ravel())
+print("CAM =", cam.numpy().ravel(), " CAM / (Z * ReLU öncesi) =", (cam / (Z * on_relu)).numpy().ravel())
+
+# 1b. CAM'in tanımsız olduğu bir baş: y = sum_ij A^1_ij A^2_ij (çift doğrusal)
+A2 = A.detach().clone().requires_grad_(True)
+y2 = (A2[0] * A2[1]).sum()
+(dA2,) = torch.autograd.grad(y2, A2)
+alfa2 = dA2.sum(dim=(1, 2)) / Z
+print("çift doğrusal baş: y =", y2.item(), " alfa =", alfa2.numpy(),
+      " Grad-CAM =", (alfa2.view(2, 1, 1) * A2.detach()).sum(0).clamp(min=0).numpy().ravel())
+
+# 1c. Doygunluk: f(x) = 1 - ReLU(1 - x1 - x2) = min(1, x1 + x2)
+def f_doy(x):
+    return 1 - F.relu(1 - x[..., 0] - x[..., 1])
+
+x = torch.tensor([1.5, 0.5], dtype=torch.float64, requires_grad=True)
+(gx,) = torch.autograd.grad(f_doy(x), x)
+print("doygunluk: f(x) =", f_doy(x).item(), " f(0) =", f_doy(torch.zeros(2, dtype=torch.float64)).item(),
+      " gradyan =", gx.numpy(), " gradyan*girdi =", (gx * x.detach()).numpy())
+
+
+def ig_kural(f, x, taban, m, kural):
+    """Bütünleşik gradyanlar, m adımlı Riemann toplamı. kural: 'sag' ya da 'orta'."""
+    s = torch.arange(1, m + 1, dtype=torch.float64)
+    a = s / m if kural == "sag" else (s - 0.5) / m
+    yol = (taban + a.view(-1, 1) * (x - taban)).requires_grad_(True)
+    (g,) = torch.autograd.grad(f(yol).sum(), yol)
+    return (x - taban) * g.mean(0), a
+
+
+for kural in ("sag", "orta"):
+    ig, a = ig_kural(f_doy, x.detach(), torch.zeros(2, dtype=torch.float64), 4, kural)
+    print(f"IG m=4 kural={kural}: yol kesri κ = {a.numpy()} -&gt; IG = {ig.numpy()}, toplam = {ig.sum().item():.4f}")
+ig, _ = ig_kural(f_doy, x.detach(), torch.zeros(2, dtype=torch.float64), 1000, "orta")
+print("IG m=1000 orta:", ig.numpy(), " toplam =", round(ig.sum().item(), 6), " f(x)-f(0) = 1.0")
+
+# 1d. Dikkat yayılımı: 3 belirteç (0 = CLS), 2 katman, tek baş
+A_1 = np.array([[0.2, 0.6, 0.2], [0.5, 0.5, 0.0], [0.0, 0.5, 0.5]])
+A_2 = np.array([[0.4, 0.2, 0.4], [0.0, 1.0, 0.0], [0.5, 0.0, 0.5]])
+I3 = np.eye(3)
+At1, At2 = 0.5 * A_1 + 0.5 * I3, 0.5 * A_2 + 0.5 * I3
+R = At2 @ At1
+print("Ã1 =\n", At1, "\nÃ2 =\n", At2, "\nR = Ã2 Ã1 =\n", R)
+print("satır toplamları:", R.sum(1), " CLS satırı (yamalar 1, 2):", R[0, 1:], " ham son katman:", A_2[0, 1:])
+
+# 1e. Silme eğrisinin alanı (yamuk kuralı)
+kesir = np.linspace(0, 1, 5)
+p_iyi = np.array([0.9, 0.3, 0.1, 0.05, 0.02])
+p_rast = np.array([0.9, 0.8, 0.6, 0.3, 0.02])
+print("silme AUC: iyi harita", round(np.trapezoid(p_iyi, kesir), 4),
+      " rastgele sıra", round(np.trapezoid(p_rast, kesir), 4))
+
+
+# ================================================================ 2. Grad-CAM (ResNet-50)
+print("\n=== 2. Grad-CAM sıfırdan (ResNet-50, IMAGENET1K_V1) ===")
+agirlik = ResNet50_Weights.IMAGENET1K_V1
+SINIF = agirlik.meta["categories"]
+r50 = Normalize(resnet50(weights=agirlik), (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)).eval().to(CIHAZ)
+for p in r50.parameters():
+    p.requires_grad_(False)                               # yalnız girdiye/aktivasyona gradyan
+
+goruntuler = {ad: goruntu_oku(ad).to(CIHAZ) for ad in ("fruits.jpg", "messi5.jpg", "baboon.jpg")}
+with torch.no_grad():
+    for ad, xg in goruntuler.items():
+        p = r50(xg).softmax(1)[0]
+        t = p.topk(3)
+        print(f"{ad:11s}", ", ".join(f"{SINIF[i]} ({i}) {v:.3f}" for v, i in zip(t.values.tolist(), t.indices.tolist())))
+
+
+def gradcam_sifirdan(model, katman, x, c):
+    """Hook'larla Grad-CAM. Dönüş: ReLU'lu harita (h, w), ReLU öncesi harita, alfa, A."""
+    kayit = {}
+
+    def ileri_kanca(modul, girdi, cikti):
+        kayit["A"] = cikti                                # A^k: (1, K, h, w)
+        cikti.register_hook(lambda g: kayit.__setitem__("dA", g))   # geri geçişte dy/dA
+
+    h = katman.register_forward_hook(ileri_kanca)
+    try:
+        y = model(x)[0, c]                                # softmax öncesi skor y^c
+        model.zero_grad(set_to_none=True)
+        y.backward()
+    finally:
+        h.remove()
+    A_, dA_ = kayit["A"].detach()[0], kayit["dA"][0]
+    Z_ = A_.shape[1] * A_.shape[2]
+    alfa_ = dA_.sum(dim=(1, 2)) / Z_                      # denklem (1): küresel ortalama
+    on = (alfa_.view(-1, 1, 1) * A_).sum(0)               # sum_k alfa_k A^k
+    return on.clamp(min=0), on, alfa_, A_, y.item()
+
+
+def buyut(h, boy=224):
+    """(h, w) haritayı ikili doğrusal aradeğerlemeyle boy x boy'a büyüt."""
+    return F.interpolate(h[None, None], size=(boy, boy), mode="bilinear", align_corners=False)[0, 0]
+
+
+x_m = goruntuler["fruits.jpg"].clone().requires_grad_(True)
+LIMON, PORTAKAL = 951, 950
+gc, on, alfa_r, A_r, y_r = gradcam_sifirdan(r50, r50.m.layer4, x_m, LIMON)
+Wfc = r50.m.fc.weight[LIMON]
+print(f"layer4 çıkışı A: {tuple(A_r.shape)}, Z = {A_r.shape[1] * A_r.shape[2]}")
+print(f"CAM özel durumu: max |Z * alfa - w_fc| = {(49 * alfa_r - Wfc).abs().max().item():.2e} (eşik 1e-5)")
+cam_r = (Wfc.view(-1, 1, 1) * A_r).sum(0)              # CAM: sum_k w_k^c A^k
+print(f"CAM haritası = 49 * ReLU öncesi Grad-CAM: max fark = {(cam_r - 49 * on).abs().max().item():.2e}")
+print(f"GAP(CAM) + b = {(cam_r.mean() + r50.m.fc.bias[LIMON]).item():.4f}, y^c = {y_r:.4f}")
+
+# pytorch-grad-cam ile karşılaştırma. Kütüphanenin yolu: ReLU -&gt; min-max -&gt; cv2.resize -&gt; yeniden min-max.
+# İkinci ölçekleme gerekir: 7x7 -&gt; 224x224 büyütmede örnek noktaları hücre merkezine denk gelmez,
+# büyütülmüş haritanın en büyüğü 1'in biraz altında kalır.
+def kutuphane_gibi(h):
+    h = h - h.min()
+    h = h / (1e-7 + h.max())
+    h = cv2.resize(np.float32(h), (224, 224))          # ikili doğrusal
+    h = h - h.min()
+    return h / (1e-7 + h.max())
+
+
+with GradCAM(model=r50, target_layers=[r50.m.layer4]) as gcam:
+    onun = gcam(input_tensor=goruntuler["fruits.jpg"].clone().requires_grad_(True),
+                targets=[ClassifierOutputTarget(LIMON)])[0]
+tek = gc.cpu().numpy() - gc.cpu().numpy().min()
+tek = cv2.resize(np.float32(tek / (1e-7 + tek.max())), (224, 224))
+print(f"tek ölçekleme: büyütülmüş haritanın en büyüğü {tek.max():.5f}, kütüphaneyle max fark "
+      f"{np.abs(tek - onun).max():.2e}")
+fark = np.abs(kutuphane_gibi(gc.cpu().numpy()) - onun).max()
+print(f"pytorch-grad-cam ile max fark (224x224, [0,1] ölçek): {fark:.2e} (eşik 1e-4) -&gt; "
+      f"{'geçti' if fark &lt; 1e-4 else 'KALDI'}")
+
+# Sınıf ayırt ediciliği: limon sağ altta, portakal dilimi ortada-solda
+haritalar = {}
+for ad, c in (("limon", LIMON), ("portakal", PORTAKAL)):
+    xg = goruntuler["fruits.jpg"].clone().requires_grad_(True)
+    h, *_ = gradcam_sifirdan(r50, r50.m.layer4, xg, c)
+    H = buyut(h).cpu().numpy()
+    haritalar[ad] = H
+    sag_alt = H[112:, 112:].sum() / H.sum()
+    yy, xx = np.mgrid[0:224, 0:224]
+    print(f"{ad:9s}: haritanın sağ alt çeyrekteki payı {sag_alt:.3f}; "
+          f"ağırlık merkezi (satır, sütun) = ({(yy * H).sum() / H.sum():.0f}, {(xx * H).sum() / H.sum():.0f})")
+
+# Hedef katmanın çözünürlüğe etkisi
+katman_haritalari = {}
+for ad in ("layer2", "layer3", "layer4"):
+    xg = goruntuler["fruits.jpg"].clone().requires_grad_(True)
+    h, on_, alfa_, A_, _ = gradcam_sifirdan(r50, getattr(r50.m, ad), xg, LIMON)
+    katman_haritalari[ad] = buyut(h).cpu().numpy()
+    H = katman_haritalari[ad]
+    print(f"{ad}: A şekli {tuple(A_.shape)}, piksel başına harita hücresi {224 // A_.shape[1]}x{224 // A_.shape[1]}, "
+          f"sağ alt çeyrek payı {H[112:, 112:].sum() / max(H.sum(), 1e-12):.3f}, "
+          f"sıfırdan büyük hücre oranı {(h &gt; 0).float().mean().item():.2f}")
+
+fig, ax = plt.subplots(1, 5, figsize=(15, 3.4))
+img_m = goruntuler["fruits.jpg"][0].permute(1, 2, 0).cpu().numpy()
+ax[0].imshow(img_m); ax[0].set_title("girdi (fruits.jpg)")
+for i, ad in enumerate(("layer2", "layer3", "layer4")):
+    ax[i + 1].imshow(img_m); ax[i + 1].imshow(olcekle(katman_haritalari[ad]), cmap="jet", alpha=0.5)
+    ax[i + 1].set_title(f"limon, {ad}")
+ax[4].imshow(img_m); ax[4].imshow(olcekle(haritalar["portakal"]), cmap="jet", alpha=0.5)
+ax[4].set_title("portakal, layer4")
+for a in ax:
+    a.axis("off")
+plt.tight_layout(); plt.savefig(CIKTI / "0010_gradcam_katmanlar.png", dpi=110); plt.close()
+
+
+# ================================================================ 3. saliency, SmoothGrad, IG
+print("\n=== 3. Girdi gradyanı, SmoothGrad, bütünleşik gradyanlar (messi5.jpg, sınıf 805) ===")
+TOP = 805
+x_f = goruntuler["messi5.jpg"]
+torch.manual_seed(0)
+
+
+def saliency(x, c):
+    """Simonyan §3.1: S_ij = max_kanal |dy^c/dx|."""
+    return girdi_gradyani(r50, x, c)[0].abs().amax(0)
+
+
+def smoothgrad(x, c, n=50, oran=0.15, tohum=0):
+    """n gürültülü kopyada gradyanın ortalaması; sigma = oran * (max - min)."""
+    g = torch.Generator(device=x.device).manual_seed(tohum)
+    sigma = oran * (x.max() - x.min())
+    toplam = torch.zeros_like(x)
+    for i in range(0, n, 25):
+        b = min(25, n - i)
+        xn = x + sigma * torch.randn((b,) + x.shape[1:], generator=g, device=x.device)
+        toplam += girdi_gradyani(r50, xn, c).sum(0, keepdim=True)
+    return (toplam / n)[0].abs().amax(0)
+
+
+def ig(x, taban, c, m, parti=16):
+    """Bütünleşik gradyanlar, orta nokta kuralı. Dönüş: atıf (3, H, W), tamlık hatası."""
+    a = (torch.arange(1, m + 1, device=x.device, dtype=torch.float32) - 0.5) / m
+    gtop = torch.zeros_like(x)
+    for i in range(0, m, parti):
+        ab = a[i:i + parti].view(-1, 1, 1, 1)
+        gtop += girdi_gradyani(r50, taban + ab * (x - taban), c).sum(0, keepdim=True)
+    atif = ((x - taban) * gtop / m)[0]
+    with torch.no_grad():
+        fark = (r50(x)[0, c] - r50(taban)[0, c]).item()
+    return atif, atif.sum().item(), fark
+
+
+sal = saliency(x_f, TOP)
+sg = smoothgrad(x_f, TOP)
+# Gürültü ölçüsü: girdiye çok küçük gürültü (sigma = 0,01) eklenince harita ne kadar değişiyor?
+g0 = torch.Generator(device=CIHAZ).manual_seed(1)
+x_k = x_f + 0.01 * torch.randn(x_f.shape, generator=g0, device=CIHAZ)
+rho_sal = spearman(sal.cpu().numpy(), saliency(x_k, TOP).cpu().numpy())
+rho_sg = spearman(sg.cpu().numpy(), smoothgrad(x_k, TOP, tohum=1).cpu().numpy())
+print(f"küçük gürültüye kararlılık (Spearman): girdi gradyanı {rho_sal:.3f}, SmoothGrad (n=50) {rho_sg:.3f}")
+
+taban_siyah = torch.zeros_like(x_f)
+taban_bulanik = torchvision.transforms.functional.gaussian_blur(x_f, kernel_size=51, sigma=20.0)
+print("taban çizgisi skorları y^c(x') : siyah", round(r50(taban_siyah)[0, TOP].item(), 3),
+      " bulanık", round(r50(taban_bulanik)[0, TOP].item(), 3), " görüntü", round(r50(x_f)[0, TOP].item(), 3))
+tamlik = {"siyah": [], "bulanik": []}
+ETIKET = {"siyah": "siyah", "bulanik": "bulanık"}        # anahtar ASCII, ekrandaki ad Türkçe
+ADIMLAR = [8, 16, 32, 64, 128, 256]
+ig_harita = {}
+for ad, taban in (("siyah", taban_siyah), ("bulanik", taban_bulanik)):
+    for m in ADIMLAR:
+        atif, toplam, fark_ = ig(x_f, taban, TOP, m)
+        hata = abs(toplam - fark_) / abs(fark_)
+        tamlik[ad].append(hata)
+        print(f"IG taban={ETIKET[ad]:7s} m={m:3d}: toplam atıf {toplam:8.4f}, f(x)-f(x') {fark_:8.4f}, göreli hata {hata:.4f}")
+    ig_harita[ad] = atif.sum(0).abs().cpu().numpy()
+for ad in tamlik:
+    print(f"tamlık, taban={ETIKET[ad]}, m=256: göreli hata {tamlik[ad][-1]:.4f} (eşik 0.05) -&gt; "
+          f"{'geçti' if tamlik[ad][-1] &lt; 0.05 else 'KALDI'}")
+print(f"IG siyah ve bulanık tabanın haritaları arası Spearman: {spearman(ig_harita['siyah'], ig_harita['bulanik']):.3f}")
+
+xg = x_f.clone().requires_grad_(True)
+gc_f, *_ = gradcam_sifirdan(r50, r50.m.layer4, xg, TOP)
+gc_f = buyut(gc_f).cpu().numpy()
+fig, ax = plt.subplots(1, 6, figsize=(18, 3.4))
+img_f = x_f[0].permute(1, 2, 0).cpu().numpy()
+ax[0].imshow(img_f); ax[0].set_title("girdi (messi5.jpg)")
+for a, (bas, h) in zip(ax[1:], (("girdi gradyanı", sal.cpu().numpy()), ("SmoothGrad n=50", sg.cpu().numpy()),
+                                ("IG, siyah taban", ig_harita["siyah"]), ("IG, bulanık taban", ig_harita["bulanik"]))):
+    a.imshow(np.clip(h / np.percentile(h, 99), 0, 1), cmap="gray"); a.set_title(bas)
+ax[5].imshow(img_f); ax[5].imshow(olcekle(gc_f), cmap="jet", alpha=0.5); ax[5].set_title("Grad-CAM (layer4)")
+for a in ax:
+    a.axis("off")
+plt.tight_layout(); plt.savefig(CIKTI / "0010_saliency_ig.png", dpi=110); plt.close()
+
+plt.figure(figsize=(5.5, 3.8))
+for ad, renk in (("siyah", "C0"), ("bulanik", "C1")):
+    plt.loglog(ADIMLAR, tamlik[ad], "o-", color=renk, label=f"taban: {ETIKET[ad]}")
+plt.axhline(0.05, color="gray", ls="--", label="eşik 0,05")
+plt.xlabel("adım sayısı m"); plt.ylabel("|Σ atıf − (f(x) − f(x'))| / |f(x) − f(x')|")
+plt.title("Bütünleşik gradyanlar: tamlık hatası"); plt.legend(); plt.grid(alpha=0.3, which="both")
+plt.tight_layout(); plt.savefig(CIKTI / "0010_ig_tamlik.png", dpi=110); plt.close()
+
+
+# ================================================================ 4. ViT dikkat yayılımı
+print("\n=== 4. ViT-S/16: dikkat haritası ve dikkat yayılımı ===")
+vit_ic = timm.create_model("vit_small_patch16_224", pretrained=True)
+vit = Normalize(vit_ic, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)).eval().to(CIHAZ)
+x_v = goruntuler["fruits.jpg"]
+with torch.no_grad():
+    y_birlesik = vit(x_v)
+for blk in vit_ic.blocks:
+    blk.attn.fused_attn = False                           # softmax(QK^T/sqrt(d)) açıkça hesaplansın
+dikkatler = []
+kancalar = [blk.attn.attn_drop.register_forward_hook(lambda m, i, o: dikkatler.append(o.detach()))
+            for blk in vit_ic.blocks]
+with torch.no_grad():
+    y_acik = vit(x_v)
+for k in kancalar:
+    k.remove()
+print(f"birleşik ve açık dikkat logit farkı: {(y_birlesik - y_acik).abs().max().item():.2e} (eşik 1e-3)")
+p = y_acik.softmax(1)[0]
+print("ViT top-3:", ", ".join(f"{SINIF[i]} {v:.3f}" for v, i in zip(p.topk(3).values.tolist(), p.topk(3).indices.tolist())))
+print(f"katman sayısı {len(dikkatler)}, dikkat şekli {tuple(dikkatler[0].shape)} (batch, baş, belirteç, belirteç)")
+
+
+def yayilim(dikkatler, kalan=0.5):
+    """Abnar ve Zuidema dikkat yayılımı: baş ortalaması, artık için kalan*I, satır normalize, çarpım."""
+    n = dikkatler[0].shape[-1]
+    I = torch.eye(n, device=dikkatler[0].device)
+    R_ = I.clone()
+    for A_l in dikkatler:
+        At = (1 - kalan) * A_l[0].mean(0) + kalan * I
+        At = At / At.sum(-1, keepdim=True)
+        R_ = At @ R_                                      # R_l = Ã_l R_{l-1}
+    return R_
+
+
+R_v = yayilim(dikkatler)
+print(f"yayılım satır toplamı en büyük sapma: {(R_v.sum(-1) - 1).abs().max().item():.2e}")
+print(f"CLS satırında CLS'nin kendi payı {R_v[0, 0].item():.3f}, yamaların toplam payı {R_v[0, 1:].sum().item():.3f}")
+yay = R_v[0, 1:].reshape(14, 14)
+son = dikkatler[-1][0].mean(0)[0, 1:].reshape(14, 14)
+ilk = dikkatler[0][0].mean(0)[0, 1:].reshape(14, 14)
+
+
+def entropi(h):
+    q = h.flatten() / h.sum()
+    return float(-(q * q.clamp_min(1e-12).log()).sum())
+
+
+print(f"yama dağılımının entropisi (en büyük ln 196 = {np.log(196):.3f}): ilk katman {entropi(ilk):.3f}, "
+      f"son katman {entropi(son):.3f}, yayılım {entropi(yay):.3f}")
+
+
+def vit_donustur(t):
+    """pytorch-grad-cam için: (B, 197, C) belirteçleri (B, C, 14, 14) haritaya çevir, CLS'yi at."""
+    return t[:, 1:, :].reshape(t.shape[0], 14, 14, t.shape[2]).permute(0, 3, 1, 2)
+
+
+vit_gc = {}
+with GradCAM(model=vit, target_layers=[vit_ic.blocks[-1].norm1], reshape_transform=vit_donustur) as gcam:
+    for ad, c in (("limon", LIMON), ("portakal", PORTAKAL)):
+        vit_gc[ad] = gcam(input_tensor=x_v.clone().requires_grad_(True), targets=[ClassifierOutputTarget(c)])[0]
+yay224 = buyut(yay).cpu().numpy()
+for ad, H in (("yayılım (sınıftan bağımsız)", yay224), ("ViT Grad-CAM limon", vit_gc["limon"]),
+              ("ViT Grad-CAM portakal", vit_gc["portakal"])):
+    print(f"{ad:28s}: sağ alt çeyrek payı {H[112:, 112:].sum() / H.sum():.3f}")
+print(f"limon ve portakal ViT Grad-CAM Spearman: {spearman(vit_gc['limon'], vit_gc['portakal']):.3f}; "
+      f"yayılım iki sınıf için aynı harita (Spearman 1)")
+
+fig, ax = plt.subplots(1, 5, figsize=(15, 3.4))
+img_v = x_v[0].permute(1, 2, 0).cpu().numpy()
+ax[0].imshow(img_v); ax[0].set_title("girdi")
+ax[1].imshow(son.cpu().numpy(), cmap="viridis"); ax[1].set_title("son katman CLS dikkati")
+ax[2].imshow(yay.cpu().numpy(), cmap="viridis"); ax[2].set_title("dikkat yayılımı")
+for a, ad in zip(ax[3:], ("limon", "portakal")):
+    a.imshow(img_v); a.imshow(vit_gc[ad], cmap="jet", alpha=0.5); a.set_title(f"ViT Grad-CAM, {ad}")
+for a in ax:
+    a.axis("off")
+plt.tight_layout(); plt.savefig(CIKTI / "0010_vit_yayilim.png", dpi=110); plt.close()
+del vit, vit_ic, dikkatler
+torch.cuda.empty_cache()
+
+
+# ================================================================ 5. silme ve ekleme
+print("\n=== 5. Silme ve ekleme eğrileri (ResNet-50, 3 görüntü, 50 adım, 8x8 bloklar) ===")
+N_ADIM = 50
+
+
+@torch.no_grad()
+def egri(x, harita, c, baslangic, hedef, blok=8):
+    """Haritada en yüksek bloktan başlayarak baslangic'tan hedef'e blok blok taşı.
+
+    Harita blok x blok ortalamayla küçültülür; sıra bloklar üzerindedir (blok=1: piksel).
+    Silme: baslangic = x, hedef = siyah. Ekleme: baslangic = bulanık, hedef = x.
+    Dönüş: N_ADIM + 1 noktada hedef sınıf olasılığı."""
+    b = 224 // blok
+    kaba = harita.reshape(b, blok, b, blok).mean(axis=(1, 3))
+    sira = torch.from_numpy(np.argsort(-kaba.ravel(), kind="stable").copy()).to(x.device)
+    n = sira.numel()
+    olas = []
+    for parca in np.array_split(np.arange(N_ADIM + 1), 3):
+        maskeler = torch.zeros(len(parca), n, device=x.device)
+        for j, t in enumerate(parca):
+            maskeler[j, sira[: int(round(t / N_ADIM * n))]] = 1
+        M = F.interpolate(maskeler.view(-1, 1, b, b), scale_factor=blok, mode="nearest")
+        xb = baslangic * (1 - M) + hedef * M
+        olas.append(r50(xb).softmax(1)[:, c])
+    return torch.cat(olas).cpu().numpy()
+
+
+def yontem_haritalari(x, c):
+    xg = x.clone().requires_grad_(True)
+    h, *_ = gradcam_sifirdan(r50, r50.m.layer4, xg, c)
+    atif, _, _ = ig(x, torch.zeros_like(x), c, 64)
+    return {"Grad-CAM": buyut(h).cpu().numpy(),
+            "girdi gradyanı": saliency(x, c).cpu().numpy(),
+            "IG (siyah, m=64)": atif.sum(0).abs().cpu().numpy()}
+
+
+kesir = np.linspace(0, 1, N_ADIM + 1)
+auc = {}
+egriler_ornek = {}
+for ad in ("fruits.jpg", "messi5.jpg", "baboon.jpg"):
+    xg = goruntuler[ad]
+    with torch.no_grad():
+        c = int(r50(xg).argmax())
+    bul = torchvision.transforms.functional.gaussian_blur(xg, kernel_size=51, sigma=20.0)
+    H = yontem_haritalari(xg, c)
+    rng = np.random.default_rng(0)
+    for t in range(3):
+        H[f"rastgele{t}"] = rng.random((224, 224))
+    for yon, h in H.items():
+        sil = egri(xg, h, c, xg, torch.zeros_like(xg))      # siyaha silme
+        silb = egri(xg, h, c, xg, bul)                       # bulanığa silme
+        ekl = egri(xg, h, c, bul, xg)                        # bulanıktan ekleme
+        anahtar = "rastgele" if yon.startswith("rastgele") else yon
+        auc.setdefault(anahtar, {"sil": [], "silb": [], "ekl": []})
+        auc[anahtar]["sil"].append(np.trapezoid(sil, kesir))
+        auc[anahtar]["silb"].append(np.trapezoid(silb, kesir))
+        auc[anahtar]["ekl"].append(np.trapezoid(ekl, kesir))
+        if yon in ("Grad-CAM", "rastgele0"):                 # piksel düzeyinde: karşılaştırma için
+            k = f"{anahtar} (piksel)"
+            auc.setdefault(k, {"sil": [], "silb": [], "ekl": []})
+            auc[k]["sil"].append(np.trapezoid(egri(xg, h, c, xg, torch.zeros_like(xg), blok=1), kesir))
+            auc[k]["silb"].append(np.trapezoid(egri(xg, h, c, xg, bul, blok=1), kesir))
+            auc[k]["ekl"].append(np.trapezoid(egri(xg, h, c, bul, xg, blok=1), kesir))
+        if ad == "messi5.jpg" and yon in ("Grad-CAM", "girdi gradyanı", "IG (siyah, m=64)", "rastgele0"):
+            egriler_ornek[anahtar] = (sil, silb, ekl)
+    print(f"{ad}: sınıf {SINIF[c]} ({c})")
+print("AUC, 3 görüntünün ortalaması. Silmede düşük, eklemede yüksek iyi.")
+print(f"{'yöntem':20s} {'siyaha silme':&gt;13s} {'bulanığa silme':&gt;15s} {'ekleme':&gt;8s}")
+for yon, d in auc.items():
+    print(f"{yon:20s} {np.mean(d['sil']):13.3f} {np.mean(d['silb']):15.3f} {np.mean(d['ekl']):8.3f}")
+print("görüntü başına siyaha silme AUC (fruits, messi5, baboon):")
+for yon in ("Grad-CAM", "rastgele"):
+    print(f"  {yon:10s}", np.round(auc[yon]["sil"], 3))
+for olcu, ad, kucuk in (("sil", "siyaha silme", True), ("silb", "bulanığa silme", True), ("ekl", "ekleme", False)):
+    g_, r_ = np.mean(auc["Grad-CAM"][olcu]), np.mean(auc["rastgele"][olcu])
+    gecti = g_ &lt; r_ if kucuk else g_ &gt; r_
+    print(f"Grad-CAM {ad} AUC {'&lt;' if kucuk else '&gt;'} rastgele: {g_:.3f} vs {r_:.3f} -&gt; {'geçti' if gecti else 'KALDI'}")
+
+fig, ax = plt.subplots(1, 3, figsize=(15, 3.8))
+for yon, (sil, silb, ekl) in egriler_ornek.items():
+    ax[0].plot(kesir, sil, label=yon); ax[1].plot(kesir, silb, label=yon); ax[2].plot(kesir, ekl, label=yon)
+ax[0].set_title("silme: siyaha (8x8 blok)"); ax[1].set_title("silme: bulanığa (8x8 blok)")
+ax[2].set_title("ekleme: bulanıktan (8x8 blok)")
+for a in ax:
+    a.set_xlabel("taşınan blok oranı"); a.set_ylabel("p(futbol topu)"); a.grid(alpha=0.3)
+ax[0].legend()
+plt.tight_layout(); plt.savefig(CIKTI / "0010_silme_ekleme.png", dpi=110); plt.close()
+
+
+# ================================================================ 6. akıl sağlığı denetimi
+print("\n=== 6. Akıl sağlığı denetimi: ağırlıkları üstten alta rastgeleleştirme (fruits.jpg, limon) ===")
+x_s = goruntuler["fruits.jpg"]
+
+
+def sobel(x):
+    """Modelden bağımsız kenar haritası: kontrol yöntemi."""
+    g = x[0].mean(0).cpu().numpy()
+    return np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1))
+
+
+def hepsi(c):
+    xg = x_s.clone().requires_grad_(True)
+    h, *_ = gradcam_sifirdan(r50, r50.m.layer4, xg, c)
+    gr = girdi_gradyani(r50, x_s, c)[0]
+    return {"Grad-CAM": buyut(h).cpu().numpy(),
+            "girdi gradyanı": gr.abs().amax(0).cpu().numpy(),
+            "gradyan x girdi": (gr * x_s[0]).sum(0).abs().cpu().numpy(),
+            "Sobel (kontrol)": sobel(x_s)}
+
+
+ozgun = hepsi(LIMON)
+asamalar = [("fc", [r50.m.fc]), ("layer4", [r50.m.layer4]), ("layer3", [r50.m.layer3]),
+            ("layer2", [r50.m.layer2]), ("layer1", [r50.m.layer1]), ("kök", [r50.m.conv1])]
+torch.manual_seed(123)
+sonuc = {k: [] for k in ozgun}
+rastgele_haritalar = []
+for ad, moduller in asamalar:
+    for mod in moduller:
+        for alt in mod.modules():
+            if isinstance(alt, (nn.Conv2d, nn.Linear)):
+                alt.reset_parameters()                    # Kaiming tekdüze yeniden ilklendirme
+    H = hepsi(LIMON)
+    rastgele_haritalar.append((ad, H["Grad-CAM"], H["girdi gradyanı"]))
+    for k in H:
+        sonuc[k].append(spearman(ozgun[k], H[k]))
+print("Spearman(özgün harita, rastgeleleştirilmiş harita); sütun: o katmana kadar (üstten) rastgele")
+print(f"{'yöntem':18s}" + "".join(f"{ad:&gt;9s}" for ad, _ in asamalar))
+for k, v in sonuc.items():
+    print(f"{k:18s}" + "".join(f"{r:9.3f}" for r in v))
+son_gc = sonuc["Grad-CAM"][-1]
+print(f"Grad-CAM, bütün ağ rastgele: |rho| = {abs(son_gc):.3f} (eşik 0.5) -&gt; "
+      f"{'geçti' if abs(son_gc) &lt; 0.5 else 'KALDI'}; Sobel rho = {sonuc['Sobel (kontrol)'][-1]:.3f} -&gt; "
+      f"modele bakmayan yöntem testi geçemez")
+
+fig, ax = plt.subplots(2, 7, figsize=(17, 5.2))
+ax[0, 0].imshow(olcekle(ozgun["Grad-CAM"]), cmap="jet"); ax[0, 0].set_title("özgün")
+ax[1, 0].imshow(np.clip(ozgun["girdi gradyanı"] / np.percentile(ozgun["girdi gradyanı"], 99), 0, 1), cmap="gray")
+for j, (ad, hg, hs) in enumerate(rastgele_haritalar):
+    ax[0, j + 1].imshow(olcekle(hg), cmap="jet"); ax[0, j + 1].set_title(f"…{ad} rastgele")
+    ax[1, j + 1].imshow(np.clip(hs / np.percentile(hs, 99), 0, 1), cmap="gray")
+ax[0, 0].set_ylabel("Grad-CAM"); ax[1, 0].set_ylabel("girdi gradyanı")
+for a in ax.ravel():
+    a.set_xticks([]); a.set_yticks([])
+plt.tight_layout(); plt.savefig(CIKTI / "0010_akil_sagligi.png", dpi=110); plt.close()
+del r50
+torch.cuda.empty_cache()
+
+
+# ================================================================ 7. zaman damgası kestirmesi
+print("\n=== 7. Güvenlik kamerası örneği: zaman damgasına bakan model (CIFAR-10 otomobil/kamyon) ===")
+# GPU'da eğitim varsayılan olarak belirlenimci değildir (cuDNN algoritma seçimi ve atomik toplamalar).
+# Bu iki ayar, aynı tohumla koşudan koşuya aynı sayıları verir.
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+ds_e = torchvision.datasets.CIFAR10(root=str(KOK / "asama-5/veri"), train=True, download=False)
+ds_t = torchvision.datasets.CIFAR10(root=str(KOK / "asama-5/veri"), train=False, download=False)
+
+
+def alt_kume(ds):
+    y_ = np.array(ds.targets)
+    sec = np.isin(y_, [1, 9])
+    return ds.data[sec].copy(), (y_[sec] == 9).astype(np.int64)   # 0 otomobil, 1 kamyon
+
+
+def damga(goruntu):
+    """Sol üst köşeye beyaz '12:04' zaman damgası yaz (32x32 görüntüde birkaç piksel)."""
+    g = goruntu.copy()
+    cv2.putText(g, "12:04", (0, 7), cv2.FONT_HERSHEY_PLAIN, 0.55, (255, 255, 255), 1, cv2.LINE_8)
+    return g
+
+
+Xe, ye = alt_kume(ds_e)
+Xt, yt = alt_kume(ds_t)
+fark_maske = (damga(np.zeros((32, 32, 3), np.uint8)).max(2) &gt; 0)
+rr, cc = np.where(fark_maske)
+KUTU = (slice(0, rr.max() + 2), slice(0, cc.max() + 2))
+kutu_alan = (rr.max() + 2) * (cc.max() + 2) / 1024
+print(f"damga pikselleri: satır {rr.min()}-{rr.max()}, sütun {cc.min()}-{cc.max()}; "
+      f"değerlendirme kutusu alanın {kutu_alan:.3f}'ü")
+
+rng = np.random.default_rng(0)
+Xe_sizinti = Xe.copy()
+damgali = (ye == 1) &amp; (rng.random(len(ye)) &lt; 0.9)          # kamyonların %90'ı damgalı kameradan
+Xe_sizinti[damgali] = np.stack([damga(g) for g in Xe[damgali]])
+print(f"eğitim: {len(ye)} görüntü, damgalı kamyon {damgali.sum()}, damgalı otomobil 0")
+
+
+def tensor(X):
+    return torch.from_numpy(X).permute(0, 3, 1, 2).float().div(255)
+
+
+class KucukCNN(nn.Module):
+    """Evrişimler + küresel ortalama havuzlama + doğrusal katman: CAM'in istediği yapı."""
+
+    def __init__(self):
+        super().__init__()
+        def blok(a, b):
+            return nn.Sequential(nn.Conv2d(a, b, 3, padding=1), nn.BatchNorm2d(b), nn.ReLU())
+        self.oz = nn.Sequential(blok(3, 32), blok(32, 32), nn.MaxPool2d(2),
+                                blok(32, 64), blok(64, 64), nn.MaxPool2d(2), blok(64, 128))
+        self.fc = nn.Linear(128, 2)
+
+    def forward(self, x):
+        return self.fc(self.oz((x - 0.5) / 0.25).mean(dim=(2, 3)))
+
+
+def egit(X, y_, tohum=0, epoch=8):
+    torch.manual_seed(tohum)
+    model = KucukCNN().to(CIHAZ)
+    opt = torch.optim.Adam(model.parameters(), lr=2e-3)
+    Xg, yg = tensor(X).to(CIHAZ), torch.from_numpy(y_).to(CIHAZ)
+    g = torch.Generator(device="cpu").manual_seed(tohum)
+    for _ in range(epoch):
+        model.train()
+        for idx in torch.randperm(len(yg), generator=g).split(128):
+            idx = idx.to(CIHAZ)
+            kayip = F.cross_entropy(model(Xg[idx]), yg[idx])
+            opt.zero_grad(); kayip.backward(); opt.step()
+    return model.eval()
+
+
+@torch.no_grad()
+def dogruluk(model, X, y_):
+    tahmin = torch.cat([model(b.to(CIHAZ)).argmax(1).cpu() for b in tensor(X).split(500)])
+    return (tahmin.numpy() == y_).mean()
+
+
+temiz_model = egit(Xe, ye)
+sizinti_model = egit(Xe_sizinti, ye)
+Xt_damga_kamyon = Xt.copy()
+Xt_damga_kamyon[yt == 1] = np.stack([damga(g) for g in Xt[yt == 1]])
+Xt_ters = Xt.copy()
+Xt_ters[yt == 0] = np.stack([damga(g) for g in Xt[yt == 0]])
+print(f"{'test kümesi':40s} {'temiz model':&gt;12s} {'sızıntılı model':&gt;16s}")
+for ad, X in (("damga yok", Xt), ("eğitimdeki gibi: bütün kamyonlar damgalı", Xt_damga_kamyon),
+              ("ters: bütün otomobiller damgalı", Xt_ters)):
+    print(f"{ad:40s} {dogruluk(temiz_model, X, yt):12.3f} {dogruluk(sizinti_model, X, yt):16.3f}")
+
+
+def gradcam_kucuk(model, X, c=1):
+    """Kamyon sınıfı için Grad-CAM, son evrişim (8x8) -&gt; 32x32. Batch hâlinde."""
+    kayit = {}
+
+    def kanca(modul, girdi, cikti):
+        kayit["A"] = cikti
+        cikti.retain_grad()                               # yaprak olmayan tensörün .grad'ı tutulsun
+
+    h = model.oz.register_forward_hook(kanca)
+    x = tensor(X).to(CIHAZ)
+    y_ = model(x)[:, c].sum()
+    y_.backward()
+    h.remove()
+    A_, dA_ = kayit["A"].detach(), kayit["A"].grad
+    alfa_ = dA_.mean(dim=(2, 3), keepdim=True)           # (1/Z) sum_ij, her örnek ayrı
+    harita = F.relu((alfa_ * A_).sum(1, keepdim=True))
+    return F.interpolate(harita, size=(32, 32), mode="bilinear", align_corners=False)[:, 0].cpu().numpy()
+
+
+ornek = Xt_damga_kamyon[yt == 1][:200]
+paylar = {}
+for ad, model in (("temiz model", temiz_model), ("sızıntılı model", sizinti_model)):
+    H = gradcam_kucuk(model, ornek)
+    pay = H[:, KUTU[0], KUTU[1]].sum((1, 2)) / np.maximum(H.sum((1, 2)), 1e-12)
+    print(f"{ad:16s}: Grad-CAM kütlesinin damga kutusundaki payı ortalama {pay.mean():.3f} "
+          f"(kutunun alan payı {kutu_alan:.3f}); kutuda yoğunlaşma {pay.mean() / kutu_alan:.1f} kat")
+    paylar[ad] = pay.mean()
+oran = paylar["sızıntılı model"] / paylar["temiz model"]
+print(f"sızıntı tespiti: sızıntılı modelin kutu payı temiz modelinkinin {oran:.1f} katı (eşik 2) -&gt; "
+      f"{'evet, model damgaya bakıyor' if oran &gt; 2 else 'hayır'}")
+
+fig, ax = plt.subplots(3, 6, figsize=(12, 6.4))
+H_t = gradcam_kucuk(temiz_model, ornek[:6])
+H_s = gradcam_kucuk(sizinti_model, ornek[:6])
+for j in range(6):
+    ax[0, j].imshow(ornek[j], interpolation="nearest")
+    ax[1, j].imshow(ornek[j], interpolation="nearest"); ax[1, j].imshow(olcekle(H_t[j]), cmap="jet", alpha=0.5)
+    ax[2, j].imshow(ornek[j], interpolation="nearest"); ax[2, j].imshow(olcekle(H_s[j]), cmap="jet", alpha=0.5)
+ax[0, 0].set_ylabel("damgalı kamyon"); ax[1, 0].set_ylabel("temiz model"); ax[2, 0].set_ylabel("sızıntılı model")
+for a in ax.ravel():
+    a.set_xticks([]); a.set_yticks([])
+plt.tight_layout(); plt.savefig(CIKTI / "0010_zaman_damgasi.png", dpi=110); plt.close()
+
+if CIHAZ == "cuda":
+    print(f"\ntepe GPU belleği {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+print(f"toplam süre {time.time() - t_bas:.0f} s")</code></pre>
+  <p>Çıktı (bu makinede, olduğu gibi; uyarı satırları çıkarıldı):</p>
+<pre class="cikti">torch 2.15.0+cu132, torchvision 0.29.2+cu132, timm 1.0.31, grad-cam 1.5.7, cihaz cuda
+
+=== 1. Elle örnekler ===
+y^c = 1.0
+dy/dA^1 = [0.5 0.5 0.5 0.5]  dy/dA^2 = [-0.25 -0.25 -0.25 -0.25]
+alfa = [ 0.5  -0.25]  Z * alfa = [ 2. -1.]  w = [ 2. -1.]
+ReLU öncesi harita = [ 0.5  -0.75  0.75  0.5 ]  Grad-CAM = [0.5  0.   0.75 0.5 ]
+CAM = [ 2. -3.  3.  2.]  CAM / (Z * ReLU öncesi) = [1. 1. 1. 1.]
+çift doğrusal baş: y = 2.0  alfa = [1. 1.]  Grad-CAM = [1. 3. 3. 1.]
+doygunluk: f(x) = 1.0  f(0) = 0.0  gradyan = [0. 0.]  gradyan*girdi = [0. 0.]
+IG m=4 kural=sag: yol kesri κ = [0.25 0.5  0.75 1.  ] -&gt; IG = [0.375 0.125], toplam = 0.5000
+IG m=4 kural=orta: yol kesri κ = [0.125 0.375 0.625 0.875] -&gt; IG = [0.75 0.25], toplam = 1.0000
+IG m=1000 orta: [0.75 0.25]  toplam = 1.0  f(x)-f(0) = 1.0
+Ã1 =
+ [[0.6  0.3  0.1 ]
+ [0.25 0.75 0.  ]
+ [0.   0.25 0.75]] 
+Ã2 =
+ [[0.7  0.1  0.2 ]
+ [0.   1.   0.  ]
+ [0.25 0.   0.75]] 
+R = Ã2 Ã1 =
+ [[0.445  0.335  0.22  ]
+ [0.25   0.75   0.    ]
+ [0.15   0.2625 0.5875]]
+satır toplamları: [1. 1. 1.]  CLS satırı (yamalar 1, 2): [0.335 0.22 ]  ham son katman: [0.2 0.4]
+silme AUC: iyi harita 0.2275  rastgele sıra 0.54
+
+=== 2. Grad-CAM sıfırdan (ResNet-50, IMAGENET1K_V1) ===
+fruits.jpg  lemon (951) 0.898, orange (950) 0.102, banana (954) 0.000
+messi5.jpg  soccer ball (805) 0.992, rugby ball (768) 0.007, football helmet (560) 0.000
+baboon.jpg  baboon (372) 0.551, guenon (370) 0.408, macaque (373) 0.020
+layer4 çıkışı A: (2048, 7, 7), Z = 49
+CAM özel durumu: max |Z * alfa - w_fc| = 4.47e-08 (eşik 1e-5)
+CAM haritası = 49 * ReLU öncesi Grad-CAM: max fark = 7.63e-06
+GAP(CAM) + b = 21.6324, y^c = 21.6324
+tek ölçekleme: büyütülmüş haritanın en büyüğü 0.99783, kütüphaneyle max fark 2.17e-03
+pytorch-grad-cam ile max fark (224x224, [0,1] ölçek): 1.25e-06 (eşik 1e-4) -&gt; geçti
+limon    : haritanın sağ alt çeyrekteki payı 0.409; ağırlık merkezi (satır, sütun) = (137, 125)
+portakal : haritanın sağ alt çeyrekteki payı 0.329; ağırlık merkezi (satır, sütun) = (128, 112)
+layer2: A şekli (512, 28, 28), piksel başına harita hücresi 8x8, sağ alt çeyrek payı 0.666, sıfırdan büyük hücre oranı 0.20
+layer3: A şekli (1024, 14, 14), piksel başına harita hücresi 16x16, sağ alt çeyrek payı 0.437, sıfırdan büyük hücre oranı 0.83
+layer4: A şekli (2048, 7, 7), piksel başına harita hücresi 32x32, sağ alt çeyrek payı 0.409, sıfırdan büyük hücre oranı 1.00
+
+=== 3. Girdi gradyanı, SmoothGrad, bütünleşik gradyanlar (messi5.jpg, sınıf 805) ===
+küçük gürültüye kararlılık (Spearman): girdi gradyanı 0.450, SmoothGrad (n=50) 0.806
+taban çizgisi skorları y^c(x') : siyah -0.372  bulanık 3.176  görüntü 19.878
+IG taban=siyah   m=  8: toplam atıf  20.5811, f(x)-f(x')  20.2501, göreli hata 0.0163
+IG taban=siyah   m= 16: toplam atıf  22.3432, f(x)-f(x')  20.2501, göreli hata 0.1034
+IG taban=siyah   m= 32: toplam atıf  19.1742, f(x)-f(x')  20.2501, göreli hata 0.0531
+IG taban=siyah   m= 64: toplam atıf  20.8735, f(x)-f(x')  20.2501, göreli hata 0.0308
+IG taban=siyah   m=128: toplam atıf  20.3811, f(x)-f(x')  20.2501, göreli hata 0.0065
+IG taban=siyah   m=256: toplam atıf  20.1847, f(x)-f(x')  20.2501, göreli hata 0.0032
+IG taban=bulanık m=  8: toplam atıf  18.7353, f(x)-f(x')  16.7020, göreli hata 0.1217
+IG taban=bulanık m= 16: toplam atıf  15.1902, f(x)-f(x')  16.7020, göreli hata 0.0905
+IG taban=bulanık m= 32: toplam atıf  16.0889, f(x)-f(x')  16.7020, göreli hata 0.0367
+IG taban=bulanık m= 64: toplam atıf  16.0528, f(x)-f(x')  16.7020, göreli hata 0.0389
+IG taban=bulanık m=128: toplam atıf  17.5118, f(x)-f(x')  16.7020, göreli hata 0.0485
+IG taban=bulanık m=256: toplam atıf  16.5765, f(x)-f(x')  16.7020, göreli hata 0.0075
+tamlık, taban=siyah, m=256: göreli hata 0.0032 (eşik 0.05) -&gt; geçti
+tamlık, taban=bulanık, m=256: göreli hata 0.0075 (eşik 0.05) -&gt; geçti
+IG siyah ve bulanık tabanın haritaları arası Spearman: 0.267
+
+=== 4. ViT-S/16: dikkat haritası ve dikkat yayılımı ===
+birleşik ve açık dikkat logit farkı: 7.63e-06 (eşik 1e-3)
+ViT top-3: orange 0.765, lemon 0.163, banana 0.043
+katman sayısı 12, dikkat şekli (1, 6, 197, 197) (batch, baş, belirteç, belirteç)
+yayılım satır toplamı en büyük sapma: 3.58e-07
+CLS satırında CLS'nin kendi payı 0.253, yamaların toplam payı 0.747
+yama dağılımının entropisi (en büyük ln 196 = 5.278): ilk katman 5.116, son katman 4.453, yayılım 5.243
+yayılım (sınıftan bağımsız) : sağ alt çeyrek payı 0.252
+ViT Grad-CAM limon          : sağ alt çeyrek payı 0.479
+ViT Grad-CAM portakal       : sağ alt çeyrek payı 0.238
+limon ve portakal ViT Grad-CAM Spearman: 0.449; yayılım iki sınıf için aynı harita (Spearman 1)
+
+=== 5. Silme ve ekleme eğrileri (ResNet-50, 3 görüntü, 50 adım, 8x8 bloklar) ===
+fruits.jpg: sınıf lemon (951)
+messi5.jpg: sınıf soccer ball (805)
+baboon.jpg: sınıf baboon (372)
+AUC, 3 görüntünün ortalaması. Silmede düşük, eklemede yüksek iyi.
+yöntem                siyaha silme  bulanığa silme   ekleme
+Grad-CAM                     0.082           0.121    0.646
+Grad-CAM (piksel)            0.081           0.116    0.677
+girdi gradyanı               0.059           0.179    0.462
+IG (siyah, m=64)             0.056           0.135    0.490
+rastgele                     0.047           0.175    0.187
+rastgele (piksel)            0.021           0.348    0.329
+görüntü başına siyaha silme AUC (fruits, messi5, baboon):
+  Grad-CAM   [0.117 0.088 0.039]
+  rastgele   [0.022 0.022 0.023 0.122 0.134 0.083 0.006 0.006 0.006]
+Grad-CAM siyaha silme AUC &lt; rastgele: 0.082 vs 0.047 -&gt; KALDI
+Grad-CAM bulanığa silme AUC &lt; rastgele: 0.121 vs 0.175 -&gt; geçti
+Grad-CAM ekleme AUC &gt; rastgele: 0.646 vs 0.187 -&gt; geçti
+
+=== 6. Akıl sağlığı denetimi: ağırlıkları üstten alta rastgeleleştirme (fruits.jpg, limon) ===
+Spearman(özgün harita, rastgeleleştirilmiş harita); sütun: o katmana kadar (üstten) rastgele
+yöntem                   fc   layer4   layer3   layer2   layer1      kök
+Grad-CAM              0.002    0.040    0.251    0.146      nan   -0.291
+girdi gradyanı        0.450    0.314    0.244    0.237    0.020   -0.018
+gradyan x girdi       0.539    0.449    0.412    0.413    0.308    0.277
+Sobel (kontrol)       1.000    1.000    1.000    1.000    1.000    1.000
+Grad-CAM, bütün ağ rastgele: |rho| = 0.291 (eşik 0.5) -&gt; geçti; Sobel rho = 1.000 -&gt; modele bakmayan yöntem testi geçemez
+
+=== 7. Güvenlik kamerası örneği: zaman damgasına bakan model (CIFAR-10 otomobil/kamyon) ===
+damga pikselleri: satır 0-7, sütun 0-22; değerlendirme kutusu alanın 0.211'ü
+eğitim: 10000 görüntü, damgalı kamyon 4515, damgalı otomobil 0
+test kümesi                               temiz model  sızıntılı model
+damga yok                                       0.920            0.704
+eğitimdeki gibi: bütün kamyonlar damgalı        0.880            0.988
+ters: bütün otomobiller damgalı                 0.926            0.283
+temiz model     : Grad-CAM kütlesinin damga kutusundaki payı ortalama 0.218 (kutunun alan payı 0.211); kutuda yoğunlaşma 1.0 kat
+sızıntılı model : Grad-CAM kütlesinin damga kutusundaki payı ortalama 0.540 (kutunun alan payı 0.211); kutuda yoğunlaşma 2.6 kat
+sızıntı tespiti: sızıntılı modelin kutu payı temiz modelinkinin 2.5 katı (eşik 2) -&gt; evet, model damgaya bakıyor
+
+tepe GPU belleği 2.27 GiB
+toplam süre 36 s</pre>
+  <p><strong>Çıktıyı oku.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> Elle örneğin bütün sayıları çıkar: \(Z\alpha = (2, -1) = w\); ReLU öncesi harita \((0{,}5;\ -0{,}75;\ 0{,}75;\ 0{,}5)\); CAM bunun tam 4 katı (oran dizisi \(1, 1, 1, 1\)). Çift doğrusal başta \(\alpha = (1, 1)\). Doygunlukta gradyan \((0, 0)\); IG sağ uç kuralıyla \((0{,}375;\ 0{,}125)\), orta nokta kuralıyla \((0{,}75;\ 0{,}25)\). Yayılım matrisi ve silme AUC'ları (0,2275 ve 0,54) elle hesapla aynı.</li>
+    <li><strong>2. bölüm:</strong> \(\max|Z\alpha - w_{fc}| = 4{,}5\times10^{-8}\) (eşik \(10^{-5}\)): Bölüm 6'daki ispat ResNet-50'de float32 duyarlığında tutar. CAM ile \(49\times\)(ReLU öncesi Grad-CAM) farkı \(7{,}6\times10^{-6}\); bu, 2048 terimli float32 toplamın yuvarlama düzeyidir. CAM'in ortalaması artı sapma, logite (21,6324) eşittir. <code>pytorch-grad-cam</code> ile fark \(1{,}25\times10^{-6}\) (eşik \(10^{-4}\)); tek ölçeklemeyle fark \(2{,}2\times10^{-3}\) olurdu, çünkü büyütülmüş haritanın en büyüğü 0,99783'tür. Limon haritası sağ alt çeyreğe (limonun yeri) 0,409 pay verir, portakal haritası 0,329; ağırlık merkezi portakalda 13 sütun sola kayar. Fark sınırlıdır: ağ limona 0,898 olasılık verir ve iki sınıfın öznitelikleri (narenciye dokusu) ortaktır. <code>layer2</code>'de harita \(28\times28\)'dir ve hücrelerin yalnız %20'si pozitiftir; harita limonda yoğunlaşır ama lekelidir. <code>layer4</code>'te bütün hücreler pozitiftir; harita kaba ve yaygındır.</li>
+    <li><strong>3. bölüm:</strong> Girdiye \(\sigma = 0{,}01\) gürültü eklemek girdi gradyanı haritasının sıra korelasyonunu 0,45'e düşürür; SmoothGrad'de 0,81 kalır. Siyah taban çizgisinin skoru \(-0{,}37\), bulanık tabanınki 3,18'dir; bulanık görüntü hâlâ biraz "futbol topu" bilgisi taşır. Tamlık hatası \(m\) ile düzensiz azalır: siyah tabanda \(m = 8\)'de %1,6, \(m = 16\)'da %10, \(m = 256\)'da %0,3. Bulanık tabanda \(m = 256\)'da %0,75. İki eşik de geçer. İki tabanın haritaları arası Spearman 0,27: farklı taban, farklı açıklama.</li>
+    <li><strong>4. bölüm:</strong> Birleşik çekirdek ile açık dikkat aynı logiti verir (\(7{,}6\times10^{-6}\)); kanca doğru matrisi okur. Yayılımın satır toplamı 1'den en çok \(3{,}6\times10^{-7}\) sapar (Bölüm 8'deki önerme). CLS satırının %25'i CLS'nin kendisinde kalır. Entropi: ilk katman 5,12, son katman 4,45, yayılım 5,24; üst sınır \(\ln196 = 5{,}28\). Yayılım neredeyse tekdüzedir; son katmanın dikkati birkaç yamada toplanır. ViT bu görüntüde portakalı (0,765) limonun (0,163) önüne koyar; ResNet-50 tersini yapar. ViT Grad-CAM sınıfa göre değişir (sağ alt çeyrek payı limon 0,48, portakal 0,24); yayılımın payı 0,25'tir ve her sınıf için aynıdır.</li>
+    <li><strong>5. bölüm:</strong> Siyaha silmede rastgele sıra (0,047) Grad-CAM'i (0,082) yener; eşik <em>kaldı</em>. Görüntü başına bakınca: futbol topunda Grad-CAM 0,088, rastgele 0,083-0,134; limonda ve babunda rastgele siyah bloklar olasılığı hemen çökertir (babun 0,006). Bulanığa silmede Grad-CAM 0,121, rastgele 0,175: geçti. Eklemede Grad-CAM 0,646, rastgele 0,187: geçti. Piksel düzeyinde rastgele siyaha silme 0,021'e iner, bulanığa silme 0,348'e çıkar: aynı sıra, farklı bozma, zıt sonuç. Bölüm 9'daki uyarının sayısal kanıtı budur. Girdi gradyanı ve IG, eklemede Grad-CAM'in gerisinde kalır (0,462 ve 0,490): dağınık pikselleri eklemek bütünlüklü bir nesne oluşturmaz.</li>
+    <li><strong>6. bölüm:</strong> Yalnız <code>fc</code> rastgele olunca Grad-CAM'in korelasyonu 0,002'ye düşer: Grad-CAM son katmana tam bağlıdır (\(\alpha\), \(w_{fc}\)'den gelir). <code>layer1</code>'e kadar rastgele iken harita bütünüyle sıfırdır (ReLU hepsini keser); korelasyon tanımsızdır (<code>nan</code>). Girdi gradyanı 0,45'ten başlayıp ağın tamamı rastgele olunca 0'a iner. Gradyan × girdi en yavaş düşer (en sonda 0,28): girdiyle çarpım, haritaya görüntünün kendisini taşır. Sobel kontrolü her sütunda 1,000'dır.</li>
+    <li><strong>7. bölüm:</strong> Damgasız testte temiz model 0,920, sızıntılı model 0,704 doğruluk alır. Eğitimdeki dağılımda (bütün kamyonlar damgalı) sızıntılı model 0,988 ile temiz modeli (0,880) geçer: doğrulama kümesi aynı kaynaktan gelseydi sızıntılı model "daha iyi" görünürdü. Ters kümede (otomobiller damgalı) 0,283'e çöker: damgalı her şeye kamyon der. Grad-CAM kütlesinin kutudaki payı: temiz model 0,218 (alan payı 0,211 civarı, yani kutuya özel ilgi yok), sızıntılı model 0,540. Oran 2,5 (eşik 2): model damgaya bakıyor. Not: CIFAR görüntüsü \(32\times32\)'dir, son evrişim \(8\times8\)'dir; harita kaba olduğu için kutudaki pay 1'e yaklaşamaz.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0010_gradcam_katmanlar.png" alt="fruits.jpg üzerinde limon sınıfı için layer2, layer3 ve layer4 Grad-CAM haritaları ile portakal sınıfı için layer4 haritası" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Hedef katman ve sınıf. <code>layer2</code> (\(28\times28\)) limonun içinde lekeli ama ince bir harita verir. <code>layer4</code> (\(7\times7\)) kaba ve yaygındır; en yüksek değer limondadır. Sağda aynı katmanda portakal sınıfı: kütle sola, portakal dilimine ve sol üstteki portakala yayılır; limon da yüksek değer almaya devam eder. Renk ölçeği her haritada ayrı ayrı \([0,1]\)'e çekilmiştir.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0010_saliency_ig.png" alt="messi5.jpg için girdi gradyanı, SmoothGrad, iki taban çizgisiyle bütünleşik gradyanlar ve Grad-CAM haritaları" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Futbol topu sınıfı için beş harita. Girdi gradyanı görüntünün her yerinde gürültülüdür. SmoothGrad topu ve oyuncunun gövdesini öne çıkarır. IG'nin iki tabanı farklı ayrıntılar gösterir; bulanık taban kenarları vurgular. Grad-CAM topu, bacağı ve çimi kapsayan alt bölgeyi gösterir: \(32\times32\) piksellik hücreler küçük nesneyi kaba yerelleştirir. Sağ alttaki filigran yazısı topa yakındır; \(7\times7\) Grad-CAM ikisini ayıramaz. Modelin filigrana bakıp bakmadığı bu çözünürlükte Grad-CAM'den okunamaz.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0010_ig_tamlik.png" alt="Bütünleşik gradyanların tamlık hatası, adım sayısına göre log-log ölçekte, siyah ve bulanık taban çizgisi" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Tamlık hatası \(|\sum_i\mathrm{IG}_i - (f(x) - f(x'))|/|f(x) - f(x')|\). Hata \(m\) ile tekdüze azalmaz: siyah tabanda \(m = 8\) şans eseri iyidir, \(m = 16\) %10'dur. Bu, ReLU'lu ağda \(g'(\kappa)\)'nın sıçramasının sonucudur (Bölüm 3). Kesikli çizgi %5 eşiğidir.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0010_vit_yayilim.png" alt="ViT-S/16 için son katman CLS dikkati, dikkat yayılımı ve limon ile portakal sınıfları için ViT Grad-CAM" style="max-width:100%;height:auto">
+<figcaption>Şekil 7. ViT-S/16, aynı görüntü. Son katmanın CLS dikkati (baş ortalaması) birkaç yamada toplanır; bunların bir kısmı nesneyle ilgisizdir. Dikkat yayılımı neredeyse tekdüzedir ve sınıfa bakmaz. ViT Grad-CAM sınıfa göre değişir: limon sınıfında sağ alttaki limon, portakal sınıfında ortadaki dilim ve sol üstteki portakal öne çıkar.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0010_silme_ekleme.png" alt="messi5.jpg için siyaha silme, bulanığa silme ve bulanıktan ekleme eğrileri; Grad-CAM, girdi gradyanı, IG ve rastgele sıra" style="max-width:100%;height:auto">
+<figcaption>Şekil 8. Futbol topu görüntüsünde üç eğri, \(8\times8\) blok. Siyaha silmede bütün sıralar benzer hızla düşer; rastgele siyah bloklar da görüntüyü bozar. Bulanığa silmede rastgele sıra olasılığı %18 bloğa kadar 0,9'un üstünde tutar; haritalar topu önce siler ve olasılık ilk %20 blokta 0,2'nin altına iner. Eklemede haritalar %20 blokla olasılığı 0,8'e çıkarır; rastgele sıra bunun için yaklaşık %75 blok ister.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0010_akil_sagligi.png" alt="Kademeli ağırlık rastgeleleştirmede Grad-CAM ve girdi gradyanı haritaları" style="max-width:100%;height:auto">
+<figcaption>Şekil 9. Akıl sağlığı denetimi. Üst sıra Grad-CAM: yalnız <code>fc</code> rastgele olunca bile harita tamamen değişir; <code>layer1</code>'e kadar rastgele iken bütünüyle sıfırdır. Alt sıra girdi gradyanı: üst katmanlar rastgele iken bile özgün haritanın kaba deseni (görüntünün parlak bölgeleri) sürer; kök de rastgeleleşince evrişim ızgarasının deseni kalır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0010_zaman_damgasi.png" alt="Damgalı kamyon görüntüleri ve temiz model ile sızıntılı modelin Grad-CAM haritaları" style="max-width:100%;height:auto">
+<figcaption>Şekil 10. Güvenlik kamerası örneği. Üst sıra: test kümesinden damgalı kamyonlar (ilk görüntüde beyaz damga açık gökyüzünde görünmez). Orta: temiz model aracın gövdesine bakar. Alt: sızıntılı modelin haritası görüntünün üst kısmına, "12:04" yazısının çevresine kayar; \(8\times8\) harita kaba olduğu için kütle yazının sağına ve altına da taşar. 200 test görüntüsünde kutudaki kütle payı 0,218'den 0,540'a çıkar.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Hedef olarak softmax olasılığını almak</span>Belirti: harita hedef sınıfın yanında başka nesneleri de gösterir; güveni çok yüksek görüntüde harita neredeyse boştur. Neden: \(\partial p_c/\partial A = p_c\big(\partial y^c/\partial A - \sum_{c'} p_{c'}\,\partial y^{c'}/\partial A\big)\); diğer sınıfların gradyanı karışır. \(p_c \to 1\) iken parantezdeki fark sıfıra gider (diğer sınıfların ağırlığı sönünce \(\sum_{c'} p_{c'}\,\partial y^{c'}/\partial A \to \partial y^c/\partial A\)); gradyan doyar. Düzeltme: softmax öncesi skoru \(y^c\) hedef al (Grad-CAM §3; <code>ClassifierOutputTarget</code> da logiti alır).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Yanlış tensöre kanca takmak</span>Belirti: CAM ile Grad-CAM uyuşmaz ya da harita negatif değerlerle dolar. Neden: torchvision darboğaz bloğunda son ReLU, artık toplamadan sonra ve yerinde (<code>inplace=True</code>) çalışır. <code>layer4[-1].conv3</code> ya da <code>bn3</code> çıkışı, havuzlamaya giren tensör değildir. Modül geri kancası (<code>register_full_backward_hook</code>) yerinde işlemlerle hata verir. Düzeltme: havuzlamaya giren tensörü veren modüle (burada <code>layer4</code>) ileri kanca tak, çıkış tensörüne <code>register_hook</code> ile gradyan kancası ekle. Doğrulama: GAP + doğrusal başta \(Z\alpha = w\) olmalı (kod: \(4{,}5\times10^{-8}\)).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Modeli eğitim kipinde açıklamak</span>Belirti: aynı görüntünün haritası çalıştırmadan çalıştırmaya değişir; batch'teki başka görüntülere bağlı olur. Neden: <code>train()</code> kipinde BatchNorm batch istatistiğini kullanır, dropout rastgele nöron kapatır. Düzeltme: <code>model.eval()</code>. Ağırlıkların gradyanı gerekmiyorsa <code>requires_grad_(False)</code>; ama o zaman girdiye <code>requires_grad=True</code> ver, yoksa ara tensörler gradyan taşımaz: <code>register_hook</code> hata verir (<code>cannot register a hook on a tensor that doesn't require gradient</code>). <code>pytorch-grad-cam</code> de bu durumda geri geçişte <code>RuntimeError</code> verir (<code>element 0 of tensors does not require grad</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Ölçeklenmiş haritaları mutlak değerle karşılaştırmak</span>Belirti: "limon haritası portakalınkinden daha parlak, demek ki model limondan daha emin" yorumu. Neden: her harita kendi en küçüğü ve en büyüğüyle \([0,1]\)'e çekilir; mutlak ölçek silinir. Kütüphane ölçeklemeyi büyütmeden önce ve sonra iki kez yapar; tek ölçeklemeyle karşılaştırınca \(2\times10^{-3}\) fark çıkar (kod). Düzeltme: sınıflar ya da görüntüler arasında ölçeklemeden önceki değerleri ya da sıra tabanlı ölçüleri (Spearman, silme AUC'u) karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Bütünleşik gradyanlarda az adım ve denetimsiz sonuç</span>Belirti: atıfların toplamı skor farkından %10 sapar; harita adım sayısıyla değişir. Neden: ReLU'lu ağda \(g'(\kappa)\) sıçrar, Riemann hatası \(O(1/m)\) ve düzensizdir (kod: siyah tabanda \(m = 16\)'da %10, \(m = 8\)'de %1,6). Düzeltme: her zaman \(\sum_i \mathrm{IG}_i\) ile \(f(x) - f(x')\)'i karşılaştır; %5'i aşıyorsa \(m\)'yi artır. Taban çizgisini de raporla: siyah tabanda siyah pikseller atıf alamaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Sadakati yalnız siyaha silme eğrisiyle ölçmek</span>Belirti: rastgele sıra, Grad-CAM'den "daha sadık" çıkar (kod: siyaha silmede rastgele 0,047, Grad-CAM 0,082; piksel düzeyinde rastgele 0,021). Neden: dağınık siyah pikseller ve siyah bloklar dağılım dışı bir desendir; ağ olasılığı sebepsiz düşürür (Bölüm 9). Düzeltme: bulanığa sil ve ekleme eğrisini de raporla (kod: bulanığa silmede Grad-CAM 0,121, rastgele 0,175; eklemede 0,646 ve 0,187); birden çok görüntünün ortalamasını al. Tek görüntüde, özellikle güveni düşük sınıfta, sonuç oynaktır (kod: babun 0,55 güvenle her bozmada çöker).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: ViT'de CLS belirtecini ızgaraya katmak</span>Belirti: <code>reshape</code> hatası (197 eleman \(14\times14\)'e sığmaz) ya da bir yama kaymış harita. Neden: ilk belirteç CLS'dir, yama değildir. Düzeltme: <code>t[:, 1:, :]</code> ile CLS'yi at, sonra \((B, 14, 14, C)\)'ye aç ve kanalı öne al. Kayıt belirteçli modellerde (ör. <code>reg4</code>) ilk \(1 + 4\) belirteci at.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Akıl sağlığı denetimi yapmadan haritaya güvenmek</span>Belirti: harita "güzel" ve nesnenin kenarlarını izliyor; ama model değişince harita değişmiyor. Neden: yöntem modeli değil girdiyi yansıtıyor (Sobel kontrolünde \(\rho = 1\)). Düzeltme: yeni bir yöntemi ya da kütüphaneyi kullanmadan önce bir kez kademeli rastgeleleştirme yap; en üst katman rastgeleleşince bile \(\rho\) belirgin düşmelidir.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Bir ağ son evrişim çıkışını (\(K = 2048\), \(7\times7\)) küresel ortalama havuzlamayla doğrusal katmana verir. Sınıf \(c\) için \(w_k^c = 0{,}98\). Grad-CAM'in \(\alpha_k^c\)'si kaçtır?</p>
+    <button>\(0{,}98\)</button>
+    <button>\(0{,}02\)</button>
+    <button>\(48{,}02\)</button>
+    <button>Gradyan konuma bağlıdır; hesaplamadan bilinemez</button>
+    <p class="aciklama">Doğru: \(\partial Y^c/\partial A^k_{ij} = w_k^c/Z\) her konumda aynıdır; \(\alpha_k^c = \frac1Z\sum_{ij} w_k^c/Z = w_k^c/Z = 0{,}98/49 = 0{,}02\) (Bölüm 6). \(0{,}98\) makalenin denklem 11'indeki \(Z\alpha\)'dır. \(48{,}02 = 0{,}98\cdot49\) çarpımı ters yönde uygular. Bu başta gradyan konuma bağlı değildir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Siyah taban çizgisiyle bütünleşik gradyanlar hesaplandı. \(y^c(x) = 19{,}9\), \(y^c(0) = -0{,}4\). Doğru hesaplanmış atıfların toplamı kaç olmalıdır?</p>
+    <button>19,9</button>
+    <button>1 (atıflar normalize edilir)</button>
+    <button>20,3</button>
+    <button>Bilinemez; atıflar yalnız sıralama verir</button>
+    <p class="aciklama">Doğru: tamlık özelliği \(\sum_i\mathrm{IG}_i = f(x) - f(x') = 19{,}9 - (-0{,}4) = 20{,}3\) (Bölüm 3, adım 5). Taban çizgisinin skoru sıfır değilse toplam \(f(x)\)'e eşit değildir. Kodda bu fark 20,25'tir ve \(m = 256\)'da toplam atıf %1'in altında sapar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Görüntüde limon ve portakal var. ViT'de dikkat yayılımını önce limon, sonra portakal sınıfı için hesaplıyorsun. Ne olur?</p>
+    <button>İki harita farklıdır; her biri kendi meyvesini gösterir</button>
+    <button>Limon haritası, portakalınkinin tersidir</button>
+    <button>Yalnız tahmin edilen sınıf için hesaplanabilir</button>
+    <button>İki harita aynıdır; yayılım hiçbir sınıfa bakmaz</button>
+    <p class="aciklama">Doğru: \(R = \tilde A_M\cdots\tilde A_1\) yalnız dikkat matrislerinden hesaplanır; sınıf skoru formülde yoktur (Bölüm 8, sınırlar). Sınıfa özgü harita için ViT'ye Grad-CAM uygulanır: kodda limon ve portakal haritalarının sıra korelasyonu 0,45'tir, sağ alt çeyrek payları 0,48 ve 0,24'tür.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Bir harita yöntemi için kademeli rastgeleleştirme yaptın. Bütün katmanlar rastgele iken özgün haritayla Spearman korelasyonu 0,97. Sonuç nedir?</p>
+    <button>Harita büyük ölçüde girdiyi yansıtıyor; modelin öğrendiğini anlatmıyor</button>
+    <button>Yöntem çok kararlı; bu iyi bir özelliktir</button>
+    <button>Rastgele ağ da aynı sınıfı tahmin ediyordur</button>
+    <button>Spearman yanlış ölçüdür; Pearson kullanılmalı</button>
+    <p class="aciklama">Doğru: açıklama modele bağlıysa model değişince değişmelidir (Bölüm 10). Eğitilmiş ağ ile rastgele ağ aynı haritayı veriyorsa harita ağırlıklardan bağımsızdır; kenar dedektörü gibi davranır (kod: Sobel \(\rho = 1\)). Kararlılık, model sabitken küçük girdi değişikliğine karşı istenir; model değişimine karşı değil.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. ResNet-50, \(224\times224\) girdi. Grad-CAM'i <code>layer4</code> yerine <code>layer3</code>'te hesaplarsan harita boyu ve bir hücrenin kapladığı alan ne olur?</p>
+    <button>\(7\times7\); \(32\times32\) piksel</button>
+    <button>\(28\times28\); \(8\times8\) piksel</button>
+    <button>\(14\times14\); \(16\times16\) piksel</button>
+    <button>\(224\times224\); 1 piksel</button>
+    <p class="aciklama">Doğru: <code>layer3</code>'e kadar toplam adım 16'dır: \(224/16 = 14\) (Bölüm 7, tablo). \(7\times7\) <code>layer4</code>'tür, \(28\times28\) <code>layer2</code>'dir. Daha ince harita bedelsiz değildir: kanallar daha az anlamsaldır ve kanal ağırlığı daha kaba bir doğrusallaştırmadır (Grad-CAM dipnot 3).</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle Grad-CAM ve CAM.</strong> \(A^1 = \begin{pmatrix}2&amp;0\\1&amp;1\end{pmatrix}\), \(A^2 = \begin{pmatrix}0&amp;1\\2&amp;1\end{pmatrix}\), \(w^c = (1, -2)\), \(b^c = 0{,}5\). \(y^c\), \(\alpha\), ReLU öncesi harita, Grad-CAM ve CAM'i hesapla. CAM'in ortalaması artı \(b^c\)'nin \(y^c\)'ye eşit olduğunu göster. Sonucu kodun 1. bölümündeki satırlarla doğrula.
+      <details><summary>Cevap</summary>
+      <p>\(F^1 = (2+0+1+1)/4 = 1\), \(F^2 = (0+1+2+1)/4 = 1\). \(y^c = 1\cdot1 - 2\cdot1 + 0{,}5 = -0{,}5\). Gradyan: \(1/4\) ve \(-2/4\); \(\alpha = (0{,}25;\ -0{,}5)\).</p>
+      <p>ReLU öncesi: \(0{,}25A^1 - 0{,}5A^2 = \begin{pmatrix}0{,}5&amp;-0{,}5\\-0{,}75&amp;-0{,}25\end{pmatrix}\). Grad-CAM: \(\begin{pmatrix}0{,}5&amp;0\\0&amp;0\end{pmatrix}\): yalnız sol üst konum sınıfı destekler.</p>
+      <p>CAM: \(A^1 - 2A^2 = \begin{pmatrix}2&amp;-2\\-3&amp;-1\end{pmatrix} = 4\times\)(ReLU öncesi). Ortalama \((2-2-3-1)/4 = -1\); \(-1 + 0{,}5 = -0{,}5 = y^c\). Skor negatiftir ama Grad-CAM boş değildir: ReLU konum bazındadır, skorun işaretine bakmaz.</p></details></li>
+    <li><strong>Adım kuralı ve hata.</strong> \(f(x) = x_1x_2\), \(x = (3, 2)\), \(x' = (0, 0)\). IG'yi kapalı biçimde hesapla. Sonra \(m\) adımlı sağ uç ve orta nokta kurallarının sonucunu \(m\) cinsinden yaz. Hangi kural hangi \(m\)'de tam sonucu verir? Kodun <code>ig_kural</code> fonksiyonuyla \(m = 1, 2, 4\) için doğrula.
+      <details><summary>Cevap</summary>
+      <p>\(\gamma(\kappa) = (3\kappa, 2\kappa)\). \(\partial f/\partial x_1 = x_2 = 2\kappa\), \(\partial f/\partial x_2 = x_1 = 3\kappa\). \(\int_0^1 2\kappa\,d\kappa = 1\), \(\int_0^1 3\kappa\,d\kappa = 1{,}5\). \(\mathrm{IG} = (3\cdot1;\ 2\cdot1{,}5) = (3, 3)\), toplam \(6 = f(x) - f(0)\).</p>
+      <p>Sağ uç: \(\frac1m\sum_{s=1}^m \frac sm = \frac{m+1}{2m}\). \(\mathrm{IG} = (3, 3)\cdot\frac{m+1}{m}\); göreli hata \(1/m\) (\(m = 4\)'te %25). Orta nokta: \(\frac1m\sum_s\frac{s - 1/2}{m} = \frac12\), her \(m\)'de, \(m = 1\) dahil, tam sonuç. Sebep: \(g'(\kappa)\) doğrusaldır; orta nokta kuralı doğrusal fonksiyonu tam integraller. ReLU'lu ağda \(g'\) sıçradığı için bu üstünlük kısmen kaybolur (Bölüm 3).</p></details></li>
+    <li><strong>Artık ağırlığının yayılıma etkisi.</strong> Adım 4'teki \(A_1, A_2\) ile \(\tilde A_l = (1-r)A_l + r I\) tanımla. \(r = 0\) ve \(r = 1\) için \(R\)'nin CLS satırını hesapla. Her iki uç durumu yorumla. \(R\)'nin her \(r\in[0,1]\) için satır-stokastik olduğunu ispatla.
+      <details><summary>Cevap</summary>
+      <p>\(r = 0\): \(R = A_2A_1\). CLS satırı \(0{,}4\cdot(0{,}2;\ 0{,}6;\ 0{,}2) + 0{,}2\cdot(0{,}5;\ 0{,}5;\ 0) + 0{,}4\cdot(0;\ 0{,}5;\ 0{,}5) = (0{,}08 + 0{,}1;\ 0{,}24 + 0{,}1 + 0{,}2;\ 0{,}08 + 0{,}2) = (0{,}18;\ 0{,}54;\ 0{,}28)\). Artık yol yok sayılır; bilgi tamamen dikkatle akar.</p>
+      <p>\(r = 1\): \(\tilde A_l = I\), \(R = I\), CLS satırı \((1, 0, 0)\). Dikkat yok sayılır; CLS yalnız kendini görür, yamalar hiç pay almaz. Gerçek ağ ikisinin arasındadır; \(r = 0{,}5\) bir varsayımdır.</p>
+      <p>İspat: \(A_l\) ve \(I\) satır-stokastik. \(\tilde A_l\mathbf 1 = (1-r)\mathbf 1 + r\mathbf 1 = \mathbf 1\); \(r\in[0,1]\) iken elemanlar negatif değil (dışbükey birleşim). Çarpım satır-stokastikliği korur: \((PQ)\mathbf 1 = P\mathbf 1 = \mathbf 1\) (Bölüm 8, adım 5).</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Modeliniz zaman damgasına mı bakıyor? Grad-CAM ile kestirme öğrenmeyi yakalamak." Üç şekil: (1) Şekil 1'deki Grad-CAM akışı ve CAM'in özel durum ispatı tek paragrafta; (2) Şekil 10'daki temiz ve sızıntılı modelin haritaları yan yana; (3) Şekil 9'daki akıl sağlığı denetimi: "güzel harita her zaman doğru harita değildir".</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li>Selvaraju, Cogswell, Das, Vedantam, Parikh, Batra — <a href="https://arxiv.org/abs/1610.02391">Grad-CAM: Visual Explanations from Deep Networks via Gradient-based Localization</a> (arXiv 1610.02391). §2 CAM'in sınırı (s. 4); §3 denklem 1 (kanal ağırlığı, s. 4) ve denklem 2 (ReLU'lu birleşim, s. 5), dipnot 2 (ortalama ve en büyük havuzlama), dipnot 3 (erken katmanlarda haritanın kötüleşmesi); §3.1 denklem 3-11 (Grad-CAM'in CAM'i genellemesi, s. 5); §5.3 sadakat ve yorumlanabilirlik, örtme haritasıyla sıra korelasyonu (s. 8); §6.1 hata analizi ve §6.3 veri kümesi önyargısı (s. 9); Ek B ablasyonlar.</li>
+    <li>Simonyan, Vedaldi, Zisserman — <a href="https://arxiv.org/abs/1312.6034">Deep Inside Convolutional Networks: Visualising Image Classification Models and Saliency Maps</a> (arXiv 1312.6034). §2 denklem 1 ve softmax öncesi skor gerekçesi (s. 2); §3 denklem 2-4 (doğrusal model ve birinci dereceden Taylor açılımı, s. 2); §3.1 sınıf girdi gradyanı haritası \(S_{ij} = \max_c|w_{h(i,j,c)}|\) (makalede \(M_{ij}\)) (s. 4).</li>
+    <li>Vaswani ve ark. — <a href="https://arxiv.org/abs/1706.03762">Attention Is All You Need</a> (arXiv 1706.03762). §3.2.1 denklem 1 (ölçekli nokta çarpım dikkati).</li>
+    <li>Dosovitskiy ve ark. — <a href="https://arxiv.org/abs/2010.11929">An Image is Worth 16x16 Words</a> (arXiv 2010.11929). §3.1 denklem 1-4 (yama gömmesi, CLS belirteci, artık bağlantılı blok).</li>
+    <li><a href="https://udlbook.github.io/udlbook/">Prince — Understanding Deep Learning</a> (MIT Press 2023; PDF sürümü 2026-09-02). §12.10 görüntü transformer'ları (ViT ve CLS belirteci).</li>
+    <li>Kütüphane: <a href="https://github.com/jacobgil/pytorch-grad-cam"><code>pytorch-grad-cam</code></a> (pip adı <code>grad-cam</code>, sürüm 1.5.7; içe aktarma <code>pytorch_grad_cam</code>). Ölçekleme yolu (<code>scale_cam_image</code>) bu derste kaynak kodundan okundu.</li>
+  </ul>
+  <p>Adla anılan, indirilmeyen çalışmalar (formüller bu derste türetildi): Sundararajan, Taly, Yan (2017), bütünleşik gradyanlar; Abnar, Zuidema (2020), dikkat yayılımı; Adebayo ve ark. (2018), "Sanity Checks for Saliency Maps"; Smilkov ve ark. (2017), SmoothGrad; Petsiuk ve ark. (2018), silme ve ekleme ölçütleri (RISE); Zhou ve ark. (2016), CAM (Grad-CAM makalesinde [59]).</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 10, şu adımı anlamadım". Bölüm 3'teki tamlık ispatını ve Bölüm 6'daki zincir kuralını kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0009-swin-transformer.html">← Swin: pencereli hiyerarşik transformer</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0011-kontrastif-ogrenme-simclr.html">Kontrastif öğrenme: SimCLR ve MoCo →</a>
+</nav>
+
+</main>
+</body>
+</html>
