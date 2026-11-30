@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 29 — Çok GPU'lu eğitim: DDP</title>
+<link rel="stylesheet" href="../assets/ders.css">
+<script src="../assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0028-performans-torch-compile.html">← Performans: profil çıkarma, bellek biçimi, torch.compile</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0030-deney-takibi-yeniden-uretilebilirlik.html">Deney takibi ve yeniden üretilebilirlik →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 29 / 30</p>
+  <h1>Çok GPU'lu eğitim: DDP</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> veri paralelliğinde gradyan ortalamasının neden tek büyük batch ile aynı sonucu verdiğini gösterirsin; <code>DistributedDataParallel</code> iskeletini <code>torchrun</code> ile başlatılacak biçimde yazarsın; etkin batch boyutunu ve öğrenme oranını hesaplarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 9): mini-batch gradyanı gerçek gradyanın neden yansız tahminidir? Batch boyutu \(B\) arttıkça varyans nasıl değişir?</summary><p>Örnekler bağımsız ve aynı dağılımdan seçildiği için mini-batch gradyanının beklenen değeri tam batch gradyanına eşittir. Varyans \(1/B\) ile azalır.</p></details>
+  <details><summary>Soru 2 (Ders 13): doğrusal ölçekleme kuralı nedir? Neden warmup ile birlikte kullanılır?</summary><p>Batch boyutu \(k\) kat artarsa öğrenme oranı da \(k\) kat artırılır. Büyük öğrenme oranıyla başlangıçta eğitim kararsız olabilir; doğrusal warmup oranı küçükten hedefe kademeli çıkarır.</p></details>
+  <details><summary>Soru 3 (Ders 16): BatchNorm küçük batch'te neden bozulur?</summary><p>Ortalama ve varyans batch'ten tahmin edilir; birkaç örnekle tahmin gürültülüdür. Eğitimde gürültülü istatistik, çıkarımda hareketli ortalamalarla uyuşmaz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Tek GPU iki durumda yetmez: eğitim çok uzun sürer ya da batch belleğe sığmaz. İkisinde de çözüm, işi birkaç GPU'ya bölmektir.</p>
+  <p><strong>Veri paralelliği</strong> (data parallelism) en yaygın yoldur. Her GPU modelin <em>tam bir kopyasını</em> tutar. Batch'i parçalara böl; her GPU kendi parçasının gradyanını hesaplar. Gradyanları ortala. Hepsi aynı güncellemeyi yapar; kopyalar özdeş kalır.</p>
+  <p>Zorluk iki yerdedir. Birincisi iletişim: gradyanları GPU'lar arası taşımak zaman alır. İkincisi doğruluk: parçalar, sayma, karıştırma, istatistik ve kayıt dikkatle yönetilmezse sonuç tek GPU'dakinden sessizce sapar. Bu ders ikisini de ele alır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <figure>
+    <svg viewBox="0 0 640 215" role="img" aria-label="Üç GPU'da veri paralelliği: parçalar, kopyalar, all-reduce">
+      <defs><marker id="ok29a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <rect class="zemin1" x="30" y="10" width="170" height="34" rx="6"/><text x="115" y="32" text-anchor="middle">veri parçası 0</text>
+      <rect class="zemin1" x="235" y="10" width="170" height="34" rx="6"/><text x="320" y="32" text-anchor="middle">veri parçası 1</text>
+      <rect class="zemin1" x="440" y="10" width="170" height="34" rx="6"/><text x="525" y="32" text-anchor="middle">veri parçası 2</text>
+      <path class="cizgi" d="M115,44 L115,66" marker-end="url(#ok29a)"/>
+      <path class="cizgi" d="M320,44 L320,66" marker-end="url(#ok29a)"/>
+      <path class="cizgi" d="M525,44 L525,66" marker-end="url(#ok29a)"/>
+      <rect class="zemin3" x="30" y="68" width="170" height="54" rx="6"/>
+      <text x="115" y="88" text-anchor="middle">GPU 0: model kopyası</text><text class="kucuk soluk" x="115" y="108" text-anchor="middle">ileri + geri → g0</text>
+      <rect class="zemin3" x="235" y="68" width="170" height="54" rx="6"/>
+      <text x="320" y="88" text-anchor="middle">GPU 1: model kopyası</text><text class="kucuk soluk" x="320" y="108" text-anchor="middle">ileri + geri → g1</text>
+      <rect class="zemin3" x="440" y="68" width="170" height="54" rx="6"/>
+      <text x="525" y="88" text-anchor="middle">GPU 2: model kopyası</text><text class="kucuk soluk" x="525" y="108" text-anchor="middle">ileri + geri → g2</text>
+      <path class="cizgi" d="M115,122 L115,148" marker-end="url(#ok29a)"/>
+      <path class="cizgi" d="M320,122 L320,148" marker-end="url(#ok29a)"/>
+      <path class="cizgi" d="M525,122 L525,148" marker-end="url(#ok29a)"/>
+      <rect class="zemin2" x="30" y="150" width="580" height="38" rx="6"/>
+      <text x="320" y="174" text-anchor="middle">all-reduce: ortalama gradyan = (g0 + g1 + g2) / 3, her GPU aynı sonucu alır</text>
+      <text class="kucuk soluk" x="30" y="207">Sonra her GPU kendi eniyileyicisiyle aynı güncellemeyi yapar; kopyalar özdeş kalır.</text>
+    </svg>
+    <figcaption>Şekil 1. Veri paralelliği: parçala, ayrı ayrı hesapla, gradyanları ortala, aynı güncellemeyi yap.</figcaption>
+  </figure>
+
+  <p><strong>All-reduce</strong> ("herkes toplasın, herkes sonucu alsın") iletişim işlemidir. Basit yol bütün gradyanları bir GPU'ya yollayıp toplamaktır; o GPU darboğaz olur. Halka (ring) yöntemi yükü herkese eşit paylaştırır: vektörü \(K\) parçaya böl, parçaları halkada dolaştır.</p>
+  <figure>
+    <svg viewBox="0 0 640 235" role="img" aria-label="Dört GPU'lu halka all-reduce">
+      <defs><marker id="ok29b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <rect class="zemin3" x="280" y="10" width="80" height="36" rx="6"/><text x="320" y="33" text-anchor="middle">GPU 0</text>
+      <rect class="zemin3" x="500" y="100" width="80" height="36" rx="6"/><text x="540" y="123" text-anchor="middle">GPU 1</text>
+      <rect class="zemin3" x="280" y="190" width="80" height="36" rx="6"/><text x="320" y="213" text-anchor="middle">GPU 2</text>
+      <rect class="zemin3" x="60" y="100" width="80" height="36" rx="6"/><text x="100" y="123" text-anchor="middle">GPU 3</text>
+      <path class="cizgi" d="M362,32 L500,100" marker-end="url(#ok29b)"/>
+      <path class="cizgi" d="M520,138 L362,200" marker-end="url(#ok29b)"/>
+      <path class="cizgi" d="M278,208 L110,138" marker-end="url(#ok29b)"/>
+      <path class="cizgi" d="M100,98 L278,28" marker-end="url(#ok29b)"/>
+      <text class="kucuk soluk" x="440" y="56">her adımda S/K parça</text>
+      <text class="kucuk" x="320" y="95" text-anchor="middle">reduce-scatter: K−1 adım</text>
+      <text class="kucuk" x="320" y="115" text-anchor="middle">all-gather: K−1 adım</text>
+      <text class="kucuk" x="320" y="140" text-anchor="middle">süreç başına gönderilen:</text>
+      <text class="kucuk" x="320" y="157" text-anchor="middle">2(K−1)/K · S</text>
+    </svg>
+    <figcaption>Şekil 2. Halka all-reduce (K = 4). Her GPU yalnız sağ komşusuna gönderir. Toplam gönderim süreç sayısına çok az bağlıdır; \(K\) büyüdükçe \(2S\)'ye yaklaşır (\(S\) = gradyan vektörünün boyutu).</figcaption>
+  </figure>
+
+  <p>DDP gradyanları tek seferde değil, <strong>kovalar</strong> (bucket) hâlinde ortalar. Geri geçiş son katmandan başlar; bir kovanın gradyanları hazır olunca onun all-reduce'u başlar ve öteki katmanların geri geçişiyle aynı anda sürer. PyTorch belgesine göre kova başına varsayılan boyut 25 MiB'dir (<code>bucket_cap_mb</code>) ve kova indirgemesi geri geçişle örtüşebilir.</p>
+  <p>Bu düzen bir varsayıma dayanır: her parametre her iterasyonda bir gradyan alır. DDP, bir kovanın bütün gradyanları hazır olunca onu indirger. İleri geçişte kullanılmayan bir parametre varsa (ör. bir dal yalnız bazı girdilerde çalışıyorsa) onun gradyanı hiç gelmez ve kova tamamlanmaz. <code>find_unused_parameters</code> (varsayılan <code>False</code>) bunun içindir: <code>True</code> olunca DDP her ileri geçişten sonra çıktıdan başlayarak autograd grafını gezer ve gradyan almayacak parametreleri baştan "hazır" işaretler. Bedeli her iterasyonda bu taramadır; yalnız gerçekten kullanılmayan parametre varsa aç. <code>False</code> iken kullanılmayan parametre olursa DDP uygulamada bir sonraki iterasyonda "önceki iterasyonun indirgemesi bitmedi" türünden bir hata verir. Ayrıca DDP ile sardıktan sonra modelin parametrelerini değiştirme: DDP gradyan indirgeme işlevlerini kurulurken parametrelere bağlar.</p>
+  <figure>
+    <svg viewBox="0 0 640 185" role="img" aria-label="Geri geçiş ve kova all-reduce'unun üst üste binmesi">
+      <text x="10" y="55">hesap</text>
+      <text x="10" y="115">iletişim</text>
+      <rect class="zemin3" x="80" y="38" width="100" height="26"/><text class="kucuk" x="130" y="55" text-anchor="middle">katman 3 geri</text>
+      <rect class="zemin3" x="180" y="38" width="100" height="26"/><text class="kucuk" x="230" y="55" text-anchor="middle">katman 2 geri</text>
+      <rect class="zemin3" x="280" y="38" width="100" height="26"/><text class="kucuk" x="330" y="55" text-anchor="middle">katman 1 geri</text>
+      <rect class="zemin2" x="180" y="98" width="90" height="26"/><text class="kucuk" x="225" y="115" text-anchor="middle">kova 1</text>
+      <rect class="zemin2" x="280" y="98" width="90" height="26"/><text class="kucuk" x="325" y="115" text-anchor="middle">kova 2</text>
+      <rect class="zemin2" x="380" y="98" width="90" height="26"/><text class="kucuk" x="425" y="115" text-anchor="middle">kova 3</text>
+      <path class="ince" d="M470,25 L470,140" stroke-dasharray="4 3"/>
+      <text class="kucuk" x="474" y="30">adım biter (örtüşmeli)</text>
+      <path class="ince" d="M625,25 L625,140" stroke-dasharray="4 3"/>
+      <text class="kucuk" x="620" y="150" text-anchor="end">örtüşmesiz bitiş (daha geç)</text>
+      <path class="eksen" d="M80,165 L620,165" marker-end="url(#ok29c)"/>
+      <defs><marker id="ok29c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <text class="kucuk soluk" x="620" y="180" text-anchor="end">zaman (şematik)</text>
+    </svg>
+    <figcaption>Şekil 3. Kovalı all-reduce, geri geçişle üst üste biner. Kova 1, katman 3'ün gradyanı hazır olur olmaz yola çıkar; sonraki katmanlar hesaplanırken iletişim sürer. Örtüşme olmasaydı iletişim hesap bittikten sonra başlar ve adım uzardı (sağdaki çizgi). Süreler ölçek değildir.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Gradyan ortalaması neden tam batch gradyanıdır?</h3>
+  <p>\(K\) süreç (GPU), her birinde \(b\) örnek. Toplam \(N = K\,b\) örnek. \(\ell_i(\theta)\) = \(i\). örneğin kaybı, \(\theta\) = parametreler. Kayıp, batch ortalamasıdır:</p>
+  \[ L(\theta) = \frac{1}{N}\sum_{i=1}^{N} \ell_i(\theta) \]
+  <p>Gradyan doğrusaldır; toplamın türevi türevlerin toplamıdır:</p>
+  \[ g = \nabla L = \frac{1}{N}\sum_{i=1}^{N} \nabla \ell_i \]
+  <p>Süreç \(r\)'nin parçası \(\mathcal{B}_r\) (\(b\) örnek). Süreç \(r\), kendi ortalama kaybının gradyanını hesaplar:</p>
+  \[ g_r = \frac{1}{b}\sum_{i \in \mathcal{B}_r} \nabla \ell_i \]
+  <ol class="adim">
+    <li>Parçalar ayrık ve hepsi \(N\) örneği kapsar: \(\sum_{i=1}^{N} = \sum_{r=1}^{K}\sum_{i\in\mathcal{B}_r}\).</li>
+    <li>\(\displaystyle \sum_{i\in\mathcal{B}_r} \nabla\ell_i = b\, g_r\).</li>
+    <li>\(\displaystyle g = \frac{1}{N}\sum_{r=1}^{K} b\, g_r = \frac{b}{K\,b}\sum_{r=1}^{K} g_r = \frac{1}{K}\sum_{r=1}^{K} g_r\).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>Parçalar eşit boyutluysa, süreç gradyanlarının düz ortalaması tek GPU'da \(N\) örnekle hesaplanan gradyanın aynısıdır. DDP'nin all-reduce'u bu ortalamayı alır.</div>
+  <p><strong>Parçalar eşit değilse</strong> (\(n_r\) örnek) doğru gradyan ağırlıklı ortalamadır: \(g = \sum_r (n_r/N)\,g_r\). Düz ortalama küçük parçanın örneklerine fazla ağırlık verir. Örnek: 6 ve 2 örnek. Düz ortalamada her örneğin ağırlığı: rank 0'daki örnekler \(\tfrac12\cdot\tfrac16 = \tfrac1{12}\), rank 1'dekiler \(\tfrac12\cdot\tfrac12 = \tfrac14\): üç kat. Bu yüzden eğitimde parçalar eşit olmalıdır (aşağıdaki <code>DistributedSampler</code> bunu sağlar).</p>
+  <p>Not: PyTorch belgesi, gradyanların ortalanması nedeniyle kayıp <em>toplam</em> ise (ortalama değil) \(K\) süreçte \(b\)'lik batch'lerle hesaplanan gradyanın, tek süreçte \(Kb\)'lik batch'le hesaplanandan \(K\) kat küçük olacağını söyler (belge bu sayılar için \(M\) ve \(N\) harflerini kullanır). Kaybı ortalama olarak tanımla.</p>
+
+  <h3>2. Halka all-reduce: ne kadar veri taşınır?</h3>
+  <p>Her süreçte \(S\) elemanlı bir vektör \(v_r\) olsun. Hedef: her süreçte \(\sum_r v_r\).</p>
+  <ol class="adim">
+    <li>Her vektörü \(K\) parçaya böl: parça başı \(S/K\) eleman.</li>
+    <li><strong>Reduce-scatter</strong> (\(K-1\) adım): adım \(s\)'de süreç \(r\), \((r-s) \bmod K\). parçasını sağ komşuya yollar; alıcı kendi aynı numaralı parçasına ekler. \(K-1\) adım sonunda süreç \(r\), \((r+1) \bmod K\). parçanın tam toplamına sahip olur.</li>
+    <li><strong>All-gather</strong> (\(K-1\) adım): tam toplanmış parçalar halkada dolaştırılır; alıcı üzerine yazar.</li>
+    <li>Her adımda her süreç \(S/K\) eleman gönderir. Toplam gönderim: \(2(K-1)\cdot S/K = \dfrac{2(K-1)}{K}\,S\).</li>
+    <li>\(K = 4\), \(S = 8\): \(2\cdot3\cdot2 = 12\) eleman (kod bunu doğrular). \(K\to\infty\) iken \(\to 2S\): süreç sayısı arttıkça süreç başına yük neredeyse sabit kalır.</li>
+  </ol>
+  <p>Karşılaştırma: bütün süreçler vektörünü tek bir sürece yollarsa o süreç \((K-1)S\) eleman alır; yük \(K\) ile büyür. Halka yöntemi bu darboğazı kaldırır. Gerçek kütüphane (NCCL) topolojiye göre farklı algoritmalar seçebilir; mantık aynıdır.</p>
+
+  <h3>3. <code>DataParallel</code> neden önerilmez?</h3>
+  <p><code>DataParallel</code> belgesi açıkça "tek düğümde bile çok GPU'lu eğitim için DDP kullanılması önerilir" der. PyTorch belgelerine göre <code>DataParallel</code> tek süreçli ve çok iş parçacıklıdır, yalnız tek makinede çalışır. DDP'ye göre genellikle yavaştır; nedenler: Python'un GIL'i (iş parçacıkları arasında çekişme), her iterasyonda modelin yeniden kopyalanması ve girdilerin dağıtılması, çıktıların toplanması. DDP süreç başına bir GPU kullanır: GIL yok, model bir kez kopyalanır, gradyan iletişimi geri geçişle örtüşür. Çok makineli eğitimi de yalnız DDP destekler. Yeni kodda DDP kullan.</p>
+
+  <h3>4. Kavramlar: rank, world size, süreç grubu</h3>
+  <table>
+    <tr><th>Terim</th><th>Anlamı</th><th>Ortam değişkeni</th></tr>
+    <tr><td>world size</td><td>Toplam süreç sayısı</td><td><code>WORLD_SIZE</code></td></tr>
+    <tr><td>rank</td><td>Bir sürecin küresel numarası (0 ile world size−1)</td><td><code>RANK</code></td></tr>
+    <tr><td>local rank</td><td>Aynı makine içindeki numara; GPU numarasını seçmek için kullanılır</td><td><code>LOCAL_RANK</code></td></tr>
+    <tr><td>süreç grubu (process group)</td><td>Birlikte iletişim kuran süreçler topluluğu; <code>init_process_group</code> kurar</td><td><code>MASTER_ADDR</code>, <code>MASTER_PORT</code></td></tr>
+    <tr><td>arka uç (backend)</td><td>İletişim kütüphanesi: GPU için <code>nccl</code>, CPU için <code>gloo</code></td><td></td></tr>
+  </table>
+  <p>Kural: <strong>süreç başına bir GPU</strong>. PyTorch DDP öğreticisi GPU'ların DDP süreçleri arasında paylaşılamayacağını söyler. DDP oluşturulurken parametre ve tamponları senkronlar (öğreticiye göre rank 0'dan yayınlar); bu yüzden süreçlerin başlangıç ağırlıkları aynıdır. Windows'ta öğreticiye göre yalnız Gloo arka ucu desteklenir. Bu makinede doğrulandı: PyTorch 2.15 + CUDA 13.2 Windows tekerleğinde NCCL yoktur; Gloo ise CPU tensörleriyle çalıştı, CUDA tensörüyle <code>all_reduce</code> süreci çökertti (Not'a bak).</p>
+
+  <h3>5. <code>DistributedSampler</code> ve <code>set_epoch</code></h3>
+  <p>Her sürecin veri kümesinin ayrık bir alt kümesini görmesi gerekir. <code>DistributedSampler</code> bunu yapar. \(n\) örnek, \(K\) süreç için:</p>
+  <ol class="adim">
+    <li>Süreç başına örnek sayısı: \(m = \lceil n/K \rceil\) (<code>drop_last=False</code>). Toplam \(m K \ge n\).</li>
+    <li>Eksik \(mK - n\) indeks, listenin başından tekrar edilerek eklenir (belge: ekstra indeks eklenir ki veri eşit bölünsün).</li>
+    <li>Süreç \(r\), indeks listesinin \(r, r+K, r+2K, \dots\) elemanlarını alır.</li>
+    <li><code>drop_last=True</code> ise sondaki artan örnekler atılır: \(m = \lceil (n-K)/K \rceil\) (n, K'ye tam bölünmüyorsa).</li>
+    <li>Karıştırma (<code>shuffle=True</code>, varsayılan) rastgele sıra üretir. Sıra tohuma (varsayılan 0) ve epoch'a bağlıdır; tohum bütün süreçlerde aynı olmalıdır.</li>
+    <li><strong><code>sampler.set_epoch(epoch)</code></strong> her epoch başında çağrılmalıdır. Çağrılmazsa her epoch aynı sırayla gelir (belge: aksi hâlde aynı sıralama hep kullanılır).</li>
+  </ol>
+  <p>Örnek (Şekil 4): \(n=10\), \(K=4\), karıştırma yok. \(m = 3\), toplam 12; ekstra indeksler 0 ve 1. Süreç 0: \(0,4,8\); süreç 1: \(1,5,9\); süreç 2: \(2,6,0^*\); süreç 3: \(3,7,1^*\) (\(^*\) = tekrar). Bu yüzden doğrulama metriğini sampler ile hesaplarsan iki örnek iki kez sayılır; fark küçüktür ama sıfır değildir. Kesin doğrulama için örnek sayısına göre düzelt ya da doğrulamayı tek süreçte yap.</p>
+  <figure>
+    <svg viewBox="0 0 640 235" role="img" aria-label="On indeksin dört sürece bölüşümü ve dolgu">
+      <text class="kucuk soluk" x="10" y="40">indeks listesi</text>
+      <rect class="zemin1" x="100" y="25" width="44" height="30"/><text x="122" y="45" text-anchor="middle">0</text>
+      <rect class="zemin2" x="144" y="25" width="44" height="30"/><text x="166" y="45" text-anchor="middle">1</text>
+      <rect class="zemin3" x="188" y="25" width="44" height="30"/><text x="210" y="45" text-anchor="middle">2</text>
+      <rect class="kutu" x="232" y="25" width="44" height="30"/><text x="254" y="45" text-anchor="middle">3</text>
+      <rect class="zemin1" x="276" y="25" width="44" height="30"/><text x="298" y="45" text-anchor="middle">4</text>
+      <rect class="zemin2" x="320" y="25" width="44" height="30"/><text x="342" y="45" text-anchor="middle">5</text>
+      <rect class="zemin3" x="364" y="25" width="44" height="30"/><text x="386" y="45" text-anchor="middle">6</text>
+      <rect class="kutu" x="408" y="25" width="44" height="30"/><text x="430" y="45" text-anchor="middle">7</text>
+      <rect class="zemin1" x="452" y="25" width="44" height="30"/><text x="474" y="45" text-anchor="middle">8</text>
+      <rect class="zemin2" x="496" y="25" width="44" height="30"/><text x="518" y="45" text-anchor="middle">9</text>
+      <rect class="zemin3" x="540" y="25" width="44" height="30"/><text x="562" y="45" text-anchor="middle">0*</text>
+      <rect class="kutu" x="584" y="25" width="44" height="30"/><text x="606" y="45" text-anchor="middle">1*</text>
+      <text class="kucuk soluk" x="100" y="72">* dolgu: eksik 2 indeks listenin başından tekrar eklendi (12 = 3 × 4)</text>
+      <text x="10" y="112">süreç 0</text>
+      <rect class="zemin1" x="100" y="95" width="44" height="30"/><text x="122" y="115" text-anchor="middle">0</text>
+      <rect class="zemin1" x="144" y="95" width="44" height="30"/><text x="166" y="115" text-anchor="middle">4</text>
+      <rect class="zemin1" x="188" y="95" width="44" height="30"/><text x="210" y="115" text-anchor="middle">8</text>
+      <text x="10" y="147">süreç 1</text>
+      <rect class="zemin2" x="100" y="130" width="44" height="30"/><text x="122" y="150" text-anchor="middle">1</text>
+      <rect class="zemin2" x="144" y="130" width="44" height="30"/><text x="166" y="150" text-anchor="middle">5</text>
+      <rect class="zemin2" x="188" y="130" width="44" height="30"/><text x="210" y="150" text-anchor="middle">9</text>
+      <text x="10" y="182">süreç 2</text>
+      <rect class="zemin3" x="100" y="165" width="44" height="30"/><text x="122" y="185" text-anchor="middle">2</text>
+      <rect class="zemin3" x="144" y="165" width="44" height="30"/><text x="166" y="185" text-anchor="middle">6</text>
+      <rect class="zemin3" x="188" y="165" width="44" height="30"/><text x="210" y="185" text-anchor="middle">0*</text>
+      <text x="10" y="217">süreç 3</text>
+      <rect class="kutu" x="100" y="200" width="44" height="30"/><text x="122" y="220" text-anchor="middle">3</text>
+      <rect class="kutu" x="144" y="200" width="44" height="30"/><text x="166" y="220" text-anchor="middle">7</text>
+      <rect class="kutu" x="188" y="200" width="44" height="30"/><text x="210" y="220" text-anchor="middle">1*</text>
+      <text class="kucuk" x="260" y="150">süreç r: indeks[r], indeks[r+4], indeks[r+8]</text>
+    </svg>
+    <figcaption>Şekil 4. DistributedSampler bölüşümü (n=10, K=4, karıştırma yok). Her süreç 3 örnek alır. Yıldızlı iki indeks dolgudur; 0 ve 1 numaralı örnekler bir epoch'ta iki kez görülür.</figcaption>
+  </figure>
+
+  <h3>6. Etkin batch boyutu ve öğrenme oranı</h3>
+  <p>Her süreçte <code>batch_size</code> \(b\) (süreç başına). \(K\) süreç. Gradyan biriktirme adımı \(a\) (aşağıda). Bir eniyileyici adımına giren örnek sayısı:</p>
+  \[ B_{\text{etkin}} = b \cdot K \cdot a \]
+  <p>Doğrusal ölçekleme kuralı (Ders 13): temel batch \(B_0\) için iyi bulunmuş öğrenme oranı \(\eta_0\) ise yeni oran \(\eta = \eta_0 \cdot B_{\text{etkin}}/B_0\). Örnek: \(b = 32\), \(K = 4\), \(a = 2\) ise \(B_{\text{etkin}} = 256\). Temel \(\eta_0 = 0{,}1\) (\(B_0 = 64\) için): \(\eta = 0{,}1 \times 256/64 = 0{,}4\). Bu bir <em>başlangıç noktasıdır</em>, kanun değildir; çok büyük batch'te bozulur. Warmup ile birlikte kullan. Kuralın bilinen kaynağı Goyal ve ark. (2017, "Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour", arXiv:1706.02677): ResNet-50'yi momentumlu SGD, doğrusal ölçekleme ve kademeli warmup ile 8192'lik batch'e kadar doğruluk kaybı olmadan eğittiler; daha büyük batch'te doğruluk düştü. Kural SGD için türetildi; Adam türü eniyileyicilerde aynı biçimde geçerli olduğunu varsayma.</p>
+
+  <h3>7. SyncBatchNorm</h3>
+  <p>DDP'de BatchNorm her süreçte yalnız o sürecin \(b\) örneğinin istatistiğini kullanır. \(b\) küçükse istatistik gürültülüdür (Ders 16). <code>SyncBatchNorm</code> istatistiği bütün süreçlerin örnekleri üzerinden hesaplar. Matematik (eşit parçalar):</p>
+  <ol class="adim">
+    <li>Her süreç yerel toplamları hesaplar: \(\sum x\), \(\sum x^2\), sayı \(b\).</li>
+    <li>Üçünü <code>all_reduce</code> ile toplar: \(\sum_{\text{tüm}} x\), \(\sum_{\text{tüm}} x^2\), \(N = Kb\).</li>
+    <li>Küresel ortalama \(\mu = \tfrac1N\sum x\). Küresel varyans \(\sigma^2 = \tfrac1N\sum x^2 - \mu^2\).</li>
+  </ol>
+  <p>Bedel: her BatchNorm katmanında ek iletişim. PyTorch belgesi: yalnız DDP ile ve süreç başına tek GPU ile kullanılır; <code>BatchNorm*D</code> katmanlarını DDP ile sarmadan önce <code>SyncBatchNorm.convert_sync_batchnorm(model)</code> ile dönüştür; senkronizasyon yalnız eğitimde olur, <code>eval()</code> modunda kapanır.</p>
+
+  <h3>8. Kayıt, günlük ve kaydetme: yalnız rank 0</h3>
+  <ul>
+    <li>Her süreç aynı kodu çalıştırır. <code>print</code> ve günlükleme <code>rank == 0</code> ile sınırlanmazsa çıktı K kez tekrarlanır.</li>
+    <li>Kontrol noktasını yalnız rank 0 kaydeder; aksi hâlde K süreç aynı dosyaya yazar. Kaydetmeden sonra <code>dist.barrier()</code>: öbür süreçler kayıt bitmeden devam etmesin (DDP öğreticisi bu deseni kullanır).</li>
+    <li>DDP sarmalayıcısı parametre anahtarlarına <code>module.</code> öneki ekler. Kaydederken <code>model.module.state_dict()</code> kullan; yüklerken <code>map_location</code> ver (öğretici: aksi hâlde her süreç aynı cihaza yükleyebilir).</li>
+    <li><strong>Dikkat:</strong> <code>all_reduce</code> ve <code>barrier</code> gibi toplu işlemler <em>bütün</em> süreçlerde çağrılmalıdır. Yalnız rank 0'da çağırırsan program sonsuza kadar bekler (kilitlenir).</li>
+  </ul>
+
+  <h3>9. Ölçümleri süreçler arası toplama</h3>
+  <p>Her süreç yalnız kendi parçasının kaybını görür. Raporlanacak değer tüm verinin ortalamasıdır. Ortalamaların ortalaması, parçalar eşit değilse yanlıştır. Doğrusu: ağırlıklı toplam ve sayıyı topla, sonra böl:</p>
+  \[ \bar\ell = \frac{\sum_r \ell_r\, n_r}{\sum_r n_r} \]
+  <p>\(\ell_r\) = süreç \(r\)'nin ortalama kaybı, \(n_r\) = örnek sayısı. Örnek: \(\ell_0 = 0{,}50\) (\(n_0 = 32\)), \(\ell_1 = 0{,}70\) (\(n_1 = 16\)). Ortalamaların ortalaması \(0{,}60\) yanlış; doğrusu \((0{,}50\cdot32 + 0{,}70\cdot16)/48 = 27{,}2/48 = 0{,}5667\). Kodda: <code>t = tensor([toplam, adet]); dist.all_reduce(t, op=SUM); t[0]/t[1]</code>. Doğruluk için "doğru sayısı" ve "toplam sayı" aynı biçimde toplanır.</p>
+
+  <h3>10. <code>torchrun</code> ile başlatma</h3>
+  <p><code>torchrun</code>, her GPU için bir süreç açar ve <code>RANK</code>, <code>LOCAL_RANK</code>, <code>WORLD_SIZE</code>, <code>MASTER_ADDR</code>, <code>MASTER_PORT</code> ortam değişkenlerini ayarlar (torchrun belgesi). Tek makine, \(K\) GPU:</p>
+  <pre><code>torchrun --standalone --nnodes=1 --nproc-per-node=4 egitim.py</code></pre>
+  <p>Betikte <code>dist.init_process_group(backend="nccl")</code> bu değişkenleri okur; <code>RANK</code> ve <code>WORLD_SIZE</code>'ı elle verme ve sabit kodlama. <code>device_ids=[LOCAL_RANK]</code> ile DDP'yi sar. Çok makinede her makinede <code>torchrun</code> çalıştırılır ve bir rendezvous uç noktası verilir (DDP öğreticisi). Windows'ta yalnız <code>gloo</code> arka ucu kullanılabilir; bu makinede o da yalnız CPU'da çalıştı.</p>
+  <div class="kutu uyari"><span class="etiket">Deneme ortamı</span><code>torchrun</code> süreçler arası iletişim için yerel TCP bağlantıları kurar ve kendi seçtiği ek portları açar; derslerin yazıldığı makine başka işlerle paylaşımlı olduğu için <code>torchrun</code> orada denenmedi. Çok süreçli deneme yine de yapılabilir: iki süreç, <code>torch.multiprocessing.spawn</code>, <code>gloo</code>, yalnız CPU ve tek boş yüksek port (<code>MASTER_PORT=29511</code>) ile çalıştı; sonuçlar aşağıdaki Not'tadır. Kodu önce tek süreçle çalıştır (aşağıdaki iskelet bunu destekler). Çok GPU'lu eğitimi Linux ya da WSL2 ve NCCL ile, uygun bir makinede yap.</div>
+
+  <h3>11. Gradyan biriktirme (accumulation)</h3>
+  <p>Büyük etkin batch'i belleğe sığdıramıyorsan \(a\) küçük mikro-batch'in gradyanını biriktirip tek adım at. Her mikro-batch kaybını \(a\)'ya böl:</p>
+  \[ g = \sum_{j=1}^{a} \nabla \frac{L_j}{a} = \frac{1}{a}\sum_{j=1}^{a} \nabla L_j \]
+  <p>\(L_j\) = \(j\). mikro-batch'in ortalama kaybı. Mikro-batch'ler eşit boyutluysa bu, birleşik batch'in ortalama gradyanıdır (bölüm 1'deki aynı hesap). PyTorch gradyanları <code>.grad</code>'da zaten biriktirir (Ders 24); bu yüzden <code>zero_grad</code> yalnız etkin adımdan sonra çağrılır.</p>
+  <ul>
+    <li>DDP'de her mikro-batch'in <code>backward</code>'ı all-reduce başlatır. Gereksiz iletişimi önlemek için ilk \(a-1\) mikro-batch'te <code>with model.no_sync():</code> kullan; ileri geçiş de bağlamın içinde olmalıdır (DDP belgesi). Son mikro-batch'te normal çağır.</li>
+    <li>AMP ile (Ders 27): <code>scaler.step</code> ve <code>scaler.update</code> yalnız etkin adımda çağrılır; PyTorch AMP örnekleri bunu açıkça söyler.</li>
+    <li>Öğrenme oranı çizelgesi etkin adım başına ilerler.</li>
+    <li>BatchNorm istatistikleri mikro-batch başınadır; biriktirme büyük batch'in BatchNorm davranışını <em>birebir</em> taklit etmez.</li>
+  </ul>
+  <figure>
+    <svg viewBox="0 0 640 235" role="img" aria-label="İki GPU ve iki mikro-adımla etkin batch kutuları">
+      <text class="kucuk soluk" x="150" y="25">mikro-adım 1</text>
+      <text class="kucuk soluk" x="340" y="25">mikro-adım 2</text>
+      <text x="40" y="70">GPU 0</text>
+      <rect class="zemin1" x="130" y="42" width="160" height="42"/><text x="210" y="68" text-anchor="middle">b = 32 örnek</text>
+      <rect class="zemin1" x="300" y="42" width="160" height="42"/><text x="380" y="68" text-anchor="middle">b = 32 örnek</text>
+      <text x="40" y="125">GPU 1</text>
+      <rect class="zemin3" x="130" y="97" width="160" height="42"/><text x="210" y="123" text-anchor="middle">b = 32 örnek</text>
+      <rect class="zemin3" x="300" y="97" width="160" height="42"/><text x="380" y="123" text-anchor="middle">b = 32 örnek</text>
+      <text class="kucuk" x="210" y="160" text-anchor="middle">no_sync: all-reduce yok</text>
+      <text class="kucuk" x="380" y="160" text-anchor="middle">all-reduce + optimizer.step()</text>
+      <path class="eksen" d="M130,172 L460,172"/>
+      <path class="eksen" d="M130,168 L130,176"/><path class="eksen" d="M460,168 L460,176"/>
+      <text x="295" y="192" text-anchor="middle">etkin batch = b · K · a = 32 · 2 · 2 = 128</text>
+      <text class="kucuk soluk" x="295" y="214" text-anchor="middle">her kutunun kaybı a = 2'ye bölünür; gradyanlar .grad içinde birikir</text>
+    </svg>
+    <figcaption>Şekil 5. İki GPU ve iki mikro-adım: bir eniyileyici adımı 128 örnek görür. İlk mikro-adımda iletişim atlanır; ikinci mikro-adımda gradyanlar ortalanır ve eniyileyici çalışır.</figcaption>
+  </figure>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: Gradyan ortalaması</h3>
+  <p>Dört örneğin gradyanları (tek parametre, sayısal oyuncak): \(1, 3, 5, 7\). İki GPU, her birinde iki örnek.</p>
+  <ol class="adim">
+    <li>\(g_0 = (1+3)/2 = 2\); \(g_1 = (5+7)/2 = 6\).</li>
+    <li>All-reduce ortalaması: \((2+6)/2 = 4\).</li>
+    <li>Tek GPU'da dört örnek: \((1+3+5+7)/4 = 4\). Aynı.</li>
+    <li>Eşitsiz bölme \([1,3,5]\) ve \([7]\): \(g_0 = 3\), \(g_1 = 7\); düz ortalama \(5 \ne 4\). Ağırlıklı: \(\tfrac34\cdot3 + \tfrac14\cdot7 = 4\).</li>
+    <li>Biriktirme: iki mikro-batch \([1,3]\), \([5,7]\), her kayıp \(a=2\)'ye bölünür: \(2/2 + 6/2 = 4\). Aynı.</li>
+  </ol>
+
+  <h3>Örnek 2: Halka all-reduce, \(K=3\), \(S=3\)</h3>
+  <p>Vektörler: \(v_0=[1,2,3]\), \(v_1=[10,20,30]\), \(v_2=[100,200,300]\). Hedef: hepsinde \([111,222,333]\). Parça = tek eleman.</p>
+  <table>
+    <tr><th>Aşama</th><th>Süreç 0</th><th>Süreç 1</th><th>Süreç 2</th><th>Ne oldu</th></tr>
+    <tr><td>başlangıç</td><td>[1, 2, 3]</td><td>[10, 20, 30]</td><td>[100, 200, 300]</td><td></td></tr>
+    <tr><td>RS adım 0</td><td>[1, 2, 303]</td><td>[11, 20, 30]</td><td>[100, 220, 300]</td><td>0→1 parça0 (1), 1→2 parça1 (20), 2→0 parça2 (300) eklendi</td></tr>
+    <tr><td>RS adım 1</td><td>[1, 222, 303]</td><td>[11, 20, 333]</td><td>[111, 220, 300]</td><td>0→1 parça2 (303), 1→2 parça0 (11), 2→0 parça1 (220) eklendi</td></tr>
+    <tr><td>AG adım 0</td><td>[111, 222, 303]</td><td>[11, 222, 333]</td><td>[111, 220, 333]</td><td>tam toplamlar sağa yazıldı: 0→1 parça1, 1→2 parça2, 2→0 parça0</td></tr>
+    <tr><td>AG adım 1</td><td>[111, 222, 333]</td><td>[111, 222, 333]</td><td>[111, 222, 333]</td><td>kalan boşluklar dolduruldu</td></tr>
+  </table>
+  <p>RS = reduce-scatter, AG = all-gather. Her adımda her süreç 1 eleman gönderdi; toplam \(4\) adım \(\times\) 1 = 4 eleman. Formül: \(2(K-1)/K \cdot S = 2\cdot2/3\cdot3 = 4\). ✓</p>
+
+  <h3>Örnek 3: Sampler</h3>
+  <p>Şekil 4: \(n=10\), \(K=4\): \(m=3\), toplam 12, ekstra \(0\) ve \(1\). <code>drop_last=True</code> ile \(m = \lceil (10-4)/4 \rceil = 2\), toplam 8; ilk 8 indeks: süreç 0: \(0, 4\); süreç 1: \(1, 5\); süreç 2: \(2, 6\); süreç 3: \(3, 7\). İndeks 8 ve 9 o epoch'ta atılır.</p>
+
+  <h3>Örnek 4: Etkin batch ve lr</h3>
+  <p>\(b=32\), \(K=4\), \(a=2\) → 256. Temel \(\eta_0 = 0{,}1\) (\(B_0=64\)) → \(\eta = 0{,}4\). \(K=1\) (tek GPU), \(a=8\) ile aynı etkin batch 256 elde edilir; ama BatchNorm istatistiği \(b=32\) örnekten hesaplanır, 256'dan değil.</p>
+
+  <h3>Örnek 5: Ölçüm toplama</h3>
+  <p>\(\ell_0 = 0{,}50\) (32 örnek), \(\ell_1 = 0{,}70\) (16 örnek): doğru ortalama \(0{,}5667\), düz ortalama \(0{,}60\) (yanlış).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan</h2>
+  <p>Önce NumPy: GPU gerekmeden aynı fikirleri sınar. İçeriği: (1) \(K\) parçanın gradyan ortalamasının tam batch gradyanına eşitliği, (2) eşit olmayan parça, (3) gradyan biriktirme eşitliği, (4) halka all-reduce benzetimi, (5) sampler bölüşümü, (6) ölçüm toplama, (7) etkin batch.</p>
+<pre><code># Ders 29: veri paralelliği benzetimi: gradyan ortalaması, halka all-reduce, örnekleyici bölüşümü, ölçüm toplama (yalnız NumPy)
+import math
+import numpy as np
+
+# --- 1) Parçaların gradyan ortalaması = tüm batch gradyanı (doğrusal regresyon, kayıp = ortalama kare hata) ---
+rng = np.random.default_rng(0)
+N, D, K = 8, 3, 4                                  # toplam örnek, öznitelik, GPU (süreç) sayısı
+X, y, w = rng.normal(size=(N, D)), rng.normal(size=N), rng.normal(size=D)
+
+def gradyan(Xp, yp, w):
+    r = Xp @ w - yp                                # kalıntı
+    return 2.0 * Xp.T @ r / len(yp)                # d/dw ortalama (r^2)
+
+g_tam = gradyan(X, y, w)                           # tek GPU, 8 örnek
+parcalar = np.array_split(np.arange(N), K)         # her "GPU"ya 2 örnek
+g_rank = [gradyan(X[i], y[i], w) for i in parcalar]
+g_ort = np.mean(g_rank, axis=0)                    # all-reduce sonrası: ortalama
+print("tam batch gradyanı     :", np.round(g_tam, 6))
+print("rank gradyanları ortalaması:", np.round(g_ort, 6))
+print("en büyük fark          :", float(np.abs(g_tam - g_ort).max()))
+
+# parçalar eşit değilse (6+2 gibi) düz ortalama tam batch gradyanını vermez
+p2 = [np.arange(0, 6), np.arange(6, 8)]            # 6 + 2 örnek
+g_esitsiz = np.mean([gradyan(X[i], y[i], w) for i in p2], axis=0)
+print("eşitsiz parça, düz ortalama farkı:", float(np.abs(g_tam - g_esitsiz).max()))
+
+# --- 2) Gradyan biriktirme: 2 mikro-batch, her kayıp 1/2 ile bölünür ---
+mb = np.array_split(np.arange(N), 2)
+g_bir = sum(gradyan(X[i], y[i], w) / 2 for i in mb)
+print("biriktirme farkı        :", float(np.abs(g_tam - g_bir).max()))
+
+# --- 3) Halka (ring) all-reduce benzetimi: K süreç, her süreçte K parçalı vektör ---
+def halka_all_reduce(vektorler):
+    K = len(vektorler)
+    parca = [np.array_split(v.copy(), K) for v in vektorler]       # parca[r][c]: süreç r'nin c. parçası
+    # Aşama 1: reduce-scatter, K-1 adım. Adım s'de süreç r, (r - s) mod K. parçasını sağ komşuya gönderir
+    for s in range(K - 1):
+        gonder = [(r, (r - s) % K, parca[r][(r - s) % K].copy()) for r in range(K)]
+        for r, c, veri in gonder:
+            parca[(r + 1) % K][c] += veri                          # alıcı toplar
+    # şimdi süreç r, (r + 1) mod K. parçanın tam toplamına sahip
+    # Aşama 2: all-gather, K-1 adım: tam toplanmış parçalar halkada dolaşır
+    for s in range(K - 1):
+        gonder = [(r, (r + 1 - s) % K, parca[r][(r + 1 - s) % K].copy()) for r in range(K)]
+        for r, c, veri in gonder:
+            parca[(r + 1) % K][c] = veri                           # alıcı üzerine yazar
+    return [np.concatenate(p) for p in parca]
+
+v = [rng.normal(size=8) for _ in range(K)]                          # her süreçte 8 sayılık gradyan
+sonuc = halka_all_reduce(v)
+beklenen = np.sum(v, axis=0)
+print("\nhalka all-reduce doğru mu? :", all(np.allclose(s, beklenen) for s in sonuc))
+S_boy = 8
+print("süreç başına gönderilen eleman: ", 2 * (K - 1) * (S_boy // K), "= 2(K-1)/K * S =", 2 * (K - 1) / K * S_boy)
+
+# --- 4) DistributedSampler bölüşümü (mantığın benzetimi, karıştırma yok) ---
+def bolustur(n, K, drop_last):
+    if drop_last and n % K != 0:
+        num_samples = math.ceil((n - K) / K)
+    else:
+        num_samples = math.ceil(n / K)
+    toplam = num_samples * K
+    idx = list(range(n))
+    if not drop_last:
+        idx += (idx * math.ceil((toplam - n) / n))[: toplam - n] if toplam &gt; n else []   # eksik kadar başa dön
+    else:
+        idx = idx[:toplam]
+    return [idx[r:toplam:K] for r in range(K)]
+
+print("\n10 örnek, 4 süreç, drop_last=False:", bolustur(10, 4, False))
+print("10 örnek, 4 süreç, drop_last=True :", bolustur(10, 4, True))
+
+# --- 5) Ölçüm toplama: ortalamaların ortalaması yanlış ---
+kayip_rank = [0.50, 0.70]; n_rank = [32, 16]
+yanlis = float(np.mean(kayip_rank))
+dogru = sum(l * n for l, n in zip(kayip_rank, n_rank)) / sum(n_rank)
+print("\nortalamaların ortalaması:", round(yanlis, 4), "| ağırlıklı doğru ortalama:", round(dogru, 4))
+
+# --- 6) Etkin batch ve öğrenme oranı ölçekleme ---
+b, k, a = 32, 4, 2
+etkin = b * k * a
+print("etkin batch =", b, "*", k, "*", a, "=", etkin, "| doğrusal ölçekleme: lr = 0.1 * etkin/64 =", 0.1 * etkin / 64)
+</code></pre>
+  <p>Bu kodun bu makinedeki çıktısı:</p>
+<pre class="cikti"><code>tam batch gradyanı     : [-0.113863  0.633759 -0.490245]
+rank gradyanları ortalaması: [-0.113863  0.633759 -0.490245]
+en büyük fark          : 5.551115123125783e-17
+eşitsiz parça, düz ortalama farkı: 0.3680697060023934
+biriktirme farkı        : 0.0
+
+halka all-reduce doğru mu? : True
+süreç başına gönderilen eleman:  12 = 2(K-1)/K * S = 12.0
+
+10 örnek, 4 süreç, drop_last=False: [[0, 4, 8], [1, 5, 9], [2, 6, 0], [3, 7, 1]]
+10 örnek, 4 süreç, drop_last=True : [[0, 4], [1, 5], [2, 6], [3, 7]]
+
+ortalamaların ortalaması: 0.6 | ağırlıklı doğru ortalama: 0.5667
+etkin batch = 32 * 4 * 2 = 256 | doğrusal ölçekleme: lr = 0.1 * etkin/64 = 0.4
+</code></pre>
+  <p>Şimdi PyTorch DDP iskeleti. Aynı dosya tek süreçte (<code>python ddp_iskelet.py</code>), <code>torchrun</code> ile çok süreçte çalışacak biçimde yazıldı: <code>RANK</code> ortam değişkeni yoksa dağıtık mod kapalıdır.</p>
+<pre><code># Ders 29 (PyTorch): DDP eğitim iskeleti. Tek GPU, CPU ya da torchrun ile çok GPU'da aynı dosya çalışır.
+# Çok GPU:  torchrun --standalone --nproc-per-node=2 ddp_iskelet.py
+# Tek süreç: python ddp_iskelet.py
+import contextlib
+import os
+
+import torch
+import torch.distributed as dist
+from torch import nn
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler, TensorDataset
+
+
+def kur():
+    """Süreç grubunu kur; (dagitik, rank, yerel_rank, dunya, cihaz) döndür."""
+    dagitik = "RANK" in os.environ and "WORLD_SIZE" in os.environ     # torchrun bunları ayarlar
+    if not dagitik:
+        cihaz = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        return False, 0, 0, 1, cihaz
+    rank = int(os.environ["RANK"])                    # küresel sıra no
+    yerel = int(os.environ["LOCAL_RANK"])             # bu makinedeki sıra no = GPU numarası
+    dunya = int(os.environ["WORLD_SIZE"])             # toplam süreç sayısı
+    if torch.cuda.is_available():
+        torch.cuda.set_device(yerel)                  # bu süreç yalnız kendi GPU'sunu kullansın
+        cihaz = torch.device("cuda", yerel)
+        backend = "nccl"                              # GPU için önerilen arka uç
+    else:
+        cihaz = torch.device("cpu")
+        backend = "gloo"                              # CPU (ve Windows) için
+    dist.init_process_group(backend=backend)          # RANK, WORLD_SIZE, MASTER_* ortam değişkenlerini okur
+    return True, rank, yerel, dunya, cihaz
+
+
+def toplam_ortalama(deger_toplami, adet, cihaz, dagitik):
+    """Ölçümleri süreçler arasında doğru ortalamaya çevir: toplam / toplam adet."""
+    t = torch.tensor([deger_toplami, adet], dtype=torch.float64, device=cihaz)
+    if dagitik:
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)      # her süreç aynı toplamı alır
+    return (t[0] / t[1]).item()
+
+
+def main():
+    dagitik, rank, yerel, dunya, cihaz = kur()
+    ana = rank == 0                                   # yazdırma ve kaydetme yalnız rank 0'da
+    torch.manual_seed(0)                              # aynı başlangıç ağırlıkları (DDP zaten rank 0'dan yayınlar)
+
+    # --- Yapay veri ---
+    X = torch.randn(1000, 20)
+    y = (X[:, 0] + X[:, 1] &gt; 0).long()
+    veri = TensorDataset(X, y)
+    ornekleyici = DistributedSampler(veri, shuffle=True, drop_last=True) if dagitik else None
+    yukleyici = DataLoader(veri, batch_size=32,       # batch_size SÜREÇ BAŞINA: etkin batch = 32 * dunya * biriktirme
+                           shuffle=ornekleyici is None, sampler=ornekleyici, drop_last=True)
+
+    # --- Model ---
+    model = nn.Sequential(nn.Linear(20, 64), nn.BatchNorm1d(64), nn.ReLU(), nn.Linear(64, 2))
+    if dagitik and cihaz.type == "cuda":
+        model = nn.SyncBatchNorm.convert_sync_batchnorm(model)   # DDP'den ÖNCE dönüştür (yalnız GPU'da)
+    model = model.to(cihaz)
+    if dagitik:
+        model = DDP(model, device_ids=[yerel] if cihaz.type == "cuda" else None)
+
+    biriktirme = 2                                    # gradyan biriktirme adımı
+    temel_lr = 1e-3                                   # süreç başına tek 32'lik batch için seçilmiş oran (varsayım)
+    lr = temel_lr * dunya * biriktirme                # doğrusal ölçekleme: etkin batch = 32 * dunya * biriktirme (kaba başlangıç; warmup ile birlikte kullan)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr)
+    kayip_fn = nn.CrossEntropyLoss()
+
+    for epoch in range(3):
+        if ornekleyici is not None:
+            ornekleyici.set_epoch(epoch)              # her epoch'ta farklı karıştırma; yoksa hep aynı sıra
+        model.train()
+        toplam_kayip, adet = 0.0, 0
+        opt.zero_grad(set_to_none=True)
+        for i, (xb, yb) in enumerate(yukleyici):
+            xb, yb = xb.to(cihaz, non_blocking=True), yb.to(cihaz, non_blocking=True)
+            son_mikro = (i + 1) % biriktirme == 0
+            # son mikro-batch dışında gradyan eşitlemesini kapat: all-reduce yalnız etkin adımda çalışır
+            baglam = model.no_sync() if (dagitik and not son_mikro) else contextlib.nullcontext()
+            with baglam:
+                kayip = kayip_fn(model(xb), yb)
+                (kayip / biriktirme).backward()       # mikro-batch ortalamalarının ortalaması = büyük batch ortalaması
+            toplam_kayip += kayip.item() * len(yb)    # ölçüm için gerçek (bölünmemiş) kayıp
+            adet += len(yb)
+            if son_mikro:                                 # etkin adım; batch sayısı biriktirmeye bölünmezse artan mikro-batch epoch sonunda atılır
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+        ort = toplam_ortalama(toplam_kayip, adet, cihaz, dagitik)   # tüm süreçlerin ortak ortalaması
+        if ana:
+            print(f"epoch {epoch} kayıp {ort:.4f} (dünya {dunya}, etkin batch {32 * dunya * biriktirme})")
+
+    # --- Kaydet: yalnız rank 0; DDP sarmalayıcısını atmak için .module ---
+    if ana:
+        durum = model.module.state_dict() if dagitik else model.state_dict()
+        torch.save(durum, "kontrol_noktasi.pt")
+    if dagitik:
+        dist.barrier()                                # kaydetme bitmeden öbür süreçler ilerlemesin
+        dist.destroy_process_group()                  # temiz kapanış
+
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+  <p>İskeletin tek süreçteki (dağıtık olmayan yol) CPU çıktısı (PyTorch 2.15, yalnız CPU, <code>python ddp_iskelet.py</code>):</p>
+<pre class="cikti"><code>epoch 0 kayıp 0.6257 (dünya 1, etkin batch 64)
+epoch 1 kayıp 0.4794 (dünya 1, etkin batch 64)
+epoch 2 kayıp 0.3782 (dünya 1, etkin batch 64)
+</code></pre>
+  <p class="kutu"><span class="etiket">Not</span>Dağıtık olmayan yol (<code>RANK</code> yok) hem CPU'da hem GPU'da (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows) çalıştırıldı; ikisinde de kayıplar aynı: 0.6257 / 0.4794 / 0.3782. Dağıtık yol Windows'ta <code>torch.multiprocessing.spawn</code> ile iki süreç, <code>gloo</code>, CPU olarak çalıştırıldı (<code>init_process_group</code>, <code>DDP</code> sarmalama, <code>no_sync</code>, <code>all_reduce</code>, <code>barrier</code> çalıştı; yalnız rank 0 kaydetti, kayıt anahtarlarında <code>module.</code> öneki yok). İki süreçli epoch kayıpları: 0.6282 / 0.4805 / 0.3660 (etkin batch 128, öğrenme oranı iki kat; tek süreçle bire bir eşleşmesi beklenmez). Başka denemeler iki süreçli CPU/gloo ile yapıldı: (1) farklı tohumla kurulan iki modelin ağırlıkları DDP sarmalamasından sonra rank 0'ınkine eşitlendi; (2) yerel gradyanlar farklıyken (en büyük fark 0,63) DDP gradyanları iki rankta aynıydı ve yerel gradyanların ortalamasıyla \(3\times10^{-8}\) içinde uyuştu; (3) BatchNorm'suz küçük bir MLP'de tek süreç (batch 32) ve iki süreç (2×16) 48 adım boyunca kayıp eğrilerini \(1{,}2\times10^{-7}\) içinde eşleştirdi; BatchNorm eklenince (SyncBatchNorm olmadan) eğriler ayrıştı (kayıp farkı 0,08'e çıktı), çünkü BatchNorm süreç başına 16 örneğin istatistiğini kullanır; (4) <code>no_sync</code> ile ilk mikro-adımdan sonra rankların gradyanları farklıydı (iletişim atlandı), son adımda aynıydı; ileri geçiş <code>no_sync</code> dışında kalınca iletişim atlanmadı (sonuç sayısal olarak yine doğruydu); (5) <code>DistributedSampler</code>: Şekil 4'teki bölüşüm, dolgu, <code>drop_last</code>, <code>set_epoch</code> etkisi ve "sampler ile <code>shuffle</code> birlikte verilemez" hatası (<code>ValueError: sampler option is mutually exclusive with shuffle</code>) doğrulandı; (6) ağırlıklı ortalama 0,5667 çıktı. CPU'da <code>SyncBatchNorm</code> ile eğitim kipinde ileri geçiş <code>ValueError: SyncBatchNorm layers only work with GPU modules</code> verdi (<code>eval()</code> kipinde hata yok); iskeletin dönüşümü yalnız <code>cuda</code> cihazında yapması bu yüzden gereklidir.
+  <br><strong>Denenemeyen kısım (GPU'da çok süreçli DDP).</strong> Bu kurulumda (Windows, PyTorch 2.15 + CUDA 13.2) NCCL yoktur: <code>torch.distributed.is_nccl_available()</code> <code>False</code> döner ve iskeletin GPU dalı <code>RuntimeError: Distributed package doesn't have NCCL built in</code> verir. <code>gloo</code> ile CUDA tensörü üzerinde <code>all_reduce</code> ya da DDP geri geçişi süreci çökertti (çıkış kodu 0xC0000005, erişim ihlali). <code>SyncBatchNorm</code> dönüşümü ve GPU ileri geçişi <code>world_size=1</code> ile çalıştı, geri geçişte süreç çöktü. Bu yüzden GPU üzerinde çok süreçli DDP bu makinede doğrulanmadı: bu kısım Linux (ya da WSL2) ve NCCL gerektirir. <code>torchrun</code> komutu da bu makinede denenmedi. API'ler docs.pytorch.org belgeleriyle karşılaştırıldı (DDP öğreticisi, <code>DistributedDataParallel</code>, <code>SyncBatchNorm</code>, torchrun). <code>--nproc-per-node</code> yazımı torchrun belgesindeki biçimdir.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: <code>set_epoch</code> yok</span>Belirti: her epoch aynı örnek sırası. Düzeltme: her epoch başında <code>sampler.set_epoch(epoch)</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Sampler ile <code>shuffle=True</code></span>Belirti: <code>DataLoader</code> hata verir (sampler ve shuffle birlikte verilemez). Düzeltme: karıştırmayı sampler'a bırak: <code>shuffle=False</code> ya da <code>sampler</code> verirken <code>shuffle</code> verme.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Yalnız rank 0'da toplu işlem</span>Belirti: program takılır; zaman aşımı (varsayılan 30 dakika) dolunca <code>RuntimeError: Timed out waiting ... for recv operation to complete</code> ile ölür (PyTorch 2.15, gloo; 6 saniyelik zaman aşımıyla, yalnız rank 0 <code>all_reduce</code> çağırınca denendi: 6,0 s sonra hata). Neden: <code>all_reduce</code>, <code>barrier</code> gibi çağrıları bütün süreçler yapmalıdır. Düzeltme: koşulu yalnız yazdırma ve kaydetme için kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Her sürecin kaydetmesi</span>Belirti: bozuk ya da yarım dosya. Düzeltme: yalnız rank 0 kaydeder, ardından <code>barrier</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Ortalamaların ortalaması</span>Belirti: raporlanan kayıp tek GPU'dakinden farklı. Düzeltme: ağırlıklı toplam ve sayıyı <code>all_reduce</code> et, sonra böl.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Etkin batch'i unutup öğrenme oranını değiştirmemek</span>Belirti: GPU sayısını artırınca sonuç kötüleşir. Düzeltme: \(B_{\text{etkin}} = b\,K\,a\) hesapla; ölçeklemeyi ve warmup'ı düşün.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: <code>SyncBatchNorm</code>'ı DDP'den sonra dönüştürmek</span>Neden: dönüşüm BatchNorm katmanlarını yeni parametreli <code>SyncBatchNorm</code> katmanlarıyla değiştirir; DDP ise gradyan indirgemesini sarma anındaki parametrelere bağlamıştır. Belge dönüşümü DDP'den önce yapmayı şart koşar. Düzeltme: <code>convert_sync_batchnorm</code> DDP sarmasından önce.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: DDP sarmalayıcısının anahtarlarını karıştırmak</span>Belirti: yüklemede "module." önek uyuşmazlığı. Düzeltme: <code>model.module.state_dict()</code> ile kaydet.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 9: Doğrulama sayısının sampler dolgusundan kayması</span>Belirti: doğrulama doğruluğu hafifçe farklı. Neden: sampler dolgu için örnekleri tekrar eder (Şekil 4). Düzeltme: doğrulamada yinelenenleri say ya da tek süreçte değerlendir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 10: <code>no_sync</code> dışında biriktirme</span>Belirti: eğitim çalışır ama yavaş. Neden: her mikro-batch'te gereksiz all-reduce. Düzeltme: son mikro-batch dışında <code>no_sync()</code>.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">1. İki GPU'da biri 6, diğeri 2 örnek işliyor (kayıplar ortalama). Gradyanların düz ortalaması neden tam batch gradyanını vermez?</p>
+    <button>Küçük parçadaki örnekler daha fazla ağırlık alır; doğru sonuç ağırlıklı ortalamadır</button>
+    <button>Düz ortalama her zaman tam batch gradyanını verir; sorun yoktur</button>
+    <button>Büyük parçadaki örnekler daha fazla ağırlık alır; gradyan şişer</button>
+    <button>Gradyan doğrusal değildir; parçaların ortalaması hiçbir zaman eşit olmaz</button>
+    <p class="aciklama">Düz ortalamada her sürecin ağırlığı \(1/2\)'dir; bir sürecin içindeki örnek ağırlığı \(1/(2 n_r)\) olur. Rank 1'deki örnekler (\(1/4\)) rank 0'dakilerden (\(1/12\)) üç kat ağırlık alır. Doğrusu \(\sum (n_r/N) g_r\). Gradyan, kayıp toplamına göre doğrusaldır; eşit parçalarda ortalama doğrudur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Eğitimde <code>sampler.set_epoch(epoch)</code> çağrısını unuttun. Ne olur?</p>
+    <button>Dolgu indeksleri eklenmez; son batch eksik kalır</button>
+    <button>Süreçler farklı örnek alır ve gradyanlar birbirini götürür</button>
+    <button>Karıştırma her epoch'ta aynı sırayı üretir; model her epoch aynı örnek dizisini görür</button>
+    <button>İletişim başlamaz; program kilitlenir</button>
+    <p class="aciklama">Sampler'ın karıştırma sırası tohuma ve epoch numarasına bağlıdır. set_epoch çağrılmazsa epoch sabit kalır ve sıra tekrarlanır (belge bunu açıkça söyler). Dolgu karıştırmadan bağımsızdır. Gradyan iletişimi sampler'dan bağımsızdır; kilitlenmez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">3. SyncBatchNorm hangi durumda en çok işe yarar?</p>
+    <button>Süreç başına batch büyükse; istatistik zaten çok iyidir ve dönüşüm ek kazanç sağlar</button>
+    <button>Süreç başına batch çok küçükse; istatistiği bütün süreçlerden hesaplamak gürültüyü azaltır</button>
+    <button>Model yalnız çıkarımda kullanılıyorsa; eval modunda senkronizasyon çalışır</button>
+    <button>Tek GPU'da eğitirken; sync işlemi bellek kullanımını düşürür</button>
+    <p class="aciklama">Küçük yerel batch'te ortalama ve varyans tahmini gürültülüdür. SyncBatchNorm istatistiği \(K b\) örnekten hesaplar. Büyük yerel batch'te kazanç azdır ve her katmanda iletişim maliyeti vardır. Belgeye göre senkronizasyon yalnız eğitimdedir ve yalnız DDP ile çalışır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(b=32\), 8 GPU, gradyan biriktirme 4. Temel \(\eta_0 = 0{,}1\) (batch 256 için). Doğrusal ölçekleme ile başlangıç öğrenme oranı nedir?</p>
+    <button>0,1; öğrenme oranı batch boyutundan bağımsızdır</button>
+    <button>0,2; yalnız GPU sayısıyla çarpılır</button>
+    <button>0,8; GPU sayısıyla çarpılır</button>
+    <button>0,4; etkin batch 1024'tür, oran 4 kat artar</button>
+    <p class="aciklama">\(B_{\text{etkin}} = 32 \cdot 8 \cdot 4 = 1024\). \(\eta = 0{,}1 \cdot 1024/256 = 0{,}4\). Yalnız GPU sayısıyla çarpmak biriktirmeyi unutmaktır. Bu bir başlangıç noktasıdır; warmup ile kullan ve gerekirse ayarla.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. DDP, <code>DataParallel</code>'e göre neden genellikle daha hızlıdır?</p>
+    <button>Gradyanlar hiç iletilmez; her GPU bağımsız eğitir</button>
+    <button>Süreç başına bir GPU kullanır: GIL çekişmesi yok, model bir kez kopyalanır, iletişim geri geçişle örtüşür</button>
+    <button>Daha büyük sayı türü kullanır; bu yüzden işlemler hızlanır</button>
+    <button>Batch'i dört kat küçültür; böylece her adım kısalır</button>
+    <p class="aciklama">DataParallel tek süreçli ve çok iş parçacıklıdır; GIL, her iterasyonda model kopyalama ve girdi/çıktı dağıtımı yavaşlatır. DDP gradyanları all-reduce ile ortalar (iletişim vardır) ve kovalı yapı sayesinde geri geçişle örtüşür. DDP sayı türünü ya da batch'i kendiliğinden değiştirmez.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kaynağa bakmadan yaz:</strong> NumPy'da \(K\) parçaya bölünmüş bir doğrusal regresyon gradyanı için "ortalama gradyan = tam batch gradyanı" doğrulamasını yaz. Beklenen: fark \(10^{-16}\) mertebesinde. Sonra parçaları eşitsiz (6+2) yap; farkın büyüdüğünü ve ağırlıklı ortalamayla kapandığını göster.</li>
+    <li><strong>Bozup ölç:</strong> halka all-reduce benzetimini \(K = 2, 4, 8, 16\) için çalıştır; süreç başına gönderilen eleman sayısını \(2(K-1)/K\cdot S\) formülüyle karşılaştır. Sonra "hepsi rank 0'a gönder" yönteminin rank 0'a gelen eleman sayısını \((K-1)S\) olarak hesapla ve ikisini yan yana yaz.</li>
+    <li><strong>Medium yazısı:</strong> başlık önerisi: "İki GPU'da eğitim neden aynı sonucu verir? DDP'yi sıfırdan anlamak". Üç şekil fikri: (a) veri paralelliği ve all-reduce şeması; (b) halka all-reduce'un adım adım tablosu; (c) <code>DistributedSampler</code> bölüşümü ve dolgu.</li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.pytorch.org/tutorials/intermediate/ddp_tutorial.html">Getting Started with Distributed Data Parallel</a> — tamamı; kurulum, kontrol noktası ve torchrun bölümleri.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/generated/torch.nn.parallel.DistributedDataParallel.html">DistributedDataParallel belgesi</a> — kova, <code>no_sync</code>, <code>find_unused_parameters</code>.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/elastic/run.html">torchrun belgesi</a> — ortam değişkenleri ve kullanım.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/data.html">torch.utils.data belgesi</a> — <code>DistributedSampler</code> ve <code>set_epoch</code>.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/generated/torch.nn.SyncBatchNorm.html">SyncBatchNorm belgesi</a> — dönüşüm ve kısıtlar.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri Claude'a sor: "Ders 29, şu adımı anlamadım". Öğretmenin o; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0028-performans-torch-compile.html">← Performans: profil çıkarma, bellek biçimi, torch.compile</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0030-deney-takibi-yeniden-uretilebilirlik.html">Deney takibi ve yeniden üretilebilirlik →</a>
+</nav>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 27 — Karışık duyarlık (AMP)</title>
+<link rel="stylesheet" href="../assets/ders.css">
+<script src="../assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0026-egitim-recetesi-hata-ayiklama.html">← Eğitim reçetesi ve hata ayıklama</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0028-performans-torch-compile.html">Performans: profil çıkarma, bellek biçimi, torch.compile →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 27 / 30</p>
+  <h1>Karışık duyarlık (AMP)</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> float32, float16 ve bfloat16'nın bit düzenini ve sınırlarını elle hesaplarsın; kayıp ölçeklemenin neden gerektiğini sayıyla gösterirsin; <code>autocast</code> ve <code>GradScaler</code> ile bir eğitim döngüsü yazarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 3): log-sum-exp hilesi neden gerekir? Ne yapar?</summary><p>\(e^{z}\) büyük \(z\) için taşar. Hile, \(z\)'den en büyük değeri çıkarır: \(\ln\sum e^{z_i} = m + \ln\sum e^{z_i - m}\). Sonuç matematiksel olarak aynıdır; üsler artık en çok \(e^0 = 1\) olur ve taşmaz.</p></details>
+  <details><summary>Soru 2 (Ders 19): norm kırpma gradyanın yönünü değiştirir mi?</summary><p>Hayır. Norm eşiği \(\tau\)'yu aşarsa gradyan \(\tau/\lVert g \rVert\) ile çarpılır: yalnız uzunluk kısalır, yön korunur.</p></details>
+  <details><summary>Soru 3 (Ders 24): bir float32 tensörün her elemanı kaç bayt tutar? float16 kaç bayt?</summary><p>float32: 4 bayt. float16: 2 bayt. Bellek = eleman sayısı × eleman başına bayt (storage'ın dtype'ı belirler).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Modern GPU'larda eğitim iki şeyle sınırlanır: bellek ve işlem hızı. Her sayıyı 32 bit yerine 16 bit tutarsan her tensör yarı yer kaplar. Matris çarpımı ve evrişim, 16 bitlik girdileri destekleyen donanım birimlerinde (NVIDIA'da tensör çekirdekleri) daha hızlı çalışabilir. Kazancın büyüklüğü donanıma ve modele bağlıdır; ölçmeden sayı verme (Ders 28).</p>
+  <p>Ama 16 bit iki şeyi bozar:</p>
+  <ul>
+    <li><strong>Aralık dar.</strong> float16'nın en büyük sayısı 65504; en küçük normal sayısı yaklaşık \(6{,}1\times10^{-5}\). Küçük gradyanlar sıfıra düşer (alt taşma), büyük aktivasyonlar sonsuza çıkar (taşma).</li>
+    <li><strong>Duyarlık düşük.</strong> Yaklaşık 3 ondalık basamak. Büyük sayıya küçük sayı eklemek işe yaramaz: \(1 + 10^{-4} = 1\).</li>
+  </ul>
+  <p><strong>Karışık duyarlık (mixed precision)</strong> bu iki sorunu birlikte çözer: ağır işlemleri 16 bitte yap, hassas işlemleri ve ağırlıkları 32 bitte tut; float16 kullanırsan gradyanı <em>ölçekle</em> ki küçük değerler kaybolmasın.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Üç format da bir sayıyı üç parçaya böler: işaret, üs (exponent), mantis (mantissa). Üs aralığı, mantis duyarlığı belirler. Şekil 1 bit düzenini gösterir.</p>
+  <figure>
+    <svg viewBox="0 0 640 185" role="img" aria-label="float32, float16 ve bfloat16 bit düzenleri">
+      <text x="10" y="35">float32</text><text class="kucuk soluk" x="10" y="50">32 bit</text>
+      <rect class="zemin2" x="110" y="15" width="16" height="30"/>
+      <rect class="zemin1" x="126" y="15" width="128" height="30"/><text x="190" y="35" text-anchor="middle">üs: 8 bit</text>
+      <rect class="zemin3" x="254" y="15" width="368" height="30"/><text x="438" y="35" text-anchor="middle">mantis: 23 bit</text>
+      <text class="kucuk soluk" x="110" y="62">en büyük 3,4e38 · eps 1,2e-7 (yaklaşık 7 basamak)</text>
+
+      <text x="10" y="100">float16</text><text class="kucuk soluk" x="10" y="115">16 bit</text>
+      <rect class="zemin2" x="110" y="80" width="16" height="30"/>
+      <rect class="zemin1" x="126" y="80" width="80" height="30"/><text x="166" y="100" text-anchor="middle">üs: 5</text>
+      <rect class="zemin3" x="206" y="80" width="160" height="30"/><text x="286" y="100" text-anchor="middle">mantis: 10 bit</text>
+      <text class="kucuk soluk" x="376" y="100">en büyük 65504 · eps 9,8e-4 (~3 basamak)</text>
+
+      <text x="10" y="140">bfloat16</text><text class="kucuk soluk" x="10" y="155">16 bit</text>
+      <rect class="zemin2" x="110" y="120" width="16" height="30"/>
+      <rect class="zemin1" x="126" y="120" width="128" height="30"/><text x="190" y="140" text-anchor="middle">üs: 8 bit</text>
+      <rect class="zemin3" x="254" y="120" width="112" height="30"/><text x="310" y="140" text-anchor="middle">mantis: 7 bit</text>
+      <text class="kucuk soluk" x="376" y="140">en büyük 3,4e38 · eps 7,8e-3 (~2 basamak)</text>
+
+      <rect class="zemin2" x="110" y="168" width="12" height="12"/><text class="kucuk" x="128" y="178">işaret (1 bit)</text>
+      <rect class="zemin1" x="230" y="168" width="12" height="12"/><text class="kucuk" x="248" y="178">üs (aralık)</text>
+      <rect class="zemin3" x="340" y="168" width="12" height="12"/><text class="kucuk" x="358" y="178">mantis (duyarlık)</text>
+    </svg>
+    <figcaption>Şekil 1. Üç formatın bit düzeni; genişlikler bit sayısıyla orantılıdır. bfloat16, float32'nin üs alanını korur ve mantisini 7 bite kırpar. float16 üsten 3 bit vazgeçip mantise verir.</figcaption>
+  </figure>
+
+  <p>Şekil 2 aynı farkı sayı doğrusu üzerinde gösterir. Eksen \(\log_{10}|x|\)'tir; her çentik 10 kat büyüme demektir.</p>
+  <figure>
+    <svg viewBox="0 0 640 215" role="img" aria-label="Üç formatın temsil edebildiği aralıklar logaritmik eksende">
+      <text class="kucuk" x="310" y="14" text-anchor="middle">örnek gradyan bölgesi 1e-9 … 1e-4</text>
+      <rect class="ince" x="292" y="20" width="35" height="125" stroke-dasharray="4 3"/>
+      <rect class="zemin2" x="41" y="35" width="48" height="22"/>
+      <rect class="zemin1" x="89" y="35" width="536" height="22"/>
+      <text x="110" y="51">float32</text>
+      <rect class="zemin2" x="75" y="75" width="15" height="22"/>
+      <rect class="zemin1" x="90" y="75" width="535" height="22"/>
+      <text x="110" y="91">bfloat16</text>
+      <rect class="zemin2" x="304" y="115" width="21" height="22"/>
+      <rect class="zemin1" x="325" y="115" width="64" height="22"/>
+      <text x="395" y="131">float16</text>
+      <path class="eksen" d="M40,155 L635,155"/>
+      <path class="eksen" d="M75,151 L75,159"/><text class="kucuk" x="75" y="173" text-anchor="middle">1e-40</text>
+      <path class="eksen" d="M145,151 L145,159"/><text class="kucuk" x="145" y="173" text-anchor="middle">1e-30</text>
+      <path class="eksen" d="M215,151 L215,159"/><text class="kucuk" x="215" y="173" text-anchor="middle">1e-20</text>
+      <path class="eksen" d="M285,151 L285,159"/><text class="kucuk" x="285" y="173" text-anchor="middle">1e-10</text>
+      <path class="eksen" d="M355,151 L355,159"/><text class="kucuk" x="355" y="173" text-anchor="middle">1</text>
+      <path class="eksen" d="M425,151 L425,159"/><text class="kucuk" x="425" y="173" text-anchor="middle">1e10</text>
+      <path class="eksen" d="M495,151 L495,159"/><text class="kucuk" x="495" y="173" text-anchor="middle">1e20</text>
+      <path class="eksen" d="M565,151 L565,159"/><text class="kucuk" x="565" y="173" text-anchor="middle">1e30</text>
+      <path class="eksen" d="M635,151 L635,159"/><text class="kucuk" x="632" y="173" text-anchor="end">1e40</text>
+      <text class="kucuk soluk" x="40" y="193">mavi: normal sayılar · turuncu: altnormal sayılar (duyarlık azalır)</text><text class="kucuk soluk" x="40" y="208">kesikli kutu: örnek gradyan bölgesi</text>
+    </svg>
+    <figcaption>Şekil 2. Temsil edilebilen mutlak değer aralıkları. float16 dardır; 1e-9 ile 1e-4 arasındaki gradyanların büyük kısmı onun normal aralığının altında kalır, yaklaşık dörtte biri (kodda %27,1) sıfıra yuvarlanır. bfloat16 ve float32 aynı aralığı kapsar.</figcaption>
+  </figure>
+
+  <p>Kayıp ölçekleme bu sorunu basit bir hileyle çözer: kaybı büyük bir \(S\) ile çarp, geri yay, gradyanları \(S\)'ye böl. Gradyanlar geri yayılırken float16'nın rahat aralığına kayar.</p>
+  <figure>
+    <svg viewBox="0 0 640 195" role="img" aria-label="Kayıp ölçekleme ile gradyan bölgesinin float16 aralığına kayması">
+      <rect class="zemin2" x="152" y="15" width="120" height="115"/>
+      <rect class="zemin3" x="272" y="15" width="360" height="115"/>
+      <text class="kucuk" x="96" y="30" text-anchor="middle">sıfıra düşer</text>
+      <text class="kucuk" x="212" y="30" text-anchor="middle">altnormal</text>
+      <text class="kucuk" x="452" y="30" text-anchor="middle">float16 normal aralığı</text>
+      <rect class="zemin1" x="80" y="50" width="200" height="24"/>
+      <text x="180" y="67" text-anchor="middle">ölçeksiz gradyanlar</text>
+      <rect class="zemin1" x="273" y="90" width="200" height="24"/>
+      <text x="373" y="107" text-anchor="middle">× 2^16 sonrası</text>
+      <path class="cizgi" d="M180,76 C180,86 240,86 265,98" marker-end="url(#ok27a)"/>
+      <defs><marker id="ok27a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <text class="kucuk soluk" x="485" y="107">kayma: 4,82 basamak</text>
+      <path class="eksen" d="M40,140 L640,140"/>
+      <path class="eksen" d="M80,136 L80,144"/><text class="kucuk" x="80" y="158" text-anchor="middle">-9</text>
+      <path class="eksen" d="M120,136 L120,144"/><text class="kucuk" x="120" y="158" text-anchor="middle">-8</text>
+      <path class="eksen" d="M160,136 L160,144"/><text class="kucuk" x="160" y="158" text-anchor="middle">-7</text>
+      <path class="eksen" d="M200,136 L200,144"/><text class="kucuk" x="200" y="158" text-anchor="middle">-6</text>
+      <path class="eksen" d="M240,136 L240,144"/><text class="kucuk" x="240" y="158" text-anchor="middle">-5</text>
+      <path class="eksen" d="M280,136 L280,144"/><text class="kucuk" x="280" y="158" text-anchor="middle">-4</text>
+      <path class="eksen" d="M320,136 L320,144"/><text class="kucuk" x="320" y="158" text-anchor="middle">-3</text>
+      <path class="eksen" d="M360,136 L360,144"/><text class="kucuk" x="360" y="158" text-anchor="middle">-2</text>
+      <path class="eksen" d="M400,136 L400,144"/><text class="kucuk" x="400" y="158" text-anchor="middle">-1</text>
+      <path class="eksen" d="M440,136 L440,144"/><text class="kucuk" x="440" y="158" text-anchor="middle">0</text>
+      <path class="eksen" d="M480,136 L480,144"/><text class="kucuk" x="480" y="158" text-anchor="middle">1</text>
+      <path class="eksen" d="M520,136 L520,144"/><text class="kucuk" x="520" y="158" text-anchor="middle">2</text>
+      <path class="eksen" d="M560,136 L560,144"/><text class="kucuk" x="560" y="158" text-anchor="middle">3</text>
+      <path class="eksen" d="M600,136 L600,144"/><text class="kucuk" x="600" y="158" text-anchor="middle">4</text>
+      <text class="kucuk soluk" x="340" y="180" text-anchor="middle">log10 |gradyan|</text>
+    </svg>
+    <figcaption>Şekil 3. Ölçekleme gradyan bölgesini sağa kaydırır (10 tabanında 4,82 basamak). Gradyanlar sıfıra düşen bölgeden normal aralığa gelir. Dikkat: ölçek çok büyükse bölgenin sağ ucu 65504'ü aşar ve taşma olur.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Kayan noktalı sayının formülü</h3>
+  <p>Bir sayı üç alanla kodlanır: işaret biti \(s\) (0 ya da 1), üs alanı \(e\) (işaretsiz tam sayı), mantis alanı \(m\) (işaretsiz tam sayı). \(p\) mantis bit sayısı, \(b\) üs sapması (bias). Üs \(k\) bitse \(b = 2^{k-1} - 1\).</p>
+  <p><strong>Normal sayı</strong> (\(0 &lt; e &lt; e_{\max}\), \(e_{\max}\) = üs alanının hepsi 1 hâli; bu değer sonsuz ve NaN için ayrılmıştır):</p>
+  \[ x = (-1)^s \cdot 2^{\,e-b} \cdot \left(1 + \frac{m}{2^p}\right) \]
+  <p><strong>Altnormal sayı</strong> (\(e = 0\); sıfıra doğru kademeli küçülme):</p>
+  \[ x = (-1)^s \cdot 2^{\,1-b} \cdot \frac{m}{2^p} \]
+  <p>Normal sayılarda baştaki "1" gizlidir; saklanmaz. Altnormalde gizli 1 yoktur; bu yüzden sıfıra yaklaştıkça duyarlık azalır.</p>
+
+  <table>
+    <tr><th>Format</th><th>Bit (s / üs / mantis)</th><th>Sapma \(b\)</th><th>En büyük</th><th>En küçük normal</th><th>En küçük altnormal</th><th>eps = \(2^{-p}\)</th></tr>
+    <tr><td>float32</td><td>32 (1 / 8 / 23)</td><td>127</td><td>\(3{,}4028\times10^{38}\)</td><td>\(2^{-126} \approx 1{,}1755\times10^{-38}\)</td><td>\(2^{-149} \approx 1{,}4\times10^{-45}\)</td><td>\(2^{-23} \approx 1{,}19\times10^{-7}\)</td></tr>
+    <tr><td>float16</td><td>16 (1 / 5 / 10)</td><td>15</td><td>65504</td><td>\(2^{-14} \approx 6{,}1035\times10^{-5}\)</td><td>\(2^{-24} \approx 5{,}96\times10^{-8}\)</td><td>\(2^{-10} \approx 9{,}77\times10^{-4}\)</td></tr>
+    <tr><td>bfloat16</td><td>16 (1 / 8 / 7)</td><td>127</td><td>\(\approx 3{,}3895\times10^{38}\)</td><td>\(2^{-126} \approx 1{,}1755\times10^{-38}\)</td><td>\(2^{-133} \approx 9{,}2\times10^{-41}\)</td><td>\(2^{-7} = 7{,}81\times10^{-3}\)</td></tr>
+  </table>
+
+  <p><strong>float16 sınırlarının türetilmesi.</strong></p>
+  <ol class="adim">
+    <li>Üs alanı 5 bit: 0..31. 31 (hepsi 1) sonsuz/NaN için ayrılır. En büyük normal üs \(e = 30\), yani \(e - b = 30 - 15 = 15\).</li>
+    <li>En büyük mantis \(m = 2^{10} - 1 = 1023\): çarpan \(1 + 1023/1024 = 2 - 2^{-10}\).</li>
+    <li>En büyük sayı \(= 2^{15}(2 - 2^{-10}) = 65536 \times 1{,}9990234 = 65504\).</li>
+    <li>En küçük normal: \(e = 1\), \(m = 0\): \(2^{1-15} = 2^{-14} = 6{,}1035\times10^{-5}\).</li>
+    <li>En küçük altnormal: \(e = 0\), \(m = 1\): \(2^{1-15} \cdot 2^{-10} = 2^{-24} = 5{,}96\times10^{-8}\).</li>
+  </ol>
+
+  <p><strong>eps ve yuvarlama hatası.</strong> eps = 1 ile sonraki sayı arasındaki fark \(= 2^{-p}\). En yakına yuvarlamada göreli hata en çok \(u = 2^{-(p+1)}\): float16'da \(4{,}9\times10^{-4}\), bfloat16'da \(3{,}9\times10^{-3}\), float32'de \(6{,}0\times10^{-8}\).</p>
+
+  <h3>2. Taşma, alt taşma, duyarlık kaybı</h3>
+  <ul>
+    <li><strong>Taşma (overflow):</strong> sonuç 65504'ü (daha kesin: 65520 ve üzerini) aşarsa float16'da \(\infty\) olur. Örnek: \(256 \times 256 = 65536\) taşar. \(e^{12} = 162754{,}8\) taşar; softmax'ın ham üsleri bu yüzden float32'de hesaplanır.</li>
+    <li><strong>Alt taşma (underflow):</strong> sonuç \(2^{-24}\)'ün yarısına (\(\approx 2{,}98\times10^{-8}\)) eşit ya da ondan küçükse 0'a yuvarlanır (tam yarıda eşitlik çift sayıya, yani 0'a gider). \(10^{-8} \to 0\). Aradaki bölgede (altnormal) sayı vardır ama duyarlık düşüktür: \(10^{-6}\) float16'da \(1{,}013\times10^{-6}\) olur (%1,3 hata).</li>
+    <li><strong>Duyarlık kaybı:</strong> \(1 + 10^{-4}\) float16'da 1 kalır, çünkü 1'in yanındaki aralık \(9{,}77\times10^{-4}\) ve \(10^{-4}\) bunun yarısından küçüktür. \(2048 + 1\) de 2048 kalır: 2048'de sayılar arası fark 2'dir ve eşitlikte çift sayıya yuvarlanır.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>Ağırlık güncellemesi \(\eta g\) çoğu zaman ağırlıktan çok küçüktür (ör. \(w=1\), \(\eta g = 10^{-4}\)). float16'da bu güncelleme kaybolur. Bu yüzden ana ağırlıklar (master weights) float32 tutulur.</div>
+
+  <h3>3. Kayıp ölçekleme: neden işe yarar</h3>
+  <p>\(S\) pozitif bir sabit olsun. Ölçeklenmiş kayıp \(L' = S\,L\). Zincir kuralı doğrusaldır; sabit dışarı çıkar:</p>
+  \[ \frac{\partial L'}{\partial \theta} = \frac{\partial (S L)}{\partial \theta} = S\,\frac{\partial L}{\partial \theta} \]
+  <ol class="adim">
+    <li>Her ara gradyan da \(S\) ile çarpılmış olarak yayılır; çünkü geri geçişteki her adım önceki gradyanla yerel türevin çarpımıdır (Ders 4).</li>
+    <li>Böylece gradyanlar \(\log_{10} S\) basamak yukarı kayar (Şekil 3). \(S = 2^{16} = 65536\) için kayma 4,82 basamaktır.</li>
+    <li>Geri yayılım bitince gradyanı \(S\)'ye böleriz: \(g = g'/S\). Bu bölme <em>float32</em> parametre gradyanları üzerinde yapılır; orada sayı küçülse bile kaybolmaz.</li>
+    <li>\(S\) 2'nin kuvveti seçilir: ikili sistemde 2'nin kuvvetiyle çarpmak yalnız üs alanını değiştirir, mantis aynı kalır. Taşma ya da alt taşma yoksa ekstra yuvarlama hatası da oluşmaz.</li>
+  </ol>
+  <p><strong>Sayısal örnek.</strong> Gerçek gradyan \(g = 10^{-8}\). float16'ya doğrudan çevirirsen \(10^{-8} &lt; 2{,}98\times10^{-8}\) olduğundan 0 olur.</p>
+  <ol class="adim">
+    <li>\(S = 65536\): \(g' = 10^{-8} \times 65536 = 6{,}5536\times10^{-4}\). Bu değer \(6{,}1\times10^{-5}\)'ten büyük: normal aralıkta.</li>
+    <li>float16'ya yuvarlanınca \(6{,}5517\times10^{-4}\) olur (bu aralıkta sayılar arası fark \(2^{-21} \approx 4{,}77\times10^{-7}\)).</li>
+    <li>float32'de \(S\)'ye bölünce \(6{,}5517\times10^{-4} / 65536 = 9{,}997\times10^{-9}\). Göreli hata \(2{,}8\times10^{-4}\): float16 yuvarlama sınırının (\(4{,}9\times10^{-4}\)) altında.</li>
+  </ol>
+  <p><strong>Ölçek çok büyükse.</strong> En büyük gerçek gradyan 3 olsun. \(S = 65536\) ise \(3 \times 65536 = 196608 > 65504\): taşar, gradyan \(\infty\) olur. Bu adımın güncellemesi atlanır, \(S\) yarıya iner:</p>
+  <ol class="adim">
+    <li>\(S = 65536\): \(196608\) → inf. Adım atlanır. \(S \leftarrow 32768\).</li>
+    <li>\(S = 32768\): \(98304\) → hâlâ inf. Adım atlanır. \(S \leftarrow 16384\).</li>
+    <li>\(S = 16384\): \(49152 &lt; 65504\) → sonlu. Adım atılır.</li>
+  </ol>
+  <p>Bu yüzden ölçek <strong>dinamiktir</strong>: inf/NaN görünce küçültülür; uzun süre sorun yoksa tekrar büyütülür (aşağıda).</p>
+
+  <h3>4. GradScaler adımları</h3>
+  <p><code>torch.amp.GradScaler</code> şu parametrelerle gelir (varsayılanlar): <code>init_scale=65536.0</code>, <code>growth_factor=2.0</code>, <code>backoff_factor=0.5</code>, <code>growth_interval=2000</code>, <code>enabled=True</code>. Bir eğitim adımı:</p>
+  <ol class="adim">
+    <li><strong>Ölçekle:</strong> <code>scaler.scale(loss)</code> kaybı \(S\) ile çarpar; <code>.backward()</code> ölçekli gradyanları <code>p.grad</code>'a yazar. Parametreler float32 olduğu için <code>p.grad</code> da float32'dir.</li>
+    <li><strong>Ölçeği geri al:</strong> <code>scaler.unscale_(optimizer)</code> bütün gradyanları yerinde \(S\)'ye böler. Çağırmak zorunlu değildir; çağırmazsan <code>scaler.step</code> kendisi yapar. Gradyanı <em>okumak ya da değiştirmek</em> istiyorsan (kırpma, norm kaydı) şarttır.</li>
+    <li><strong>inf/NaN denetle:</strong> <code>scaler.step(optimizer)</code> gradyanlarda sonsuz ya da NaN olup olmadığına bakar. Bu arama aslında <code>unscale_</code> sırasında yapılır; <code>unscale_</code> önceden çağrılmadıysa <code>step</code> önce onu çağırır. Sonsuz ya da NaN yoksa <code>optimizer.step()</code> çağırır. Varsa adımı atlar; ağırlıklar o adımda değişmez.</li>
+    <li><strong>Ölçeği güncelle:</strong> <code>scaler.update()</code>. Bu adımda inf bulunduysa \(S \leftarrow S \times 0{,}5\) (<code>backoff_factor</code>). Ardışık <code>growth_interval</code> adım sorunsuz geçtiyse \(S \leftarrow S \times 2\) (<code>growth_factor</code>). Her iterasyonda bir kez çağrılır.</li>
+  </ol>
+  <figure>
+    <svg viewBox="0 0 640 215" role="img" aria-label="GradScaler adım akışı">
+      <defs><marker id="ok27b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <rect class="zemin1" x="20" y="15" width="180" height="50" rx="6"/>
+      <text x="110" y="36" text-anchor="middle">kayıp L (float32)</text>
+      <text class="kucuk soluk" x="110" y="53" text-anchor="middle">autocast içinde hesaplandı</text>
+      <rect class="zemin2" x="230" y="15" width="180" height="50" rx="6"/>
+      <text x="320" y="36" text-anchor="middle">scale: L' = S · L</text>
+      <text class="kucuk soluk" x="320" y="53" text-anchor="middle">S başta 65536</text>
+      <rect class="kutu" x="440" y="15" width="180" height="50" rx="6"/>
+      <text x="530" y="36" text-anchor="middle">backward</text>
+      <text class="kucuk soluk" x="530" y="53" text-anchor="middle">gradyanlar S kat büyük</text>
+      <path class="cizgi" d="M200,40 L228,40" marker-end="url(#ok27b)"/>
+      <path class="cizgi" d="M410,40 L438,40" marker-end="url(#ok27b)"/>
+      <path class="cizgi" d="M530,65 L530,92 L100,92 L100,115" marker-end="url(#ok27b)"/>
+      <rect class="zemin3" x="20" y="115" width="160" height="56" rx="6"/>
+      <text x="100" y="137" text-anchor="middle">unscale_</text>
+      <text class="kucuk soluk" x="100" y="154" text-anchor="middle">g = g' / S (float32)</text>
+      <rect class="kutu" x="205" y="115" width="140" height="56" rx="6"/>
+      <text x="275" y="137" text-anchor="middle">inf / NaN var mı?</text>
+      <text class="kucuk soluk" x="275" y="154" text-anchor="middle">kırpma buradan önce</text>
+      <rect class="zemin3" x="370" y="115" width="115" height="56" rx="6"/>
+      <text x="427" y="137" text-anchor="middle">yok: step</text>
+      <text class="kucuk soluk" x="427" y="154" text-anchor="middle">ağırlık güncellenir</text>
+      <rect class="zemin2" x="505" y="115" width="115" height="56" rx="6"/>
+      <text x="562" y="137" text-anchor="middle">var: atla</text>
+      <text class="kucuk soluk" x="562" y="154" text-anchor="middle">S ← S / 2</text>
+      <path class="cizgi" d="M180,143 L203,143" marker-end="url(#ok27b)"/>
+      <path class="cizgi" d="M345,143 L368,143" marker-end="url(#ok27b)"/>
+      <path class="cizgi" d="M345,128 L350,128 L350,100 L562,100 L562,113" marker-end="url(#ok27b)"/>
+      <text class="kucuk soluk" x="20" y="198">update: 2000 sorunsuz adımdan sonra S ← 2S (varsayılan growth_interval)</text>
+    </svg>
+    <figcaption>Şekil 4. GradScaler adımları. Sorunsuz adım ölçeği zamanla büyütür; inf bulunan adım atlanır ve ölçeği yarıya indirir.</figcaption>
+  </figure>
+
+  <h3>5. Neden <code>unscale_</code> kırpmadan önce?</h3>
+  <p>Kırpma eşiği gerçek gradyan biriminde düşünülür (ör. norm 1,0). Ölçekli gradyanı kırparsan eşik anlamsızlaşır.</p>
+  <ol class="adim">
+    <li>Gerçek gradyan normu \(0{,}8\) olsun. Eşik 1,0: kırpma gerekmez.</li>
+    <li>Ölçekli norm \(0{,}8 \times 65536 = 52429\). Eşik 1,0'ı fersah fersah aşar; norm 1'e kırpılır.</li>
+    <li>Sonra \(S\)'ye bölünce gradyan normu \(1/65536 = 1{,}5\times10^{-5}\) olur. Gerçek değer 0,8 idi: gradyan yaklaşık 52000 kat küçüldü. Eğitim fiilen durur.</li>
+  </ol>
+  <p>Doğru sıra: <code>scale(loss).backward()</code> → <code>unscale_(opt)</code> → <code>clip_grad_norm_</code> → <code>step(opt)</code> → <code>update()</code>. PyTorch belgesinin gradyan kırpma örneği de bu sıradadır. Bu makinede ölçüldü (float16, \(S=2^{16}\), 3 evrişimli küçük model, kırpma eşiği 1,0): <code>unscale_</code> çağrılmadan kırpılınca ölçekli norm 1117 idi, norm 1,0'a kırpıldı ve \(S\)'ye bölününce etkin gradyan normu \(1{,}526\times10^{-5} = 1/65536\) çıktı. Doğru sırada gradyan normu 0,017 idi, eşiğin altında kaldı ve kırpma devreye girmedi. Belgeye göre <code>unscale_</code> her optimizer için bir <code>step</code> başına yalnız bir kez ve bütün gradyanlar biriktikten sonra çağrılır; iki kez çağırmak <code>RuntimeError</code> verir.</p>
+  <p><strong>Gradyan biriktirme ile AMP.</strong> \(k\) mikro batch'i biriktirip tek adım atıyorsan (Ders 29) AMP örnekleri sayfasının sırası şudur:</p>
+  <ol class="adim">
+    <li>Her mikro batch'te kaybı \(k\)'ya böl (ortalama gradyan için), sonra <code>scaler.scale(loss).backward()</code>. Gradyanlar aynı ölçekle birikir.</li>
+    <li>Yalnız her \(k\). mikro batch'te: (kırpma varsa) <code>unscale_</code> ve <code>clip_grad_norm_</code>; sonra <code>scaler.step(opt)</code>, <code>scaler.update()</code>, <code>opt.zero_grad()</code>.</li>
+    <li>Neden: ölçek etkin batch için ayarlanmalıdır. Biriktirme sürerken ölçeği değiştirirsen aynı <code>.grad</code>'a farklı ölçekli gradyanlar eklenir. Bu yüzden <code>update()</code> yalnız tam etkin batch'te <code>step</code> çağrılan iterasyonun sonunda çağrılır.</li>
+  </ol>
+  <p>Birden çok kayıp varsa her birine ayrı <code>scaler.scale</code> uygula. Birden çok optimizer varsa her birine <code>scaler.step</code> çağır; <code>scaler.update()</code> o iterasyonda bütün optimizer'lar adım attıktan sonra bir kez çağrılır.</p>
+
+  <h3>6. bfloat16'da ölçekleme neden gerekmez?</h3>
+  <p>bfloat16'nın üs alanı float32 ile aynıdır (8 bit). Aralığı float32 kadardır: en küçük normal sayı \(1{,}18\times10^{-38}\). float32'de temsil edilen gradyanlar bfloat16'da da alt taşmaz. Kaybedilen şey duyarlıktır (mantis 7 bit, eps \(7{,}8\times10^{-3}\)); aralık değil. Ölçeklemenin tek amacı aralık kaymasıdır; bu yüzden gerekmez. Belgede bunun karşılığı şudur: <code>torch.autocast</code> belgesindeki CPU eğitim örneği (bfloat16) <code>GradScaler</code> kullanmaz; AMP örnekleri sayfası ölçeklemeyi float16 gradyanlar için anlatır. "bfloat16'da ölçekleyici gerekmez" cümlesi belgede açıkça yazmaz; yukarıdaki aralık hesabından çıkar. Belge ayrıca bfloat16 ile önceden eğitilmiş çoğu modelin float16 aralığında (en çok 65504) çalışamadığını belirtir: bu modellerde gradyanlar alt taşma yerine taşar ve ölçek 1'in altına inebilir.</p>
+
+  <h3>7. <code>autocast</code> neyi hangi duyarlıkta yapar?</h3>
+  <p><code>torch.autocast</code> bir bağlam yöneticisidir. İçinde her işlemin girdilerini, işlemin listesine göre yeni türe çevirir. Parametrelerin kendisi float32 kalır; çevirme anlık yapılır. CUDA'da varsayılan tür float16, CPU'da bfloat16'dır. Şekil 5, PyTorch belgesindeki listelerin kısa özetidir.</p>
+  <figure>
+    <svg viewBox="0 0 640 245" role="img" aria-label="autocast: float16'da, float32'de ve en geniş türde çalışan işlemler">
+      <rect class="zemin3" x="20" y="15" width="190" height="190" rx="6"/>
+      <text x="115" y="38" text-anchor="middle">float16'da çalışır</text>
+      <text class="kucuk" x="35" y="62">linear</text>
+      <text class="kucuk" x="35" y="82">matmul, mm, bmm</text>
+      <text class="kucuk" x="35" y="102">addmm, baddbmm</text>
+      <text class="kucuk" x="35" y="122">conv1d, conv2d, conv3d</text>
+      <text class="kucuk" x="35" y="142">conv_transpose1d/2d/3d</text>
+      <text class="kucuk" x="35" y="162">LSTMCell, GRUCell</text>
+      <text class="kucuk" x="35" y="182">prelu</text>
+      <rect class="zemin2" x="225" y="15" width="190" height="190" rx="6"/>
+      <text x="320" y="38" text-anchor="middle">float32'de çalışır</text>
+      <text class="kucuk" x="240" y="62">exp, log, pow</text>
+      <text class="kucuk" x="240" y="82">softmax, log_softmax</text>
+      <text class="kucuk" x="240" y="102">cross_entropy, nll_loss</text>
+      <text class="kucuk" x="240" y="122">mse_loss, l1_loss</text>
+      <text class="kucuk" x="240" y="142">layer_norm, group_norm</text>
+      <text class="kucuk" x="240" y="162">sum, prod, cumsum, norm</text>
+      <text class="kucuk" x="240" y="182">softplus, rsqrt, reciprocal</text>
+      <rect class="kutu" x="430" y="15" width="190" height="190" rx="6"/>
+      <text x="525" y="38" text-anchor="middle">en geniş girdi türünde</text>
+      <text class="kucuk" x="445" y="62">addcdiv, addcmul</text>
+      <text class="kucuk" x="445" y="82">atan2, cross, dot</text>
+      <text class="kucuk" x="445" y="102">bilinear, tensordot</text>
+      <text class="kucuk" x="445" y="122">grid_sample</text>
+      <text class="kucuk" x="445" y="142">index_put, scatter_add</text>
+      <text class="kucuk soluk" x="445" y="170">girdilerden biri float32 ise</text>
+      <text class="kucuk soluk" x="445" y="186">hepsi float32'ye çevrilir</text>
+      <text class="kucuk soluk" x="20" y="230">Listede olmayan işlem girdi türünde çalışır. Yerinde (in-place) ve out= çağrıları autocast edilmez.</text>
+    </svg>
+    <figcaption>Şekil 5. CUDA'da autocast listelerinden seçmeler (PyTorch belgesi, torch.amp). Liste sürümle değişebilir; tam liste için belgeye bak.</figcaption>
+  </figure>
+  <ul>
+    <li><strong>float16'ya inenler:</strong> matris çarpımı ve evrişim ailesi. Bunlar hesabın çoğunu yapar ve 16 bitte hızlanır.</li>
+    <li><strong>float32'de kalanlar:</strong> üstel ve logaritma (taşma, alt taşma riski), toplamlar ve normlar (çok sayıda terimin toplanmasında yuvarlama birikir), softmax ve kayıp fonksiyonları (duyarlık ve kararlılık gerekir), LayerNorm ve GroupNorm.</li>
+    <li><code>binary_cross_entropy</code> ve <code>nn.BCELoss</code> autocast altında hata verir; <code>binary_cross_entropy_with_logits</code> / <code>BCEWithLogitsLoss</code> kullan.</li>
+    <li>Yalnız ileri geçişi ve kaybı <code>autocast</code> içine al; <code>backward()</code> dışarıda kalır. Geri geçiş işlemleri, karşılık gelen ileri işlemin türünde çalışır.</li>
+  </ul>
+
+  <h3>8. Bellek ve hız: ne beklemeli?</h3>
+  <ul>
+    <li><strong>Bellek.</strong> Kalıcı tensörler (ağırlık, gradyan, Adam durumu) float32 kalır. Azalan kısım, geri geçiş için saklanan aktivasyonlardır; bunlar 16 bitte yarı boyuttadır. Ayrıca autocast ağırlıkların 16 bitlik kopyalarını önbellekte tutar. Toplam kazanç 2 kat değil; modele bağlıdır.</li>
+    <li><strong>Örnek ölçüm</strong> (bu makinede, bu modelde: 6 evrişim bloğu 3-64-64-128-128-256-256, BatchNorm + ReLU, batch 128, girdi 3×64×64, SGD momentum; RTX 5070 Ti, GPU canlı sistemle paylaşımlı; 30 adım × 3 tekrar, 10 adım ısınma, medyan). Tepe bellek (<code>max_memory_allocated</code>): float32 659 MiB, float16 ve bfloat16 346 MiB (yaklaşık yüzde 53). Adım süresi: float32 TF32 kapalı 27,5 ms; float32 TF32 açık 18,2 ms (cuDNN evrişimi PyTorch varsayılanında TF32 kullanır); float16 + GradScaler 12,4 ms; bfloat16 11,3 ms. TF32 açık float32'ye göre kazanç yaklaşık 1,5 kat (float16) ve 1,6 kat (bfloat16); TF32 kapalı float32'ye göre 2,2 ve 2,4 kat. Bu küçük modelde aktivasyonlar belleğe baskın olduğu için bellek neredeyse yarıya indi; ağırlığı baskın büyük modellerde kazanç daha az olur. "AMP kazancı" taban çizgisine bağlıdır: float32 TF32 açık mı kapalı mı diye yaz.</li>
+    <li><strong>Hız.</strong> Kazanç tensör çekirdeği olan GPU'da ve matris çarpımı/evrişim ağırlıklı modellerde belirir. Küçük modelde ya da veri yüklemesi sınırlıysa görünmeyebilir. Sayıyı kendi donanımında ölç (Ders 28).</li>
+    <li><strong>Doğruluk.</strong> Çoğu zaman aynıdır; ama doğrulayana kadar varsayma. Bir tohumlu koşuyu float32 ve AMP ile karşılaştır.</li>
+  </ul>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: 0,1'in bit düzeni (float16 ve bfloat16)</h3>
+  <p>\(0{,}1 = 1{,}6 \times 2^{-4}\) (çünkü \(1{,}6 / 16 = 0{,}1\)).</p>
+  <ol class="adim">
+    <li><strong>İşaret:</strong> pozitif, \(s = 0\).</li>
+    <li><strong>float16 üs:</strong> \(e = -4 + 15 = 11 = 01011_2\).</li>
+    <li><strong>float16 mantis:</strong> kesir \(0{,}6\). \(0{,}6 \times 2^{10} = 614{,}4\) → en yakın tam sayı 614. \(614 = 1001100110_2\) (\(512 + 64 + 32 + 4 + 2\)).</li>
+    <li>float16 bitleri: <code>0 01011 1001100110</code> = <code>0x2E66</code>.</li>
+    <li>Geri çevirme: \(2^{-4} \times (1 + 614/1024) = 0{,}0625 \times 1{,}599609 = 0{,}0999756\). Hata \(2{,}4\times10^{-5}\); göreli \(2{,}4\times10^{-4} \le 4{,}9\times10^{-4}\).</li>
+    <li><strong>bfloat16:</strong> üs \(e = -4 + 127 = 123 = 01111011_2\). Mantis \(0{,}6 \times 2^{7} = 76{,}8\) → 77 \(= 1001101_2\). Bitler: <code>0 01111011 1001101</code> = <code>0x3DCD</code>. Değer \(0{,}0625 \times (1 + 77/128) = 0{,}1000977\). Göreli hata \(9{,}8\times10^{-4}\) (bfloat16'nın eps'i büyük olduğu için daha kaba).</li>
+    <li><strong>float32:</strong> <code>0x3DCCCCCD</code>: üs aynı (01111011), mantis 23 bit. bfloat16, bu 32 bitin üst 16 bitini (yuvarlamayla) alır; <code>0x3DCC</code> yerine yuvarlama sonucu <code>0x3DCD</code> çıkar.</li>
+  </ol>
+  <p>Aşağıdaki NumPy kodu bu üç sonucu aynen üretir.</p>
+
+  <h3>Örnek 2: Bellek aritmetiği</h3>
+  <p>Bir aktivasyon tensörü: şekil \((32, 64, 112, 112)\).</p>
+  <ol class="adim">
+    <li>Eleman sayısı: \(32 \times 64 \times 112 \times 112 = 25\,690\,112\).</li>
+    <li>float32: \(\times 4\) bayt \(= 102\,760\,448\) bayt \(= 98{,}0\) MiB.</li>
+    <li>float16: \(\times 2\) bayt \(= 51\,380\,224\) bayt \(= 49{,}0\) MiB.</li>
+  </ol>
+  <p>Bu bir hesap, ölçüm değil: tek tensörün boyutudur. Gerçek eğitim belleği ağırlık, gradyan, eniyileyici durumu, çalışma alanı ve önbellek de içerir.</p>
+
+  <h3>Örnek 3: Ölçek dinamiği</h3>
+  <p>Kodun 7. bölümü, <code>growth_interval=3</code> ile (yalnız öğretici; varsayılan 2000) bir benzetim yapar. Çıktı: ilk adımda \(S=65536\), tepe gradyan 1 olduğundan \(65536 > 65504\) taşar; adım atlanır, \(S = 32768\). Sonraki üç sorunsuz adımdan sonra \(S\) tekrar 65536 olur. Adım 5'te tepe gradyan 2'dir: \(2 \times 65536\) taşar; \(S\) yine yarıya iner. Ölçek, taşmanın eşiğinde gidip gelir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan</h2>
+  <p>Önce NumPy. Bit düzenini ayrıştırır, taşma ve alt taşmayı gösterir, kayıp ölçeklemeyi 1000 rastgele küçük gradyanla dener ve ölçek dinamiğini benzetir. bfloat16 NumPy'da yoktur; float32'nin üst 16 bitini yuvarlayarak biz üretiriz.</p>
+<pre><code># Ders 27: float16 sınırları, bit düzeni ve kayıp ölçekleme (yalnız NumPy)
+import warnings
+import numpy as np
+
+warnings.filterwarnings("ignore")   # float16 taşma uyarılarını sustur; sonucu kendimiz gösteriyoruz
+
+# --- 1) Bit düzenini ayrıştır: işaret | üs | mantis ---
+def bit_ayir(x, tur):
+    if tur == "float16":
+        b = int(np.float16(x).view(np.uint16)); toplam, us_bit, man_bit = 16, 5, 10
+    elif tur == "float32":
+        b = int(np.float32(x).view(np.uint32)); toplam, us_bit, man_bit = 32, 8, 23
+    else:  # bfloat16: float32'nin üst 16 biti (yuvarlamalı kesme aşağıda)
+        b = bf16_bit(x); toplam, us_bit, man_bit = 16, 8, 7
+    s = format(b, "0{}b".format(toplam))
+    return s[0], s[1:1 + us_bit], s[1 + us_bit:], hex(b)
+
+def bf16_bit(x):
+    # float32 bitlerini al; alt 16 biti en yakına (eşitlikte çifte) yuvarlayarak at
+    b = int(np.float32(x).view(np.uint32))
+    yuvarla = 0x7FFF + ((b &gt;&gt; 16) &amp; 1)       # eşitlikte çift sayıya yuvarlama
+    return ((b + yuvarla) &gt;&gt; 16) &amp; 0xFFFF
+
+def bf16_deger(x):
+    # bfloat16'ya yuvarla, geri float32 olarak döndür
+    b = np.uint32(bf16_bit(x)) &lt;&lt; np.uint32(16)
+    return np.array(b, dtype=np.uint32).view(np.float32)
+
+for tur in ("float32", "float16", "bfloat16"):
+    s, u, m, h = bit_ayir(0.1, tur)
+    print(f"0.1 {tur:9s} işaret={s} üs={u} mantis={m} ({h})")
+
+# --- 2) Aralık ve duyarlık tablosu ---
+f16, f32 = np.finfo(np.float16), np.finfo(np.float32)
+print("\nfloat16 : en büyük", float(f16.max), "| en küçük normal", float(f16.tiny),
+      "| en küçük altnormal", 2.0 ** -24, "| eps", float(f16.eps))
+print("float32 : en büyük", float(f32.max), "| en küçük normal", float(f32.tiny), "| eps", float(f32.eps))
+print("bfloat16: en büyük", float(bf16_deger(3.3895e38)), "| en küçük normal", 2.0 ** -126, "| eps", 2.0 ** -7)
+
+# --- 3) Taşma ---
+print("\n-- Taşma (overflow) --")
+print("float16(70000) =", np.float16(70000))
+print("float16(256)*float16(256) =", np.float16(256) * np.float16(256))
+print("exp(12) float32 =", np.exp(np.float32(12)), "| float16 =", np.exp(np.float16(12)))
+
+# --- 4) Alt taşma ---
+print("\n-- Alt taşma (underflow) --")
+for v in (1e-4, 6.0e-5, 1e-6, 3e-8, 1e-8):
+    print(f"float16({v:g}) = {float(np.float16(v)):.4g}")
+
+# --- 5) Duyarlık kaybı: büyük sayıya küçük sayı eklemek ---
+print("\n-- Duyarlık --")
+print("float16: 1 + 0.0001 =", float(np.float16(1) + np.float16(0.0001)))
+print("float16: 2048 + 1   =", float(np.float16(2048) + np.float16(1)))
+print("float32: 1 + 0.0001 =", np.float32(1) + np.float32(0.0001))
+
+# --- 6) Kayıp ölçekleme: küçük gradyanlar float16'da kaybolur ---
+print("\n-- Kayıp ölçekleme --")
+rng = np.random.default_rng(0)
+grad = (10.0 ** rng.uniform(-9, -4, size=1000)).astype(np.float32)   # küçük gradyanlar
+olcek = np.float32(2 ** 16)
+dogrudan = grad.astype(np.float16)                                    # ölçeksiz dönüşüm
+olcekli = (grad * olcek).astype(np.float16)                           # önce ölçekle
+geri = olcekli.astype(np.float32) / olcek                             # float32'de ölçeği geri al
+print("sıfıra düşen gradyan oranı, ölçeksiz :", float(np.mean(dogrudan == 0)))
+print("sıfıra düşen gradyan oranı, ölçekli  :", float(np.mean(olcekli == 0)))
+print("ölçekli yolda en büyük göreli hata    :", float(np.max(np.abs(geri - grad) / grad)))
+
+# --- 7) Ölçek dinamiği (GradScaler mantığının sade benzetimi) ---
+print("\n-- Ölçek güncelleme benzetimi (growth_interval=3, yalnız öğretici) --")
+olcek, iyi_adim, buyume, kucul, aralik = 65536.0, 0, 2.0, 0.5, 3
+gradyan_tepe = [1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0]   # her adımın en büyük gerçek gradyanı
+for adim, g in enumerate(gradyan_tepe, 1):
+    olcekli_g = g * olcek
+    if olcekli_g &gt; 65504.0:                      # float16'da inf olur
+        durum = "inf: adım atlandı"
+        olcek *= kucul
+        iyi_adim = 0
+    else:
+        durum = "adım atıldı"
+        iyi_adim += 1
+        if iyi_adim == aralik:
+            olcek *= buyume
+            iyi_adim = 0
+    print(f"adım {adim}: tepe gradyan*ölçek = {olcekli_g:9.1f} -&gt; {durum}; yeni ölçek = {olcek:.0f}")
+</code></pre>
+  <p>Bu kodun bu makinedeki çıktısı:</p>
+<pre class="cikti"><code>0.1 float32   işaret=0 üs=01111011 mantis=10011001100110011001101 (0x3dcccccd)
+0.1 float16   işaret=0 üs=01011 mantis=1001100110 (0x2e66)
+0.1 bfloat16  işaret=0 üs=01111011 mantis=1001101 (0x3dcd)
+
+float16 : en büyük 65504.0 | en küçük normal 6.103515625e-05 | en küçük altnormal 5.960464477539063e-08 | eps 0.0009765625
+float32 : en büyük 3.4028234663852886e+38 | en küçük normal 1.1754943508222875e-38 | eps 1.1920928955078125e-07
+bfloat16: en büyük 3.3895313892515355e+38 | en küçük normal 1.1754943508222875e-38 | eps 0.0078125
+
+-- Taşma (overflow) --
+float16(70000) = inf
+float16(256)*float16(256) = inf
+exp(12) float32 = 162754.78 | float16 = inf
+
+-- Alt taşma (underflow) --
+float16(0.0001) = 0.0001
+float16(6e-05) = 6.002e-05
+float16(1e-06) = 1.013e-06
+float16(3e-08) = 5.96e-08
+float16(1e-08) = 0
+
+-- Duyarlık --
+float16: 1 + 0.0001 = 1.0
+float16: 2048 + 1   = 2048.0
+float32: 1 + 0.0001 = 1.0001
+
+-- Kayıp ölçekleme --
+sıfıra düşen gradyan oranı, ölçeksiz : 0.271
+sıfıra düşen gradyan oranı, ölçekli  : 0.0
+ölçekli yolda en büyük göreli hata    : 0.0004632804775610566
+
+-- Ölçek güncelleme benzetimi (growth_interval=3, yalnız öğretici) --
+adım 1: tepe gradyan*ölçek =   65536.0 -&gt; inf: adım atlandı; yeni ölçek = 32768
+adım 2: tepe gradyan*ölçek =   32768.0 -&gt; adım atıldı; yeni ölçek = 32768
+adım 3: tepe gradyan*ölçek =   32768.0 -&gt; adım atıldı; yeni ölçek = 32768
+adım 4: tepe gradyan*ölçek =   32768.0 -&gt; adım atıldı; yeni ölçek = 65536
+adım 5: tepe gradyan*ölçek =  131072.0 -&gt; inf: adım atlandı; yeni ölçek = 32768
+adım 6: tepe gradyan*ölçek =   32768.0 -&gt; adım atıldı; yeni ölçek = 32768
+adım 7: tepe gradyan*ölçek =   32768.0 -&gt; adım atıldı; yeni ölçek = 32768
+adım 8: tepe gradyan*ölçek =   32768.0 -&gt; adım atıldı; yeni ölçek = 65536
+adım 9: tepe gradyan*ölçek =   65536.0 -&gt; inf: adım atlandı; yeni ölçek = 32768
+</code></pre>
+  <p>Çıktıyı oku: ölçeksiz dönüşümde gradyanların yüzde 27,1'i sıfıra düşer; \(2^{16}\) ile ölçeklenince hiçbiri düşmez ve geri alınan değerin göreli hatası \(4{,}6\times10^{-4}\) kalır (float16 yuvarlama sınırı \(4{,}9\times10^{-4}\)).</p>
+  <p><strong>Gerçek modelde ölçüm</strong> (bu makinede, bu modelde: 3 evrişim katmanı, MSE kaybı, batch 16, girdi 3×32×32, RTX 5070 Ti; hedef model çıkışına \(10^{-3}\) ölçeğinde gürültü eklenerek gradyan küçük tutuldu). float16 + autocast, ölçeksiz: parametre gradyanı elemanlarının yüzde 73,4'ü sıfıra düştü; ilk evrişim katmanının gradyanının tamamı sıfır oldu. Kayıp \(2^{16}\) ile ölçeklenince sıfıra düşen eleman olmadı. bfloat16'da ölçeksiz de sıfıra düşen olmadı. Uyarı: bfloat16 gradyanı sıfıra düşmedi ama duyarlığı düşüktür; bu denemede float32 gradyanına göre göreli hatası 15,5 çıktı (hedefe uzaklık \(10^{-3}\), bfloat16'nın yuvarlama hatasından \(7{,}8\times10^{-3}\) küçük; uzaklık \(10^{-1}\) iken hata 0,16). "Ölçeksiz bfloat16 doğru gradyan verir" diye okuma.</p>
+
+  <p>Şimdi PyTorch AMP eğitim döngüsü. <code>torch.cuda.amp</code> eskidir; güncel API <code>torch.amp.GradScaler</code> ve <code>torch.autocast</code>'tır. GPU bfloat16'yı destekliyorsa ölçekleyici kapatılır.</p>
+<pre><code># Ders 27 (PyTorch): AMP eğitim döngüsü; float16 + GradScaler ya da bfloat16 (ölçeksiz)
+import torch
+from torch import nn
+
+cihaz = "cuda" if torch.cuda.is_available() else "cpu"
+cuda_var = cihaz == "cuda"
+
+# Hangi duyarlık? bfloat16 desteği varsa ölçekleme gerekmez; yoksa float16 + GradScaler
+bf16 = cuda_var and torch.cuda.is_bf16_supported()
+amp_dtype = torch.bfloat16 if bf16 else torch.float16
+olcekleme = cuda_var and not bf16                     # yalnız float16'da GradScaler aç
+
+torch.manual_seed(0)
+model = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 10)).to(cihaz)   # ağırlıklar float32 kalır
+opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+kayip_fn = nn.CrossEntropyLoss()
+olcekleyici = torch.amp.GradScaler(cihaz, enabled=olcekleme)   # enabled=False ise çağrılar işlem yapmaz
+
+x = torch.randn(256, 64, device=cihaz)
+y = torch.randint(0, 10, (256,), device=cihaz)
+
+for adim in range(1, 101):
+    opt.zero_grad(set_to_none=True)
+    # autocast yalnız ileri geçişi ve kaybı sarar; backward dışarıda
+    with torch.autocast(device_type=cihaz, dtype=amp_dtype, enabled=cuda_var):
+        cikti = model(x)                              # Linear: float16/bfloat16'da çalışır
+        kayip = kayip_fn(cikti, y)                    # cross_entropy: autocast float32'ye çıkarır
+    olcekleyici.scale(kayip).backward()               # 1) kaybı ölçekle, 2) geri yay (gradyanlar ölçekli)
+    olcekleyici.unscale_(opt)                         # 3) gradyanları gerçek ölçeğe döndür (float32 parametreler üzerinde)
+    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)   # kırpma, ölçek geri alındıktan sonra
+    olcekleyici.step(opt)                             # 4) inf/NaN varsa opt.step() atlanır
+    olcekleyici.update()                              # 5) ölçeği güncelle (inf: yarıya; uzun süre sorunsuz: ikiye)
+    if adim % 25 == 0:
+        olcek = olcekleyici.get_scale() if olcekleme else 1.0
+        print(f"adım {adim:3d} kayıp {kayip.item():.4f} grad_norm {gn.item():.3f} ölçek {olcek}")
+
+# Çıkarım: autocast yeterli, GradScaler gerekmez
+model.eval()
+with torch.no_grad(), torch.autocast(device_type=cihaz, dtype=amp_dtype, enabled=cuda_var):
+    dogruluk = (model(x).argmax(dim=1) == y).float().mean().item()
+print("doğruluk:", dogruluk)
+</code></pre>
+  <p>Bu kodun CPU'daki çıktısı (PyTorch 2.15, yalnız CPU, tohum 0):</p>
+<pre class="cikti"><code>adım  25 kayıp 1.8739 grad_norm 0.305 ölçek 1.0
+adım  50 kayıp 1.3591 grad_norm 0.337 ölçek 1.0
+adım  75 kayıp 0.8466 grad_norm 0.298 ölçek 1.0
+adım 100 kayıp 0.4560 grad_norm 0.228 ölçek 1.0
+doğruluk: 0.99609375
+</code></pre>
+  <p>Aynı kodun GPU'daki çıktısı (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows). <code>torch.cuda.is_bf16_supported()</code> doğru döndüğü için kod bfloat16 yolunu seçer ve ölçekleyici kapalı kalır (ölçek 1,0):</p>
+<pre class="cikti"><code>adım  25 kayıp 1.8518 grad_norm 0.316 ölçek 1.0
+adım  50 kayıp 1.3181 grad_norm 0.349 ölçek 1.0
+adım  75 kayıp 0.7934 grad_norm 0.304 ölçek 1.0
+adım 100 kayıp 0.4176 grad_norm 0.223 ölçek 1.0
+doğruluk: 0.99609375
+</code></pre>
+  <p>Float16 + GradScaler yolunu denemek için <code>bf16 = False</code> yazıldı (ikinci satırdaki koşul), geri kalan kod aynı. GPU çıktısı:</p>
+<pre class="cikti"><code>adım  25 kayıp 1.8514 grad_norm 0.316 ölçek 65536.0
+adım  50 kayıp 1.3181 grad_norm 0.349 ölçek 65536.0
+adım  75 kayıp 0.7939 grad_norm 0.304 ölçek 65536.0
+adım 100 kayıp 0.4179 grad_norm 0.223 ölçek 65536.0
+doğruluk: 0.99609375
+</code></pre>
+  <p class="kutu"><span class="etiket">Not</span>Kod CPU'da ve GPU'da (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows) çalıştırıldı. CPU'da <code>enabled=False</code> olduğundan döngü sıradan float32 eğitimidir; ölçek 1,0 görünür. GPU'da varsayılan yol bfloat16'dır; float16 + GradScaler zorlanınca ölçek 100 adımda 65536 kaldı (taşma olmadı; <code>growth_interval=2000</code> dolmadı). Ayrı bir denemede GPU'da <code>Linear</code> çıkışı float16, <code>cross_entropy</code> kaybı float32, parametre ve gradyan float32 çıktı; CPU'da <code>torch.autocast("cpu", dtype=torch.bfloat16)</code> ile <code>Linear</code> çıkışı bfloat16, kayıp float32 çıktı. <code>torch.autocast</code>, <code>torch.amp.GradScaler(device, enabled=...)</code>, <code>scale</code>, <code>unscale_</code>, <code>step</code>, <code>update</code>, <code>get_scale</code> docs.pytorch.org (torch.amp ve AMP örnekleri) ile karşılaştırıldı. Hız ve bellek için bu makinede ölçülmüş örnek sayılar "8. Bellek ve hız" bölümündedir; kendi GPU'nda yine ölç.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Kırpmadan önce <code>unscale_</code> yok</span>Belirti: AMP'de eğitim yavaşlar ya da durur; kırpma her adımda devrededir. Neden: ölçekli gradyan kırpılır. Düzeltme: <code>scaler.unscale_(optimizer)</code>, sonra <code>clip_grad_norm_</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: <code>backward()</code>'u autocast içine almak</span>Belirti: çoğu zaman görünür bir hata yoktur; ama PyTorch belgesi autocast altında geri geçişi önermez. Neden: geri işlemler zaten karşılık gelen ileri işlemin türünde çalışır; autocast yalnız ileri geçişi ve kaybı sarmalıdır. Düzeltme: <code>backward()</code> bağlamın dışında.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Kayıp NaN, ölçek sürekli düşüyor</span>Belirti: <code>get_scale()</code> her adım yarıya iner; adımlar atlanır. Neden: gradyanlar gerçekten taşıyor ya da NaN üretiyor (öğrenme oranı, kötü veri, kararsız bir işlem). Ölçeği küçültmek yalnız ölçeklemenin yol açtığı taşmayı çözer; modelin kendi ürettiği inf/NaN'ı çözmez. Düzeltme: float32 ile aynı koşuyu dene; NaN oluşuyorsa AMP'nin dışında bir sorun vardır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: float16'da <code>BCELoss</code></span>Belirti: autocast altında hata. Düzeltme: <code>BCEWithLogitsLoss</code> kullan; modelin son katmanına sigmoid koyma.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Çıkarımda ölçekleyici</span>Belirti: gereksiz kod. Düzeltme: çıkarımda yalnız <code>autocast</code> yeterli; <code>GradScaler</code> gradyan içindir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Her cihazda GradScaler'ı zorla açmak</span>Belirti: işe yaramayan kod ve kod karışıklığı. PyTorch 2.15'te <code>torch.amp.GradScaler("cpu", enabled=True)</code> uyarı vermedi; <code>scale</code>, <code>step</code>, <code>update</code> hatasız çalıştı ve ölçek 65536,0 kaldı (denendi). bfloat16 ölçek gerektirmez. Düzeltme: <code>enabled</code> bayrağını cihaza ve türe bağla (örnek koddaki gibi).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: İlk adım atlanınca çizelge uyarısı</span>Belirti: öğrenme oranı çizelgesinin "optimizer.step()'ten önce çağrıldı" uyarısı. Neden: ilk adımlarda ölçek büyük olduğu için taşma ve adım atlama olabilir; <code>optimizer.step()</code> atlanır ama çizelge ilerler. PyTorch 2.15'te (CUDA, <code>StepLR</code>) denendi: uyarı gerçekten çıkar (<code>Detected call of lr_scheduler.step() before optimizer.step()</code>), ama yalnız eğitimin ilk adımı atlanırsa ve yalnız bir kez. İlk adım sorunsuz, ikinci adım atlanırsa uyarı çıkmaz (ölçek 65536'dan 32768'e indi, uyarı sayısı 0). Taşmayı tetiklemek için kayıp elle 1e30 ile çarpıldı. Bu zararsızdır; çizelgeyi yine de <code>optimizer.step()</code>'ten sonra çağır.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. bfloat16, aynı 16 bit içinde float16'ya göre neyi takas eder?</p>
+    <button>Aralığı daraltır, duyarlığı artırır; küçük gradyanlar için daha güvenlidir</button>
+    <button>Duyarlığı azaltır, aralığı float32 düzeyine çıkarır; ölçekleme gereksizleşir</button>
+    <button>İşaret bitini atar; böylece mantise bir bit daha ayırır</button>
+    <button>Üs ve mantisi birbirinden bağımsız yapar; böylece taşma hiç olmaz</button>
+    <p class="aciklama">bfloat16'da üs 8 bit, mantis 7 bittir. Aralık float32 kadardır (en büyük \(\approx 3{,}4\times10^{38}\)); duyarlık float16'dan düşüktür (eps \(7{,}8\times10^{-3}\) karşısında \(9{,}8\times10^{-4}\)). İşaret biti atılmaz. Taşma yine olabilir; yalnız eşik çok yüksektir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. Kayıp ölçekleme için \(S\) neden 2'nin kuvveti seçilir?</p>
+    <button>Çünkü \(S\) 2'nin kuvveti olunca gradyanlar ne taşar ne alt taşar</button>
+    <button>Çünkü GPU yalnızca 2'nin kuvveti olan sayılarla çarpma yapabilir</button>
+    <button>Çünkü ölçek 2'nin kuvveti olunca geri yayılım daha az adım ister</button>
+    <button>Çünkü 2'nin kuvvetiyle çarpmak yalnız üs alanını değiştirir, mantis aynı kalır</button>
+    <p class="aciklama">İkili kayan noktada \(2^k\) ile çarpma üs alanına \(k\) eklemektir. Mantis bitleri değişmez; aralıkta kaldığı sürece yeni yuvarlama hatası oluşmaz. Taşmayı \(S\)'nin değeri belirler, kuvvet olması değil. Donanım her sayıyla çarpabilir. Adım sayısı ölçekten etkilenmez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. AMP döngüsünde gradyan norm kırpması kullanıyorsun. Doğru sıra hangisidir?</p>
+    <button>scale(loss).backward() → unscale_(opt) → clip_grad_norm_ → step(opt) → update()</button>
+    <button>scale(loss).backward() → clip_grad_norm_ → unscale_(opt) → step(opt) → update()</button>
+    <button>clip_grad_norm_ → scale(loss).backward() → unscale_(opt) → update() → step(opt)</button>
+    <button>unscale_(opt) → scale(loss).backward() → clip_grad_norm_ → update() → step(opt)</button>
+    <p class="aciklama">Kırpma eşiği gerçek gradyan biriminde anlamlıdır; bu yüzden önce \(S\)'ye bölünür (unscale_), sonra kırpılır. Ölçekli gradyanı kırparsan neredeyse her adımda eşiği aşar ve etkin gradyanı çok küçültürsün (Bölüm 5'teki örnekte yaklaşık 52 000 kat). Gradyan henüz yokken unscale_ çağırmak anlamsızdır. update() her zaman step()'ten sonra gelir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. GradScaler bir adımda gradyanlarda inf bulursa ne olur?</p>
+    <button>Ağırlıklar yarım adımla güncellenir ve ölçek aynı kalır</button>
+    <button>İnf değerler 0'a çevrilir, adım normal atılır ve ölçek ikiye katlanır</button>
+    <button>optimizer.step() atlanır, ağırlıklar değişmez ve ölçek yarıya iner</button>
+    <button>Eğitim hata verip durur; inf yönetimi elle yapılır</button>
+    <p class="aciklama">scaler.step() inf/NaN görünce optimizer.step()'i çağırmaz; scaler.update() ölçeği backoff_factor (0,5) ile küçültür. Böylece bir sonraki denemede taşma olasılığı azalır. Sonsuzları sıfırlayıp ilerlemek ağırlığı bozar. Kod durmaz; bu işleme tasarım gereği hazırdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. autocast ile bile ana ağırlıklar neden float32 tutulur?</p>
+    <button>Çünkü float16 ağırlıklar GPU belleğine sığmaz</button>
+    <button>Çünkü küçük güncellemeler (\(\eta g\)) float16'da büyük ağırlığa eklenirken yuvarlanıp kaybolur</button>
+    <button>Çünkü matris çarpımı float32 ağırlık olmadan çalışmaz</button>
+    <button>Çünkü ağırlıklar hiçbir zaman çevrilemez; autocast onları atlar</button>
+    <p class="aciklama">Örnek: \(w = 1\), güncelleme \(10^{-4}\). float16'da \(1 + 10^{-4} = 1\); güncelleme yok olur. float32'de ağırlık güncellenir. Bellek ana neden değildir. autocast ağırlıkları işlem anında 16 bite çevirir; çevirme mümkündür ve matris çarpımı bu kopyalarla çalışır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kaynağa bakmadan yaz:</strong> bir float16 sayıyı (ör. 0,3) elle bitlerine ayır ve NumPy ile doğrula. Beklenen: işaret 0, üs alanı \(-2 + 15 = 13\), mantis \(0{,}2 \times 1024 \approx 205\); değer \(\approx 0{,}30005\).</li>
+    <li><strong>Bozup ölç:</strong> NumPy kodunda ölçeği \(2^{4}\), \(2^{10}\), \(2^{16}\), \(2^{24}\) yap. Her birinde (a) sıfıra düşen gradyan oranını, (b) inf olan gradyan oranını, (c) geri alınan gradyanın göreli hatasını yaz. Ölçek büyüdükçe önce alt taşma azalır, sonra taşma başlar: hangi ölçekte kırıldığını bul.</li>
+    <li><strong>Medium yazısı:</strong> başlık önerisi: "float16'da gradyanlar nasıl kayboluyor? Kayıp ölçeklemeyi sıfırdan anlamak". Üç şekil fikri: (a) üç formatın bit düzeni; (b) log eksende aralıklar ve gradyan bölgesi; (c) ölçekleme öncesi ve sonrası gradyan histogramı.</li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.pytorch.org/docs/2.15/amp.html">PyTorch belgesi: torch.amp</a> — autocast ve GradScaler, işlem listeleri.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/notes/amp_examples.html">PyTorch belgesi: Automatic Mixed Precision examples</a> — kırpma ve biriktirme örnekleri.</li>
+    <li><a href="https://github.com/google-research/tuning_playbook">Deep Learning Tuning Playbook</a> — eğitim kararlılığı notları.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri Claude'a sor: "Ders 27, şu adımı anlamadım". Öğretmenin o; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0026-egitim-recetesi-hata-ayiklama.html">← Eğitim reçetesi ve hata ayıklama</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0028-performans-torch-compile.html">Performans: profil çıkarma, bellek biçimi, torch.compile →</a>
+</nav>
+
+</main>
+</body>
+</html>

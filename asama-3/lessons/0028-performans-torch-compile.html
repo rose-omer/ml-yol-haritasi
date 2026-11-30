@@ -1,0 +1,624 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 28 — Performans: profil çıkarma, bellek biçimi, torch.compile</title>
+<link rel="stylesheet" href="../assets/ders.css">
+<script src="../assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0027-amp-karisik-duyarlik.html">← Karışık duyarlık (AMP)</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0029-cok-gpu-ddp.html">Çok GPU'lu eğitim: DDP →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 28 / 30</p>
+  <h1>Performans: profil çıkarma, bellek biçimi, torch.compile</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> yavaş bir eğitimde darboğazı ölçerek bulursun; GPU zamanını doğru ölçersin; <code>channels_last</code>, <code>cudnn.benchmark</code>, <code>pin_memory</code> ve <code>torch.compile</code>'ın ne yaptığını ve ne zaman işe yaramadığını açıklarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 24): bir tensörün adımı (stride) nedir? <code>transpose</code> neden kopya üretmez?</summary><p>Adım, bir eksende bir eleman ilerlemek için depolamada atlanan eleman sayısıdır. <code>transpose</code> aynı depolamayı paylaşır; yalnız şekil ve adım demetini yer değiştirir. Veri yerinde kalır; bu yüzden sonuç genellikle "contiguous" değildir.</p></details>
+  <details><summary>Soru 2 (Ders 25): <code>DataLoader</code>'da <code>num_workers</code> ve <code>pin_memory</code> ne işe yarar?</summary><p><code>num_workers</code> veriyi ayrı süreçlerde hazırlar; eğitim ve veri okuma üst üste biner. <code>pin_memory=True</code> batch'i sabitlenmiş (page-locked) ana belleğe koyar; GPU'ya kopya hızlanır ve eşzamansız olabilir.</p></details>
+  <details><summary>Soru 3 (Ders 27): float16 eğitiminde gradyanı neden ölçekleriz?</summary><p>Küçük gradyanlar float16'nın alt sınırının (\(\approx 6\times10^{-5}\) normal, \(6\times10^{-8}\) altnormal) altına düşüp sıfır olur. Kaybı \(S\) ile çarpmak gradyanları aralığa kaydırır; sonra float32'de \(S\)'ye bölünür.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Bir eğitim yavaşsa en çok yapılan hata, tahminle hızlandırmaktır: "model büyük, o halde derleyeyim". Yavaşlık çoğu zaman başka yerdedir: veri yükleme, CPU–GPU aktarımı, Python yükü. Yanlış yeri hızlandırmak toplam süreyi neredeyse hiç değiştirmez.</p>
+  <p>Bunun sayısal nedeni Amdahl yasasıdır. Toplam sürenin \(f\) oranını oluşturan bir parçayı \(s\) kat hızlandırırsan toplam hızlanma:</p>
+  \[ \text{hızlanma} = \frac{1}{(1-f) + f/s} \]
+  <p>\(f\) = hızlandırılan parçanın toplam süre içindeki payı (0 ile 1 arası). \(s\) = o parçanın kaç kat hızlandığı. Örnek: adımın %50'si veri bekleme, %10'u aktarım, %40'ı model olsun. Modeli 2 kat hızlandırırsan (\(f = 0{,}4\), \(s = 2\)):</p>
+  \[ \frac{1}{0{,}6 + 0{,}4/2} = \frac{1}{0{,}8} = 1{,}25 \]
+  <p>Toplam hızlanma yalnız 1,25 kat. Veri yüklemeyi 2 kat hızlandırsaydın (\(f = 0{,}5\)): \(1/(0{,}5 + 0{,}25) = 1{,}33\) kat olurdu. Sıra önemlidir: önce ölç, sonra en büyük payı hızlandır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir eğitim adımı bir boru hattıdır. Darboğaz hattın en yavaş halkasıdır.</p>
+  <figure>
+    <svg viewBox="0 0 640 170" role="img" aria-label="Veri boru hattı: diskten GPU modeline">
+      <defs><marker id="ok28a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <rect class="zemin1" x="8" y="15" width="112" height="56" rx="6"/>
+      <text x="64" y="38" text-anchor="middle">Disk</text><text class="kucuk soluk" x="64" y="56" text-anchor="middle">dosya, görüntü</text>
+      <rect class="zemin1" x="138" y="15" width="112" height="56" rx="6"/>
+      <text x="194" y="38" text-anchor="middle">İşçi süreçler</text><text class="kucuk soluk" x="194" y="56" text-anchor="middle">okuma, artırma</text>
+      <rect class="zemin1" x="268" y="15" width="112" height="56" rx="6"/>
+      <text x="324" y="38" text-anchor="middle">Batch (RAM)</text><text class="kucuk soluk" x="324" y="56" text-anchor="middle">toplama, collate</text>
+      <rect class="zemin2" x="398" y="15" width="112" height="56" rx="6"/>
+      <text x="454" y="38" text-anchor="middle">PCIe kopyası</text><text class="kucuk soluk" x="454" y="56" text-anchor="middle">pinned → GPU</text>
+      <rect class="zemin3" x="528" y="15" width="104" height="56" rx="6"/>
+      <text x="580" y="38" text-anchor="middle">GPU: model</text><text class="kucuk soluk" x="580" y="56" text-anchor="middle">ileri, geri, adım</text>
+      <path class="cizgi" d="M120,43 L136,43" marker-end="url(#ok28a)"/>
+      <path class="cizgi" d="M250,43 L266,43" marker-end="url(#ok28a)"/>
+      <path class="cizgi" d="M380,43 L396,43" marker-end="url(#ok28a)"/>
+      <path class="cizgi" d="M510,43 L526,43" marker-end="url(#ok28a)"/>
+      <path class="eksen" d="M8,88 L8,95 L380,95 L380,88"/>
+      <text class="kucuk" x="194" y="112" text-anchor="middle">veri yükleme süresi</text>
+      <path class="eksen" d="M398,88 L398,95 L510,95 L510,88"/>
+      <text class="kucuk" x="454" y="112" text-anchor="middle">aktarım süresi</text>
+      <path class="eksen" d="M528,88 L528,95 L632,95 L632,88"/>
+      <text class="kucuk" x="580" y="112" text-anchor="middle">hesap süresi</text>
+      <text class="kucuk soluk" x="8" y="148">Her bölümün süresini ayrı ölç. En uzun olan darboğazdır; önce onu iyileştir.</text>
+    </svg>
+    <figcaption>Şekil 1. Bir eğitim adımının halkaları ve ölçüm bölümleri. Üç süre: veri yükleme, aktarım, hesap.</figcaption>
+  </figure>
+
+  <p>GPU işleri <strong>eşzamansızdır</strong> (asynchronous). Python bir çekirdek (kernel) çağırınca GPU'ya "şunu yap" diye bir iş bırakır ve hemen ilerler. GPU işi arkada sürdürür. Bu yüzden zamanı doğrudan <code>time.perf_counter()</code> ile okursan yalnız işi <em>başlatma</em> süresini ölçersin.</p>
+  <figure>
+    <svg viewBox="0 0 640 215" role="img" aria-label="CPU ve GPU şeritlerinde eşzamansız çalışma; yanlış ve doğru zaman okuma noktaları">
+      <text x="10" y="64">CPU</text>
+      <text x="10" y="134">GPU</text>
+      <rect class="zemin1" x="60" y="48" width="40" height="24"/><text class="kucuk" x="80" y="64" text-anchor="middle">k1</text>
+      <rect class="zemin1" x="105" y="48" width="40" height="24"/><text class="kucuk" x="125" y="64" text-anchor="middle">k2</text>
+      <rect class="zemin1" x="150" y="48" width="40" height="24"/><text class="kucuk" x="170" y="64" text-anchor="middle">k3</text>
+      <rect class="kutu" x="200" y="48" width="232" height="24"/><text class="kucuk" x="316" y="64" text-anchor="middle">synchronize: GPU'nun bitmesini bekler</text>
+      <rect class="zemin3" x="70" y="118" width="120" height="24"/><text class="kucuk" x="130" y="134" text-anchor="middle">k1 çalışıyor</text>
+      <rect class="zemin3" x="190" y="118" width="120" height="24"/><text class="kucuk" x="250" y="134" text-anchor="middle">k2 çalışıyor</text>
+      <rect class="zemin3" x="310" y="118" width="122" height="24"/><text class="kucuk" x="371" y="134" text-anchor="middle">k3 çalışıyor</text>
+      <path class="ince" d="M200,30 L200,160" stroke-dasharray="4 3"/>
+      <text class="kucuk" x="204" y="28">yanlış okuma: GPU daha bitirmedi</text>
+      <path class="ince" d="M432,30 L432,160" stroke-dasharray="4 3"/>
+      <text class="kucuk" x="436" y="28">doğru okuma</text>
+      <path class="eksen" d="M60,172 L600,172" marker-end="url(#ok28b)"/>
+      <defs><marker id="ok28b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <text class="kucuk soluk" x="590" y="188" text-anchor="end">zaman (şematik; süreler ölçek değildir)</text>
+    </svg>
+    <figcaption>Şekil 2. CPU üç çekirdeği hızla kuyruğa koyar ve ilerler. İlk kesikli çizgide saat okunursa GPU işi henüz bitmemiştir. Doğru okuma <code>synchronize</code>'dan sonradır.</figcaption>
+  </figure>
+
+  <p>Bellek biçimi de hızı etkiler. Aynı tensör bellekte iki sırayla durabilir. Şekil 3, küçük bir tensörde farkı gösterir.</p>
+  <figure>
+    <svg viewBox="0 0 640 200" role="img" aria-label="NCHW ve channels_last bellek sıraları">
+      <text x="8" y="55">NCHW</text><text class="kucuk soluk" x="8" y="70">kanal blokları</text>
+      <rect class="zemin1" x="110" y="38" width="40" height="30"/><text class="kucuk" x="130" y="57" text-anchor="middle">c0 p0</text>
+      <rect class="zemin1" x="150" y="38" width="40" height="30"/><text class="kucuk" x="170" y="57" text-anchor="middle">c0 p1</text>
+      <rect class="zemin1" x="190" y="38" width="40" height="30"/><text class="kucuk" x="210" y="57" text-anchor="middle">c0 p2</text>
+      <rect class="zemin1" x="230" y="38" width="40" height="30"/><text class="kucuk" x="250" y="57" text-anchor="middle">c0 p3</text>
+      <rect class="zemin2" x="270" y="38" width="40" height="30"/><text class="kucuk" x="290" y="57" text-anchor="middle">c1 p0</text>
+      <rect class="zemin2" x="310" y="38" width="40" height="30"/><text class="kucuk" x="330" y="57" text-anchor="middle">c1 p1</text>
+      <rect class="zemin2" x="350" y="38" width="40" height="30"/><text class="kucuk" x="370" y="57" text-anchor="middle">c1 p2</text>
+      <rect class="zemin2" x="390" y="38" width="40" height="30"/><text class="kucuk" x="410" y="57" text-anchor="middle">c1 p3</text>
+      <rect class="zemin3" x="430" y="38" width="40" height="30"/><text class="kucuk" x="450" y="57" text-anchor="middle">c2 p0</text>
+      <rect class="zemin3" x="470" y="38" width="40" height="30"/><text class="kucuk" x="490" y="57" text-anchor="middle">c2 p1</text>
+      <rect class="zemin3" x="510" y="38" width="40" height="30"/><text class="kucuk" x="530" y="57" text-anchor="middle">c2 p2</text>
+      <rect class="zemin3" x="550" y="38" width="40" height="30"/><text class="kucuk" x="570" y="57" text-anchor="middle">c2 p3</text>
+
+      <text x="8" y="125">channels_last</text><text class="kucuk soluk" x="8" y="140">piksel blokları</text>
+      <rect class="zemin1" x="110" y="108" width="40" height="30"/><text class="kucuk" x="130" y="127" text-anchor="middle">c0 p0</text>
+      <rect class="zemin2" x="150" y="108" width="40" height="30"/><text class="kucuk" x="170" y="127" text-anchor="middle">c1 p0</text>
+      <rect class="zemin3" x="190" y="108" width="40" height="30"/><text class="kucuk" x="210" y="127" text-anchor="middle">c2 p0</text>
+      <rect class="zemin1" x="230" y="108" width="40" height="30"/><text class="kucuk" x="250" y="127" text-anchor="middle">c0 p1</text>
+      <rect class="zemin2" x="270" y="108" width="40" height="30"/><text class="kucuk" x="290" y="127" text-anchor="middle">c1 p1</text>
+      <rect class="zemin3" x="310" y="108" width="40" height="30"/><text class="kucuk" x="330" y="127" text-anchor="middle">c2 p1</text>
+      <rect class="zemin1" x="350" y="108" width="40" height="30"/><text class="kucuk" x="370" y="127" text-anchor="middle">c0 p2</text>
+      <rect class="zemin2" x="390" y="108" width="40" height="30"/><text class="kucuk" x="410" y="127" text-anchor="middle">c1 p2</text>
+      <rect class="zemin3" x="430" y="108" width="40" height="30"/><text class="kucuk" x="450" y="127" text-anchor="middle">c2 p2</text>
+      <rect class="zemin1" x="470" y="108" width="40" height="30"/><text class="kucuk" x="490" y="127" text-anchor="middle">c0 p3</text>
+      <rect class="zemin2" x="510" y="108" width="40" height="30"/><text class="kucuk" x="530" y="127" text-anchor="middle">c1 p3</text>
+      <rect class="zemin3" x="550" y="108" width="40" height="30"/><text class="kucuk" x="570" y="127" text-anchor="middle">c2 p3</text>
+      <text class="kucuk soluk" x="110" y="162">şekil (N=1, C=3, H=2, W=2): c = kanal, p = piksel (h·2 + w)</text>
+      <text class="kucuk" x="110" y="182">adımlar  NCHW: (12, 4, 2, 1)   ·   channels_last: (12, 1, 6, 3)</text>
+    </svg>
+    <figcaption>Şekil 3. Aynı 12 sayı iki bellek sırasında. channels_last'ta bir pikselin bütün kanalları yan yana durur; evrişim çekirdekleri çoğu zaman bunu sever. Mantıksal şekil değişmez; yalnız adımlar değişir.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Nasıl çalışır: adım adım</h2>
+
+  <h3>1. Darboğaz bulma sırası</h3>
+  <p>Adım süresi, üst üste binme yoksa üç parçanın toplamıdır:</p>
+  \[ T = t_{\text{veri}} + t_{\text{aktarım}} + t_{\text{hesap}} \]
+  <p>\(t_{\text{veri}}\) = eğitim döngüsünün veri yükleyiciden batch beklediği süre. \(t_{\text{aktarım}}\) = batch'in GPU'ya kopyalanma süresi. \(t_{\text{hesap}}\) = ileri geçiş, geri geçiş ve eniyileyici adımı. Sırayla şunları dene:</p>
+  <ol class="adim">
+    <li><strong>Veri:</strong> yalnız <code>for batch in loader: pass</code> döngüsünü zamanla. Model yok. Bu süre adım süresine yakınsa darboğaz veridir. <code>num_workers</code> artırınca düşüyor mu? Ayrıca döngü içinde <code>veri_bekleme</code> süresini ölç: <code>batch</code>'i alma anıyla önceki adımın bitişi arasındaki fark.</li>
+    <li><strong>Sentetik girdi:</strong> aynı batch'i GPU'da hazır tutup modeli yalnız onunla çalıştır. Hız belirgin artıyorsa darboğaz veri hattıdır (okuma, artırma, aktarım).</li>
+    <li><strong>Aktarım:</strong> <code>x.to(cihaz)</code> süresini <code>synchronize</code> ile ölç. <code>pin_memory</code> ve <code>non_blocking</code> burada etkilidir.</li>
+    <li><strong>Hesap:</strong> model ileri-geri süresini CUDA olaylarıyla ölç. Burada <code>channels_last</code>, AMP (Ders 27), <code>torch.compile</code> devreye girer.</li>
+    <li><strong>İşlem düzeyi:</strong> <code>torch.profiler</code> hangi işlemin ne kadar sürdüğünü gösterir.</li>
+    <li><strong>İpucu:</strong> <code>nvidia-smi</code>'de GPU kullanımı düşük ve dalgalıysa GPU çoğu zaman iş bekliyor demektir; bu genellikle veri ya da CPU tarafı sorunudur.</li>
+  </ol>
+
+  <h3>2. GPU zamanını doğru ölçmek</h3>
+  <p>CUDA çağrıları eşzamansızdır (Şekil 2). İki doğru yol vardır:</p>
+  <ul>
+    <li><code>torch.cuda.synchronize()</code>: GPU'nun kuyruktaki bütün işi bitirmesini bekler. Saat okumadan önce ve sonra çağır.</li>
+    <li>CUDA olayları: <code>torch.cuda.Event(enable_timing=True)</code> ile <code>record()</code> çağır; sonra <code>synchronize()</code> yap; <code>başla.elapsed_time(bitir)</code> milisaniye verir. PyTorch'un <code>torch.compile</code> öğreticisi de zamanı bu yöntemle ölçer ve bunu en doğru yöntem olarak anar.</li>
+  </ul>
+  <p><strong>Ölçüm</strong> (RTX 5070 Ti; GPU başka işlerle paylaşımlı): 5 kez 4096×4096 float32 matris çarpımı <code>synchronize</code> olmadan 0,17 ms, <code>perf_counter</code> ile <code>synchronize</code> arasında 25,9 ms, CUDA olaylarıyla 24,7 ms ölçüldü (10 tekrar, 3 ısınma). Fark yaklaşık 150 kat.</p>
+  <div class="kutu uyari"><span class="etiket">Dikkat</span><code>synchronize</code> hattı durdurur. Yalnız ölçerken kullan. Eğitim döngüsünde her adımda <code>loss.item()</code> ya da <code>.cpu()</code> çağırmak da örtük bir senkronizasyondur; GPU'nun önden gitmesini engeller. Ayar rehberinin listesindeki öteki örtük senkronizasyonlar: <code>print(cuda_tensor)</code>, <code>cuda_tensor.nonzero()</code>, CUDA tensörünün sonucuna bağlı Python <code>if</code>'i ve cihazlar arası kopyalar. Kaybı belli aralıklarla oku.</div>
+
+  <h3>3. Ölçüm yöntemi: ısınma, tekrar, ortalama, sapma</h3>
+  <ol class="adim">
+    <li><strong>Isınma (warmup):</strong> ilk birkaç çağrıyı at. İlk çağrı bellek ayırma, <code>cudnn.benchmark</code> algoritma seçimi, tembel başlatma ve (varsa) derleme yükü taşır.</li>
+    <li><strong>Tekrar:</strong> \(n\) kez ölç (en az 10). Her ölçümde aynı girdi şekli.</li>
+    <li><strong>Ortalama:</strong> \(\bar t = \frac{1}{n}\sum_{i=1}^{n} t_i\).</li>
+    <li><strong>Sapma:</strong> örneklem standart sapması \(s = \sqrt{\dfrac{\sum_i (t_i - \bar t)^2}{n-1}}\). Ölçümün gürültüsünü gösterir.</li>
+    <li><strong>Medyan:</strong> sıralı ölçümlerin ortadaki değeri. Ara sıra gelen yavaş bir ölçüm (başka süreç, saat ayarı) ortalamayı bozar, medyanı bozmaz. PyTorch öğreticisi de medyanları karşılaştırır.</li>
+    <li><strong>Karşılaştırma:</strong> iki yöntem arasındaki fark, sapmanın yanında küçükse "hızlandı" deme.</li>
+  </ol>
+  <p>Hesap örneği (varsayımsal ölçümler, ms): \(10{,}2;\ 9{,}8;\ 10{,}0;\ 10{,}4;\ 9{,}6\).</p>
+  <ol class="adim">
+    <li>Ortalama: \(50{,}0/5 = 10{,}0\).</li>
+    <li>Sapmalar: \(+0{,}2;\ -0{,}2;\ 0;\ +0{,}4;\ -0{,}4\). Kareleri: \(0{,}04;\ 0{,}04;\ 0;\ 0{,}16;\ 0{,}16\). Toplam \(0{,}40\).</li>
+    <li>\(s = \sqrt{0{,}40/4} = \sqrt{0{,}10} = 0{,}316\). Rapor: \(10{,}0 \pm 0{,}32\) ms (\(n=5\)).</li>
+    <li>Son ölçüm \(9{,}6\) yerine \(15{,}0\) olsaydı: ortalama \(11{,}08\), medyan \(10{,}2\). Medyan sağlam kalır.</li>
+  </ol>
+
+  <h3>4. <code>channels_last</code></h3>
+  <p>Şekil \((N, C, H, W)\) olan bir tensörün standart (NCHW) adımları \((CHW,\ HW,\ W,\ 1)\)'dir. <code>channels_last</code> şekli aynı gösterir ama belleği \((N, H, W, C)\) sırasında tutar. Adımlar:</p>
+  \[ \text{NCHW: } (CHW,\ HW,\ W,\ 1) \qquad \text{channels\_last: } (HWC,\ 1,\ WC,\ C) \]
+  <p>Sayısal doğrulama \((N,C,H,W) = (2,3,4,5)\):</p>
+  <ol class="adim">
+    <li>NCHW: \((3\cdot4\cdot5,\ 4\cdot5,\ 5,\ 1) = (60, 20, 5, 1)\).</li>
+    <li>channels_last: \((4\cdot5\cdot3,\ 1,\ 5\cdot3,\ 3) = (60, 1, 15, 3)\).</li>
+    <li>Eleman \((n,c,h,w) = (1,2,3,1)\) için düz bellek adresi \(= n s_N + c s_C + h s_H + w s_W\). NCHW: \(60 + 40 + 15 + 1 = 116\). channels_last: \(60 + 2 + 45 + 3 = 110\). Aynı eleman, farklı yer.</li>
+  </ol>
+  <p>Evrişim çekirdekleri (cuDNN) çoğu zaman NHWC düzeniyle daha verimli çalışır; PyTorch'un ayar rehberi, evrişimli ağlarda AMP ile birlikte <code>channels_last</code> kullanmayı önerir ve desteğin "deneysel" olduğunu belirtir. Kazanç modele ve donanıma bağlıdır; ölç.</p>
+  <ul>
+    <li>Kullanım: <code>model = model.to(memory_format=torch.channels_last)</code> ve <code>x = x.to(memory_format=torch.channels_last)</code>.</li>
+    <li>Doğrulama: <code>x.is_contiguous(memory_format=torch.channels_last)</code>; <code>x.stride()</code>.</li>
+    <li>İkisini birlikte yap: bu güvenli ve açık yoldur. Yalnız birini yaparsan bellek biçimi uyuşmayabilir ve katmanlar arasında dönüşüm (kopya) gerekebilir; ama bu kesin değildir, aşağıdaki ölçüme bak.</li>
+  </ul>
+  <p><strong>Ölçüm</strong> (bu makinede, bu modelde; genelleme yapma). Model: 6 evrişim bloğu (Conv-BatchNorm-ReLU, kanallar 3-64-64-128-128-256-256), girdi 128×3×64×64, SGD momentum, eğitim adımı, RTX 5070 Ti, GPU canlı sistemle paylaşımlı. Her ölçüm 3 tekrar × 40 adım, 15 adım ısınma; iki sıralamada tekrarlandı.</p>
+  <table>
+    <tr><th>Hesap türü</th><th>NCHW (ms/adım)</th><th>channels_last: model ve girdi / yalnız model / yalnız girdi (ms/adım)</th></tr>
+    <tr><td>float32 (cuDNN TF32 açık, PyTorch varsayılanı)</td><td>17,5 - 18,6</td><td>74 - 84 (üç birleşim de yavaş)</td></tr>
+    <tr><td>bfloat16 autocast</td><td>10,3</td><td>6,9 / 7,0 / 7,1</td></tr>
+  </table>
+  <p>Yorum: bu makinede ve bu modelde channels_last float32'de yaklaşık 4 kat yavaştı, bfloat16'da yaklaşık 1,5 kat hızlıydı. bfloat16'da yalnız modeli ya da yalnız girdiyi çevirmek, ikisini birden çevirmekle aynı hıza ulaştı: "yalnız birini yaparsan kazanç silinir" bu modelde ölçümle doğrulanmadı. Başka model, donanım ve sürümde sonuç değişebilir. Kural: channels_last'ı açmadan önce kendi modelinde, kendi hesap türünde ölç.</p>
+
+  <h3>5. <code>cudnn.benchmark</code></h3>
+  <p><code>torch.backends.cudnn.benchmark = True</code>: cuDNN, her <em>yeni</em> girdi yapılandırması için (şekil, tür, evrişim parametreleri) birkaç algoritmayı dener, en hızlısını seçer ve önbelleğe koyar. Girdi şekli sabitse ilk denemeden sonra hızlı algoritma kullanılır. Girdi şekli sürekli değişiyorsa her yeni şekil yeniden deneme maliyeti getirir; bu durumda kapat. PyTorch ayar rehberi bu otomatik seçimin deterministik olmayabileceğini de söyler (Ders 30).</p>
+  <p><strong>Ölçüm</strong> (bu makinede, RTX 5070 Ti; 3 evrişimli küçük model 3-64-128-128, batch 16, ileri geçiş, her bayrak ayrı süreçte): <code>benchmark=True</code> ilk çağrıyı 81 ms'den 844 ms'ye çıkardı. Girdi boyutu her çağrıda değişince (64'ten 120'ye, 8'er adımla) her yeni boyutta 230-320 ms arama maliyeti çıktı; aynı boyutlar ikinci turda önbellekten geldi (1-4 ms). Kararlı hızda bu küçük modelde fark görünmedi (2,9 ms ikisinde de).</p>
+
+  <h3>6. <code>pin_memory</code> ve <code>non_blocking</code></h3>
+  <ul>
+    <li>Normal ("pageable") ana bellek işletim sistemi tarafından disk takasına alınabilir; GPU'nun DMA birimi ondan doğrudan okuyamaz. Sürücü önce geçici sabit belleğe kopyalar.</li>
+    <li><strong>Sabitlenmiş (pinned, page-locked)</strong> bellek takasa alınmaz. Kopya doğrudan yapılır ve eşzamansız olabilir.</li>
+    <li><code>DataLoader(pin_memory=True)</code> batch'leri sabitler. Sonra <code>x.to(cihaz, non_blocking=True)</code> çağrısı CPU'yu beklemeden döner; kopya GPU işleriyle üst üste binebilir.</li>
+    <li>Bedel: sabit bellek takasa gidemez; çok kullanırsan sistem belleği sıkışır.</li>
+    <li><code>non_blocking</code>, sabitlenmemiş kaynakla anlamlı bir kazanç vermez. GPU'dan CPU'ya <code>non_blocking</code> kopyada veriyi okumadan önce senkronize et.</li>
+  </ul>
+  <p><strong>Ölçüm</strong> (bu makinede, RTX 5070 Ti; 64 MiB float32 tensör, GPU'ya kopya, medyan): sabitlenmemiş bellekten 7,5 ms (8,4 GB/s), sabitlenmişten 1,9 ms (32 GB/s); yaklaşık 3,8 kat. <code>non_blocking=True</code> sabitlenmiş kaynakla çağrıyı 0,1 ms'de CPU'ya döndürdü; sabitlenmemiş kaynakla çağrı yine yaklaşık 7,7 ms bekledi. GPU'dan sabitlenmiş bir CPU tensörüne <code>non_blocking</code> kopyada, <code>synchronize</code>'dan önce okunan değer eskiydi (başlangıç değeri -1,0 görüldü); sonra doğru değerler geldi.</p>
+
+  <h3>7. Küçük ama bedava ayarlar</h3>
+  <ul>
+    <li><code>optimizer.zero_grad(set_to_none=True)</code>: gradyanları sıfırlamak yerine <code>None</code> yapar; bellek yazma işlemini azaltır; geri geçiş gradyanı eklemek yerine doğrudan atar. (PyTorch ayar rehberi; sayısal davranışın sıfırlamadan farklı olduğunu not eder.) Güncel sürümlerde (2.15 dahil) <code>set_to_none=True</code> zaten varsayılandır.</li>
+    <li>Doğrulamada <code>torch.no_grad()</code>.</li>
+    <li>Bir <code>Conv2d</code>'in hemen ardından <code>BatchNorm2d</code> geliyorsa <code>bias=False</code>: BatchNorm ortalamayı çıkardığı için sapma işe yaramaz.</li>
+    <li>Batch boyutunu belleğin elverdiği kadar büyüt.</li>
+  </ul>
+
+  <h3>8. <code>torch.compile</code></h3>
+  <p><code>torch.compile</code>, PyTorch kodunu çalışma anında (JIT) derleyip hızlı çekirdeklere çevirir. Kodun çoğu değişmez. Modül için <code>model = torch.compile(model)</code>; fonksiyon için <code>@torch.compile</code>.</p>
+  <figure>
+    <svg viewBox="0 0 640 215" role="img" aria-label="torch.compile boru hattı ve graf kırılması">
+      <defs><marker id="ok28c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <rect class="zemin1" x="10" y="15" width="130" height="56" rx="6"/>
+      <text x="75" y="38" text-anchor="middle">Python kodu</text><text class="kucuk soluk" x="75" y="56" text-anchor="middle">model, fonksiyon</text>
+      <rect class="zemin1" x="170" y="15" width="140" height="56" rx="6"/>
+      <text x="240" y="38" text-anchor="middle">Dynamo</text><text class="kucuk soluk" x="240" y="56" text-anchor="middle">izler, işlemleri toplar</text>
+      <rect class="zemin1" x="340" y="15" width="130" height="56" rx="6"/>
+      <text x="405" y="38" text-anchor="middle">FX grafı</text><text class="kucuk soluk" x="405" y="56" text-anchor="middle">PyTorch işlem listesi</text>
+      <rect class="zemin3" x="500" y="15" width="130" height="56" rx="6"/>
+      <text x="565" y="38" text-anchor="middle">Inductor</text><text class="kucuk soluk" x="565" y="56" text-anchor="middle">kaynaştır, çekirdek üret</text>
+      <path class="cizgi" d="M140,43 L168,43" marker-end="url(#ok28c)"/>
+      <path class="cizgi" d="M310,43 L338,43" marker-end="url(#ok28c)"/>
+      <path class="cizgi" d="M470,43 L498,43" marker-end="url(#ok28c)"/>
+      <text class="kucuk" x="10" y="108">Graf kırılması (graph break): Dynamo izleyemediği yerde grafı keser.</text>
+      <rect class="zemin3" x="10" y="122" width="170" height="50" rx="6"/>
+      <text x="95" y="143" text-anchor="middle">graf 1</text><text class="kucuk soluk" x="95" y="160" text-anchor="middle">derlendi, hızlı</text>
+      <rect class="zemin2" x="235" y="122" width="170" height="50" rx="6"/>
+      <text x="320" y="143" text-anchor="middle">Python çalışır</text><text class="kucuk soluk" x="320" y="160" text-anchor="middle">kırılma noktası</text>
+      <rect class="zemin3" x="460" y="122" width="170" height="50" rx="6"/>
+      <text x="545" y="143" text-anchor="middle">graf 2</text><text class="kucuk soluk" x="545" y="160" text-anchor="middle">derlendi, hızlı</text>
+      <path class="cizgi" d="M180,147 L233,147" marker-end="url(#ok28c)"/>
+      <path class="cizgi" d="M405,147 L458,147" marker-end="url(#ok28c)"/>
+      <text class="kucuk soluk" x="10" y="200">Kırılma örnekleri: veriye bağlı if (örn. x.sum() &lt; 0), desteklenmeyen Python çağrısı.</text>
+    </svg>
+    <figcaption>Şekil 4. torch.compile boru hattı. Kırılma hata değildir; kod yine doğru çalışır, ama kırılma noktasında optimizasyon fırsatı kaybolur.</figcaption>
+  </figure>
+
+  <p><strong>Ne yapar?</strong></p>
+  <ol class="adim">
+    <li><strong>İzleme (tracing):</strong> TorchDynamo, Python kodunu çalıştırırken PyTorch işlemlerini bulur ve bir <strong>graf</strong> yakalar (graf yakalama). PyTorch öğreticisine göre izlenmesi zor kod hata ya da sessiz yanlışlık yerine <em>graf kırılması</em> üretir.</li>
+    <li><strong>Arka uç (backend):</strong> yakalanan graf bir derleyiciye verilir. Varsayılan arka uç <code>inductor</code>'dur (<code>torch.compile</code> belgesi: "performans ile yük arasında iyi bir denge"). GPU'da kaynaştırılmış çekirdekler üretir.</li>
+    <li><strong>Kaynaştırma (fusion):</strong> art arda gelen eleman bazlı işlemler tek çekirdekte birleşir. Öğreticiye göre hızlanmanın kaynakları Python yükünün ve GPU okuma/yazma trafiğinin azalmasıdır.</li>
+  </ol>
+
+  <p><strong>Kaynaştırma neden hızlandırır?</strong> Eleman bazlı işlemler bellek bant genişliğiyle sınırlıdır: işlem süresi hesaptan çok okuma/yazma miktarına bağlıdır. PyTorch ayar rehberindeki GELU yaklaşımını sayalım: \(y = 0{,}5\,x\,\big(1 + \operatorname{erf}(x/1{,}41421)\big)\). \(N\) elemanlı \(x\) için eager modda her işlem ayrı çekirdek:</p>
+  <ol class="adim">
+    <li>\(t_1 = x/1{,}41421\): \(N\) okuma, \(N\) yazma = \(2N\).</li>
+    <li>\(t_2 = \operatorname{erf}(t_1)\): \(2N\).</li>
+    <li>\(t_3 = 1 + t_2\): \(2N\).</li>
+    <li>\(t_4 = 0{,}5\,x\): \(2N\).</li>
+    <li>\(y = t_4 t_3\): iki okuma, bir yazma = \(3N\).</li>
+    <li>Toplam \(11N\) eleman hareketi. Kaynaştırılmış tek çekirdek \(x\)'i bir kez okur, \(y\)'yi bir kez yazar: \(2N\).</li>
+  </ol>
+  <p>Trafik oranı \(11/2 = 5{,}5\). Bu kuramsal bir üst sınırdır, ölçüm değildir: gerçek kazanç çekirdek başlatma yüküne, önbelleğe ve donanıma bağlıdır.</p>
+
+  <p><strong>Graf kırılması.</strong> Bir çekirdeğin sonucu Python'a dönmeli ve bir <code>if</code> bu sonuca bağlıysa Dynamo grafı orada keser: öncesi derlenir, <code>if</code> Python'da çalışır, sonrası ayrı graf olur. Kırılma sayısı arttıkça kazanç azalır. Görmek için <code>torch._logging.set_logs(graph_breaks=True)</code>. Kırılmayı hata yapmak için <code>torch.compile(f, fullgraph=True)</code>: ilk kırılmada hata verir. PyTorch 2.15'te hem CPU hem CUDA tensörüyle, <code>backend="eager"</code> ile denendi: <code>print</code> çağrısı ve veriye bağlı <code>if y.sum() &gt; 0</code> ikisi de <code>fullgraph=True</code> ile hata verdi (sırasıyla <code>Unsupported: Failed to trace builtin operator</code> ve <code>Unsupported: Data-dependent branching</code>); <code>torch._dynamo.explain</code> ikisinde de 1 kırılma, 2 graf saydı. <code>if x.sum().item() &gt; 0</code> biçimi de <code>fullgraph=True</code> ile hata verdi (<code>UserError</code>, "data-dependent expression" iletisiyle). Veriye bağlı dalı graf içinde tutmak için öğretici <code>torch.cond</code>'u önerir.</p>
+
+  <p><strong>Yeniden derleme.</strong> Derlenmiş kod, izleme sırasında yapılan varsayımlara (girdi şekli, tür, cihaz, <code>requires_grad</code> gibi) bağlıdır. Varsayım bozulursa yeniden derleme olur. Tipik örnek: son batch'in boyutu küçüktür. <code>dynamic</code> parametresi (belgeye göre): <code>None</code> (varsayılan) değişimi algılar ve daha dinamik biçimde yeniden derler; <code>True</code> baştan dinamik şekille derler; <code>False</code> hep özelleştirir. Yeniden derleme sayısını azaltmak için <code>drop_last=True</code> ve sabit şekil kullan.</p>
+
+  <p><strong>Modlar</strong> (<code>mode</code> parametresi, belgeye göre):</p>
+  <table>
+    <tr><th>Mod</th><th>Ne yapar</th><th>Not</th></tr>
+    <tr><td><code>default</code></td><td>Başarım ve derleme yükü dengesi</td><td>İlk deneme</td></tr>
+    <tr><td><code>reduce-overhead</code></td><td>CUDA graph ile Python yükünü azaltır; küçük batch'te işe yarar</td><td>Daha çok bellek kullanabilir; her durumda uygulanmaz</td></tr>
+    <tr><td><code>max-autotune</code></td><td>Çekirdekleri hız için ayarlar (Triton/şablon tabanlı matmul ve evrişim); GPU'da CUDA graph'ı açar</td><td>Derleme çok daha uzun sürer</td></tr>
+    <tr><td><code>max-autotune-no-cudagraphs</code></td><td>max-autotune, CUDA graph olmadan</td><td></td></tr>
+  </table>
+
+  <p><strong>İlk çağrının yavaşlığı.</strong> Derleme ilk çağrıda olur. PyTorch öğreticisinde basit bir fonksiyon için ilk derlenmiş çağrı yaklaşık 0,45 s, eager çağrı yaklaşık 0,04 s sürmüştür (öğreticinin kendi makinesinde; sayı sana ait değildir). Sonraki çağrılar derlenmiş koddan çalışır.</p>
+  <figure>
+    <svg viewBox="0 0 640 190" role="img" aria-label="Çağrı sayısına göre eager ve compile süresi, ısınma bölgesi">
+      <path class="eksen" d="M50,15 L50,155 L610,155"/>
+      <text class="kucuk soluk" x="50" y="11">süre / çağrı</text>
+      <text class="kucuk soluk" x="610" y="172" text-anchor="end">çağrı sırası</text>
+      <path class="s1" d="M60,80 L600,80"/>
+      <text x="440" y="72">eager: sabit</text>
+      <path class="s2" d="M60,22 L100,118 L600,118"/>
+      <text x="250" y="110">compile: ilk çağrıdan sonra düşük</text>
+      <text class="kucuk" x="108" y="34">ilk çağrı: izleme + derleme</text>
+      <path class="ince" d="M150,15 L150,155" stroke-dasharray="4 3"/>
+      <text class="kucuk" x="154" y="148">ısınma bitti; ölçüm buradan sonra</text>
+    </svg>
+    <figcaption>Şekil 5. Şematik süre profili (ölçüm değil). Derleme yatırım gibidir: ilk çağrıda pahalıdır, ısındıktan sonra her çağrıda kazandırır.</figcaption>
+  </figure>
+  <p><strong>Başa baş sayısı.</strong> Derleme süresi \(t_c\), eager çağrı süresi \(t_e\), derlenmiş çağrı süresi \(t_d\) olsun. Derleme şu çağrı sayısından sonra kâr eder:</p>
+  \[ n^{*} = \frac{t_c}{t_e - t_d} \]
+  <p>Varsayımsal örnek: \(t_c = 40\) s, \(t_e = 100\) ms, \(t_d = 60\) ms. \(n^* = 40/0{,}04 = 1000\) çağrı. Kısa bir deneyde derleme zarar verebilir; uzun bir eğitimde kâr eder.</p>
+
+  <p><strong>Gereksinimler ve notlar.</strong></p>
+  <ul>
+    <li>PyTorch öğreticisi, derleme için bir C++ derleyicisi (g++ gibi) ve Python geliştirme paketi gerektiğini söyler.</li>
+    <li>Windows'ta C++ derleyicisi olarak MSVC (<code>cl</code>; Visual Studio Build Tools) gerekir ve <code>cl</code> PATH'te olmalıdır: <code>x64 Native Tools</code> komut isteminden ya da <code>vcvars64.bat</code> çalıştırdıktan sonra başlat. Bu makinede Build Tools 2022 kuruluydu ama <code>cl</code> PATH'te değildi; bu yüzden <code>torch.compile(model)</code> ilk çağrıda <code>InductorError: InvalidCxxCompiler: Compiler: cl is not found</code> hatası verdi. <code>vcvars64.bat</code> ortamında CPU'da varsayılan arka uçla derleme çalıştı (süreler Kod bölümünde). <code>torch.compile(..., backend="eager")</code> yalnız Dynamo izlemesini çalıştırır (C++ derlemesi yapmaz); hızlanma vermez, ama graf kırılmasını görmek için yeter.</li>
+    <li>GPU'da varsayılan arka uç (inductor) Triton ister. Windows için PyTorch'un resmi tekerleğinde Triton yoktur. Bu makinede (RTX 5070 Ti, PyTorch 2.15 + CUDA 13.2, Windows 11) <code>torch.compile(model)</code> GPU modelinde ilk çağrıda <code>torch._inductor.exc.TritonMissing: Cannot find a working triton installation</code> hatası verdi (<code>cl</code> ortamdayken de). Anlamı: sorun derleyici değil, Triton paketinin yokluğudur; <code>mode="reduce-overhead"</code> da aynı hatayı verdi. Linux'ta Triton PyTorch ile kurulur ve GPU derlemesi çalışması beklenir; bu makinede Linux'ta ya da <code>triton-windows</code> ile denenmedi. Bu derste GPU'da derlenmiş hız ölçülmedi.</li>
+    <li><code>torch.compile(model)</code> bir sarmalayıcı döndürür; <code>state_dict()</code> anahtarları <code>_orig_mod.</code> önekiyle gelir. Kaydederken özgün modülün <code>state_dict</code>'ini kullan.</li>
+    <li>Her adımda <code>torch.compile</code> çağırma; bir kez çağır, sonra kullan.</li>
+    <li>Derlenmiş ve eager çıktılar küçük sayısal farklarla ayrılabilir (kaynaştırma toplama sırasını değiştirir; Ders 30).</li>
+  </ul>
+
+  <h3>9. Bellek ölçümü</h3>
+  <ul>
+    <li><code>torch.cuda.reset_peak_memory_stats()</code> tepe sayacını sıfırlar.</li>
+    <li><code>torch.cuda.max_memory_allocated()</code>: başlangıçtan (ya da son sıfırlamadan) beri tensörlerin tuttuğu en yüksek bellek (bayt).</li>
+    <li><code>nvidia-smi</code>'de görünen değer bundan büyüktür: PyTorch'un önbellekleyen ayırıcısı (<code>max_memory_reserved</code>) ve CUDA bağlamı da yer tutar.</li>
+    <li>Ölçümden önce ve sonra <code>synchronize</code>; aynı girdi şekli.</li>
+  </ul>
+
+  <h3>10. Profil çıkarma</h3>
+  <p><code>torch.profiler.profile</code> işlem başına CPU ve CUDA süresini toplar. <code>key_averages().table(sort_by=...)</code> özet tablo verir: CPU için <code>cpu_time_total</code>, CUDA için <code>cuda_time_total</code> ile sırala. Çok uzun çalıştırma; birkaç adım yeter. İlk CUDA profil koşusu ek yük taşıyabilir.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Örnek 1: Amdahl</h3>
+  <p>Adım: veri %50, aktarım %10, model %40. Model 2 kat hızlanırsa toplam \(1/(0{,}6+0{,}2) = 1{,}25\). Veri 2 kat hızlanırsa \(1/(0{,}5+0{,}25) = 1{,}33\). Aktarım 2 kat hızlanırsa \(1/(0{,}9+0{,}05) = 1{,}05\). En büyük pay en çok kazandırır.</p>
+  <h3>Örnek 2: Ölçüm istatistiği</h3>
+  <p>Yukarıdaki beş ölçüm: ortalama \(10{,}0\), sapma \(0{,}32\). İki yöntemin ortalamaları 10,0 ve 9,8 ise fark (0,2) sapmanın (0,32) altında: kazanç kanıtlanmadı. Bu kaba bir ölçüttür; ortalamaları standart hatayla karşılaştırmanın kesin yolu Ders 30'dadır.</p>
+  <h3>Örnek 3: Adımlar</h3>
+  <p>\((2,3,4,5)\) şekli için NCHW adımları \((60,20,5,1)\), channels_last adımları \((60,1,15,3)\). Aşağıdaki NumPy kodu aynı sayıları üretir: <code>transpose(0,3,1,2)</code> bir görünüm verir (kopya yok); bellek \((N,H,W,C)\) kalır.</p>
+  <h3>Örnek 4: Kaynaştırma trafiği</h3>
+  <p>GELU yaklaşımı: eager \(11N\), kaynaştırılmış \(2N\) eleman hareketi: kuramsal oran \(5{,}5\).</p>
+  <h3>Örnek 5: Derleme yatırımı</h3>
+  <p>\(t_c = 40\) s, \(t_e = 100\) ms, \(t_d = 60\) ms: başa baş \(1000\) çağrı. 300 adımlık bir deneme derlemeye değmez; 100 000 adımlık eğitim değer.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan</h2>
+  <p>Önce NumPy: zaman ölçüm yardımcı fonksiyonu (ısınma, tekrar, ortalama, sapma, medyan) ve bellek biçimi adımları. Matris küçüktür (256×256); ağır iş yoktur. <code>sync</code> parametresi GPU'da <code>torch.cuda.synchronize</code> geçirmek içindir.</p>
+<pre><code># Ders 28: zaman ölçüm yardımcısı ve bellek biçimi adımları (yalnız NumPy; küçük boyut)
+import time
+import numpy as np
+
+def zaman_olc(fn, isinma=3, tekrar=10, sync=None):
+    """fn()'i isinma kez çalıştırıp at, sonra tekrar kez ölç; (ortalama, sapma, medyan) milisaniye döndür.
+    sync: GPU'da her ölçümün başında ve sonunda çağrılacak işlev (ör. torch.cuda.synchronize)."""
+    for _ in range(isinma):          # ısınma: ilk çağrı derleme, önbellek, bellek ayırma yükü taşır
+        fn()
+    if sync: sync()                  # ısınma işleri bitsin
+    sureler = []
+    for _ in range(tekrar):
+        if sync: sync()              # önceki işin bitmesini bekle
+        t0 = time.perf_counter()
+        fn()
+        if sync: sync()              # bu işin bitmesini bekle; yoksa yalnız "başlatma" süresi ölçülür
+        sureler.append((time.perf_counter() - t0) * 1000.0)
+    s = np.array(sureler)
+    return float(s.mean()), float(s.std(ddof=1)), float(np.median(s))
+
+a = np.random.default_rng(0).normal(size=(256, 256)).astype(np.float32)
+b = np.random.default_rng(1).normal(size=(256, 256)).astype(np.float32)
+ort, sap, med = zaman_olc(lambda: a @ b, isinma=3, tekrar=10)
+print(f"256x256 matmul: ortalama {ort:.3f} ms, sapma {sap:.3f} ms, medyan {med:.3f} ms (sayılar makineye göre değişir)")
+
+# --- Bellek biçimi: NCHW ve NHWC (channels_last) adımları, eleman cinsinden ---
+N, C, H, W = 2, 3, 4, 5
+nchw = np.zeros((N, C, H, W), dtype=np.float32)
+print("\nNCHW şekil", nchw.shape, "adım (eleman):", tuple(s // 4 for s in nchw.strides))
+# channels_last: bellekte (N,H,W,C) sıralı tut, mantıksal şekli (N,C,H,W) göster
+nhwc_bellek = np.zeros((N, H, W, C), dtype=np.float32)
+cl = nhwc_bellek.transpose(0, 3, 1, 2)         # görünüm: kopya yok, yalnız adımlar değişir
+print("channels_last şekil", cl.shape, "adım (eleman):", tuple(s // 4 for s in cl.strides))
+print("aynı mantıksal şekil, farklı bellek sırası; sürekli mi? NCHW:", nchw.flags["C_CONTIGUOUS"],
+      "| channels_last:", cl.flags["C_CONTIGUOUS"])
+
+# (n=1, c=2, h=3, w=1) elemanının düz bellek adresi iki düzende
+n, c, h, w = 1, 2, 3, 1
+adres_nchw = n * (C * H * W) + c * (H * W) + h * W + w
+adres_cl = n * (H * W * C) + h * (W * C) + w * C + c
+print("eleman (1,2,3,1): NCHW adresi", adres_nchw, "| channels_last adresi", adres_cl)
+</code></pre>
+  <p>Bu kodun bu makinedeki çıktısı. İlk satırdaki süre bu makineye aittir; başka makinede değişir.</p>
+<pre class="cikti"><code>256x256 matmul: ortalama 0.257 ms, sapma 0.117 ms, medyan 0.249 ms (sayılar makineye göre değişir)
+
+NCHW şekil (2, 3, 4, 5) adım (eleman): (60, 20, 5, 1)
+channels_last şekil (2, 3, 4, 5) adım (eleman): (60, 1, 15, 3)
+aynı mantıksal şekil, farklı bellek sırası; sürekli mi? NCHW: True | channels_last: False
+eleman (1,2,3,1): NCHW adresi 116 | channels_last adresi 110
+</code></pre>
+  <p>Şimdi PyTorch: aynı yardımcı fonksiyon CUDA olaylarıyla, bellek ölçümü, <code>channels_last</code>, <code>cudnn.benchmark</code>, <code>torch.compile</code>, <code>pin_memory</code> ve profil. Model ve girdi küçüktür.</p>
+<pre><code># Ders 28 (PyTorch): zaman ölçümü, bellek ölçümü, channels_last, cudnn.benchmark, torch.compile
+import statistics
+import time
+import torch
+from torch import nn
+
+cihaz = "cuda" if torch.cuda.is_available() else "cpu"
+cuda_var = cihaz == "cuda"
+
+
+def zaman_olc(fn, isinma=3, tekrar=10):
+    """fn()'in süresini ms olarak ölç; (ortalama, sapma, medyan) döndür. GPU'da CUDA olayları kullanılır."""
+    for _ in range(isinma):                              # ısınma: derleme, cudnn seçimi, bellek ayırma burada biter
+        fn()
+    if cuda_var:
+        torch.cuda.synchronize()                         # ısınma işleri bitsin
+    sureler = []
+    for _ in range(tekrar):
+        if cuda_var:
+            basla = torch.cuda.Event(enable_timing=True)   # GPU zaman damgası
+            bitir = torch.cuda.Event(enable_timing=True)
+            basla.record()                               # GPU kuyruğuna "başla" işareti koy
+            fn()
+            bitir.record()                               # GPU kuyruğuna "bitir" işareti koy
+            torch.cuda.synchronize()                     # bitene kadar bekle; yoksa elapsed_time hata verir
+            sureler.append(basla.elapsed_time(bitir))    # milisaniye
+        else:
+            t0 = time.perf_counter()
+            fn()
+            sureler.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.mean(sureler), statistics.stdev(sureler), statistics.median(sureler)
+
+
+def bellek_olc(fn):
+    """fn()'in GPU tepe belleğini MiB olarak döndür (CPU'da None)."""
+    if not cuda_var:
+        return None
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()                 # tepe sayacını sıfırla
+    fn()
+    torch.cuda.synchronize()
+    return torch.cuda.max_memory_allocated() / 2 ** 20   # tensörlerin tuttuğu en çok bellek (bayt -&gt; MiB)
+
+
+# Küçük evrişimli model: ölçüm hafif kalsın
+model = nn.Sequential(
+    nn.Conv2d(3, 16, 3, padding=1), nn.ReLU(),
+    nn.Conv2d(16, 16, 3, padding=1), nn.ReLU(),
+    nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(16, 10),
+).to(cihaz)
+x = torch.randn(8, 3, 32, 32, device=cihaz)
+
+if cuda_var:
+    torch.backends.cudnn.benchmark = True                # girdi şekli sabitse en hızlı evrişim algoritmasını seç
+
+def ileri():
+    with torch.no_grad():
+        model(x)
+
+print("eager      :", zaman_olc(ileri))
+
+# --- channels_last: model ve girdi aynı bellek biçiminde olmalı ---
+model_cl = model.to(memory_format=torch.channels_last)   # Module.to yerinde çalışır: model de değişir
+x_cl = x.to(memory_format=torch.channels_last)
+print("adımlar NCHW:", x.stride(), "| channels_last:", x_cl.stride())
+print("channels_last mi:", x_cl.is_contiguous(memory_format=torch.channels_last))
+
+def ileri_cl():
+    with torch.no_grad():
+        model_cl(x_cl)
+
+print("channels_last:", zaman_olc(ileri_cl))
+
+# --- torch.compile: ilk çağrı derleme süresini içerir; ısınmadan sonra ölç ---
+derli = torch.compile(model_cl)                          # varsayılan: inductor arka ucu, mode=None
+def ileri_derli():
+    with torch.no_grad():
+        derli(x_cl)
+
+t0 = time.perf_counter(); ileri_derli()                  # ilk çağrı: izleme + derleme
+if cuda_var: torch.cuda.synchronize()
+print("ilk compile çağrısı (ms):", (time.perf_counter() - t0) * 1000.0)
+print("compile    :", zaman_olc(ileri_derli))           # ısınmış çağrılar
+# mode seçenekleri: "default", "reduce-overhead" (CUDA graph), "max-autotune"
+# derli2 = torch.compile(model_cl, mode="max-autotune")   # derleme çok daha uzun sürer
+
+# --- graf kırılmasını görmek için: fullgraph=True ilk kırılmada hata verir ---
+# torch._logging.set_logs(graph_breaks=True)             # kırılmaları günlüğe yaz
+# torch.compile(model_cl, fullgraph=True)(x_cl)
+
+# --- bellek ---
+print("tepe bellek MiB:", bellek_olc(ileri))
+
+# --- veri aktarımı: pin_memory ve non_blocking ---
+if cuda_var:
+    ana = torch.randn(1024, 1024).pin_memory()           # sabitlenmiş (page-locked) ana bellek
+    gpu = ana.to(cihaz, non_blocking=True)               # eşzamansız kopya: CPU beklemeden devam eder
+    torch.cuda.synchronize()                             # kopyanın bittiğinden emin ol
+
+# --- profil: hangi işlem zaman yiyor? ---
+from torch.profiler import profile, ProfilerActivity
+etkinlik = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if cuda_var else [])
+with profile(activities=etkinlik, record_shapes=True) as prof:
+    ileri()
+sirala = "cuda_time_total" if cuda_var else "cpu_time_total"
+print(prof.key_averages().table(sort_by=sirala, row_limit=8))
+</code></pre>
+  <p>PyTorch kodunun CPU'daki çıktısı (PyTorch 2.15, yalnız CPU, 2 iş parçacığı, Windows; MSVC ortamı <code>vcvars64.bat</code> ile kurulu, boş derleme önbelleği, <code>TORCHINDUCTOR_COMPILE_THREADS=1</code>). Süreler bu makineye aittir, ölçüm gürültülüdür ve kazanç kanıtı değildir:</p>
+<pre class="cikti"><code>eager      : (0.3882099932525307, 0.06332155911453051, 0.3654999891296029)
+adımlar NCHW: (3072, 1024, 32, 1) | channels_last: (3072, 1, 96, 3)
+channels_last mi: True
+channels_last: (0.7593499962240458, 0.21586996742919648, 0.7171500183176249)
+ilk compile çağrısı (ms): 55235.5019999668
+compile    : (0.5153600010089576, 0.12778845194948563, 0.4753500106744468)
+tepe bellek MiB: None
+-----------------------------  ------------  ------------  ------------  ------------  ------------  ------------
+                         Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg    # of Calls
+-----------------------------  ------------  ------------  ------------  ------------  ------------  ------------
+                 aten::conv2d         0.58%      46.700us        49.33%       3.975ms       1.988ms             2
+            aten::convolution         2.95%     237.600us        48.75%       3.929ms       1.964ms             2
+           aten::_convolution         5.13%     413.500us        45.80%       3.691ms       1.846ms             2
+    aten::adaptive_avg_pool2d        12.46%       1.004ms        28.84%       2.324ms       2.324ms             1
+             aten::contiguous         4.69%     377.700us        21.19%       1.708ms       1.708ms             1
+                   aten::relu         4.90%     394.500us        20.43%       1.647ms     823.350us             2
+     aten::mkldnn_convolution        18.76%       1.511ms        19.48%       1.570ms     784.950us             2
+                  aten::clone         4.54%     366.100us        16.51%       1.330ms       1.330ms             1
+-----------------------------  ------------  ------------  ------------  ------------  ------------  ------------
+Self CPU time total: 8.059ms
+</code></pre>
+  <p>Aynı kodun GPU'daki çıktısı (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows). <code>torch.compile</code> satırında çalışma durur:</p>
+<pre class="cikti"><code>eager      : (0.42800959572196007, 0.23022256769698352, 0.3959039896726608)
+adımlar NCHW: (3072, 1024, 32, 1) | channels_last: (3072, 1, 96, 3)
+channels_last mi: True
+channels_last: (0.3301376044750214, 0.14479596383191948, 0.294512003660202)
+torch._inductor.exc.TritonMissing: Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton
+</code></pre>
+  <p class="kutu"><span class="etiket">Not</span>CPU'da kod hatasız çalıştı. Bu makinede MSVC Build Tools kuruludur ama <code>cl</code> PATH'te değildir; <code>vcvars64.bat</code> ortamında <code>torch.compile</code> varsayılan arka uçla (inductor) CPU'da derlendi. İlk çağrı boş önbellekle 55 s sürdü (ayrı bir denemede, aynı model ve girdi, soğuk önbellekle 40,6 s, sıcak önbellekle 6,7 s ölçüldü). Derlenmiş çağrı bu küçük modelde eager'dan hızlı değildi (medyan 0,48 ms ve 0,37 ms; sapma ortalamanın büyük bir kesri). Küçük bir eleman bazlı fonksiyonda (GELU yaklaşımı, 1 milyon eleman) derlenmiş çağrı daha hızlıydı (medyan 0,129 ms ve 0,553 ms: yaklaşık 4,3 kat; ayrı denemede). GPU'da varsayılan arka uç çalışmadı: Windows için PyTorch tekerleğinde Triton yoktur ve <code>import triton</code> bulunamaz. <code>cl</code> ortamdayken de aynı hata çıktı. Bu, Windows'a özgü bir kurulum sınırıdır; Linux'ta Triton PyTorch ile gelir ve <code>torch.compile</code>'ın GPU'da çalışması beklenir, ama bu makinede Linux'ta denenmedi. GPU'da derlenmiş hız bu makinede ölçülmedi; topluluk paketi <code>triton-windows</code> kurulmadı. Aynı kurulumda <code>backend="eager"</code>, <code>"aot_eager"</code> ve <code>"cudagraphs"</code> GPU'da çalıştı (ilk çağrı sırasıyla yaklaşık 189, 265 ve 469 ms) ama derlenmiş hız vermez. GPU'ya özgü öteki konular (<code>synchronize</code>, <code>channels_last</code>, <code>cudnn.benchmark</code>, <code>pin_memory</code>) ayrı betiklerle ölçüldü; sonuçlar ilgili bölümlerdeki "Ölçüm" notlarındadır. API'ler docs.pytorch.org belgeleriyle karşılaştırıldı (torch.compile öğreticisi ve API sayfası, ayar rehberi, profiler tarifi).</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: <code>synchronize</code> olmadan GPU zamanı</span>Belirti: ölçülen süre gülünç derecede kısa. Neden: yalnız çekirdek başlatma süresini ölçtün (Şekil 2). Düzeltme: <code>torch.cuda.synchronize()</code> ya da CUDA olayları.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: İlk çağrıyı ölçmek</span>Belirti: çok yavaş, çok değişken ölçüm. Neden: derleme, <code>cudnn.benchmark</code> seçimi, bellek ayırma. Düzeltme: ısınma çağrıları at.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Tek koşuyla karar vermek</span>Belirti: aynı kod bir gün hızlı, bir gün yavaş. Neden: gürültü. Düzeltme: tekrar, ortalama ± sapma, medyan; farkı sapmayla karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Değişken şekille <code>cudnn.benchmark = True</code></span>Belirti: eğitim yavaşlar, her yeni boyutta duraklama. Düzeltme: şekli sabitle (pad, <code>drop_last</code>) ya da bayrağı kapat.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>channels_last</code>'ı yalnız modele uygulamak</span>Belirti: kazanç yok ya da yavaşlama olabilir (bellek biçimi uyuşmazsa). Düzeltme: güvenli yol, model ve girdi ikisi de <code>channels_last</code>. Bu makinede, bu modelde bfloat16'da yalnız birini çevirmek de ikisini çevirmek kadar hızlıydı; float32'de ise üç birleşimin hepsi NCHW'den yavaştı. Her zaman ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: <code>non_blocking</code> kopyadan sonra hemen okumak</span>Belirti: GPU'dan CPU'ya <code>non_blocking</code> kopyada eski ya da yarım veri (bu makinede sabitlenmiş hedefte -1,0 başlangıç değeri okundu). Düzeltme: okumadan önce senkronize et.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Her adımda <code>.item()</code></span>Belirti: GPU kullanımı düşük. Neden: örtük senkronizasyon. Düzeltme: kaybı belli aralıklarla (ör. 50 adımda bir) oku.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Derlenmiş modelin <code>state_dict</code>'ini doğrudan kaydetmek</span>Belirti: yüklemede anahtar uyuşmazlığı (<code>_orig_mod.</code> öneki). Düzeltme: özgün modülden kaydet.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 9: Peak belleği sıfırlamamak</span>Belirti: <code>max_memory_allocated</code> öncekinden büyük çıkıyor. Düzeltme: ölçümden önce <code>reset_peak_memory_stats()</code>.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Bir GPU işlemini <code>time.perf_counter()</code> ile ölçüp 0,2 ms buluyorsun; işlem aslında 15 ms sürüyor. En olası neden hangisidir?</p>
+    <button>perf_counter GPU'da yanlış çalışır; her zaman çok küçük değer verir</button>
+    <button>GPU işlemleri ilk çağrıda her zaman çok hızlı çalışır</button>
+    <button>CUDA çağrıları eşzamansızdır; saat yalnızca çekirdeği başlatma süresini ölçtü</button>
+    <button>İşlem bellek ayırdığı için süre ölçümden sonra eklenir</button>
+    <p class="aciklama">Python çekirdeği kuyruğa bırakıp hemen ilerler; GPU işi arkada sürer. Okumadan önce <code>torch.cuda.synchronize()</code> gerekir (ya da CUDA olayları). perf_counter her yerde doğrudur; yanlış olan, neyi ölçtüğüdür. İlk çağrı genellikle daha yavaştır, hızlı değil.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. Eğitim adımının %50'si veri bekleme, %50'si modeldir (aktarım ihmal, üst üste binme yok). <code>torch.compile</code> modeli 2 kat hızlandırırsa toplam hızlanma yaklaşık nedir?</p>
+    <button>2 kat; toplam süre modelin hızıyla belirlenir</button>
+    <button>Yaklaşık 1,33 kat; veri bekleme aynı kalır</button>
+    <button>Yaklaşık 1,5 kat; iki parçanın ortalaması alınır</button>
+    <button>Hiç değişmez; compile veri hattını da yavaşlatır</button>
+    <p class="aciklama">Amdahl: \(1/\big((1-0{,}5) + 0{,}5/2\big) = 1/0{,}75 = 1{,}33\). Hızlanan parça yalnız toplamın yarısıdır. 2 kat olması için bütün adım hızlanmalıdır. Ortalama almak yanlış bir modeldir. compile veri hattını yavaşlatmaz; sadece ona dokunmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. <code>cudnn.benchmark = True</code> iken her batch'te girdi boyutu değişiyor. Ne gözlenir?</p>
+    <button>Her batch daha hızlı çalışır; çünkü cuDNN her seferinde en iyi algoritmayı bulur</button>
+    <button>Sonuçlar deterministik olur; çünkü algoritma sabitlenir</button>
+    <button>Hiçbir etkisi olmaz; bayrak yalnız bellek kullanımını değiştirir</button>
+    <button>Her yeni şekil için algoritma denemesi yinelenir; eğitim yavaşlayabilir</button>
+    <p class="aciklama">benchmark, her yeni yapılandırma için algoritmaları dener ve sonucu önbelleğe koyar. Şekil sürekli değişirse deneme maliyeti tekrar tekrar ödenir. Bayrak deterministik olmayan seçimler yapabilir; belge bunu uyarır. Bayrak bellek değil hız ayarıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. <code>torch.compile</code> ile sarılmış modelin ilk iterasyonu eager'den kat kat yavaş. Doğru yorum hangisidir?</p>
+    <button>Beklenen davranış: ilk çağrı izleme ve derleme içerir; ölçümü ısınma sonrasında yap</button>
+    <button>Derleme başarısız olmuştur; model eager'e düşmüştür</button>
+    <button>Model yanlış yazılmıştır; compile her çağrıda ek yük bindirmemelidir</button>
+    <button>GPU bellek yetersizdir; batch boyutunu küçültmek gerekir</button>
+    <p class="aciklama">Derleme ilk çağrıda yapılır. Sonraki çağrılar derlenmiş koddan çalışır. Başarısız derleme hata ya da graf kırılması üretir, sessiz bir yavaşlama değil. Bellek yetersizliği ayrı bir hata olarak görünür. Kısa denemelerde derleme yatırımı geri dönmeyebilir (başa baş sayısı).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Evrişimli bir modelde <code>channels_last</code> kullanmak istiyorsun. En güvenli uygulama hangisidir?</p>
+    <button>Yalnız girdiyi <code>channels_last</code> yap; modelin biçimine bakma</button>
+    <button>Yalnız modeli <code>channels_last</code> yap; girdi şekli zaten aynıdır</button>
+    <button>Hem modeli hem girdiyi <code>channels_last</code> yap, sonra kendi hesap türünde ölç</button>
+    <button>Tensörü <code>view</code> ile (N,H,W,C)'ye çevir; aynı etkiyi verir</button>
+    <p class="aciklama">Biçim uyumsuzsa çekirdekler girdiyi katmanlar arasında kopyalayarak dönüştürebilir. Bu makinedeki ölçümde (bu model, bfloat16) yalnız birini çevirmek de aynı hızı verdi; yani "kazanç silinir" kesin değildir. Yine de ikisini birlikte çevirmek açık ve güvenlidir. Aynı ölçümde float32'de channels_last yaklaşık 4 kat yavaştı: açmadan önce ölç. Mantıksal şekil (N,C,H,W) kalır; yalnız bellek sırası değişir. <code>view</code> ile (N,H,W,C)'ye çevirmek şekli değiştirir ve sonraki katmanlar yanlış eksende çalışır; doğru araç <code>.to(memory_format=...)</code>'tır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kaynağa bakmadan yaz:</strong> <code>zaman_olc(fn, isinma, tekrar)</code> fonksiyonunu yaz; ortalama, sapma ve medyan döndürsün. NumPy matmul (256×256) ile dene. Beklenen: sapma ortalamanın küçük bir kesri; ısınma 0 iken ilk ölçüm diğerlerinden büyük çıkabilir.</li>
+    <li><strong>Bozup ölç:</strong> <code>tekrar</code> sayısını 1, 5, 50 yap. Sapmanın ve medyan ile ortalama farkının nasıl değiştiğini yaz. Sonra ısınmayı 0 yap ve ilk ölçümün ne kadar saptığını kaydet. PyTorch ve GPU'n varsa <code>synchronize</code>'ı çıkarıp farkı gör.</li>
+    <li><strong>Medium yazısı:</strong> başlık önerisi: "Eğitimim neden yavaş? GPU'da zamanı doğru ölçmek ve darboğazı bulmak". Üç şekil fikri: (a) eşzamansız CPU ve GPU şeritleri ve yanlış/doğru saat okuması; (b) boru hattının üç süresi ve Amdahl hızlanma grafiği; (c) NCHW ve channels_last bellek sırası.</li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.pytorch.org/tutorials/intermediate/torch_compile_tutorial.html">Introduction to torch.compile</a> — tamamı; graf kırılması ve zaman ölçümü bölümleri.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/generated/torch.compile.html">torch.compile API belgesi</a> — <code>mode</code>, <code>dynamic</code>, <code>fullgraph</code> parametreleri.</li>
+    <li><a href="https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html">Performance Tuning Guide</a> — cudnn.benchmark, channels_last, pin_memory, zero_grad.</li>
+    <li><a href="https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html">Profiler tarifi</a> — <code>torch.profiler</code> kullanımı.</li>
+    <li><a href="http://blog.ezyang.com/2019/05/pytorch-internals/">PyTorch internals (ezyang)</a> — tensör, adım ve bellek düzeni arka planı.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri Claude'a sor: "Ders 28, şu adımı anlamadım". Öğretmenin o; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0027-amp-karisik-duyarlik.html">← Karışık duyarlık (AMP)</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0029-cok-gpu-ddp.html">Çok GPU'lu eğitim: DDP →</a>
+</nav>
+
+</main>
+</body>
+</html>

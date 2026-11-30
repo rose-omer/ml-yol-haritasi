@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 24 — PyTorch tensörü ve autograd iç yapısı</title>
+<link rel="stylesheet" href="../assets/ders.css">
+<script src="../assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0023-kayip-yuzeyi-keskinlik-grokking.html">← Kayıp yüzeyi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0025-module-dataloader-egitim-dongusu.html">nn.Module, DataLoader ve eğitim döngüsü →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 24 / 30</p>
+  <h1>PyTorch tensörü ve autograd iç yapısı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir tensörün depolama, şekil, adım ve ofset ile nasıl tanımlandığını gösterirsin; <code>view</code> ile kopya farkını adım koşuluyla açıklarsın; autograd grafını elle izlersin; özel bir <code>autograd.Function</code> yazıp <code>gradcheck</code> ile doğrularsın.</p>
+</header>
+
+<div class="kutu"><span class="etiket">Not</span>Bu dersteki PyTorch kodu PyTorch 2.15.0 (yalnız CPU, Windows) ile çalıştırıldı; aşağıdaki çıktı gerçek çıktıdır. Hata mesajları ve <code>grad_fn</code> adları da bu sürümde ayrıca denendi. CUDA ile CPU karışınca çıkan cihaz hataları RTX 5070 Ti'de (PyTorch 2.15, CUDA 13.2) ayrıca denendi (bölüm 1b). Tensör depo adreslerini yazmadım: her çalıştırmada değişir.</div>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 5): <code>Value</code> sınıfında gradyanlar neden <code>=</code> ile değil <code>+=</code> ile yazılır?</summary><p>Bir değişken ifadede birden çok yerde kullanılabilir (ör. \(y=x\cdot x\)). Toplam türev, her yoldan gelen katkıların toplamıdır. <code>=</code> kullansan son yolun katkısı öncekini ezerdi. PyTorch aynı nedenle yaprakların <code>.grad</code>'ını toplar (bu derste <code>zero_grad</code> gereği buradan çıkar).</p></details>
+  <details><summary>Soru 2 (Ders 6): Vektör-Jacobian çarpımı (VJP) nedir ve Jacobian'ın tamamı neden kurulmaz?</summary><p>\(y=f(x)\), \(J=\partial y/\partial x\). VJP, \(v^\top J\) ya da \(J^\top v\) hesabıdır; \(v\) çıktı tarafından gelen gradyandır. Geri geçişte her düğüm yalnız bu çarpımı yapar. \(J\) tam kurulursa \(n_{\text{çıktı}}\times n_{\text{girdi}}\) bellek ve işlem gerekir; elemanbazlı işlemlerde \(J\) köşegendir ve çarpım tek bir eleman çarpımına iner.</p></details>
+  <details><summary>Soru 3 (Ders 4): Ters mod otomatik türev, skaler kayıp için ileri moddan neden ucuzdur?</summary><p>Ters mod, bütün girdilere göre gradyanı tek geri geçişle verir (maliyet ileri geçişin birkaç katı). İleri mod her girdi için ayrı geçiş ister. Kayıp tek bir sayı, parametre milyonlarca olduğundan ters mod seçilir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>PyTorch'u "NumPy ama GPU'da ve türevli" diye kullanabilirsin. Ama üç hata sınıfı bu görüşle açıklanmaz:</p>
+  <ul>
+    <li><strong>Sessiz kopya ve sessiz paylaşım.</strong> <code>x.t()</code> kopya değildir; <code>view</code> ile yazdığın değer başka bir tensörde de değişir. Bazen de <code>reshape</code> sana sessizce kopya verir ve beklediğin yazma gerçekleşmez.</li>
+    <li><strong>"one of the variables needed for gradient computation has been modified by an inplace operation".</strong> Bu hata mesajı sürüm sayacını bilmeden anlaşılmaz.</li>
+    <li><strong>Gradyan birikimi.</strong> <code>zero_grad()</code> unutulduğunda eğitim neden bozulur? <code>.grad</code>'ın toplanması bir tasarım kararıdır; nedenini bilirsen gradyan biriktirme (accumulation, Ders 29) için de kullanırsın.</li>
+  </ul>
+  <p>Ayrıca <code>autograd.Function</code> yazmayı bilmek, PyTorch'un bilmediği bir işlemi (özel bir CUDA çekirdeği, sayısal kararlı bir fonksiyon, bir yuvarlama işlemi) eğitime sokmanın yoludur.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+
+  <h3>Tensör = depo + bir bakış açısı</h3>
+  <p>Bir tensörün verisi tek boyutlu, düz bir bellek dizisidir: depo (storage). Tensör nesnesi bu diziye bakan bir pencere tarif eder:</p>
+  <ul>
+    <li><strong>shape:</strong> her eksenin uzunluğu.</li>
+    <li><strong>stride (adım):</strong> bir eksende indeksi 1 artırınca depoda kaç <em>eleman</em> ilerlendiği. (NumPy adımı bayt cinsinden verir; PyTorch eleman cinsinden.)</li>
+    <li><strong>storage_offset:</strong> tensörün ilk elemanının depodaki yeri.</li>
+    <li>dtype ve device.</li>
+  </ul>
+  <p>Transpoze, dilimleme ve <code>expand</code> yalnız bu üç sayıyı değiştirir. Veri kopyalanmaz. Şekil 1, aynı depoya iki farklı bakışı gösterir.</p>
+<figure>
+<svg viewBox="0 0 640 310" role="img" aria-label="Aynı depoya iki bakış: x ve x.t()"><text x="20" y="18">depo (storage): 12 ardışık eleman</text><rect class="zemin1" x="20" y="26" width="44" height="34"/><text x="42.0" y="48.0" text-anchor="middle">0</text><rect class="zemin1" x="64" y="26" width="44" height="34"/><text x="86.0" y="48.0" text-anchor="middle">1</text><rect class="zemin1" x="108" y="26" width="44" height="34"/><text x="130.0" y="48.0" text-anchor="middle">2</text><rect class="zemin1" x="152" y="26" width="44" height="34"/><text x="174.0" y="48.0" text-anchor="middle">3</text><rect class="zemin2" x="196" y="26" width="44" height="34"/><text x="218.0" y="48.0" text-anchor="middle">4</text><rect class="zemin2" x="240" y="26" width="44" height="34"/><text x="262.0" y="48.0" text-anchor="middle">5</text><rect class="zemin2" x="284" y="26" width="44" height="34"/><text x="306.0" y="48.0" text-anchor="middle">6</text><rect class="zemin2" x="328" y="26" width="44" height="34"/><text x="350.0" y="48.0" text-anchor="middle">7</text><rect class="zemin3" x="372" y="26" width="44" height="34"/><text x="394.0" y="48.0" text-anchor="middle">8</text><rect class="zemin3" x="416" y="26" width="44" height="34"/><text x="438.0" y="48.0" text-anchor="middle">9</text><rect class="zemin3" x="460" y="26" width="44" height="34"/><text x="482.0" y="48.0" text-anchor="middle">10</text><rect class="zemin3" x="504" y="26" width="44" height="34"/><text x="526.0" y="48.0" text-anchor="middle">11</text><text class="kucuk soluk" x="20" y="76">x satır satır: satır 0 = 0..3, satır 1 = 4..7, satır 2 = 8..11</text><text x="120" y="92" text-anchor="middle">x  shape (3, 4)</text><rect class="zemin1" x="60" y="100" width="40" height="40"/><text x="80.0" y="125.0" text-anchor="middle">0</text><rect class="zemin1" x="100" y="100" width="40" height="40"/><text x="120.0" y="125.0" text-anchor="middle">1</text><rect class="zemin1" x="140" y="100" width="40" height="40"/><text x="160.0" y="125.0" text-anchor="middle">2</text><rect class="zemin1" x="180" y="100" width="40" height="40"/><text x="200.0" y="125.0" text-anchor="middle">3</text><rect class="zemin2" x="60" y="140" width="40" height="40"/><text x="80.0" y="165.0" text-anchor="middle">4</text><rect class="zemin2" x="100" y="140" width="40" height="40"/><text x="120.0" y="165.0" text-anchor="middle">5</text><rect class="zemin2" x="140" y="140" width="40" height="40"/><text x="160.0" y="165.0" text-anchor="middle">6</text><rect class="zemin2" x="180" y="140" width="40" height="40"/><text x="200.0" y="165.0" text-anchor="middle">7</text><rect class="zemin3" x="60" y="180" width="40" height="40"/><text x="80.0" y="205.0" text-anchor="middle">8</text><rect class="zemin3" x="100" y="180" width="40" height="40"/><text x="120.0" y="205.0" text-anchor="middle">9</text><rect class="zemin3" x="140" y="180" width="40" height="40"/><text x="160.0" y="205.0" text-anchor="middle">10</text><rect class="zemin3" x="180" y="180" width="40" height="40"/><text x="200.0" y="205.0" text-anchor="middle">11</text><text class="kucuk" x="140" y="238" text-anchor="middle">stride (4, 1), offset 0</text><text x="440" y="92" text-anchor="middle">x.t()  shape (4, 3)</text><rect class="zemin1" x="380" y="100" width="40" height="40"/><text x="400.0" y="125.0" text-anchor="middle">0</text><rect class="zemin2" x="420" y="100" width="40" height="40"/><text x="440.0" y="125.0" text-anchor="middle">4</text><rect class="zemin3" x="460" y="100" width="40" height="40"/><text x="480.0" y="125.0" text-anchor="middle">8</text><rect class="zemin1" x="380" y="140" width="40" height="40"/><text x="400.0" y="165.0" text-anchor="middle">1</text><rect class="zemin2" x="420" y="140" width="40" height="40"/><text x="440.0" y="165.0" text-anchor="middle">5</text><rect class="zemin3" x="460" y="140" width="40" height="40"/><text x="480.0" y="165.0" text-anchor="middle">9</text><rect class="zemin1" x="380" y="180" width="40" height="40"/><text x="400.0" y="205.0" text-anchor="middle">2</text><rect class="zemin2" x="420" y="180" width="40" height="40"/><text x="440.0" y="205.0" text-anchor="middle">6</text><rect class="zemin3" x="460" y="180" width="40" height="40"/><text x="480.0" y="205.0" text-anchor="middle">10</text><rect class="zemin1" x="380" y="220" width="40" height="40"/><text x="400.0" y="245.0" text-anchor="middle">3</text><rect class="zemin2" x="420" y="220" width="40" height="40"/><text x="440.0" y="245.0" text-anchor="middle">7</text><rect class="zemin3" x="460" y="220" width="40" height="40"/><text x="480.0" y="245.0" text-anchor="middle">11</text><text class="kucuk" x="440" y="278" text-anchor="middle">stride (1, 4), offset 0</text><text class="kucuk soluk" x="440" y="296" text-anchor="middle">t[2,1]: 0 + 2·1 + 1·4 = 6</text><path class="cizgi" d="M228,160 L370,160" marker-end="url(#ok1)"/><text class="kucuk" x="300.0" y="152" text-anchor="middle">.t()</text><defs><marker id="ok1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs></svg>
+<figcaption>Şekil 1. Hücre içi sayılar depodaki adreslerdir; renk hangi satıra ait olduğunu gösterir. x.t() depoyu kopyalamaz; yalnız şekil (4, 3) ve adım (1, 4) olur. Transpozede aynı renkler dikey dizilir: adres sırası artık bitişik değil.</figcaption>
+</figure>
+  <p>Şekil 2 dört dilimin depoda hangi hücrelere dokunduğunu gösterir. <code>expand</code> bütün satırlar için aynı hücrelere dokunur (adım 0).</p>
+<figure>
+<svg viewBox="0 0 640 262" role="img" aria-label="Dilimlerin depoda dokunduğu hücreler"><text x="8" y="36">x  (3,4)</text><rect class="zemin2" x="120" y="14" width="30" height="30"/><text x="135.0" y="34.0" text-anchor="middle" class="kucuk">0</text><rect class="zemin2" x="150" y="14" width="30" height="30"/><text x="165.0" y="34.0" text-anchor="middle" class="kucuk">1</text><rect class="zemin2" x="180" y="14" width="30" height="30"/><text x="195.0" y="34.0" text-anchor="middle" class="kucuk">2</text><rect class="zemin2" x="210" y="14" width="30" height="30"/><text x="225.0" y="34.0" text-anchor="middle" class="kucuk">3</text><rect class="zemin2" x="240" y="14" width="30" height="30"/><text x="255.0" y="34.0" text-anchor="middle" class="kucuk">4</text><rect class="zemin2" x="270" y="14" width="30" height="30"/><text x="285.0" y="34.0" text-anchor="middle" class="kucuk">5</text><rect class="zemin2" x="300" y="14" width="30" height="30"/><text x="315.0" y="34.0" text-anchor="middle" class="kucuk">6</text><rect class="zemin2" x="330" y="14" width="30" height="30"/><text x="345.0" y="34.0" text-anchor="middle" class="kucuk">7</text><rect class="zemin2" x="360" y="14" width="30" height="30"/><text x="375.0" y="34.0" text-anchor="middle" class="kucuk">8</text><rect class="zemin2" x="390" y="14" width="30" height="30"/><text x="405.0" y="34.0" text-anchor="middle" class="kucuk">9</text><rect class="zemin2" x="420" y="14" width="30" height="30"/><text x="435.0" y="34.0" text-anchor="middle" class="kucuk">10</text><rect class="zemin2" x="450" y="14" width="30" height="30"/><text x="465.0" y="34.0" text-anchor="middle" class="kucuk">11</text><text class="kucuk soluk" x="488" y="34">stride (4, 1), offset 0</text><text x="8" y="82">x[1]</text><rect class="kutu" x="120" y="60" width="30" height="30"/><text x="135.0" y="80.0" text-anchor="middle" class="kucuk">0</text><rect class="kutu" x="150" y="60" width="30" height="30"/><text x="165.0" y="80.0" text-anchor="middle" class="kucuk">1</text><rect class="kutu" x="180" y="60" width="30" height="30"/><text x="195.0" y="80.0" text-anchor="middle" class="kucuk">2</text><rect class="kutu" x="210" y="60" width="30" height="30"/><text x="225.0" y="80.0" text-anchor="middle" class="kucuk">3</text><rect class="zemin2" x="240" y="60" width="30" height="30"/><text x="255.0" y="80.0" text-anchor="middle" class="kucuk">4</text><rect class="zemin2" x="270" y="60" width="30" height="30"/><text x="285.0" y="80.0" text-anchor="middle" class="kucuk">5</text><rect class="zemin2" x="300" y="60" width="30" height="30"/><text x="315.0" y="80.0" text-anchor="middle" class="kucuk">6</text><rect class="zemin2" x="330" y="60" width="30" height="30"/><text x="345.0" y="80.0" text-anchor="middle" class="kucuk">7</text><rect class="kutu" x="360" y="60" width="30" height="30"/><text x="375.0" y="80.0" text-anchor="middle" class="kucuk">8</text><rect class="kutu" x="390" y="60" width="30" height="30"/><text x="405.0" y="80.0" text-anchor="middle" class="kucuk">9</text><rect class="kutu" x="420" y="60" width="30" height="30"/><text x="435.0" y="80.0" text-anchor="middle" class="kucuk">10</text><rect class="kutu" x="450" y="60" width="30" height="30"/><text x="465.0" y="80.0" text-anchor="middle" class="kucuk">11</text><text class="kucuk soluk" x="488" y="80">stride (1,), offset 4</text><text x="8" y="128">x[:, 1]</text><rect class="kutu" x="120" y="106" width="30" height="30"/><text x="135.0" y="126.0" text-anchor="middle" class="kucuk">0</text><rect class="zemin2" x="150" y="106" width="30" height="30"/><text x="165.0" y="126.0" text-anchor="middle" class="kucuk">1</text><rect class="kutu" x="180" y="106" width="30" height="30"/><text x="195.0" y="126.0" text-anchor="middle" class="kucuk">2</text><rect class="kutu" x="210" y="106" width="30" height="30"/><text x="225.0" y="126.0" text-anchor="middle" class="kucuk">3</text><rect class="kutu" x="240" y="106" width="30" height="30"/><text x="255.0" y="126.0" text-anchor="middle" class="kucuk">4</text><rect class="zemin2" x="270" y="106" width="30" height="30"/><text x="285.0" y="126.0" text-anchor="middle" class="kucuk">5</text><rect class="kutu" x="300" y="106" width="30" height="30"/><text x="315.0" y="126.0" text-anchor="middle" class="kucuk">6</text><rect class="kutu" x="330" y="106" width="30" height="30"/><text x="345.0" y="126.0" text-anchor="middle" class="kucuk">7</text><rect class="kutu" x="360" y="106" width="30" height="30"/><text x="375.0" y="126.0" text-anchor="middle" class="kucuk">8</text><rect class="zemin2" x="390" y="106" width="30" height="30"/><text x="405.0" y="126.0" text-anchor="middle" class="kucuk">9</text><rect class="kutu" x="420" y="106" width="30" height="30"/><text x="435.0" y="126.0" text-anchor="middle" class="kucuk">10</text><rect class="kutu" x="450" y="106" width="30" height="30"/><text x="465.0" y="126.0" text-anchor="middle" class="kucuk">11</text><text class="kucuk soluk" x="488" y="126">stride (4,), offset 1</text><text x="8" y="174">x[:, ::2]</text><rect class="zemin2" x="120" y="152" width="30" height="30"/><text x="135.0" y="172.0" text-anchor="middle" class="kucuk">0</text><rect class="kutu" x="150" y="152" width="30" height="30"/><text x="165.0" y="172.0" text-anchor="middle" class="kucuk">1</text><rect class="zemin2" x="180" y="152" width="30" height="30"/><text x="195.0" y="172.0" text-anchor="middle" class="kucuk">2</text><rect class="kutu" x="210" y="152" width="30" height="30"/><text x="225.0" y="172.0" text-anchor="middle" class="kucuk">3</text><rect class="zemin2" x="240" y="152" width="30" height="30"/><text x="255.0" y="172.0" text-anchor="middle" class="kucuk">4</text><rect class="kutu" x="270" y="152" width="30" height="30"/><text x="285.0" y="172.0" text-anchor="middle" class="kucuk">5</text><rect class="zemin2" x="300" y="152" width="30" height="30"/><text x="315.0" y="172.0" text-anchor="middle" class="kucuk">6</text><rect class="kutu" x="330" y="152" width="30" height="30"/><text x="345.0" y="172.0" text-anchor="middle" class="kucuk">7</text><rect class="zemin2" x="360" y="152" width="30" height="30"/><text x="375.0" y="172.0" text-anchor="middle" class="kucuk">8</text><rect class="kutu" x="390" y="152" width="30" height="30"/><text x="405.0" y="172.0" text-anchor="middle" class="kucuk">9</text><rect class="zemin2" x="420" y="152" width="30" height="30"/><text x="435.0" y="172.0" text-anchor="middle" class="kucuk">10</text><rect class="kutu" x="450" y="152" width="30" height="30"/><text x="465.0" y="172.0" text-anchor="middle" class="kucuk">11</text><text class="kucuk soluk" x="488" y="172">stride (4, 2), offset 0</text><text x="8" y="226">expand (2,3)</text><rect class="zemin2" x="120" y="204" width="30" height="30"/><text x="135.0" y="224.0" text-anchor="middle" class="kucuk">0</text><rect class="zemin2" x="150" y="204" width="30" height="30"/><text x="165.0" y="224.0" text-anchor="middle" class="kucuk">1</text><rect class="zemin2" x="180" y="204" width="30" height="30"/><text x="195.0" y="224.0" text-anchor="middle" class="kucuk">2</text><text class="kucuk soluk" x="218" y="224">stride (0, 1): iki satır da 0, 1, 2 hücrelerini okur</text></svg>
+<figcaption>Şekil 2. Dilimin depoda dokunduğu hücreler (turuncu). Hiçbiri veri kopyalamaz: yalnız ofset, adım ve uzunluk değişir. Son satırda expand: depo 3 elemanlıdır; adım 0 olduğundan iki satır aynı hücreleri okur.</figcaption>
+</figure>
+
+  <h3>Autograd = ileri geçişte kaydedilen bir fiş</h3>
+  <p>Gradyan isteyen bir tensörle işlem yapınca PyTorch, işlemin sonucuna bir <code>grad_fn</code> (geri geçiş düğümü) iliştirir. Düğüm, geri geçişte gereken tensörleri saklar ve girdilerinin düğümlerine işaret eder. İleri geçişin sonunda elinde, sonuçtan girdilere giden bir zincir (graf) vardır. <code>backward()</code> bu zinciri tersten yürür. Graf <em>her ileri geçişte yeniden kurulur</em> (dinamik graf); bu yüzden Python <code>if</code> ve <code>for</code> kullanabilirsin.</p>
+<figure>
+<svg viewBox="0 0 640 258" role="img" aria-label="z=w·x+b, L=z² grafı: ileri değerler ve geri gradyanlar"><defs><marker id="ok3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs><rect class="kutu" x="20" y="24" width="80" height="36" rx="6"/><text x="60.0" y="47.0" text-anchor="middle">w = 3</text><rect class="kutu" x="20" y="100" width="80" height="36" rx="6"/><text x="60.0" y="123.0" text-anchor="middle">x = 2</text><rect class="kutu" x="20" y="190" width="80" height="36" rx="6"/><text x="60.0" y="213.0" text-anchor="middle">b = 1</text><rect class="zemin1" x="170" y="50" width="120" height="56" rx="6"/><text x="230.0" y="76.0" text-anchor="middle">v = w·x = 6</text><text class="kucuk soluk" x="230.0" y="92.0" text-anchor="middle">MulBackward0</text><rect class="zemin1" x="340" y="110" width="120" height="56" rx="6"/><text x="400.0" y="136.0" text-anchor="middle">z = v + b = 7</text><text class="kucuk soluk" x="400.0" y="152.0" text-anchor="middle">AddBackward0</text><rect class="zemin1" x="500" y="110" width="120" height="56" rx="6"/><text x="560.0" y="136.0" text-anchor="middle">L = z² = 49</text><text class="kucuk soluk" x="560.0" y="152.0" text-anchor="middle">PowBackward0</text><path class="s1" d="M100,42 L170,66" marker-end="url(#ok3)"/><path class="s1" d="M100,118 L170,92" marker-end="url(#ok3)"/><path class="s1" d="M290,90 L340,126" marker-end="url(#ok3)"/><path class="s1" d="M100,208 L340,152" marker-end="url(#ok3)"/><path class="s1" d="M460,138 L500,138" marker-end="url(#ok3)"/><text class="d2 kucuk" x="560" y="104" text-anchor="middle">L̄ = 1</text><text class="d2 kucuk" x="480" y="186" text-anchor="middle">z̄ = 2z = 14</text><text class="d2 kucuk" x="250" y="196" text-anchor="middle">b̄ = 14</text><text class="d2 kucuk" x="330" y="76" text-anchor="middle">v̄ = 14</text><text class="d2 kucuk" x="108" y="22">w̄ = v̄·x = 28</text><text class="d2 kucuk" x="108" y="154">x̄ = v̄·w = 42 (x gradyan istese)</text><text class="kucuk soluk" x="320" y="246" text-anchor="middle">mavi oklar: ileri geçiş (graf kurulur) · turuncu sayılar: geri geçiş (VJP, tersten)</text></svg>
+<figcaption>Şekil 3. Kodun 4. bölümündeki graf. İleri geçişte her düğüm bir grad_fn olur; geri geçişte L̄ = 1 tohumdan başlayıp her düğümde yerel türevle çarpılır. Kodda x gradyan istemez; bu yüzden x.grad = None. w ve b yaprak; .grad'leri 28 ve 14.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Adres formülü ve view koşulu</h3>
+  <p>Simgeler: \(k\) boyut sayısı, \(n_1,\dots,n_k\) eksen uzunlukları, \(s_1,\dots,s_k\) adımlar, \(o\) ofset, \(i_1,\dots,i_k\) bir elemanın indeksleri.</p>
+  \[ \text{adres}(i_1,\dots,i_k) = o + \sum_{j=1}^{k} i_j\,s_j \]
+  <ol class="adim">
+    <li><strong>Bitişik (contiguous) tensörde adımlar:</strong> son eksen 1 adım. Bir sonraki eksen, son eksenin tamamını atlar: \(s_{k-1}=n_k\). Genel: \(s_j=\prod_{m=j+1}^{k}n_m\), \(s_k=1\). Örnek \((3,4)\): \(s=(4,1)\). \((2,3,4)\): \(s=(12,4,1)\).</li>
+    <li><strong>Transpoze:</strong> iki eksenin hem uzunluğu hem adımı yer değiştirir. \(x\) için \((3,4),(4,1)\) → \(x^\top\) için \((4,3),(1,4)\). Depo değişmez.</li>
+    <li><strong>Dilimleme:</strong> <code>x[a:b]</code> ofseti \(a\,s_1\) artırır ve uzunluğu değiştirir. <code>x[:, ::m]</code> ilgili adımı \(m\) ile çarpar. İndeks (tamsayı) o ekseni düşürür ve ofseti \(i\,s\) artırır.</li>
+    <li><strong>expand:</strong> uzunluğu 1 olan bir eksen \(n\)'e genişletilir ve adımı 0 yapılır; aynı veri \(n\) kez okunur.</li>
+  </ol>
+  <p><strong>view hangi durumda mümkün?</strong> <code>view(yeni şekil)</code>, depoyu kopyalamadan yalnız şekil ve adımı yeniden yazar. Bu her zaman mümkün değildir. İki bitişik ekseni \((n_j, s_j)\) ve \((n_{j+1}, s_{j+1})\) tek eksene birleştirmek istiyoruz; birleşik eksen \(n_jn_{j+1}\) uzunluğunda ve adımı \(s_{j+1}\) olmalı.</p>
+  <ol class="adim">
+    <li>Eski indeksler \((p,q)\), \(p\in[0,n_j)\), \(q\in[0,n_{j+1})\). Adresleri \(p\,s_j+q\,s_{j+1}\).</li>
+    <li>Birleşik indeks \(m=p\,n_{j+1}+q\). Yeni adres \(m\,s_{j+1}=p\,n_{j+1}s_{j+1}+q\,s_{j+1}\).</li>
+    <li>İkisi her \((p,q)\) için eşit olmalı: \(p\,s_j=p\,n_{j+1}s_{j+1}\). Yani \(s_j=n_{j+1}\,s_{j+1}\).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>Adres \(=o+\sum_ji_js_j\). Bitişik eksenleri birleştiren <code>view</code> yalnız \(s_j=n_{j+1}s_{j+1}\) olduğunda mümkün (uzunluğu 1 olan eksenler istisna). \(x\) için \(4=4\cdot1\) sağlanır, <code>x.view(12)</code> çalışır. \(x^\top\) için \(s=(1,4)\), \(n=(4,3)\): \(1\ne3\cdot4=12\) olduğundan <code>x.t().view(12)</code> hata verir. <code>reshape</code> önce view dener, olmuyorsa kopyalar; <code>contiguous()</code> kopyayı bitişik düzende yapar.</div>
+
+  <h3>1b. dtype ve device</h3>
+  <p><strong>dtype</strong> her elemanın türünü ve bayt boyutunu belirler. Bellek \(=\) eleman sayısı \(\times\) <code>element_size()</code>. Örnek: 12 elemanlı float32 tensör \(12\cdot4=48\) bayt; aynısı float16 ile 24 bayt; int64 ile 96 bayt.</p>
+  <ul>
+    <li>Python <code>int</code> listesi <code>int64</code>, Python <code>float</code> listesi <code>float32</code> (varsayılan) verir.</li>
+    <li><strong>Tür yükseltme (type promotion):</strong> iki tensör farklı türdeyse sonuç "daha geniş" türdedir: <code>int64 + float32 → float32</code>, <code>float16 + float32 → float32</code>, <code>float32 + float64 → float64</code>. Python sayısı (ör. <code>x * 2.5</code>) aynı kategorideki tensör türünü büyütmez: float32 tensör float32 kalır. <code>int</code> tensör <code>/ 2</code> gerçek bölmedir ve float32 verir.</li>
+    <li><code>t.to(torch.float16)</code> ya da <code>t.half()</code> <em>yeni bir depo</em> kurar (kopya); tür değişiminde view olmaz.</li>
+    <li><strong>device:</strong> tensörün yaşadığı yer (<code>cpu</code>, <code>cuda:0</code>). İki tensör farklı cihazdaysa işlem <code>RuntimeError</code> verir. CUDA ile CPU karışınca (PyTorch 2.15, CUDA 13.2, RTX 5070 Ti ile denendi) iki biçim görülür. Eleman bazlı işlemde: <code>Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!</code> Matris çarpımı, <code>Linear</code>, kayıp ve <code>torch.cat</code> içinde: <code>Expected all tensors to be on the same device, but got mat1 is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA_addmm)</code> (<code>mat1</code> ve <code>wrapper_CUDA_addmm</code> işleme göre değişir). Tek istisna: 0 boyutlu (skaler) CPU tensörü, CUDA tensörle işleme girebilir. Ayrıca <code>cuda_tensör.numpy()</code> <code>TypeError</code> verir ("Use Tensor.cpu() to copy the tensor to host memory first"). <code>t.to("cuda")</code> veriyi cihazlar arası kopyalar ve yeni tensör döndürür; tensör zaten oradaysa kendisini döndürür.</li>
+  </ul>
+
+  <h3>2. Geri geçiş motoru</h3>
+  <p>Simgeler: \(L\) skaler kayıp, her düğüm \(v_i=f_i(\text{girdiler})\). Ters mod otomatik türev (Ders 4, 5): her düğümde \(\bar v_i=\partial L/\partial v_i\) ("adjoint") hesaplanır.</p>
+  <ol class="adim">
+    <li>Tohum: \(\bar L=1\). Skaler olmayan çıktıda kullanıcı bir \(v\) verir (<code>backward(gradient=v)</code>); motor \(J^\top v\) hesaplar.</li>
+    <li>Her düğümün <code>backward</code>'ı, gelen \(\bar v_i\) ile yerel Jacobian'ın VJP'sini hesaplar: girdi \(u_j\) için \(\bar u_j \mathrel{+}= \bar v_i\,\partial f_i/\partial u_j\).</li>
+    <li>Bir düğüm birden çok yerde kullanılmışsa (\(y=x\cdot x\) gibi) katkılar toplanır. Motor her düğüm için "kaç tüketici katkı verecek" sayısını tutar; hepsi geldiğinde düğüm hazırdır (topolojik sıra, Ders 5).</li>
+    <li>Yaprak tensör, <code>grad_fn</code>'i olmayan tensördür: kullanıcının doğrudan yarattığı tensörler (ör. modülün parametreleri) ve kural gereği <code>requires_grad=False</code> olan bütün tensörler. Belgeye göre <code>.grad</code> yalnız <code>requires_grad=True</code> olan yapraklarda birikir. Bu yapraklar için son düğüm "AccumulateGrad"dir: <code>.grad</code> yoksa atar, varsa <strong>üstüne ekler</strong>.</li>
+    <li>Varsayılan olarak geri geçişten sonra saklanan tensörler serbest bırakılır; bu yüzden aynı graf ikinci kez yürünemez (<code>retain_graph=True</code> gerekir).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span><code>.grad</code> birikir: \(\text{grad}\leftarrow\text{grad}+\partial L/\partial\theta\). Eğitim döngüsünde her adımdan önce sıfırlamak gerekir (<code>zero_grad</code>, Ders 25). Biriktirme, küçük batch'lerle büyük batch'i taklit etmenin temelidir (Ders 29).</div>
+
+  <h3>3. Sürüm sayacı: yerinde işlem neden tehlikeli?</h3>
+  <p>Geri geçiş için bazı düğümler tensör <em>değerlerini</em> saklar. Örneğin \(y=e^x\) için \(dy/dx=e^x=y\): düğüm çıktının kendisini saklar. \(y=x_1x_2\) için \(\partial y/\partial x_1=x_2\): çarpma girdileri saklar. Saklanan tensör sonradan yerinde değiştirilirse geri geçiş yanlış sayı üretirdi.</p>
+  <ol class="adim">
+    <li>Her tensör (ve onun view'ları, <code>detach()</code> ürünü) bir <em>sürüm sayacı</em> paylaşır. Her yerinde işlem (<code>add_</code>, <code>mul_</code>, <code>x[i]=...</code>) sayacı 1 artırır.</li>
+    <li>Düğüm tensörü saklarken o anki sürümü de saklar.</li>
+    <li>Geri geçişte saklanan tensör açılırken (unpack) sayaç karşılaştırılır. Fark varsa hata atılır.</li>
+  </ol>
+  <p>Her yerinde işlem hata vermez. Değiştirilen tensör geri geçişte kullanılmıyorsa (ör. \(y=2x\), sonra <code>y.add_(1)</code>; çarpma sabit 2'yi, toplama hiçbir şeyi saklamaz) sorun yoktur. Hata yalnız saklanan bir değer değişince çıkar. Gradyan isteyen <em>yaprak</em> tensöre, grad modu açıkken yerinde işlem uygulamak her zaman hata verir; eniyileyici ağırlık güncellemesini bu yüzden <code>torch.no_grad()</code> altında yapar.</p>
+<figure>
+<svg viewBox="0 0 640 180" role="img" aria-label="Sürüm sayacı: kayıtlı sürüm ile şimdiki sürüm uyuşmayınca hata"><defs><marker id="ok4" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs><rect class="zemin1" x="10" y="30" width="190" height="66" rx="6"/><text x="105.0" y="61.0" text-anchor="middle">b = a.exp()</text><text class="kucuk soluk" x="105.0" y="77.0" text-anchor="middle">ExpBackward0 b'yi saklar</text><rect class="zemin2" x="225" y="30" width="190" height="66" rx="6"/><text x="320.0" y="61.0" text-anchor="middle">b.add_(1)</text><text class="kucuk soluk" x="320.0" y="77.0" text-anchor="middle">yerinde: b._version 0 → 1</text><rect class="kutu" x="440" y="30" width="190" height="66" rx="6"/><text x="535.0" y="61.0" text-anchor="middle">b.sum().backward()</text><text class="kucuk soluk" x="535.0" y="77.0" text-anchor="middle">saklanan b açılıyor</text><path class="cizgi" d="M200,63 L223,63" marker-end="url(#ok4)"/><path class="cizgi" d="M415,63 L438,63" marker-end="url(#ok4)"/><rect class="zemin3" x="60" y="118" width="90" height="30"/><text x="105.0" y="138.0" text-anchor="middle" class="kucuk">sürüm 0</text><rect class="zemin2" x="275" y="118" width="90" height="30"/><text x="320.0" y="138.0" text-anchor="middle" class="kucuk">sürüm 1</text><rect class="kutu" x="490" y="118" width="90" height="30"/><text x="535.0" y="138.0" text-anchor="middle" class="kucuk">0 ≠ 1</text><text class="kucuk soluk" x="105" y="168" text-anchor="middle">saklanan kayıt</text><text class="kucuk soluk" x="320" y="168" text-anchor="middle">tensörün şimdiki sürümü</text><text class="d2 kucuk" x="535" y="168" text-anchor="middle">RuntimeError</text></svg>
+<figcaption>Şekil 4. Sürüm sayacı zaman çizgisi. exp, geri geçiş için çıktıyı saklar ve o anki sürümü (0) kaydeder. add_ sayacı 1 yapar. backward saklanan tensörü açarken iki sayı uyuşmaz ve hata atılır.</figcaption>
+</figure>
+
+  <h3>4. no_grad, detach, inference_mode</h3>
+  <table>
+    <tr><th>Araç</th><th>Ne yapar</th><th>Sonuç tensör</th><th>Ne zaman</th></tr>
+    <tr><td><code>torch.no_grad()</code></td><td>bloktaki işlemler graf kurmaz</td><td><code>requires_grad=False</code>; sonra graf içinde kullanılabilir</td><td>doğrulama, eniyileyici adımı</td></tr>
+    <tr><td><code>x.detach()</code></td><td>grafı keser; <strong>depoyu paylaşır</strong></td><td>yeni tensör, <code>requires_grad=False</code>; yerinde değişiklik <code>x</code>'te de görünür</td><td>sayıyı grafın dışına çıkarmak (kayıp günlüğü)</td></tr>
+    <tr><td><code>torch.inference_mode()</code></td><td>no_grad gibi ama belgeye göre ek yükü kaldırır: görünüm izlemeyi (view tracking) ve sürüm sayacı artışlarını (version counter bumps) kapatır</td><td><em>inference tensörü</em>; belgeye göre autograd tarafından kaydedilen işlemde kullanılamaz</td><td>yalnız çıkarım; hız</td></tr>
+    <tr><td><code>requires_grad_(False)</code></td><td>tek tensör için gradyanı kapatır</td><td>aynı tensör</td><td>katman dondurma</td></tr>
+  </table>
+  <p><code>model.eval()</code> bu araçların hiçbirini yapmaz: yalnız dropout ve BatchNorm gibi katmanların davranışını değiştirir (Ders 25). Doğrulamada ikisi birden gerekir: <code>model.eval()</code> ve <code>torch.no_grad()</code>.</p>
+  <p><code>inference_mode</code> satırının dayanağı resmî belgedir: "Compared to <code>no_grad</code>, it removes additional overhead by disabling view tracking and version counter bumps" ve bu kipte üretilen tensörler autograd'ın kaydettiği işlemlerde kullanılamaz. Bu makinede (PyTorch 2.15) ölçüldü: inference tensöründe <code>y._version</code> okumak <code>RuntimeError: Inference tensors do not track version counter.</code> verir; onu <code>backward</code> gerektiren bir işleme sokmak <code>RuntimeError: Inference tensors cannot be saved for backward.</code> verir (mesajın devamı: <code>clone()</code> al ya da <code>no_grad</code> kullan). <code>no_grad</code> altında üretilen tensör ise normal tensördür: <code>is_inference()</code> <code>False</code>, <code>_version</code> 0.</p>
+
+  <h3>5. Özel autograd.Function ve gradcheck</h3>
+  <p>PyTorch'un bilmediği bir işlem için ileri ve geri geçişi sen yazarsın. Belgeye göre (PyTorch 2.0 ve sonrası) önerilen biçim: <code>forward</code> (ctx'siz), <code>setup_context</code>, <code>backward</code>; hepsi <code>@staticmethod</code>; kullanım <code>Fonksiyon.apply(...)</code>.</p>
+  <ol class="adim">
+    <li><code>forward(girdiler)</code>: ileri hesabı yapar.</li>
+    <li><code>setup_context(ctx, inputs, output)</code>: geri geçişte gerekenleri <code>ctx.save_for_backward(...)</code> ile (tensörler) ya da <code>ctx.sayi = ...</code> ile (tensör olmayanlar) saklar.</li>
+    <li><code>backward(ctx, *grad_ciktilar)</code>: çıktı gradyanlarını alır, <strong>her ileri girdisi için bir gradyan</strong> döndürür; tensör olmayan ya da gradyan istemeyen girdi için <code>None</code>.</li>
+  </ol>
+  <p>Örnek: \(y=x^2\). Eleman bazlı olduğundan Jacobian köşegen: \(\operatorname{diag}(2x)\). VJP: \(\bar x=\bar y\odot 2x\). \(k\) çarpanlı \(y=kx^2\) için \(\bar x=2k\,x\odot\bar y\), \(k\) sayı olduğundan onun için <code>None</code>.</p>
+  <p><strong>gradcheck.</strong> Yazdığın <code>backward</code>'ı sayısal türevle denetler. Girdinin her \(j\) bileşeni için merkezi fark \(J^{\text{sayısal}}_{\cdot j}\approx\dfrac{f(x+\varepsilon e_j)-f(x-\varepsilon e_j)}{2\varepsilon}\) (Ders 4) hesaplanır ve çözümsel Jacobian ile karşılaştırılır. Koşul eleman başına: \(|J^{\text{çözümsel}}-J^{\text{sayısal}}|\le \text{atol}+\text{rtol}\,|J^{\text{sayısal}}|\). Varsayılanlar (belge): <code>eps=1e-6</code>, <code>atol=1e-5</code>, <code>rtol=1e-3</code>.</p>
+  <ol class="adim">
+    <li>Merkezi farkın hatası iki kaynaktan gelir: kesme hatası \(\propto\varepsilon^2\) ve yuvarlama hatası \(\propto u/\varepsilon\) (\(u\) makine epsilonu).</li>
+    <li>float32 için \(u\approx1{,}2\cdot10^{-7}\); \(\varepsilon=10^{-6}\) ile yuvarlama hatası \(\approx0{,}1\). Sayısal türev kullanılamaz.</li>
+    <li>float64 için \(u\approx2{,}2\cdot10^{-16}\); yuvarlama hatası \(\approx2\cdot10^{-10}\). Bu yüzden belge girdilerin <strong>double</strong> olmasını ve <code>requires_grad=True</code> taşımasını ister (varsayılan eşikler double içindir).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span><code>backward</code> girdi sayısı kadar değer döndürür. <code>gradcheck</code> double girdiyle çağrılır. Doğru <code>backward</code> için <code>True</code>, yanlış için hata ya da (<code>raise_exception=False</code> ile) <code>False</code> alırsın.</div>
+
+  <h3>6. Dispatcher'a kısa bakış</h3>
+  <p><code>torch.add(a, b)</code> doğrudan bir toplama çekirdeği çalıştırmaz. İşlem bir <em>operatör</em> olarak (ör. <code>aten::add.Tensor</code>) dispatcher'a gider. Dispatcher, girdi tensörlerinin taşıdığı <em>dispatch anahtarları</em> kümesine (CPU ya da CUDA, autograd, autocast ve benzerleri) bakar ve en yüksek öncelikli anahtarın çekirdeğini çağırır. Autograd katmanı önce çalışır: grafa düğüm ekler, gereken tensörleri saklar ve işlemi bir alt katmana (gerçek hesabı yapan CPU ya da CUDA çekirdeği) yeniden gönderir. <code>no_grad</code> bu katmanın kayıt yapmasını kapatır. Karışık duyarlık (Ders 27) ve diğer özellikler de aynı mekanizmaya ayrı katmanlar olarak takılır. dtype seçimi ayrı bir adımdır: backend çekirdeği içinde dtype'a göre dallanılır. (Ayrıntı: ezyang'ın PyTorch internals yazısı. 2019 tarihli yazı eski yapıyı anlatır: önce autograd için "variable" dispatch'i, sonra cihaz ve düzene (layout) göre dinamik dispatch, en son çekirdek içinde dtype'a göre dallanma. Bugünkü dispatch anahtarı kümesi bu sırayı genelleştirir; autograd'ın backend'den önce çalışması değişmedi.)</p>
+<figure>
+<svg viewBox="0 0 640 268" role="img" aria-label="Dispatcher katmanları"><defs><marker id="ok5" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs><rect class="kutu" x="140" y="10" width="360" height="36" rx="6"/><text x="320" y="33" text-anchor="middle">Python: torch.add(a, b)</text><path class="cizgi" d="M320,46 L320,60" marker-end="url(#ok5)"/><rect class="zemin1" x="140" y="62" width="360" height="36" rx="6"/><text x="320" y="85" text-anchor="middle">Dispatcher: aten::add.Tensor</text><path class="cizgi" d="M320,98 L320,112" marker-end="url(#ok5)"/><rect class="zemin2" x="140" y="114" width="360" height="36" rx="6"/><text x="320" y="137" text-anchor="middle">Autograd katmanı: düğüm ekle, tensörleri sakla</text><path class="cizgi" d="M320,150 L320,164" marker-end="url(#ok5)"/><rect class="kutu" x="140" y="166" width="360" height="36" rx="6"/><text x="320" y="189" text-anchor="middle">(Autocast vb. diğer katmanlar)</text><path class="cizgi" d="M320,202 L320,216" marker-end="url(#ok5)"/><rect class="zemin3" x="140" y="218" width="360" height="36" rx="6"/><text x="320" y="241" text-anchor="middle">Backend çekirdeği: CPU ya da CUDA</text><text class="kucuk soluk" x="14" y="100">girdinin dispatch</text><text class="kucuk soluk" x="14" y="116">anahtarlarına</text><text class="kucuk soluk" x="14" y="132">bakılır</text><path class="ince" d="M510,28 L540,28 L540,230 L510,230"/><text class="kucuk soluk" x="548" y="124">redispatch</text><text class="kucuk soluk" x="548" y="140">(alt katmana)</text></svg>
+<figcaption>Şekil 5. Bir işlemin dispatcher içindeki yolu (kavramsal çizim). Her katman işini yapıp işlemi bir alt katmana yeniden gönderir; en altta gerçek hesabı backend çekirdeği yapar. no_grad ve inference_mode Autograd katmanındaki kaydı kapatır.</figcaption>
+</figure>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Adres hesabı</h3>
+  <p>\(x=\)<code>arange(12).reshape(3,4)</code>: depo \((0,1,2,\dots,11)\), \(s=(4,1)\), \(o=0\). \(t=x^\top\): \(n=(4,3)\), \(s=(1,4)\).</p>
+  <ol class="adim">
+    <li>\(t[2,1]\): adres \(=0+2\cdot1+1\cdot4=6\) ⇒ değer 6.</li>
+    <li>Aynı eleman \(x[1,2]\): adres \(=0+1\cdot4+2\cdot1=6\). Eşit; doğru.</li>
+    <li>\(x[:,1]\): \(o=1\), \(n=3\), \(s=4\): adresler \(1,5,9\) ⇒ değerler \((1,5,9)\).</li>
+    <li>\(x[1]\): \(o=4\), \(n=4\), \(s=1\): adresler \(4,5,6,7\).</li>
+    <li>\(t\) için <code>view(12)</code>: koşul \(s_1=n_2s_2\) ⇒ \(1\overset{?}{=}3\cdot4=12\). Hayır: hata.</li>
+    <li><code>t.contiguous()</code> yeni depo kurar: \(n=(4,3)\), \(s=(3,1)\).</li>
+  </ol>
+
+  <h3>Grafın geri geçişi</h3>
+  <p>\(w=3,\ x=2,\ b=1\); \(z=wx+b\); \(L=z^2\). Ara düğüm \(v=wx\).</p>
+  <ol class="adim">
+    <li>İleri: \(v=3\cdot2=6\); \(z=6+1=7\); \(L=49\). Düğümler: <code>MulBackward0</code>, <code>AddBackward0</code>, <code>PowBackward0</code>.</li>
+    <li>Tohum: \(\bar L=1\).</li>
+    <li>Pow düğümü: \(\partial L/\partial z=2z=14\) ⇒ \(\bar z=1\cdot14=14\).</li>
+    <li>Add düğümü: \(\partial z/\partial v=1\), \(\partial z/\partial b=1\) ⇒ \(\bar v=14\), \(\bar b=14\).</li>
+    <li>Mul düğümü: \(\partial v/\partial w=x=2\) ⇒ \(\bar w=14\cdot2=28\). (\(x\) gradyan isteseydi \(\bar x=14\cdot w=42\).)</li>
+    <li>Sonuç: <code>w.grad = 28</code>, <code>b.grad = 14</code>, <code>x.grad = None</code> (\(x\) gradyan istemedi).</li>
+  </ol>
+  <p>\(y=x\cdot x\), \(x=3\): <code>MulBackward0</code> iki girdi için de \(x\)'i verir. Katkılar toplanır: \(3+3=6=2x\). Döngüde zeroing yapmadan iki kez <code>(x*x).backward()</code> çağırırsan <code>x.grad</code> 6 sonra 12 olur.</p>
+
+  <h3>gradcheck sayıları</h3>
+  <p>\(y=x^2\), \(x=1{,}5\), \(\varepsilon=10^{-6}\): çözümsel \(2x=3{,}0\). Sayısal: \(\dfrac{(1{,}5+10^{-6})^2-(1{,}5-10^{-6})^2}{2\cdot10^{-6}}=\dfrac{4\cdot1{,}5\cdot10^{-6}}{2\cdot10^{-6}}=3{,}0\). (Merkezi fark ikinci dereceden fonksiyonlar için tam doğrudur.) Fark 0, eşik içinde ⇒ <code>True</code>. <code>YanlisKare</code> için çözümsel \(3x=4{,}5\) ve sayısal 3,0: fark 1,5 &gt; \(10^{-5}+10^{-3}\cdot3\) (kodda <code>YanlisKare</code> varsayılan <code>atol=1e-5</code> ile çağrılır) ⇒ <code>False</code>.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: PyTorch</h2>
+  <p>Aşağıdaki dosya tek başına çalışır (yalnız <code>torch</code>). <code>tensor_autograd.py</code> olarak kaydet. CPU'da çalışır, GPU gerekmez.</p>
+<pre><code>import torch
+
+# ======================= 1. depolama (storage), şekil, adım (stride) =======================
+print("== 1. storage, shape, stride ==")
+x = torch.arange(12, dtype=torch.float32).reshape(3, 4)        # 0..11, (3, 4) şeklinde
+
+def ozet(ad, t):
+    # shape: boyutlar; stride: her eksende 1 adım atınca depoda kaç ELEMAN ilerlenir; offset: başlangıç
+    print(f"{ad:10s} shape={tuple(t.shape)} stride={t.stride()} offset={t.storage_offset()} bitişik={t.is_contiguous()}")
+
+ozet("x", x)
+ozet("x.t()", x.t())                       # transpoze: yalnız stride yer değiştirir, veri kopyalanmaz
+ozet("x[1]", x[1])                         # 2. satır: offset 4
+ozet("x[:, 1]", x[:, 1])                   # 2. sütun: stride 4 (satır atlar)
+ozet("x[:, ::2]", x[:, ::2])               # her ikinci sütun: stride 2
+ozet("expand", torch.tensor([1.0, 2.0, 3.0]).expand(2, 3))   # genişletme: stride 0 (aynı veri tekrar okunur)
+
+# ======================= 2. view ve kopya =======================
+print("== 2. view ve kopya ==")
+t = x.t()
+print("t, x ile aynı depoyu paylaşır:", t.untyped_storage().data_ptr() == x.untyped_storage().data_ptr())
+v = x.view(2, 6)                           # view: yeni şekil/stride, AYNI depo
+v[0, 0] = 100.0                            # view üzerinden yazmak x'i değiştirir
+print("view üzerinden yazdım, x[0,0] =", x[0, 0].item())
+x[0, 0] = 0.0                              # eski değere dön
+try:
+    t.view(12)                             # t'nin adımları tek eksene birleştirilemez
+except RuntimeError:
+    print("t.view(12) hata verdi: adımlar birleştirilemez")
+r = t.reshape(12)                          # reshape: mümkünse view, değilse kopya (burada kopya)
+print("reshape kopya yaptı mı:", r.untyped_storage().data_ptr() != x.untyped_storage().data_ptr())
+c = t.contiguous()                         # bitişik düzene kopyalar
+print("contiguous:", c.stride(), c.is_contiguous())
+adres = t.storage_offset() + 2 * t.stride(0) + 1 * t.stride(1)   # t[2,1] için adres formülü
+print("t[2,1] adresi:", adres, " değer:", t[2, 1].item(), " depodaki:", x.flatten()[adres].item())
+
+# ======================= 3. dtype ve device =======================
+print("== 3. dtype ve device ==")
+a = torch.tensor([1, 2, 3])                # Python int  -&gt; int64
+b = torch.tensor([1.0, 2.0, 3.0])          # Python float -&gt; float32 (varsayılan)
+print(a.dtype, b.dtype, (a + b).dtype, (a / 2).dtype, b.device)
+print(a.element_size(), b.element_size(), b.half().element_size())
+
+# ======================= 4. requires_grad, grad_fn, yaprak, backward =======================
+print("== 4. graf ve backward ==")
+w = torch.tensor(3.0, requires_grad=True)
+bs = torch.tensor(1.0, requires_grad=True)
+xs = torch.tensor(2.0)                     # girdi: gradyan istenmiyor
+z = w * xs + bs                            # graf burada kurulur (dinamik: her çalıştırmada yeniden)
+L = z ** 2
+print("z =", z.item(), " L =", L.item())
+print("yaprak mı (w, xs, z, L):", w.is_leaf, xs.is_leaf, z.is_leaf, L.is_leaf)
+print("grad_fn:", type(z.grad_fn).__name__, type(L.grad_fn).__name__)
+L.backward()                               # dL/dw, dL/db yapraklarda .grad içine yazılır
+print("dL/dw =", w.grad.item(), " dL/db =", bs.grad.item(), " xs.grad =", xs.grad)
+
+# gradyan birikimi
+w = torch.tensor(1.0, requires_grad=True)
+for i in range(3):
+    (w * 2).backward()                     # her seferinde yeni graf; .grad üzerine EKLENİR
+    print("adım", i, "w.grad =", w.grad.item())
+w.grad.zero_()                             # yerinde sıfırla
+print("zero_ sonrası:", w.grad.item())
+
+# skaler olmayan çıktı ve retain_graph
+a = torch.tensor([1.0, 2.0], requires_grad=True)
+y = a * a
+try:
+    y.backward()                           # vektör çıktı: bir "gradient" (vektör-Jacobian için v) gerekir
+except RuntimeError as e:
+    print("skaler değil hatası:", "scalar outputs" in str(e))
+y.backward(torch.ones_like(y))             # v = (1, 1): a.grad = J^T v = 2a
+print("a.grad =", a.grad.tolist())
+a.grad = None                              # None'a çek (zero_grad(set_to_none=True) bunu yapar)
+s = (a * a).sum()
+s.backward(retain_graph=True)              # grafı sakla: saklanan tensörler silinmez
+s.backward()                               # ikinci geri geçiş: gradyanlar birikir
+print("iki backward sonrası a.grad =", a.grad.tolist())
+try:
+    s.backward()                           # saklanan tensörler artık silindi
+except RuntimeError as e:
+    print("üçüncü backward hatası:", "second time" in str(e))
+a.grad = None
+u = a * 3                                  # yaprak olmayan ara tensör
+print("u yaprak mı:", u.is_leaf)
+u.retain_grad()                            # yaprak olmayan tensörün .grad'ı için gerekir
+u.sum().backward()
+print("u.grad =", u.grad.tolist(), " a.grad =", a.grad.tolist())
+
+# ======================= 5. no_grad, detach, inference_mode, yerinde işlem =======================
+print("== 5. no_grad, detach, inference_mode, yerinde işlem ==")
+x1 = torch.ones(3, requires_grad=True)
+with torch.no_grad():
+    y1 = x1 * 2                            # graf kurulmaz
+d = x1.detach()                            # aynı depo, gradyan takibi yok
+with torch.inference_mode():
+    y2 = x1 * 2                            # no_grad'den de hafif; sonuç "inference tensörü"
+print(y1.requires_grad, d.requires_grad, y2.requires_grad, y2.is_inference())
+d[0] = 5.0                                 # detach edilen tensör depoyu paylaşır
+print("detach depo paylaşır, x1 =", x1.tolist())
+
+a2 = torch.tensor([0.5, 1.0], requires_grad=True)
+b2 = a2.exp()                              # exp geri geçişte ÇIKTIYI kullanır (d exp = exp)
+print("sürüm:", b2._version)
+b2.add_(1)                                 # yerinde değişim: sürüm sayacı artar
+print("sürüm:", b2._version)
+try:
+    b2.sum().backward()                    # saklanan sürüm 0, şimdiki sürüm 1: hata
+except RuntimeError as e:
+    print("sürüm hatası:", "modified by an inplace operation" in str(e))
+try:
+    a2.add_(1)                             # gradyan isteyen yaprağı yerinde değiştirmek yasak
+except RuntimeError as e:
+    print("yaprakta yerinde işlem hatası:", "leaf Variable" in str(e))
+
+# ======================= 6. özel autograd.Function ve gradcheck =======================
+print("== 6. özel Function ve gradcheck ==")
+class Kare(torch.autograd.Function):
+    @staticmethod
+    def forward(x):                        # PyTorch 2.0+: ctx'siz biçim
+        return x * x
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (x,) = inputs
+        ctx.save_for_backward(x)           # geri geçişte lazım olan tensörleri buraya koy
+
+    @staticmethod
+    def backward(ctx, grad_cikti):         # grad_cikti = dL/dy; dönen = dL/dx (vektör-Jacobian çarpımı)
+        (x,) = ctx.saved_tensors
+        return grad_cikti * 2 * x          # y = x^2  =&gt;  dy/dx = 2x (eleman bazlı)
+
+class YanlisKare(torch.autograd.Function):
+    @staticmethod
+    def forward(x):
+        return x * x
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (x,) = inputs
+        ctx.save_for_backward(x)
+
+    @staticmethod
+    def backward(ctx, grad_cikti):
+        (x,) = ctx.saved_tensors
+        return grad_cikti * 3 * x          # kasıtlı hata: 2x yerine 3x
+
+class OlcekliKare(torch.autograd.Function):
+    @staticmethod
+    def forward(x, k):                     # k tensör değil: sayı
+        return k * x * x
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        x, k = inputs
+        ctx.save_for_backward(x)
+        ctx.k = k                          # tensör olmayanlar doğrudan ctx üzerine konur
+
+    @staticmethod
+    def backward(ctx, grad_cikti):
+        (x,) = ctx.saved_tensors
+        return grad_cikti * 2 * ctx.k * x, None   # girdi başına bir değer: x için gradyan, k için None
+
+xd = torch.tensor([1.5, -2.0, 0.5], dtype=torch.double, requires_grad=True)   # gradcheck için double
+print("gradcheck(Kare):", torch.autograd.gradcheck(Kare.apply, (xd,), eps=1e-6, atol=1e-4))
+print("gradcheck(YanlisKare):", torch.autograd.gradcheck(YanlisKare.apply, (xd,), raise_exception=False))
+OlcekliKare.apply(xd, 3.0).sum().backward()
+print("OlcekliKare x.grad =", xd.grad.tolist())
+
+# ======================= 7. dispatcher'a kısa bakış =======================
+print("== 7. dispatcher ==")
+print(torch.ops.aten.add.Tensor(torch.ones(2), torch.ones(2)).tolist())   # torch.add'in altındaki operatör
+</code></pre>
+  <p>Gerçek çıktı (PyTorch 2.15.0+cpu; hata satırları yalnız "hata mesajı beklenen metni içeriyor mu" biçiminde yazdırılır, çünkü tam metin sürümden sürüme değişebilir). Windows konsolunda Türkçe karakter bozuk görünürse <code>set PYTHONUTF8=1</code> ile çalıştır:</p>
+<pre class="cikti"><code>== 1. storage, shape, stride ==
+x          shape=(3, 4) stride=(4, 1) offset=0 bitişik=True
+x.t()      shape=(4, 3) stride=(1, 4) offset=0 bitişik=False
+x[1]       shape=(4,) stride=(1,) offset=4 bitişik=True
+x[:, 1]    shape=(3,) stride=(4,) offset=1 bitişik=False
+x[:, ::2]  shape=(3, 2) stride=(4, 2) offset=0 bitişik=False
+expand     shape=(2, 3) stride=(0, 1) offset=0 bitişik=False
+== 2. view ve kopya ==
+t, x ile aynı depoyu paylaşır: True
+view üzerinden yazdım, x[0,0] = 100.0
+t.view(12) hata verdi: adımlar birleştirilemez
+reshape kopya yaptı mı: True
+contiguous: (3, 1) True
+t[2,1] adresi: 6  değer: 6.0  depodaki: 6.0
+== 3. dtype ve device ==
+torch.int64 torch.float32 torch.float32 torch.float32 cpu
+8 4 2
+== 4. graf ve backward ==
+z = 7.0  L = 49.0
+yaprak mı (w, xs, z, L): True True False False
+grad_fn: AddBackward0 PowBackward0
+dL/dw = 28.0  dL/db = 14.0  xs.grad = None
+adım 0 w.grad = 2.0
+adım 1 w.grad = 4.0
+adım 2 w.grad = 6.0
+zero_ sonrası: 0.0
+skaler değil hatası: True
+a.grad = [2.0, 4.0]
+iki backward sonrası a.grad = [4.0, 8.0]
+üçüncü backward hatası: True
+u yaprak mı: False
+u.grad = [1.0, 1.0]  a.grad = [3.0, 3.0]
+== 5. no_grad, detach, inference_mode, yerinde işlem ==
+False False False True
+detach depo paylaşır, x1 = [5.0, 1.0, 1.0]
+sürüm: 0
+sürüm: 1
+sürüm hatası: True
+yaprakta yerinde işlem hatası: True
+== 6. özel Function ve gradcheck ==
+gradcheck(Kare): True
+gradcheck(YanlisKare): False
+OlcekliKare x.grad = [9.0, -12.0, 3.0]
+== 7. dispatcher ==
+[2.0, 2.0]
+</code></pre>
+  <p>Çıktıyı oku:</p>
+  <ul>
+    <li><code>x.t()</code>: şekil \((4,3)\), adım \((1,4)\), bitişik değil; veri aynı depoda.</li>
+    <li><code>x[1]</code> ofset 4, <code>x[:,1]</code> ofset 1 ve adım 4. <code>expand</code> adım 0.</li>
+    <li><code>t.view(12)</code> hata verir; <code>reshape</code> kopya yapar; <code>contiguous</code> adımları \((3,1)\) yapar.</li>
+    <li><code>a / 2</code> int64 tensörde float32 verir (gerçek bölme).</li>
+    <li>Gradyan: \(28\), \(14\), <code>None</code>; birikim \(2,4,6\).</li>
+    <li>Sürüm sayacı 0 → 1; ardından geri geçişte sürüm hatası.</li>
+    <li><code>gradcheck</code>: doğru <code>backward</code> için <code>True</code>, 3x'li hatalı için <code>False</code>.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1</span><code>zero_grad()</code> unutmak. Belirti: kayıp düşmüyor ya da dalgalanıyor; <code>.grad</code> büyüyor. Neden: gradyanlar birikir. Düzeltme: her adımdan önce <code>optimizer.zero_grad()</code> (Ders 25).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2</span><code>RuntimeError: Trying to backward through the graph a second time</code>. Neden: saklanan tensörler ilk <code>backward</code>'da serbest bırakıldı. Düzeltme: genelde her adımda ileri geçişi yeniden çalıştır; bir kayıp değerini adımlar arasında taşıyorsan <code>.detach()</code>; gerçekten iki kez geri yürüyeceksen <code>retain_graph=True</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3</span>Kayıp günlüğüne <code>loss</code> tensörünü koymak. Belirti: bellek her adımda büyür. Neden: liste her adımın grafını canlı tutar. Düzeltme: <code>loss.item()</code> ya da <code>loss.detach()</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4</span>Yerinde işlem. Belirti: "modified by an inplace operation" hatası; ya da yaprakta "a leaf Variable that requires grad is being used in an in-place operation". Düzeltme: yerinde olmayan karşılığı kullan (<code>x = x + 1</code>). Eniyileyici adımı gibi bilinçli ağırlık güncellemelerini <code>torch.no_grad()</code> içinde yap.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5</span><code>view</code> yerine <code>reshape</code> beklenmedik kopya verir. Belirti: yazdığın değer orijinalde görünmüyor. Düzeltme: paylaşım istiyorsan <code>view</code> kullan (hata verirse paylaşım zaten mümkün değil).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6</span><code>gradcheck</code>'i float32 girdiyle çalıştırmak. Belirti: doğru <code>backward</code> bile başarısız. Düzeltme: <code>dtype=torch.double</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7</span><code>backward</code>'tan yanlış sayıda değer döndürmek. Belirti: "returned an incorrect number of gradients". Düzeltme: <code>forward</code> kaç girdi aldıysa o kadar değer (gerekirse <code>None</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8</span>Yaprak olmayan tensörün <code>.grad</code>'ına bakmak. Belirti: <code>None</code> (ve uyarı). Düzeltme: <code>retain_grad()</code>.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Bitişik bir tensörün şekli (2, 3, 4). Eleman cinsinden adımları nedir?</p>
+    <button>(1, 2, 6) — her eksen bir önceki eksen kadar büyür</button>
+    <button>(12, 4, 1) — her adım sağdaki eksenlerin çarpımıdır</button>
+    <button>(24, 12, 4) — toplam eleman sayısına bölünerek</button>
+    <button>(4, 3, 2) — şeklin ters sırası alınarak</button>
+    <p class="aciklama">Doğru: (12, 4, 1). s_j = n_{j+1}···n_k: s_3 = 1, s_2 = 4, s_1 = 3·4 = 12. Birinci seçenek sütun öncelikli (Fortran) düzenin adımlarıdır; PyTorch varsayılanı değil. Üçüncü seçenek gerçek bir adım dizisi değil. Dördüncü şeklin sadece ters sırası.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. x = arange(12).reshape(3,4) ve t = x.t(). t[2, 1] elemanı depoda kaçıncı adreste durur (ofset 0)?</p>
+    <button>9 (= 2·4 + 1, x'in adımlarıyla)</button>
+    <button>5 (= 1·4 + 1, bu x[1, 1] elemanı)</button>
+    <button>11 (= son elemanın adresi)</button>
+    <button>6 (= 2·1 + 1·4, t'nin adımlarıyla)</button>
+    <p class="aciklama">Doğru: 6. t için shape (4, 3), stride (1, 4): adres = 0 + 2·1 + 1·4 = 6. Bu, x[1, 2] ile aynı elemandır (1·4 + 2·1 = 6). 9, x'in adımlarını t'ye uygulamak olurdu. 5 ve 11 formüle uymayan sayılardır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">3. x = torch.tensor(3.0, requires_grad=True) iken (x*x).backward() zero_grad yapılmadan iki kez çalıştırılıyor (her seferinde yeni graf). x.grad kaçtır?</p>
+    <button>6, ikinci çağrı birincinin üzerine yazar</button>
+    <button>9, x'in karesi saklanıp kullanılır</button>
+    <button>12, her çağrı 2x = 6 ekler</button>
+    <button>18, 3·6 gibi bir çarpan eklenir</button>
+    <p class="aciklama">Doğru: 12. d(x·x)/dx = 2x = 6; yaprakta .grad toplanır: 6 + 6 = 12. Birinci seçenek üzerine yazmayı varsayar (gerçekte eklenir). 9 ve 18 ilgisiz sayılardır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Hangi kod parçası geri geçişte "modified by an inplace operation" hatası verir? (x yaprak, requires_grad=True)</p>
+    <button>y = x.exp(); y.mul_(2); y.sum().backward()</button>
+    <button>y = x * 2; y.add_(1); y.sum().backward()</button>
+    <button>y = x.detach(); y.add_(1)  (graf kullanılmıyor)</button>
+    <button>with torch.no_grad(): x.add_(1)  (eniyileyici adımı gibi)</button>
+    <p class="aciklama">Doğru: birinci. exp geri geçişte çıktısını saklar (d exp = exp); mul_ çıktıyı yerinde değiştirir; sürüm 0 → 1; backward hata verir. İkincide mul yalnız sabit 2'yi, add hiçbir şey saklamaz; y'nin değeri geri geçişte gerekmez, hata yok. Üçüncüde graf yok. Dördüncüde no_grad içinde yerinde işlem kayıt dışıdır; bilinçli güncelleme budur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Özel bir Function'ın forward'ı (x, k) alıyor; x tensör, k Python sayısı. backward kaç değer döndürmelidir?</p>
+    <button>1: yalnız tensör girdi için gradyan</button>
+    <button>2: x için gradyan, k için None</button>
+    <button>3: ctx, x ve k için birer değer</button>
+    <button>2: x için gradyan, k için sıfır tensörü</button>
+    <p class="aciklama">Doğru: 2 (x için gradyan, k için None). backward, forward'ın her girdisi için bir değer döndürmelidir; tensör olmayan girdi için None. 1 değer eksik olurdu ve hata verir. ctx dönüş değeri değil, ilk argümandır. Sıfır tensörü yerine None verilir; sıfır tensörü k'nın tensör olduğunu ima ederdi.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kaynağa bakmadan yaz.</strong> <code>Sigmoid</code> adlı özel bir <code>autograd.Function</code> yaz (çıktıyı sakla, \(\bar x=\bar y\,y(1-y)\)). <code>gradcheck</code> ile double girdide <code>True</code> almalısın. Sonra <code>backward</code>'da \(y(1-y)\) yerine \(y\) yaz ve <code>False</code> aldığını gör.</li>
+    <li><strong>Bozup ölç.</strong> (a) <code>x.t().view(-1)</code>'i dene ve hata mesajını oku; (b) <code>v = x.view(...)</code> ile yazıp <code>x</code>'in değiştiğini göster; (c) yukarıdaki <code>exp</code> + <code>add_</code> örneğinde <code>_version</code> değerlerini yazdır ve <code>add_</code> yerine <code>b2 = b2 + 1</code> yap: hata kaybolur; (d) aynı şekil için <code>x.stride()</code> ile NumPy'ın <code>arr.strides</code> (bayt) değerlerini karşılaştır: bölme çarpanı <code>itemsize</code>.</li>
+    <li><strong>Medium yazısı.</strong> Başlık: "PyTorch tensörü bir dizi değil, bir bakış açısıdır: stride, view ve sessiz kopya". Üç şekil fikri: (1) depo hücreleri ve transpozenin adres eşlemesi (kendi çizdiğin); (2) \(z=wx+b\) grafı, ileri değerler ve geri gradyanlar iki renkte; (3) sürüm sayacı zaman çizgisi: hatanın nerede doğduğu.</li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="http://blog.ezyang.com/2019/05/pytorch-internals/">PyTorch internals (ezyang)</a> — tensör, depo, adım, dispatch bölümleri ve kısa bir autograd bölümü (sürüm sayacını anlatmaz); bu dersin 1. ve 6. bölümü.</li>
+    <li><a href="https://dlsyscourse.org/">CMU 10-414/714 Deep Learning Systems</a> — otomatik türev ve hesap grafı dersleri (tensör düzeni ve autograd tasarımı).</li>
+    <li><a href="https://github.com/karpathy/micrograd">micrograd (Karpathy)</a> — Ders 5'in motoruyla karşılaştır: aynı fikir, skaler düzeyde.</li>
+  </ul>
+  <p>Resmî PyTorch belgesinin "Autograd mechanics", "Extending PyTorch" ve <code>torch.autograd.gradcheck</code> sayfaları bu dersin API doğrulamasının dayanağıdır; bu kurs listesinde bağlantı olarak yoktur, adıyla aratabilirsin.</p>
+  <p class="kutu">Takıldığın yeri Claude'a sor: "Ders 24, şu adımı anlamadım". Öğretmenin o; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0023-kayip-yuzeyi-keskinlik-grokking.html">← Kayıp yüzeyi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0025-module-dataloader-egitim-dongusu.html">nn.Module, DataLoader ve eğitim döngüsü →</a>
+</nav>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,865 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 17 — LayerNorm, GroupNorm ve RMSNorm</title>
+<link rel="stylesheet" href="../assets/ders.css">
+<script src="../assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0016-batchnorm.html">← Batch Normalization</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0018-artik-baglantilar.html">Artık bağlantılar →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 4 · Ders 17 / 30</p>
+  <h1>LayerNorm, GroupNorm ve RMSNorm</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> BatchNorm, LayerNorm, InstanceNorm ve GroupNorm'un yalnız "hangi eksenler üzerinden istatistik alınır" sorusunda ayrıldığını gösterirsin; LayerNorm ve RMSNorm'u geri geçişiyle birlikte NumPy'da yazarsın; ağırlık ölçeği değişmezliğini ve etkin öğrenme oranını türetirsin; pre-norm ile post-norm farkını açıklarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 16): Evrişim çıkışı \((N,C,H,W)\) olan bir katmanda BatchNorm, her kanalın ortalamasını kaç değerden hesaplar?</summary><p>\(m = N\cdot H\cdot W\) değerden. İstatistik kanal dışındaki bütün eksenler (batch, yükseklik, genişlik) üzerinden alınır. Kanal başına bir \(\mu\), bir \(\sigma^2\), bir \(\gamma\), bir \(\beta\) vardır.</p></details>
+  <details><summary>Soru 2 (Ders 16): Batch boyutu küçülünce BatchNorm neden bozulur?</summary><p>İstatistik \(m\) örnekten <em>tahmin</em> edilir. Gauss veride varyans tahmininin göreli hatası \(\sqrt{2/(m-1)}\)'dir; \(m\) küçükse hata büyüktür. Ayrıca eğitimdeki gürültülü batch istatistiği ile çıkarımdaki hareketli ortalama arasındaki fark büyür.</p></details>
+  <details><summary>Soru 3 (Ders 4): Bir değişken kayba iki ayrı yoldan etki ediyorsa türevler nasıl birleştirilir?</summary><p>Toplanır. Her yol için yerel türevler zincir kuralıyla çarpılır; yolların katkıları toplanır. Ders 16'da \(x_i\)'nin üç yolu (doğrudan, \(\mu\) üzerinden, \(\sigma\) üzerinden) bu yüzden toplandı. Bu derste de aynı kural işleyecek.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 16'da BatchNorm'un gücünü ve zayıflıklarını gördün. Zayıflıkların hepsi tek bir noktadan çıkar: istatistik <strong>batch'teki öbür örneklerden</strong> hesaplanır.</p>
+  <ul>
+    <li><strong>Küçük batch.</strong> Tespit ve bölütlemede görüntüler büyüktür; GPU başına 1-2 görüntü sığar. İstatistik gürültülü olur (Ders 16, Şekil 5).</li>
+    <li><strong>Eğitim ile çıkarım farklı.</strong> Eğitimde batch istatistiği, çıkarımda hareketli ortalama. İki mod iki ayrı fonksiyondur; <code>eval()</code> unutmak sessiz hata üretir.</li>
+    <li><strong>Diziler.</strong> Metinde cümle uzunlukları farklıdır, dolgu (padding) vardır. Özyinelemeli (recurrent) ağda her zaman adımı için ayrı istatistik gerekir. Üretken (autoregressive) dil modelinde istatistik zaman ekseninden geçerse gelecekteki tokenlerin bilgisi şimdiki tokene sızar.</li>
+    <li><strong>Örnekler birbirine bağlı.</strong> Çıkış, batch'in bileşimine bağlıdır. Gradyan hesabı da bu yüzden batch'e bağımlıdır.</li>
+  </ul>
+  <p>Çözüm: istatistiği <em>tek bir örneğin içinden</em> hesapla. Bu ders bu fikrin üç sürümünü anlatır:</p>
+  <ul>
+    <li><strong>LayerNorm</strong> (Ba, Kiros ve Hinton, 2016): bir örneğin bütün özellikleri üzerinden. Transformer'ların ve dil modellerinin standardı.</li>
+    <li><strong>GroupNorm</strong> (Wu ve He, 2018): bir örneğin kanal <em>grupları</em> üzerinden. Küçük batch'li görüntü işlemede BatchNorm'a alternatif.</li>
+    <li><strong>RMSNorm</strong> (Zhang ve Sennrich, 2019): LayerNorm'dan ortalama çıkarmayı atar. Güncel büyük dil modellerinde yaygın.</li>
+  </ul>
+  <p>Hepsinin matematiği Ders 16'daki ile aynıdır. Fark yalnız "toplamı hangi indislerin üzerinden alıyoruz" sorusunda. Bu yüzden ders, önce bu ortak çerçeveyi kurar.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Her normalizasyon üç parçadır:</p>
+  <ol>
+    <li>Bir <strong>istatistik kümesi</strong> \(S\) seç (tensörün hangi elemanları bir arada ortalanır).</li>
+    <li>\(S\) üzerinden \(\mu_S\) ve \(\sigma_S^2\) hesapla; her elemandan \(\mu_S\) çıkar, \(\sqrt{\sigma_S^2+\epsilon}\)'ye böl.</li>
+    <li>Öğrenilebilir ölçek \(\gamma\) ve kayma \(\beta\) ile yeniden ölçekle (Ders 16'daki neden aynı: ifade gücünü korumak).</li>
+  </ol>
+  <p>Yöntemleri yalnız adım 1 ayırır. Şekil 1, \((N,C,H,W)\) tensöründe tek bir istatistiğin hangi elemanlardan hesaplandığını gösterir. Her hücre bir (örnek, kanal) çiftidir; hücrenin içinde \(H\times W\) konum vardır.</p>
+  <figure>
+    <svg viewBox="0 0 640 232" role="img" aria-label="Batch, Layer, Instance ve Group normalizasyonunun istatistik kümeleri">
+      <text x="70" y="24" text-anchor="middle" font-weight="700">BatchNorm</text>
+      <text x="70" y="42" text-anchor="middle" class="kucuk soluk">|S| = N·H·W</text>
+      <rect class="kutu" x="10" y="62" width="20" height="18"/>
+      <rect class="kutu" x="30" y="62" width="20" height="18"/>
+      <rect class="zemin1" x="50" y="62" width="20" height="18"/>
+      <rect class="kutu" x="70" y="62" width="20" height="18"/>
+      <rect class="kutu" x="90" y="62" width="20" height="18"/>
+      <rect class="kutu" x="110" y="62" width="20" height="18"/>
+      <rect class="kutu" x="10" y="80" width="20" height="18"/>
+      <rect class="kutu" x="30" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="50" y="80" width="20" height="18"/>
+      <rect class="kutu" x="70" y="80" width="20" height="18"/>
+      <rect class="kutu" x="90" y="80" width="20" height="18"/>
+      <rect class="kutu" x="110" y="80" width="20" height="18"/>
+      <rect class="kutu" x="10" y="98" width="20" height="18"/>
+      <rect class="kutu" x="30" y="98" width="20" height="18"/>
+      <rect class="zemin1" x="50" y="98" width="20" height="18"/>
+      <rect class="kutu" x="70" y="98" width="20" height="18"/>
+      <rect class="kutu" x="90" y="98" width="20" height="18"/>
+      <rect class="kutu" x="110" y="98" width="20" height="18"/>
+      <rect class="kutu" x="10" y="116" width="20" height="18"/>
+      <rect class="kutu" x="30" y="116" width="20" height="18"/>
+      <rect class="zemin1" x="50" y="116" width="20" height="18"/>
+      <rect class="kutu" x="70" y="116" width="20" height="18"/>
+      <rect class="kutu" x="90" y="116" width="20" height="18"/>
+      <rect class="kutu" x="110" y="116" width="20" height="18"/>
+      <text x="70" y="156" text-anchor="middle" class="kucuk">kanal başına</text>
+      <text x="70" y="172" text-anchor="middle" class="kucuk">batch'e bağlı</text>
+      <text x="228" y="24" text-anchor="middle" font-weight="700">LayerNorm</text>
+      <text x="228" y="42" text-anchor="middle" class="kucuk soluk">|S| = C·H·W</text>
+      <rect class="kutu" x="168" y="62" width="20" height="18"/>
+      <rect class="kutu" x="188" y="62" width="20" height="18"/>
+      <rect class="kutu" x="208" y="62" width="20" height="18"/>
+      <rect class="kutu" x="228" y="62" width="20" height="18"/>
+      <rect class="kutu" x="248" y="62" width="20" height="18"/>
+      <rect class="kutu" x="268" y="62" width="20" height="18"/>
+      <rect class="zemin1" x="168" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="188" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="208" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="228" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="248" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="268" y="80" width="20" height="18"/>
+      <rect class="kutu" x="168" y="98" width="20" height="18"/>
+      <rect class="kutu" x="188" y="98" width="20" height="18"/>
+      <rect class="kutu" x="208" y="98" width="20" height="18"/>
+      <rect class="kutu" x="228" y="98" width="20" height="18"/>
+      <rect class="kutu" x="248" y="98" width="20" height="18"/>
+      <rect class="kutu" x="268" y="98" width="20" height="18"/>
+      <rect class="kutu" x="168" y="116" width="20" height="18"/>
+      <rect class="kutu" x="188" y="116" width="20" height="18"/>
+      <rect class="kutu" x="208" y="116" width="20" height="18"/>
+      <rect class="kutu" x="228" y="116" width="20" height="18"/>
+      <rect class="kutu" x="248" y="116" width="20" height="18"/>
+      <rect class="kutu" x="268" y="116" width="20" height="18"/>
+      <text x="228" y="156" text-anchor="middle" class="kucuk">örnek başına</text>
+      <text x="228" y="172" text-anchor="middle" class="kucuk">batch'ten bağımsız</text>
+      <text x="386" y="24" text-anchor="middle" font-weight="700">InstanceNorm</text>
+      <text x="386" y="42" text-anchor="middle" class="kucuk soluk">|S| = H·W</text>
+      <rect class="kutu" x="326" y="62" width="20" height="18"/>
+      <rect class="kutu" x="346" y="62" width="20" height="18"/>
+      <rect class="kutu" x="366" y="62" width="20" height="18"/>
+      <rect class="kutu" x="386" y="62" width="20" height="18"/>
+      <rect class="kutu" x="406" y="62" width="20" height="18"/>
+      <rect class="kutu" x="426" y="62" width="20" height="18"/>
+      <rect class="kutu" x="326" y="80" width="20" height="18"/>
+      <rect class="kutu" x="346" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="366" y="80" width="20" height="18"/>
+      <rect class="kutu" x="386" y="80" width="20" height="18"/>
+      <rect class="kutu" x="406" y="80" width="20" height="18"/>
+      <rect class="kutu" x="426" y="80" width="20" height="18"/>
+      <rect class="kutu" x="326" y="98" width="20" height="18"/>
+      <rect class="kutu" x="346" y="98" width="20" height="18"/>
+      <rect class="kutu" x="366" y="98" width="20" height="18"/>
+      <rect class="kutu" x="386" y="98" width="20" height="18"/>
+      <rect class="kutu" x="406" y="98" width="20" height="18"/>
+      <rect class="kutu" x="426" y="98" width="20" height="18"/>
+      <rect class="kutu" x="326" y="116" width="20" height="18"/>
+      <rect class="kutu" x="346" y="116" width="20" height="18"/>
+      <rect class="kutu" x="366" y="116" width="20" height="18"/>
+      <rect class="kutu" x="386" y="116" width="20" height="18"/>
+      <rect class="kutu" x="406" y="116" width="20" height="18"/>
+      <rect class="kutu" x="426" y="116" width="20" height="18"/>
+      <text x="386" y="156" text-anchor="middle" class="kucuk">(örnek, kanal) başına</text>
+      <text x="386" y="172" text-anchor="middle" class="kucuk">batch'ten bağımsız</text>
+      <text x="544" y="24" text-anchor="middle" font-weight="700">GroupNorm (G=2)</text>
+      <text x="544" y="42" text-anchor="middle" class="kucuk soluk">|S| = (C/G)·H·W</text>
+      <rect class="kutu" x="484" y="62" width="20" height="18"/>
+      <rect class="kutu" x="504" y="62" width="20" height="18"/>
+      <rect class="kutu" x="524" y="62" width="20" height="18"/>
+      <rect class="kutu" x="544" y="62" width="20" height="18"/>
+      <rect class="kutu" x="564" y="62" width="20" height="18"/>
+      <rect class="kutu" x="584" y="62" width="20" height="18"/>
+      <rect class="zemin1" x="484" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="504" y="80" width="20" height="18"/>
+      <rect class="zemin1" x="524" y="80" width="20" height="18"/>
+      <rect class="zemin2" x="544" y="80" width="20" height="18"/>
+      <rect class="zemin2" x="564" y="80" width="20" height="18"/>
+      <rect class="zemin2" x="584" y="80" width="20" height="18"/>
+      <rect class="kutu" x="484" y="98" width="20" height="18"/>
+      <rect class="kutu" x="504" y="98" width="20" height="18"/>
+      <rect class="kutu" x="524" y="98" width="20" height="18"/>
+      <rect class="kutu" x="544" y="98" width="20" height="18"/>
+      <rect class="kutu" x="564" y="98" width="20" height="18"/>
+      <rect class="kutu" x="584" y="98" width="20" height="18"/>
+      <rect class="kutu" x="484" y="116" width="20" height="18"/>
+      <rect class="kutu" x="504" y="116" width="20" height="18"/>
+      <rect class="kutu" x="524" y="116" width="20" height="18"/>
+      <rect class="kutu" x="544" y="116" width="20" height="18"/>
+      <rect class="kutu" x="564" y="116" width="20" height="18"/>
+      <rect class="kutu" x="584" y="116" width="20" height="18"/>
+      <text x="544" y="156" text-anchor="middle" class="kucuk">(örnek, grup) başına</text>
+      <text x="544" y="172" text-anchor="middle" class="kucuk">batch'ten bağımsız</text>
+      <text x="10" y="218" class="kucuk soluk">satır: örnek (N=4) · sütun: kanal (C=6) · her hücre H×W konum</text>
+    </svg>
+    <figcaption>Şekil 1. Aynı tensör, dört istatistik kümesi. Renkli hücreler tek bir \(\mu,\sigma^2\) çiftine girer. BatchNorm sütun boyunca, LayerNorm satır boyunca, InstanceNorm tek hücre içinde, GroupNorm satırın bir diliminde ortalar. GroupNorm'da iki renk iki ayrı istatistiktir.</figcaption>
+  </figure>
+  <p>Şekilden üç çıkarım:</p>
+  <ul>
+    <li>BatchNorm'un kümesi \(n\) eksenini içerir; öbür üçünün kümesi içermez. Bu yüzden öbür üçü batch'ten bağımsızdır.</li>
+    <li>LayerNorm = tek grup (\(G=1\)) GroupNorm. InstanceNorm = her kanal ayrı grup (\(G=C\)) GroupNorm.</li>
+    <li>Kümenin boyutu \(|S|\) istatistiğin güvenilirliğini belirler. InstanceNorm'da \(|S|=H\cdot W\) küçüktür; tam bağlı katmanda \(H=W=1\) olduğundan InstanceNorm sıfır bilgi bırakır (aşağıda göreceksin).</li>
+  </ul>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Ortak çerçeve</h3>
+  <p>\(S\) kümesindeki elemanlar \(x_j,\ j\in S\) ve \(|S|=m\) olsun. Ders 16'daki gibi:</p>
+  \[ \mu_S = \frac1m\sum_{j\in S}x_j,\qquad \sigma_S^2=\frac1m\sum_{j\in S}(x_j-\mu_S)^2,\qquad \hat{x}_j=\frac{x_j-\mu_S}{\sqrt{\sigma_S^2+\epsilon}},\qquad y_j=\gamma\,\hat{x}_j+\beta \]
+  <p>Aşağıdaki tablo her yöntemin \(S\)'sini, istatistik sayısını ve \(\gamma,\beta\) şeklini verir (\(\gamma,\beta\) \(S\)'den bağımsız olarak aşağıdaki eksende öğrenilir).</p>
+  <table>
+    <tr><th>Yöntem</th><th>\(S\) (tek istatistik)</th><th>\(|S|\)</th><th>İstatistik sayısı</th><th>\(\gamma,\beta\) şekli</th><th>Batch'e bağlı mı</th></tr>
+    <tr><td>BatchNorm</td><td>sabit \(c\); tüm \(n,h,w\)</td><td>\(NHW\)</td><td>\(C\)</td><td>\(C\)</td><td>evet</td></tr>
+    <tr><td>LayerNorm (görüntü)</td><td>sabit \(n\); tüm \(c,h,w\)</td><td>\(CHW\)</td><td>\(N\)</td><td>\(C\times H\times W\) ya da \(C\)</td><td>hayır</td></tr>
+    <tr><td>InstanceNorm</td><td>sabit \(n,c\); tüm \(h,w\)</td><td>\(HW\)</td><td>\(NC\)</td><td>\(C\) (isteğe bağlı)</td><td>hayır</td></tr>
+    <tr><td>GroupNorm</td><td>sabit \(n\), grup \(g\); grubun kanalları ve tüm \(h,w\)</td><td>\((C/G)HW\)</td><td>\(NG\)</td><td>\(C\)</td><td>hayır</td></tr>
+    <tr><td>LayerNorm (dizi)</td><td>sabit \((b,t)\); tüm \(d\)</td><td>\(D\)</td><td>\(B\cdot T\)</td><td>\(D\)</td><td>hayır</td></tr>
+  </table>
+  <p>Not: PyTorch'ta <code>nn.LayerNorm(normalized_shape)</code> son eksenler üzerinden normalleştirir ve \(\gamma,\beta\) <code>normalized_shape</code> şeklindedir (eleman başına). <code>nn.GroupNorm(G, C)</code> ise kanal başına \(\gamma,\beta\) kullanır. Dizilerde (transformer) tablonun son satırı geçerlidir: her token kendi \(D\) boyutlu vektörü üzerinden normalleşir.</p>
+
+  <h3>2. LayerNorm</h3>
+  <p>Tek bir örnek, \(D\) özellik: \(x\in\mathbb{R}^D\).</p>
+  \[ \mu=\frac1D\sum_{j=1}^{D}x_j,\qquad \sigma^2=\frac1D\sum_{j=1}^{D}(x_j-\mu)^2,\qquad y_j=\gamma_j\,\frac{x_j-\mu}{\sqrt{\sigma^2+\epsilon}}+\beta_j \]
+  <p>Burada \(\gamma_j,\beta_j\) özellik başına öğrenilir (BatchNorm'daki kanal başına parametrenin karşılığı; makalede kazanç \(g\) ve sapma \(b\) adını taşır). Makalenin formülünde \(\epsilon\) yoktur; PyTorch \(10^{-5}\) ekler. Makale normalizasyonu doğrusal katmanın toplam girdisine, aktivasyondan önce uygular. \(\mu\) ve \(\sigma^2\) yalnız bu örneğin değerlerinden gelir. Sonuçlar:</p>
+  <ul>
+    <li>Çıkış, batch'teki öbür örneklerden bağımsızdır. Batch boyutu 1 olabilir.</li>
+    <li>Eğitimde ve çıkarımda <strong>aynı</strong> formül uygulanır. Hareketli ortalama yoktur; <code>train()</code>/<code>eval()</code> farkı yoktur.</li>
+    <li>Bedeli: çıkarımda istatistik her örnek için yeniden hesaplanır. BatchNorm'un çıkarımda doğrusal katmana katlanması (Ders 16, bölüm 3) LayerNorm'da <em>yapılamaz</em>.</li>
+  </ul>
+  <p><strong>Geri geçiş.</strong> Ders 16, bölüm 4'teki türetme hiçbir yerde "\(i\) batch örneğidir" demedi. Yalnız şunu kullandı: \(m\) elemanlı bir küme üzerinde \(\mu\), \(v\), \(s\) hesaplanıyor ve toplamlar bu küme üzerinde alınıyor. Sözlük: \(i\to j\), \(m\to D\), toplamlar \(j=1..D\) üzerinden. \(\hat g_j=\gamma_j g_j\) ile (\(g_j=\partial L/\partial y_j\)):</p>
+  \[ \frac{\partial L}{\partial x_j}=s\Big[\hat g_j-\frac1D\sum_{k=1}^{D}\hat g_k-\hat{x}_j\,\frac1D\sum_{k=1}^{D}\hat g_k\hat{x}_k\Big],\qquad s=\frac{1}{\sqrt{\sigma^2+\epsilon}} \]
+  <p>Parametre gradyanlarında toplam, <em>öbür</em> eksenler üzerinden alınır (örnekler, tokenler): \(\partial L/\partial\gamma_j=\sum_{n,t}g_{n,t,j}\,\hat{x}_{n,t,j}\) ve \(\partial L/\partial\beta_j=\sum_{n,t}g_{n,t,j}\).</p>
+  <p>Bu formülün bir yorumu daha var. Geri geçiş \(J^\top\hat g\) çarpımını verir (\(J=\partial\hat{x}/\partial x\)). Formülü \(\hat g\)'nin doğrusal fonksiyonu olarak yazarsak matris çıkar; matris simetrik olduğundan \(J=J^\top\):</p>
+  \[ \frac{\partial \hat{x}}{\partial x} = s\Big(I-\frac1D\mathbf{1}\mathbf{1}^\top-\frac1D\,\hat{x}\hat{x}^\top\Big)=s\,P \]
+  <p>Burada \(\mathbf 1\) bütün elemanları 1 olan vektördür. \(\epsilon=0\) için \(\sum_j\hat{x}_j=0\) ve \(\|\hat{x}\|^2=D\) olduğundan \(u=\mathbf 1/\sqrt D\) ve \(v=\hat{x}/\sqrt D\) birbirine dik birim vektörlerdir. \(P=I-uu^\top-vv^\top\) bu iki yönü söküp atan bir <strong>dik iz düşümdür</strong> (\(P^2=P\), normu 1). Yani LayerNorm'un Jacobian'ı, iki yönü (sabit kaydırma ve çıkışın kendi yönü) siler ve \(1/\sigma\) ile ölçekler. Bölüm 7'de buna ihtiyaç duyacağız.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>LayerNorm: \(y=\gamma\odot(x-\mu)/\sqrt{\sigma^2+\epsilon}+\beta\), istatistik örnek içinden. Geri geçiş Ders 16'daki formülün aynısıdır; toplamlar özellik ekseni üzerindedir. Jacobian'ı \(s\,P\); \(P\) bir dik iz düşüm. Eğitim ve çıkarım aynıdır.</div>
+
+  <h3>3. GroupNorm</h3>
+  <p>Kanalları ardışık \(G\) gruba böl; her grupta \(C/G\) kanal vardır (\(C\), \(G\)'ye tam bölünmelidir). Örnek \(n\) ve grup \(g\) için:</p>
+  \[ \mu_{n,g}=\frac{1}{(C/G)HW}\sum_{c\in g}\sum_{h,w}x_{n,c,h,w},\qquad \hat{x}_{n,c,h,w}=\frac{x_{n,c,h,w}-\mu_{n,g(c)}}{\sqrt{\sigma^2_{n,g(c)}+\epsilon}},\qquad y=\gamma_c\hat{x}+\beta_c \]
+  <p>\(g(c)\) kanal \(c\)'nin grubudur. \(\gamma_c,\beta_c\) kanal başınadır. Uç durumlar: \(G=1\) için istatistik kümesi LayerNorm'unki olur (fark: \(\gamma,\beta\) kanal başına); \(G=C\) için InstanceNorm olur.</p>
+  <p>Wu ve He (2018) varsayılan olarak \(G=32\) kullandı. Sezgileri: SIFT ve HOG gibi klasik öznitelikler zaten grup grup normalleştirilir; derin ağın kanalları da frekans, şekil, aydınlatma, doku gibi etkenlere göre gruplanabilir (ör. bir filtre ile yatay aynası benzer yanıt dağılımı verir). Grup içi istatistik bu benzer kanalları birlikte ölçekler. Makale GroupNorm'un hata oranının batch boyutundan neredeyse bağımsız kaldığını, BatchNorm'un ise batch küçülünce belirgin kötüleştiğini bildirir: ImageNet'te ResNet-50, GPU başına 2 görüntüyle GroupNorm %24,1, BatchNorm %34,7 hata verir (32'den 2'ye kadar GroupNorm %24,0-24,2 arasında kalır). Geri geçiş: LayerNorm formülü, her (örnek, grup) kümesi için ayrı uygulanır (kümeler birbirinden ayrık olduğundan sonuçlar bağımsızdır).</p>
+  <p><strong>InstanceNorm</strong> (Ulyanov ve ark., 2016) \(S=\{(h,w)\}\) üzerinden, her (örnek, kanal) çifti için hesaplar. Stil aktarımı ve görüntü üretiminde kullanılır: bir görüntünün kanal başına kontrast ve ortalamasını silmek, stili silmek gibidir. Sınıflandırmada nadiren tercih edilir: kanalın küresel ortalaması sınıf bilgisi taşıyabilir ve InstanceNorm onu siler.</p>
+
+  <h3>4. RMSNorm</h3>
+  <p>LayerNorm iki iş yapar: ortalamayı çıkarır (yeniden ortalama, re-centering) ve ölçeği standartlaştırır (yeniden ölçekleme, re-scaling). Zhang ve Sennrich (2019) birincinin gereksiz olduğunu, asıl yararın ölçek değişmezliğinden geldiğini savundu ve ortalamayı attı:</p>
+  \[ \mathrm{RMS}(x)=\sqrt{\frac1D\sum_{j=1}^{D}x_j^2+\epsilon},\qquad y_j=\gamma_j\,\frac{x_j}{\mathrm{RMS}(x)} \]
+  <p>(RMS: kök ortalama kare, root mean square). Genelde \(\beta\) yoktur. LayerNorm ile ilişki için bir özdeşlik gerekli:</p>
+  \[ \frac1D\sum_j x_j^2=\sigma^2+\mu^2 \]
+  <p>İspat: \(\sum_j(x_j-\mu)^2=\sum_j x_j^2-2\mu\sum_j x_j+D\mu^2\). \(\sum_j x_j=D\mu\) olduğundan orta terim \(-2D\mu^2\) olur; toplam \(\sum_j x_j^2-D\mu^2\). \(D\)'ye bölünce \(\sigma^2=\frac1D\sum_j x_j^2-\mu^2\). Yani \(\mathrm{RMS}^2=\sigma^2+\mu^2+\epsilon\). Sonuçlar:</p>
+  <ul>
+    <li>\(\mu=0\) ise \(\mathrm{RMS}=\sigma\) ve RMSNorm \(=\) LayerNorm (\(\beta=0\) ile). Kodda doğrulayacağız.</li>
+    <li>\(\mu\neq0\) ise RMSNorm, vektörün ortalama bileşenini <em>korur</em>: çıktının ortalaması 0 değildir.</li>
+    <li>Hesap: bir azaltma (reduction) ve bir çıkarma işlemi daha az. Makale çeşitli modellerde çalışma süresinde %7 ile %64 arasında kısalma bildirir; kazanç modele ve uygulamaya bağlıdır.</li>
+  </ul>
+  <p>Makaleyle üç ayrıntı. (1) Makalenin formülünde \(\epsilon\) yoktur: \(\mathrm{RMS}(a)=\sqrt{\frac1n\sum_i a_i^2}\); \(\epsilon\) sıfıra bölmeyi önlemek için uygulamalarda eklenir. (2) Sapma isteğe bağlıdır: katman \(y=f\big(\frac{Wx}{\mathrm{RMS}(a)}\odot g+b\big)\) biçimindedir; \(b\) normalizasyondan sonra eklenir (\(g\) bizim \(\gamma\)'mızdır). (3) Gerekçe: yazarlar ortalama çıkarmanın gizli durumların ve gradyanların varyansını azaltmadığını, LayerNorm'un başarısını yeniden ölçeklemeye karşı değişmezliğin açıkladığını savunur; yeniden ortalamaya karşı değişmezliği "vazgeçilebilir" sayar. Bu bir varsayımdır; makale onu deneyle destekler, ispatlamaz.</p>
+  <p><strong>pRMSNorm.</strong> Makale ikinci bir sürüm önerir: RMS'yi yalnız ilk \(p\%\) elemandan tahmin et, \(\overline{\mathrm{RMS}}(a)=\sqrt{\frac1k\sum_{i=1}^{k}a_i^2}\), \(k=\lceil n\cdot p\rceil\). Deneylerin çoğunda \(p=\%6{,}25\) kullanılır. Fikir: elemanlar bağımsız ve benzer dağılımlıysa kısmi örnek RMS'yi yeterince iyi tahmin eder. Makale bu sürümün beklenen hız kazancını her zaman vermediğini de bildirir.</p>
+  <p><strong>Geri geçiş.</strong> \(r=(\overline{x^2}+\epsilon)^{-1/2}\) olsun, \(\overline{x^2}=\frac1D\sum_j x_j^2\); \(\tilde x_j=x_j r\); \(y_j=\gamma_j\tilde x_j\); \(\hat g_j=\gamma_j g_j\). Adımlar:</p>
+  <ol class="adim">
+    <li>\(\tilde x_j=x_j\,r\) bir çarpımdır. \(x_i\) iki yoldan etkiler: doğrudan (\(\tilde x_i\) içinde) ve \(r\) üzerinden (bütün \(\tilde x_j\)'lerde). Toplanır.</li>
+    <li>Doğrudan yol: \(\partial\tilde x_i/\partial x_i|_{r\text{ sabit}}=r\). Katkı: \(\hat g_i\,r\).</li>
+    <li>\(r\) yolu: \(\partial\tilde x_j/\partial r=x_j\). Katkı \(\sum_j\hat g_j x_j\) ile \(\partial r/\partial x_i\) çarpımı.</li>
+    <li>\(\partial r/\partial x_i\): \(r=(\overline{x^2}+\epsilon)^{-1/2}\), \(\dfrac{\partial r}{\partial\overline{x^2}}=-\tfrac12(\overline{x^2}+\epsilon)^{-3/2}=-\tfrac12 r^3\), \(\dfrac{\partial\overline{x^2}}{\partial x_i}=\dfrac{2x_i}{D}\). Zincir: \(\dfrac{\partial r}{\partial x_i}=-\dfrac{r^3x_i}{D}\).</li>
+    <li>Topla: \(\dfrac{\partial L}{\partial x_i}=\hat g_i\,r-\dfrac{r^3x_i}{D}\sum_j\hat g_jx_j\).</li>
+    <li>Sadeleştir. \(x_j=\tilde x_j/r\) yazılırsa \(r^3x_i\sum_j\hat g_jx_j=r^3\cdot\dfrac{\tilde x_i}{r}\cdot\dfrac{1}{r}\sum_j\hat g_j\tilde x_j=r\,\tilde x_i\sum_j\hat g_j\tilde x_j\).</li>
+  </ol>
+  \[ \frac{\partial L}{\partial x_i}=r\Big[\hat g_i-\tilde x_i\,\frac1D\sum_{j=1}^{D}\hat g_j\tilde x_j\Big],\qquad \frac{\partial L}{\partial\gamma_j}=\sum_{n,t}g_{n,t,j}\,\tilde x_{n,t,j} \]
+  <p>LayerNorm formülüyle karşılaştır: LayerNorm'da bir terim fazla vardı, \(-\frac1D\sum_j\hat g_j\) (gradyanın ortalaması çıkarılır). RMSNorm'da yok, çünkü ileri geçişte ortalama çıkarılmadı. Jacobian: \(r\,(I-\tilde x\tilde x^\top/D)\); bu da bir dik iz düşümdür (yalnız \(\tilde x\) yönünü siler, çünkü \(\|\tilde x\|^2=D\) ve \(\epsilon=0\)).</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>RMSNorm: \(y=\gamma\odot x/\mathrm{RMS}(x)\). Geri geçiş: \(r[\hat g-\tilde x\,\overline{\hat g\tilde x}]\). LayerNorm'dan farkı: ortalama çıkarma yok, gradyandan ortalama çıkarma yok. Özdeşlik: \(\mathrm{RMS}^2=\sigma^2+\mu^2\).</div>
+
+  <h3>5. Eğitim ve çıkarımda aynı davranış</h3>
+  <p>LayerNorm, GroupNorm, InstanceNorm ve RMSNorm hareketli ortalama tutmaz. Tek bir örnek, tek bir ileri geçişle normalleşir. Sonuçları:</p>
+  <ul>
+    <li><code>model.train()</code> ile <code>model.eval()</code> bu katmanların çıktısını değiştirmez (değişen yalnız dropout gibi öbür katmanlardır).</li>
+    <li>Örnek sayısı 1 olabilir; padding'li ya da farklı uzunlukta diziler sorun çıkarmaz (dolgu konumları yalnız kendi tokenlerinin istatistiğini etkiler).</li>
+    <li>Dağıtık eğitimde SyncBatchNorm gibi bir ek iletişim gerekmez.</li>
+  </ul>
+
+  <h3>6. Ağırlık ölçeğine değişmezlik ve etkin öğrenme oranı</h3>
+  <p>Bir doğrusal katmanın ardından normalizasyon gelsin: \(z=Wx\), \(y=\mathrm{Norm}(z)\). \(W\)'yu \(a>0\) ile çarpalım. \(z\to az\); ortalama \(\mu\to a\mu\); standart sapma \(\sigma\to a\sigma\). \(\epsilon=0\) alınırsa:</p>
+  \[ \frac{az-a\mu}{a\sigma}=\frac{z-\mu}{\sigma}\quad\Rightarrow\quad \mathrm{Norm}(aWx)=\mathrm{Norm}(Wx) \]
+  <p>RMSNorm için \(\mathrm{RMS}(az)=a\,\mathrm{RMS}(z)\) olduğundan aynı sonuç. Yani kayıp \(L(W)\), \(W\)'nun <em>ölçeğine</em> bağlı değildir: \(L(aW)=L(W)\) (\(\epsilon\) çok küçük olduğu sürece). Üç sonuç türetelim.</p>
+  <ol class="adim">
+    <li><strong>Gradyan \(W\)'ya diktir.</strong> \(a\)'ya göre türev alalım: \(\dfrac{d}{da}L(aW)=\langle\nabla L(aW),W\rangle\) (zincir kuralı). \(L(aW)\) \(a\)'dan bağımsız olduğundan türev sıfırdır. \(a=1\) için \(\langle\nabla L(W),W\rangle=0\).</li>
+    <li><strong>Gradyan ölçekle ters orantılıdır.</strong> \(L(aW)=L(W)\) eşitliğinin her iki yanını \(W\)'ya göre türet: sol tarafta zincir kuralı \(a\) çarpanı verir: \(a\,\nabla L(aW)=\nabla L(W)\). Yani \(\nabla L(aW)=\nabla L(W)/a\). Ağırlık iki katına çıkarsa gradyan yarıya iner.</li>
+    <li><strong>SGD ile ağırlık normu büyür.</strong> Adım: \(W'=W-\eta\nabla L(W)\). Adım 1'e göre \(\nabla L\perp W\) olduğundan Pisagor: \(\|W'\|^2=\|W\|^2+\eta^2\|\nabla L(W)\|^2\ge\|W\|^2\). Norm hiç azalmaz; her adımda \(\eta^2\|\nabla L\|^2\) kadar artar. (Düz SGD için geçerli; momentum ve ağırlık sönümü bunu değiştirir.)</li>
+  </ol>
+  <p><strong>Etkin öğrenme oranı.</strong> \(\hat W=W/\|W\|\) birim yönü olsun. Adım 2'de \(a=1/\|W\|\) alırsak \(\nabla L(\hat W)=\|W\|\,\nabla L(W)\), yani \(\nabla L(W)=\nabla L(\hat W)/\|W\|\). Adımın boyu \(\eta\|\nabla L(W)\|=\eta\|\nabla L(\hat W)\|/\|W\|\). Yön değişimi (açı \(\Delta\varphi\); parametre simgesi \(\theta\) ile karışmasın diye \(\varphi\)) yaklaşık adım boyunun \(\|W\|\)'ya oranıdır:</p>
+  \[ \Delta\varphi\approx\frac{\eta\,\|\nabla L(\hat W)\|}{\|W\|^2}\quad\Rightarrow\quad \eta_{\text{etkin}}=\frac{\eta}{\|W\|^2} \]
+  <p>Yani ağırlık normu büyüdükçe yön değişimi küçülür: öğrenme oranı kendiliğinden azalır. Bu, ağırlık sönümünün (Ders 12) normalizasyonlu ağlarda neden "öğrenme oranını ayarlayan" bir mekanizma gibi davrandığının da nedenidir: sönüm normu geri çeker, norm ile etkin oran dengeye gelir. Bu dengenin kuramı bu derste türetilmez. Kaynak: LayerNorm makalesi (Bölüm 5.2.2) ağırlık vektörünün büyümesiyle "örtük öğrenme oranı azalması"nı Fisher bilgisi üzerinden gösterir; RMSNorm makalesi (Bölüm 4.2) gradyanın ağırlık ölçeğiyle ters orantılı olmasını "örtük öğrenme oranı uyarlayıcısı" diye adlandırır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>Normalizasyondan önceki \(W\) için \(L(aW)=L(W)\); \(\nabla L\perp W\); \(\nabla L(aW)=\nabla L(W)/a\). Düz SGD'de \(\|W\|\) hiç azalmaz: \(\|W'\|^2=\|W\|^2+\eta^2\|\nabla L\|^2\). Etkin öğrenme oranı \(\eta/\|W\|^2\).</div>
+  <p>Bu değişmezlik <em>yalnız normalizasyondan önceki ağırlıklar</em> için geçerlidir. \(\gamma\), \(\beta\), son sınıflandırma katmanı ve normalizasyonsuz katmanların ağırlıkları ölçeğe duyarlıdır. Ayrıca değişmezlik türüne göre yöntemler ayrılır. Aşağıdaki tablo kodda sayısal olarak doğrulanır (\(\checkmark\): çıktı değişmez):</p>
+  <table>
+    <tr><th>Değişiklik</th><th>BatchNorm</th><th>LayerNorm</th><th>RMSNorm</th></tr>
+    <tr><td>bütün \(W\to aW\)</td><td>\(\checkmark\)</td><td>\(\checkmark\)</td><td>\(\checkmark\)</td></tr>
+    <tr><td>tek bir satır \(w_k\to a\,w_k\)</td><td>\(\checkmark\)</td><td>hayır</td><td>hayır</td></tr>
+    <tr><td>tek bir örnek \(x_n\to a\,x_n\)</td><td>hayır</td><td>\(\checkmark\)</td><td>\(\checkmark\)</td></tr>
+    <tr><td>her satıra aynı \(u\) eklemek: \(W\to W+\mathbf1u^\top\)</td><td>hayır</td><td>\(\checkmark\)</td><td>hayır</td></tr>
+  </table>
+  <p>Nedenler: BatchNorm özellik başına normalleştirir; bir satır (bir çıkış özelliği) kendi ölçeğini siler. LayerNorm ve RMSNorm çıkış özelliklerini <em>birlikte</em> normalleştirir; tek satırın ölçeği özellikler arası oranı değiştirir. Her satıra aynı \(u\) eklemek \(z\)'ye \(u^\top x\) sabitini ekler; bu sabit bir örnekte bütün özelliklerde aynıdır ve LayerNorm'un ortalama çıkarması onu siler, RMSNorm silmez. Bu tablo bu derste kodla ölçüldü. Aynı sonuçlar makalelerin Tablo 1'inde de vardır: LayerNorm makalesi BatchNorm ve LayerNorm için, RMSNorm makalesi RMSNorm için. Makalelerdeki adlar: ağırlık matrisini ölçekleme (satır 1), ağırlık vektörünü ölçekleme (satır 2), tek örneği ölçekleme (satır 3), ağırlık matrisini yeniden ortalama (satır 4).</p>
+  <figure>
+    <svg viewBox="0 0 640 265" role="img" aria-label="Ağırlık normunun büyümesi ve etkin öğrenme oranının düşmesi">
+      <path class="ince" d="M60,215 L290,215"/>
+      <text x="54" y="219" text-anchor="end" class="kucuk">3</text>
+      <path class="ince" d="M60,158.3 L290,158.3"/>
+      <text x="54" y="162.3" text-anchor="end" class="kucuk">4</text>
+      <path class="ince" d="M60,101.7 L290,101.7"/>
+      <text x="54" y="105.7" text-anchor="end" class="kucuk">5</text>
+      <path class="ince" d="M60,45 L290,45"/>
+      <text x="54" y="49" text-anchor="end" class="kucuk">6</text>
+      <path class="eksen" d="M60,215 L60,220"/>
+      <text x="60" y="234" text-anchor="middle" class="kucuk">0</text>
+      <path class="eksen" d="M136.7,215 L136.7,220"/>
+      <text x="136.7" y="234" text-anchor="middle" class="kucuk">100</text>
+      <path class="eksen" d="M213.3,215 L213.3,220"/>
+      <text x="213.3" y="234" text-anchor="middle" class="kucuk">200</text>
+      <path class="eksen" d="M290,215 L290,220"/>
+      <text x="290" y="234" text-anchor="middle" class="kucuk">300</text>
+      <path class="eksen" d="M60,215 L290,215"/><path class="eksen" d="M60,45 L60,215"/>
+      <path class="s1" d="M60,204.9 L62.3,201.3 L64.6,199.1 L66.9,198.3 L69.2,198 L71.5,197.8 L73.8,193.2 L76.1,192.9 L78.4,187.6 L80.7,187.4 L83,187.3 L85.3,187.2 L87.6,186.9 L89.9,173.6 L92.2,172.8 L94.5,172.7 L96.8,172.6 L99.1,115.9 L101.4,115.7 L103.7,115.5 L106,115.4 L108.3,115.3 L110.6,115.1 L112.9,115 L115.2,114.9 L117.5,114.8 L119.8,114.7 L122.1,114.6 L124.4,114.5 L126.7,114.4 L129,114.2 L131.3,114.1 L133.6,114 L135.9,114 L138.2,114 L140.5,113.9 L142.8,113.9 L145.1,113.9 L147.4,113.8 L149.7,113.8 L152,113.8 L154.3,113.8 L156.6,113.7 L158.9,113.7 L161.2,113.6 L163.5,113.6 L165.8,113.5 L168.1,111.6 L170.4,111.2 L172.7,111.1 L175,109.9 L177.3,109.2 L179.6,108.7 L181.9,107.6 L184.2,106.4 L186.5,105.6 L188.8,104.5 L191.1,103.4 L193.4,102.3 L195.7,101.3 L198,100.2 L200.3,99.2 L202.6,98.2 L204.9,97.2 L207.2,96.2 L209.5,95.3 L211.8,94.3 L214.1,93.4 L216.4,92.4 L218.7,91.5 L221,90.6 L223.3,89.7 L225.6,88.7 L227.9,87.8 L230.2,87 L232.5,86.1 L234.8,85.2 L237.1,84.3 L239.4,83.5 L241.7,82.6 L244,81.8 L246.3,80.9 L248.6,80.1 L250.9,79.3 L253.2,78.5 L255.5,77.7 L257.8,76.9 L260.1,76.1 L262.4,75.3 L264.7,74.5 L267,73.7 L269.3,72.9 L271.6,72.2 L273.9,71.4 L276.2,70.7 L278.5,69.9 L280.8,69.2 L283.1,68.4 L285.4,67.7 L287.7,67 L290,66.3"/>
+      <text x="175" y="30" text-anchor="middle" font-weight="700">‖W‖</text>
+      <text x="175" y="254" text-anchor="middle" class="kucuk soluk">SGD adımı</text>
+      <path class="ince" d="M380,181 L610,181"/>
+      <text x="374" y="185" text-anchor="end" class="kucuk">0,02</text>
+      <path class="ince" d="M380,113 L610,113"/>
+      <text x="374" y="117" text-anchor="end" class="kucuk">0,04</text>
+      <path class="ince" d="M380,45 L610,45"/>
+      <text x="374" y="49" text-anchor="end" class="kucuk">0,06</text>
+      <path class="eksen" d="M380,215 L380,220"/>
+      <text x="380" y="234" text-anchor="middle" class="kucuk">0</text>
+      <path class="eksen" d="M456.7,215 L456.7,220"/>
+      <text x="456.7" y="234" text-anchor="middle" class="kucuk">100</text>
+      <path class="eksen" d="M533.3,215 L533.3,220"/>
+      <text x="533.3" y="234" text-anchor="middle" class="kucuk">200</text>
+      <path class="eksen" d="M610,215 L610,220"/>
+      <text x="610" y="234" text-anchor="middle" class="kucuk">300</text>
+      <path class="eksen" d="M380,215 L610,215"/><path class="eksen" d="M380,45 L380,215"/>
+      <path class="s2" d="M380,80.6 L382.3,87.2 L384.6,91 L386.9,92.4 L389.2,92.8 L391.5,93.2 L393.8,100.6 L396.1,101.1 L398.4,108.9 L400.7,109.1 L403,109.3 L405.3,109.5 L407.6,109.9 L409.9,126.9 L412.2,127.8 L414.5,127.9 L416.8,128 L419.1,173.6 L421.4,173.7 L423.7,173.8 L426,173.9 L428.3,174 L430.6,174 L432.9,174.1 L435.2,174.2 L437.5,174.2 L439.8,174.3 L442.1,174.3 L444.4,174.4 L446.7,174.5 L449,174.6 L451.3,174.6 L453.6,174.7 L455.9,174.7 L458.2,174.7 L460.5,174.7 L462.8,174.7 L465.1,174.7 L467.4,174.8 L469.7,174.8 L472,174.8 L474.3,174.8 L476.6,174.8 L478.9,174.8 L481.2,174.9 L483.5,174.9 L485.8,174.9 L488.1,176 L490.4,176.2 L492.7,176.2 L495,176.8 L497.3,177.2 L499.6,177.5 L501.9,178 L504.2,178.7 L506.5,179.1 L508.8,179.6 L511.1,180.2 L513.4,180.7 L515.7,181.2 L518,181.7 L520.3,182.2 L522.6,182.6 L524.9,183.1 L527.2,183.5 L529.5,184 L531.8,184.4 L534.1,184.8 L536.4,185.2 L538.7,185.6 L541,186 L543.3,186.4 L545.6,186.8 L547.9,187.2 L550.2,187.5 L552.5,187.9 L554.8,188.3 L557.1,188.6 L559.4,189 L561.7,189.3 L564,189.6 L566.3,190 L568.6,190.3 L570.9,190.6 L573.2,190.9 L575.5,191.2 L577.8,191.5 L580.1,191.8 L582.4,192.1 L584.7,192.4 L587,192.7 L589.3,192.9 L591.6,193.2 L593.9,193.5 L596.2,193.8 L598.5,194 L600.8,194.3 L603.1,194.5 L605.4,194.8 L607.7,195 L610,195.3"/>
+      <text x="495" y="30" text-anchor="middle" font-weight="700">etkin oran η/‖W‖²</text>
+      <text x="495" y="254" text-anchor="middle" class="kucuk soluk">SGD adımı</text>
+    </svg>
+    <figcaption>Şekil 2. Kodda ölçülen: \(y=\mathrm{LN}(Wx)\) ağında düz SGD (\(\eta=0{,}5\)) ile ağırlık normu hiç azalmaz, artar (sol). Etkin öğrenme oranı \(\eta/\|W\|^2\) kendiliğinden düşer (sağ). Noktalar 301 adımın her birinde ölçüldü.</figcaption>
+  </figure>
+
+  <h3>7. Pre-norm ve post-norm</h3>
+  <p>Bir transformer ya da artık blokta (Ders 18) alt blok \(F\) (dikkat ya da MLP) ve normalizasyon iki biçimde yerleştirilir (Şekil 3):</p>
+  \[ \text{post-norm:}\quad x_{l+1}=\mathrm{LN}\big(x_l+F(x_l)\big)\qquad\qquad \text{pre-norm:}\quad x_{l+1}=x_l+F\big(\mathrm{LN}(x_l)\big) \]
+  <figure>
+    <svg viewBox="0 0 640 275" role="img" aria-label="Post-norm ve pre-norm blok yerleşimleri">
+      <defs><marker id="b2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <text x="150" y="20" text-anchor="middle">x_l</text>
+      <rect class="zemin1" x="95" y="50" width="110" height="34" rx="6"/>
+      <text x="150" y="72" text-anchor="middle">F (dikkat/MLP)</text>
+      <circle class="kutu" cx="150" cy="125" r="12"/>
+      <text x="150" y="130" text-anchor="middle">+</text>
+      <rect class="zemin2" x="95" y="160" width="110" height="34" rx="6"/>
+      <text x="150" y="182" text-anchor="middle">LayerNorm</text>
+      <text x="150" y="232" text-anchor="middle">x_(l+1)</text>
+      <path class="cizgi" d="M150,28 L150,50" marker-end="url(#b2)"/>
+      <path class="cizgi" d="M150,84 L150,113" marker-end="url(#b2)"/>
+      <path class="cizgi" d="M150,137 L150,160" marker-end="url(#b2)"/>
+      <path class="cizgi" d="M150,194 L150,217" marker-end="url(#b2)"/>
+      <path class="s3" d="M150,36 L240,36 L240,125 L162,125" marker-end="url(#b2)"/>
+      <text x="150" y="262" text-anchor="middle" font-weight="700">POST-NORM: LN(x + F(x))</text>
+      <text x="400" y="20" text-anchor="middle">x_l</text>
+      <rect class="zemin2" x="345" y="46" width="110" height="34" rx="6"/>
+      <text x="400" y="68" text-anchor="middle">LayerNorm</text>
+      <rect class="zemin1" x="345" y="104" width="110" height="34" rx="6"/>
+      <text x="400" y="126" text-anchor="middle">F (dikkat/MLP)</text>
+      <circle class="kutu" cx="400" cy="178" r="12"/>
+      <text x="400" y="183" text-anchor="middle">+</text>
+      <text x="400" y="232" text-anchor="middle">x_(l+1)</text>
+      <path class="cizgi" d="M400,28 L400,46" marker-end="url(#b2)"/>
+      <path class="cizgi" d="M400,80 L400,104" marker-end="url(#b2)"/>
+      <path class="cizgi" d="M400,138 L400,166" marker-end="url(#b2)"/>
+      <path class="cizgi" d="M400,190 L400,217" marker-end="url(#b2)"/>
+      <path class="s3" d="M400,32 L490,32 L490,178 L412,178" marker-end="url(#b2)"/>
+      <text x="498" y="112" class="kucuk">kimlik yolu</text>
+      <text x="498" y="128" class="kucuk">(normalizasyonsuz)</text>
+      <text x="400" y="262" text-anchor="middle" font-weight="700">PRE-NORM: x + F(LN(x))</text>
+    </svg>
+    <figcaption>Şekil 3. Post-norm (özgün Transformer): normalizasyon toplamdan sonra gelir, kimlik yolu da normalizasyondan geçer. Pre-norm: normalizasyon alt bloğun girişindedir, kimlik yolu (kenardaki ok) normalizasyonsuz akar.</figcaption>
+  </figure>
+  <p><strong>Gradyan yolu.</strong> Bir bloğun girişine göre türevi yazalım. Pre-norm:</p>
+  \[ \frac{\partial x_{l+1}}{\partial x_l}=I+\frac{\partial F(\mathrm{LN}(x_l))}{\partial x_l} \]
+  <p>Birim matris terimi sayesinde gradyan çıkıştan girişe, hiçbir normalizasyon Jacobian'ına uğramadan akabilir. Bu "toplam yapısı"nı Ders 18'de ayrıntılı işleyeceğiz. Post-norm:</p>
+  \[ \frac{\partial x_{l+1}}{\partial x_l}=s_l\,P_l\Big(I+\frac{\partial F(x_l)}{\partial x_l}\Big) \]
+  <p>Burada \(s_lP_l\) bölüm 2'deki LayerNorm Jacobian'ıdır (\(s_l=1/\sigma_l\), \(\sigma_l\) toplamın standart sapması; \(\gamma=1\) aldık, aksi hâlde soldan \(\mathrm{diag}(\gamma)\) çarpanı da gelir). \(M\) blok boyunca bu çarpan \(M\) kez uygulanır. Her \(P_l\) normu 1 olan bir iz düşümdür; ölçek \(\prod_l s_l\) toplamların standart sapmalarına bağlıdır. Çarpım Ders 14'teki kaybolan/patlayan gradyan yapısına benzer. Xiong ve arkadaşları (2020) pre-norm'u icat etmedi (önceki çalışmalara atfeder); katkıları kuramsal analizdir. İlklendirme anında son katmanın ağırlık gradyanı için post-norm'da derinlikten bağımsız \(O(d\sqrt{\ln d})\), pre-norm'da \(O(d\sqrt{\ln d/M})\) üst sınırı verdiler (\(d\): gizli boyut). Yani post-norm'da çıkışa yakın katmanların gradyanı büyüktür; bu yüzden öğrenme oranı warmup'ı gerekir. Pre-norm'da warmup'ı kaldırıp benzer son sonuca daha hızlı ulaştıklarını deneyle gösterdiler.</p>
+  <p><strong>Artık akımın büyüklüğü.</strong> Pre-norm'da her blok akıma yeni bir terim \(F(\mathrm{LN}(x))\) ekler ve akım normalleşmez; büyüklüğü derinlikle artar. Post-norm'da her blok akımı yeniden normalleştirir; büyüklük sabit kalır (Şekil 4, kod çıktısı). Bu yüzden pre-norm modellerde son çıkıştan önce bir normalizasyon daha konur.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>Pre-norm: \(\partial x_{l+1}/\partial x_l=I+\partial F/\partial x\); kimlik yolunda normalizasyon Jacobian'ı yok. Post-norm: \(s_lP_l\,(I+\partial F/\partial x)\); her blokta bir normalizasyon Jacobian'ı çarpılır. Pre-norm akımı derinlikle büyür, post-norm akımı her blokta yeniden ölçeklenir.</div>
+  <figure>
+    <svg viewBox="0 0 640 275" role="img" aria-label="Pre-norm ve post-norm artık akımın standart sapması bloklar boyunca">
+      <path class="ince" d="M70,220 L600,220"/>
+      <text x="62" y="224" text-anchor="end" class="kucuk">0</text>
+      <path class="ince" d="M70,180 L600,180"/>
+      <text x="62" y="184" text-anchor="end" class="kucuk">1</text>
+      <path class="ince" d="M70,140 L600,140"/>
+      <text x="62" y="144" text-anchor="end" class="kucuk">2</text>
+      <path class="ince" d="M70,100 L600,100"/>
+      <text x="62" y="104" text-anchor="end" class="kucuk">3</text>
+      <path class="ince" d="M70,60 L600,60"/>
+      <text x="62" y="64" text-anchor="end" class="kucuk">4</text>
+      <path class="eksen" d="M70,220 L70,225"/>
+      <text x="70" y="240" text-anchor="middle" class="kucuk">1</text>
+      <path class="eksen" d="M118.2,220 L118.2,225"/>
+      <text x="118.2" y="240" text-anchor="middle" class="kucuk">2</text>
+      <path class="eksen" d="M166.4,220 L166.4,225"/>
+      <text x="166.4" y="240" text-anchor="middle" class="kucuk">3</text>
+      <path class="eksen" d="M214.5,220 L214.5,225"/>
+      <text x="214.5" y="240" text-anchor="middle" class="kucuk">4</text>
+      <path class="eksen" d="M262.7,220 L262.7,225"/>
+      <text x="262.7" y="240" text-anchor="middle" class="kucuk">5</text>
+      <path class="eksen" d="M310.9,220 L310.9,225"/>
+      <text x="310.9" y="240" text-anchor="middle" class="kucuk">6</text>
+      <path class="eksen" d="M359.1,220 L359.1,225"/>
+      <text x="359.1" y="240" text-anchor="middle" class="kucuk">7</text>
+      <path class="eksen" d="M407.3,220 L407.3,225"/>
+      <text x="407.3" y="240" text-anchor="middle" class="kucuk">8</text>
+      <path class="eksen" d="M455.5,220 L455.5,225"/>
+      <text x="455.5" y="240" text-anchor="middle" class="kucuk">9</text>
+      <path class="eksen" d="M503.6,220 L503.6,225"/>
+      <text x="503.6" y="240" text-anchor="middle" class="kucuk">10</text>
+      <path class="eksen" d="M551.8,220 L551.8,225"/>
+      <text x="551.8" y="240" text-anchor="middle" class="kucuk">11</text>
+      <path class="eksen" d="M600,220 L600,225"/>
+      <text x="600" y="240" text-anchor="middle" class="kucuk">12</text>
+      <path class="eksen" d="M70,220 L600,220"/><path class="eksen" d="M70,40 L70,220"/>
+      <path class="s1" d="M70,164.8 L118.2,148.3 L166.4,136.6 L214.5,124.3 L262.7,122 L310.9,109.1 L359.1,96.3 L407.3,84.4 L455.5,74.7 L503.6,70.7 L551.8,68.3 L600,65.3"/>
+      <path class="s2" d="M70,180 L118.2,180 L166.4,180 L214.5,180 L262.7,180 L310.9,180 L359.1,180 L407.3,180 L455.5,180 L503.6,180 L551.8,180 L600,180"/>
+      <circle class="d1" cx="70" cy="164.8" r="3"/>
+      <circle class="d1" cx="118.2" cy="148.3" r="3"/>
+      <circle class="d1" cx="166.4" cy="136.6" r="3"/>
+      <circle class="d1" cx="214.5" cy="124.3" r="3"/>
+      <circle class="d1" cx="262.7" cy="122" r="3"/>
+      <circle class="d1" cx="310.9" cy="109.1" r="3"/>
+      <circle class="d1" cx="359.1" cy="96.3" r="3"/>
+      <circle class="d1" cx="407.3" cy="84.4" r="3"/>
+      <circle class="d1" cx="455.5" cy="74.7" r="3"/>
+      <circle class="d1" cx="503.6" cy="70.7" r="3"/>
+      <circle class="d1" cx="551.8" cy="68.3" r="3"/>
+      <circle class="d1" cx="600" cy="65.3" r="3"/>
+      <circle class="d2" cx="70" cy="180" r="3"/>
+      <circle class="d2" cx="118.2" cy="180" r="3"/>
+      <circle class="d2" cx="166.4" cy="180" r="3"/>
+      <circle class="d2" cx="214.5" cy="180" r="3"/>
+      <circle class="d2" cx="262.7" cy="180" r="3"/>
+      <circle class="d2" cx="310.9" cy="180" r="3"/>
+      <circle class="d2" cx="359.1" cy="180" r="3"/>
+      <circle class="d2" cx="407.3" cy="180" r="3"/>
+      <circle class="d2" cx="455.5" cy="180" r="3"/>
+      <circle class="d2" cx="503.6" cy="180" r="3"/>
+      <circle class="d2" cx="551.8" cy="180" r="3"/>
+      <circle class="d2" cx="600" cy="180" r="3"/>
+      <text x="407.3" y="72.4" text-anchor="middle" class="kucuk">pre-norm: std büyür</text>
+      <text x="407.3" y="170" text-anchor="middle" class="kucuk">post-norm: std = 1</text>
+      <text x="335" y="262" text-anchor="middle" class="kucuk soluk">blok numarası</text>
+      <text x="24" y="130" text-anchor="middle" class="kucuk soluk" transform="rotate(-90 24,130)">akımın std'si</text>
+    </svg>
+    <figcaption>Şekil 4. Kodda ölçülen artık akım büyüklüğü (std), 12 blok, \(D=64\), rastgele ağırlıklar. Pre-norm'da akım blok başına büyür; post-norm'da her blokta yeniden 1'e çekilir. Yalnız bu yapay kurulumun sonucudur; büyüme hızı \(F\)'nin ölçeğine bağlıdır.</figcaption>
+  </figure>
+  <p>Pratik özet: özgün Transformer ve BERT post-norm kullanır. GPT-2 ve ViT pre-norm kullanır. Güncel büyük dil modelleri (ör. LLaMA ailesi) pre-norm ve RMSNorm birlikte kullanır. Pre-norm eğitimi kolaylaştırır; bazı çalışmalarda post-norm, doğru ayarlanırsa biraz daha iyi sonuç verebilir.</p>
+
+  <h3>8. RMSNorm ile LayerNorm'un geometrisi (D=2)</h3>
+  <p>\(D=2\) alalım: \(x=(x_1,x_2)\). RMSNorm: \(y=\sqrt2\,x/\|x\|\). Her vektör \(\sqrt2\) yarıçaplı çembere ışınsal olarak taşınır. LayerNorm: önce ortalama çıkar: \(x-\mu\mathbf1=\tfrac{x_1-x_2}{2}(1,-1)\). Bu vektör \(x_1+x_2=0\) doğrusu üzerindedir. Sonra \(\sigma=|x_1-x_2|/2\)'ye böl: sonuç \(\pm(1,-1)\) (iki nokta). Şekil 5 bunu gösterir.</p>
+  <figure>
+    <svg viewBox="0 0 640 320" role="img" aria-label="D=2 için RMSNorm çembere, LayerNorm iki noktaya taşır">
+      <defs><marker id="b4" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+      <path class="eksen" d="M211.20000000000002,160 L508.79999999999995,160"/>
+      <path class="eksen" d="M360,308.79999999999995 L360,11.200000000000017"/>
+      <text x="512.8" y="164" class="kucuk soluk">x₁</text>
+      <text x="366" y="15.2" class="kucuk soluk">x₂</text>
+      <path class="ince" d="M236,36 L484,284" stroke-dasharray="5 4"/>
+      <text x="480" y="300" text-anchor="end" class="kucuk soluk">x₁ + x₂ = 0</text>
+      <circle class="s2" cx="360" cy="160" r="87.7" stroke-dasharray="2 3"/>
+      <path class="ince" d="M496.4,122.8 L444.6,136.9"/>
+      <path class="ince" d="M496.4,122.8 L422,222"/>
+      <circle class="d2" cx="444.6" cy="136.9" r="5"/>
+      <circle class="d1" cx="496.4" cy="122.8" r="5"/>
+      <text x="504.4" y="114.8" class="kucuk">A</text>
+      <path class="ince" d="M391,36 L381.3,74.9"/>
+      <path class="ince" d="M391,36 L298,98"/>
+      <circle class="d2" cx="381.3" cy="74.9" r="5"/>
+      <circle class="d1" cx="391" cy="36" r="5"/>
+      <text x="399" y="28" class="kucuk">B</text>
+      <path class="ince" d="M260.8,197.2 L277.9,190.8"/>
+      <path class="ince" d="M260.8,197.2 L298,98"/>
+      <circle class="d2" cx="277.9" cy="190.8" r="5"/>
+      <circle class="d1" cx="260.8" cy="197.2" r="5"/>
+      <text x="268.8" y="189.2" class="kucuk">C</text>
+      <circle class="d3" cx="422" cy="222" r="6"/>
+      <circle class="d3" cx="298" cy="98" r="6"/>
+      <circle class="d1" cx="22" cy="40" r="5"/>
+      <text x="34" y="44" class="kucuk">mavi: girdi x</text>
+      <circle class="d2" cx="22" cy="62" r="5"/>
+      <text x="34" y="66" class="kucuk">turuncu: RMSNorm çıktısı</text>
+      <circle class="d3" cx="22" cy="84" r="5"/>
+      <text x="34" y="88" class="kucuk">yeşil: LayerNorm çıktısı</text>
+      <text x="34" y="118" class="kucuk soluk">çember: yarıçap √2 (= √D)</text>
+    </svg>
+    <figcaption>Şekil 5. \(D=2\) için çıktıların geometrisi. RMSNorm (turuncu) her girdiyi (mavi) yarıçapı \(\sqrt2\) olan çembere taşır. LayerNorm (yeşil) ortalama doğrusu \(x_1+x_2=0\) üzerindeki iki noktadan birine düşürür: çıktının ortalaması 0.</figcaption>
+  </figure>
+  <p>Genel \(D\) için LayerNorm çıktıları, "toplamı sıfır" hiper düzlemi ile \(\sqrt D\) yarıçaplı küreyi kesen bir küre (boyutu \(D-2\)) üzerindedir. RMSNorm çıktıları \(\sqrt D\) yarıçaplı kürenin (boyutu \(D-1\)) tamamındadır. RMSNorm bir serbestlik derecesini daha korur: vektörün ortalama bileşenini.</p>
+
+  <h3>9. Hangi mimaride hangisi</h3>
+  <table>
+    <tr><th>Durum</th><th>Tipik seçim</th><th>Neden</th></tr>
+    <tr><td>Evrişimli sınıflandırma, batch büyük (ör. ResNet, batch 32 ve üstü)</td><td>BatchNorm</td><td>İstatistik güvenilir; çıkarımda katlanır (hız).</td></tr>
+    <tr><td>Tespit, bölütleme: GPU başına 1-2 büyük görüntü</td><td>GroupNorm ya da SyncBatchNorm</td><td>Batch'ten bağımsız (GN) ya da istatistik GPU'lar arası toplanır (Ders 29).</td></tr>
+    <tr><td>Stil aktarımı, görüntü üretimi</td><td>InstanceNorm</td><td>Örnek başına kontrast ve ortalamayı silmek istenir.</td></tr>
+    <tr><td>Metin, transformer kodlayıcı (BERT tarzı)</td><td>LayerNorm, post-norm</td><td>Dizi ve batch bağımsızlığı.</td></tr>
+    <tr><td>GPT-2, ViT</td><td>LayerNorm, pre-norm</td><td>Kararlı eğitim, derin yığın.</td></tr>
+    <tr><td>Güncel büyük dil modelleri</td><td>RMSNorm, pre-norm</td><td>Daha ucuz; benzer kalite.</td></tr>
+    <tr><td>Modern evrişimli ağ (ConvNeXt)</td><td>LayerNorm</td><td>Batch'ten bağımsız; transformer tarifinden gelen tasarım.</td></tr>
+  </table>
+  <p>Bu tablo yaygın uygulamaları özetler; kesin bir kural değildir. Her yeni görev için ölçmek gerekir.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Tek bir örnek, \(D=4\) özellik: \(x=[1,\ 3,\ 5,\ 7]\) (Ders 16'daki sayılar; orada bu dört sayı dört <em>örnekti</em>, şimdi dört <em>özellik</em>). \(\gamma=1,\ \beta=0,\ \epsilon=0\). Üst gradyan \(g=[1,\ 0,\ -1,\ 2]\).</p>
+  <h3>LayerNorm</h3>
+  <ol class="adim">
+    <li>\(\mu=4\), \(\sigma^2=(9+1+1+9)/4=5\), \(s=1/\sqrt5=0{,}4472\).</li>
+    <li>\(\hat{x}=[-1{,}3416,\ -0{,}4472,\ 0{,}4472,\ 1{,}3416]\). Ders 16'dakinin aynısı.</li>
+    <li>\(\overline{\hat g}=(1+0-1+2)/4=0{,}5\). \(\hat g\hat{x}=[-1{,}3416,\ 0,\ -0{,}4472,\ 2{,}6833]\); ortalaması \(0{,}2236\).</li>
+    <li>\(\partial L/\partial x_1=0{,}4472\,[1-0{,}5-(-1{,}3416)(0{,}2236)]=0{,}4472\cdot0{,}8=0{,}3578\).</li>
+    <li>\(\partial L/\partial x_2=0{,}4472\,[0-0{,}5-(-0{,}4472)(0{,}2236)]=0{,}4472\cdot(-0{,}4)=-0{,}1789\).</li>
+    <li>\(\partial L/\partial x_3=0{,}4472\,[-1-0{,}5-(0{,}4472)(0{,}2236)]=0{,}4472\cdot(-1{,}6)=-0{,}7155\).</li>
+    <li>\(\partial L/\partial x_4=0{,}4472\,[2-0{,}5-(1{,}3416)(0{,}2236)]=0{,}4472\cdot1{,}2=0{,}5367\).</li>
+    <li>Kontrol: toplam \(0{,}3578-0{,}1789-0{,}7155+0{,}5367=0{,}0001\approx0\). Beklenen.</li>
+  </ol>
+  <h3>RMSNorm (aynı \(x\) ve \(g\))</h3>
+  <ol class="adim">
+    <li>\(\overline{x^2}=(1+9+25+49)/4=21\). Özdeşlik kontrolü: \(\sigma^2+\mu^2=5+16=21\). Doğru.</li>
+    <li>\(r=1/\sqrt{21}=0{,}2182\).</li>
+    <li>\(\tilde x=x\cdot r=[0{,}2182,\ 0{,}6547,\ 1{,}0911,\ 1{,}5275]\). (LayerNorm çıktısından çok farklı: ortalama 0 değil, \(0{,}873\).)</li>
+    <li>\(\hat g\tilde x=[0{,}2182,\ 0,\ -1{,}0911,\ 3{,}0551]\); toplamı \(2{,}1822\); ortalaması \(0{,}5455\).</li>
+    <li>\(\partial L/\partial x_1=0{,}2182\,[1-0{,}2182\cdot0{,}5455]=0{,}2182\cdot0{,}8810=0{,}1922\).</li>
+    <li>\(\partial L/\partial x_2=0{,}2182\,[0-0{,}6547\cdot0{,}5455]=0{,}2182\cdot(-0{,}3571)=-0{,}0779\).</li>
+    <li>\(\partial L/\partial x_3=0{,}2182\,[-1-1{,}0911\cdot0{,}5455]=0{,}2182\cdot(-1{,}5952)=-0{,}3481\).</li>
+    <li>\(\partial L/\partial x_4=0{,}2182\,[2-1{,}5275\cdot0{,}5455]=0{,}2182\cdot1{,}1667=0{,}2546\).</li>
+    <li>Toplam \(0{,}1922-0{,}0779-0{,}3481+0{,}2546=0{,}0208\neq0\). LayerNorm'daki "gradyan toplamı sıfır" özelliği RMSNorm'da yoktur (ortalama çıkarılmadığı için).</li>
+    <li>Sayısal gradyan (merkezi fark): \([0{,}1922,\ -0{,}0779,\ -0{,}3481,\ 0{,}2546]\). Eşleşiyor.</li>
+  </ol>
+  <h3>GroupNorm: \(C=4\) kanal, \(H=W=1\), \(G=2\)</h3>
+  <p>Gruplar \([1,3]\) ve \([5,7]\). Grup 1: \(\mu=2\), \(\sigma^2=1\), çıktı \([-1,\ 1]\). Grup 2: \(\mu=6\), \(\sigma^2=1\), çıktı \([-1,\ 1]\). Sonuç \([-1,1,-1,1]\). Karşılaştırma:</p>
+  <ul>
+    <li>\(G=1\): LayerNorm ile aynı, \([-1{,}34,\ -0{,}45,\ 0{,}45,\ 1{,}34]\). Kanallar arası sıralama korunur.</li>
+    <li>\(G=2\): \([-1,1,-1,1]\). Gruplar arası fark silindi; grup içi fark korundu.</li>
+    <li>\(G=4\) (InstanceNorm): her küme tek elemanlı, \(\sigma^2=0\), çıktı \(0/\sqrt\epsilon=0\). \(H=W=1\) iken InstanceNorm tüm bilgiyi siler.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan</h2>
+  <p>NumPy kodu beş iş yapar: (1) BatchNorm, LayerNorm, InstanceNorm ve GroupNorm'u tek <code>normalle</code> işleviyle, yalnız eksenleri değiştirerek yazar ve eksenleri doğrular; (2) LayerNorm ve RMSNorm sınıflarını geri geçişle birlikte yazıp sayısal gradyanla sınar; (3) ağırlık ölçeği değişmezlik tablosunu ölçer; (4) \(y=\mathrm{LN}(Wx)\) ağında SGD ile ağırlık normunun büyümesini ve etkin öğrenme oranını izler; (5) pre-norm ve post-norm akım büyüklüğünü ölçer.</p>
+<pre><code>import numpy as np
+rng = np.random.default_rng(0)
+
+# ---------- 1) Tek işlev, farklı eksenler ----------
+def normalle(x, eksen, eps=1e-5):
+    mu = x.mean(axis=eksen, keepdims=True)           # istatistik kümesi S üzerinden ortalama
+    var = x.var(axis=eksen, keepdims=True)           # yanlı varyans (1/|S|)
+    return (x - mu) / np.sqrt(var + eps)
+
+def bn(x):    return normalle(x, (0, 2, 3))          # kanal başına: N, H, W üzerinden
+def ln(x):    return normalle(x, (1, 2, 3))          # örnek başına: C, H, W üzerinden
+def inorm(x): return normalle(x, (2, 3))             # örnek ve kanal başına: H, W üzerinden
+def gn(x, G):
+    N, C, H, W = x.shape
+    xg = x.reshape(N, G, C // G, H, W)               # kanalları G gruba böl
+    return normalle(xg, (2, 3, 4)).reshape(N, C, H, W)
+
+N, C, H, W = 4, 6, 5, 5
+x = rng.normal(3.0, 2.0, (N, C, H, W))
+print("küme boyutu |S|   BN:", N*H*W, " LN:", C*H*W, " IN:", H*W, " GN(G=2):", (C//2)*H*W)
+print("istatistik sayısı BN:", C, " LN:", N, " IN:", N*C, " GN(G=2):", N*2)
+
+# Her yöntemde ortalaması 0 ve varyansı 1 olan kümeyi doğrula
+print("BN kanal  ort max:", abs(bn(x).mean(axis=(0,2,3))).max().round(8), " var:", bn(x).var(axis=(0,2,3)).round(3))
+print("LN örnek  ort max:", abs(ln(x).mean(axis=(1,2,3))).max().round(8), " var:", ln(x).var(axis=(1,2,3)).round(3))
+print("IN ö+kanal ort max:", abs(inorm(x).mean(axis=(2,3))).max().round(8))
+print("GN grup   ort max:", abs(gn(x,2).reshape(N,2,-1).mean(axis=2)).max().round(8))
+print("GN(G=1) == LN :", np.allclose(gn(x, 1), ln(x)))
+print("GN(G=C) == IN :", np.allclose(gn(x, C), inorm(x)))
+
+# Batch'ten bağımsızlık: 0. örneği değiştir, 1. örneğin çıktısı değişiyor mu?
+x2 = x.copy()
+x2[0] = rng.normal(10.0, 5.0, (C, H, W))
+for ad, fn in [("BN", bn), ("LN", ln), ("IN", inorm), ("GN", lambda t: gn(t, 2))]:
+    print("örnek 0 değişince örnek 1 çıktı farkı %s: %.2e" % (ad, abs(fn(x)[1] - fn(x2)[1]).max()))
+
+# ---------- 2) LayerNorm ve RMSNorm: ileri ve geri geçiş ----------
+def sayisal_grad(f, a, h=1e-6):
+    gr = np.zeros_like(a)
+    it = np.nditer(a, flags=["multi_index"])
+    for _ in it:
+        i = it.multi_index
+        eski = a[i]
+        a[i] = eski + h; fp = f()
+        a[i] = eski - h; fm = f()
+        a[i] = eski
+        gr[i] = (fp - fm) / (2 * h)
+    return gr
+
+class LayerNorm:
+    def __init__(self, D, eps=1e-5):
+        self.gamma, self.beta, self.eps = np.ones(D), np.zeros(D), eps
+    def ileri(self, x):                                  # x: (..., D); son eksen üzerinden
+        mu = x.mean(-1, keepdims=True)
+        var = x.var(-1, keepdims=True)
+        s = 1.0 / np.sqrt(var + self.eps)
+        xh = (x - mu) * s
+        self.onb = (xh, s)
+        return self.gamma * xh + self.beta
+    def geri(self, g):
+        xh, s = self.onb
+        ek = tuple(range(g.ndim - 1))                    # son eksen dışındaki eksenler
+        self.dbeta = g.sum(axis=ek)
+        self.dgamma = (g * xh).sum(axis=ek)
+        gh = g * self.gamma
+        return s * (gh - gh.mean(-1, keepdims=True) - xh * (gh * xh).mean(-1, keepdims=True))
+
+class RMSNorm:
+    def __init__(self, D, eps=1e-6):
+        self.gamma, self.eps = np.ones(D), eps          # beta yok
+    def ileri(self, x):
+        ms = (x ** 2).mean(-1, keepdims=True)            # ortalama kare
+        r = 1.0 / np.sqrt(ms + self.eps)
+        xt = x * r                                       # ortalama çıkarma yok
+        self.onb = (xt, r)
+        return self.gamma * xt
+    def geri(self, g):
+        xt, r = self.onb
+        ek = tuple(range(g.ndim - 1))
+        self.dgamma = (g * xt).sum(axis=ek)
+        gh = g * self.gamma
+        return r * (gh - xt * (gh * xt).mean(-1, keepdims=True))   # ortalama terimi yok
+
+xs = rng.normal(1.0, 2.0, (3, 4, 8))                     # (B, T, D): 3 cümle, 4 token, 8 öznitelik
+w = rng.normal(size=xs.shape)                            # L = sum(w * y)
+for ad, katman in [("LayerNorm", LayerNorm(8)), ("RMSNorm", RMSNorm(8))]:
+    katman.gamma = rng.normal(1, 0.3, 8)
+    if ad == "LayerNorm": katman.beta = rng.normal(0, 0.3, 8)
+    L = lambda: (w * katman.ileri(xs)).sum()
+    katman.ileri(xs); dx = katman.geri(w)
+    print("%-9s dx hata: %.1e  dgamma hata: %.1e" % (ad, abs(dx - sayisal_grad(L, xs)).max(),
+                                                   abs(katman.dgamma - sayisal_grad(L, katman.gamma)).max()))
+    if ad == "LayerNorm": print("%-9s dbeta hata: %.1e" % (ad, abs(katman.dbeta - sayisal_grad(L, katman.beta)).max()))
+
+# Ortalama kare = var + ort^2  ve  ortalaması 0 olan girdide RMSNorm == LayerNorm (beta=0)
+v = rng.normal(2.0, 3.0, 8)
+print("ortalama kare = var + ort^2 :", np.isclose((v**2).mean(), v.var() + v.mean()**2))
+v0 = v - v.mean()
+print("ort=0 iken RMSNorm == LayerNorm:", np.allclose(RMSNorm(8, 1e-12).ileri(v0), LayerNorm(8, 1e-12).ileri(v0)))
+print("ort!=0 iken fark (max)         :", abs(RMSNorm(8, 1e-12).ileri(v) - LayerNorm(8, 1e-12).ileri(v)).max().round(3))
+
+# ---------- 3) Ağırlık ölçeğine değişmezlik ----------
+E = 1e-12                                                # değişmezlik için epsilon çok küçük
+LNf  = lambda z: normalle(z, (-1,), E)                   # örnek başına, çıkış öznitelikleri üzerinden
+RMSf = lambda z: z / np.sqrt((z**2).mean(-1, keepdims=True) + E)
+BNf  = lambda z: normalle(z, (0,), E)                    # öznitelik başına, batch üzerinden
+X = rng.normal(size=(8, 5)); Wm = rng.normal(size=(6, 5)); u = rng.normal(size=5)
+def fark(norm, W2, X2=None):
+    X2 = X if X2 is None else X2
+    return abs(norm(X2 @ W2.T) - norm(X @ Wm.T)).max()
+W_tum = 3 * Wm                                           # bütün W'yu 3 ile çarp
+W_sat = Wm.copy(); W_sat[0] *= 3                         # yalnız bir satırı 3 ile çarp
+X_orn = X.copy(); X_orn[0] *= 3                          # yalnız bir örneği 3 ile çarp
+W_kay = Wm + np.ones((6, 1)) * u                         # her satıra aynı u'yu ekle
+print("%-26s %9s %9s %9s" % ("değişiklik", "BN", "LN", "RMS"))
+for ad, W2, X2 in [("W -&gt; 3W", W_tum, None), ("tek satır w_k -&gt; 3 w_k", W_sat, None),
+                   ("tek örnek x_n -&gt; 3 x_n", Wm, X_orn), ("her satıra aynı u ekle", W_kay, None)]:
+    print("%-26s %9.1e %9.1e %9.1e" % (ad, fark(BNf, W2, X2), fark(LNf, W2, X2), fark(RMSf, W2, X2)))
+
+# ---------- 4) Etkin öğrenme oranı: y = LN(W x), SGD ----------
+Xd = rng.normal(size=(16, 3)); Td = rng.normal(size=(16, 4))
+Wd = rng.normal(size=(4, 3)); eta = 0.5
+norm_gecmisi, kare_toplam, ic_carpim = [], 0.0, []
+n0 = np.sum(Wd ** 2)
+for adim in range(301):
+    z = Xd @ Wd.T
+    mu = z.mean(1, keepdims=True); s = 1 / np.sqrt(z.var(1, keepdims=True) + E)
+    zh = (z - mu) * s                                    # LN çıkışı (gamma=1, beta=0)
+    g = (zh - Td) / len(Xd)                              # dL/dzh, L = 0.5*mean(sum (zh - T)^2)
+    dz = s * (g - g.mean(1, keepdims=True) - zh * (g * zh).mean(1, keepdims=True))
+    dW = dz.T @ Xd
+    norm_gecmisi.append(np.sqrt(np.sum(Wd ** 2)))
+    ic_carpim.append(abs(np.sum(Wd * dW)))               # &lt;W, grad&gt; sıfır olmalı
+    kare_toplam += eta ** 2 * np.sum(dW ** 2)
+    if adim in (0, 50, 100, 200, 300):
+        print("adım %3d  ||W|| = %.4f  etkin oran = eta/||W||^2 = %.4f  kayıp = %.4f" % (
+            adim, norm_gecmisi[-1], eta / norm_gecmisi[-1] ** 2, 0.5 * np.sum((zh - Td) ** 2) / len(Xd)))
+    Wd = Wd - eta * dW
+print("max |&lt;W, grad&gt;| : %.1e" % max(ic_carpim))
+print("||W_301||^2 = %.6f ; ||W_0||^2 + eta^2*toplam||grad||^2 = %.6f" % (np.sum(Wd**2), n0 + kare_toplam))
+
+# ---------- 5) Pre-norm ve post-norm: artık akımın büyüklüğü ----------
+D, DERINLIK = 64, 12
+Wa = [rng.normal(0, np.sqrt(2 / D), (D, D)) for _ in range(DERINLIK)]
+Wb = [rng.normal(0, np.sqrt(1 / D), (D, D)) for _ in range(DERINLIK)]
+F = lambda h, i: np.maximum(h @ Wa[i].T, 0) @ Wb[i].T    # alt blok: doğrusal-ReLU-doğrusal
+LN1 = lambda h: normalle(h, (-1,), 1e-5)
+xp = xq = rng.normal(size=(32, D))
+std_pre, std_post = [], []                               # her bloktan sonra akımın std'si
+for i in range(DERINLIK):
+    xp = xp + F(LN1(xp), i)                              # pre-norm : x + F(LN(x))
+    xq = LN1(xq + F(xq, i))                              # post-norm: LN(x + F(x))
+    std_pre.append(xp.std()); std_post.append(xq.std())
+    if i in (0, 2, 5, 8, 11):
+        print("blok %2d  std(pre-norm akımı) = %.2f   std(post-norm akımı) = %.2f" % (i + 1, xp.std(), xq.std()))
+</code></pre>
+  <p>Beklenen çıktı (bu makinede gerçekten çalıştırıldı; sayılar tohuma bağlıdır):</p>
+<pre class="cikti"><code>küme boyutu |S|   BN: 100  LN: 150  IN: 25  GN(G=2): 75
+istatistik sayısı BN: 6  LN: 4  IN: 24  GN(G=2): 8
+BN kanal  ort max: 0.0  var: [1. 1. 1. 1. 1. 1.]
+LN örnek  ort max: 0.0  var: [1. 1. 1. 1.]
+IN ö+kanal ort max: 0.0
+GN grup   ort max: 0.0
+GN(G=1) == LN : True
+GN(G=C) == IN : True
+örnek 0 değişince örnek 1 çıktı farkı BN: 1.93e+00
+örnek 0 değişince örnek 1 çıktı farkı LN: 0.00e+00
+örnek 0 değişince örnek 1 çıktı farkı IN: 0.00e+00
+örnek 0 değişince örnek 1 çıktı farkı GN: 0.00e+00
+LayerNorm dx hata: 1.2e-09  dgamma hata: 7.1e-10
+LayerNorm dbeta hata: 7.0e-10
+RMSNorm   dx hata: 1.5e-09  dgamma hata: 6.1e-10
+ortalama kare = var + ort^2 : True
+ort=0 iken RMSNorm == LayerNorm: True
+ort!=0 iken fark (max)         : 0.08
+değişiklik                        BN        LN       RMS
+W -&gt; 3W                      1.0e-12   3.6e-12   3.7e-12
+tek satır w_k -&gt; 3 w_k       2.7e-13   9.1e-01   9.5e-01
+tek örnek x_n -&gt; 3 x_n       1.2e+00   3.6e-12   3.7e-12
+her satıra aynı u ekle       2.4e+00   1.3e-15   2.2e+00
+adım   0  ||W|| = 3.1774  etkin oran = eta/||W||^2 = 0.0495  kayıp = 3.5834
+adım  50  ||W|| = 3.7512  etkin oran = eta/||W||^2 = 0.0355  kayıp = 1.9382
+adım 100  ||W|| = 4.7828  etkin oran = eta/||W||^2 = 0.0219  kayıp = 2.0831
+adım 200  ||W|| = 5.1410  etkin oran = eta/||W||^2 = 0.0189  kayıp = 1.9429
+adım 300  ||W|| = 5.6249  etkin oran = eta/||W||^2 = 0.0158  kayıp = 1.9315
+max |&lt;W, grad&gt;| : 1.1e-09
+||W_301||^2 = 31.686702 ; ||W_0||^2 + eta^2*toplam||grad||^2 = 31.686702
+blok  1  std(pre-norm akımı) = 1.38   std(post-norm akımı) = 1.00
+blok  3  std(pre-norm akımı) = 2.09   std(post-norm akımı) = 1.00
+blok  6  std(pre-norm akımı) = 2.77   std(post-norm akımı) = 1.00
+blok  9  std(pre-norm akımı) = 3.63   std(post-norm akımı) = 1.00
+blok 12  std(pre-norm akımı) = 3.87   std(post-norm akımı) = 1.00
+</code></pre>
+  <p>Çıktıyı oku:</p>
+  <ul>
+    <li>Küme boyutları ve istatistik sayıları tablodakilerle aynı. \(G=1\) LayerNorm'a, \(G=C\) InstanceNorm'a eşit.</li>
+    <li>Örnek 0 değişince örnek 1'in çıktısı yalnız BatchNorm'da değişir (fark 1,93). Öbür üçünde tam 0.</li>
+    <li>LayerNorm ve RMSNorm gradyanları sayısal gradyanla \(10^{-9}\) düzeyinde uyuşur.</li>
+    <li>Ortalaması 0 olan girdide RMSNorm ile LayerNorm aynıdır; ortalaması 0 olmayan girdide fark 0,08.</li>
+    <li>Değişmezlik tablosu bölüm 6'daki ile aynıdır (\(10^{-12}\) civarı: değişmez; \(\sim1\): değişir).</li>
+    <li>SGD ile \(\|W\|\) 3,18'den 5,62'ye büyür; etkin öğrenme oranı 0,050'den 0,016'ya düşer. \(\langle W,\nabla L\rangle\approx10^{-9}\) (dik), ve \(\|W\|^2=\|W_0\|^2+\eta^2\sum\|\nabla L\|^2\) eşitliği altı hane tutar.</li>
+    <li>Pre-norm akımının std'si 1,38'den 3,87'ye çıkar; post-norm hep 1,00.</li>
+  </ul>
+  <h3>PyTorch karşılığı</h3>
+<pre><code>import torch
+import torch.nn as nn
+
+D = 64
+ln = nn.LayerNorm(D)                 # eps=1e-5, gamma ve beta eleman başına
+rms = nn.RMSNorm(D)                  # yeni PyTorch sürümlerinde var; yoksa aşağıdaki sınıfı kullan
+gn = nn.GroupNorm(num_groups=8, num_channels=64)    # C, G'ye bölünmeli
+inorm = nn.InstanceNorm2d(64, affine=True)
+
+class RMSNormEl(nn.Module):          # elle yazılmış RMSNorm
+    def __init__(self, d, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.g = nn.Parameter(torch.ones(d))        # yalnız gamma, beta yok
+    def forward(self, x):
+        r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)   # 1/RMS
+        return self.g * x * r
+
+# Pre-norm blok: x + F(LN(x))
+class OnNormBlok(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.f = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+    def forward(self, x):
+        return x + self.f(self.norm(x))
+</code></pre>
+  <p>Bu kod bu makinede çalıştırıldı (PyTorch 2.15, CPU). <code>nn.RMSNorm</code>'in varsayılan <code>eps</code> değeri <code>None</code>'dır: girdi türünün makine epsilon'u kullanılır (<code>float32</code> için yaklaşık \(1{,}2\times10^{-7}\)); el yazımında \(10^{-6}\) açıkça verilir. Dersteki NumPy <code>LayerNorm</code>, <code>RMSNorm</code>, <code>normalle</code> tabanlı GroupNorm ve InstanceNorm, <code>nn.LayerNorm</code>, <code>nn.RMSNorm</code>, <code>nn.GroupNorm</code>, <code>nn.InstanceNorm2d</code> ile \(10^{-15}\) düzeyinde (çıkış, \(dx\), \(d\gamma\)) örtüşür; elle örnekteki gradyanlar da <code>F.layer_norm</code> ve <code>F.rms_norm</code> ile (\(\epsilon=0\)) aynı çıkar.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Yanlış eksen</span>Belirti: LayerNorm yazdın ama çıktı batch'e bağlı ya da ortalama sıfır değil. Neden: <code>mean(axis=0)</code> (batch) yerine <code>mean(axis=-1)</code> gerekir. Düzeltme: kodda yaptığımız gibi, ortalamayı aldığın eksende çıktının ortalamasının 0 olduğunu ve öbür örnekleri değiştirince çıktının değişmediğini sına.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: GroupNorm'da \(C\), \(G\)'ye bölünmüyor</span>Belirti: <code>num_channels must be divisible by num_groups</code> hatası. Düzeltme: \(G\)'yi \(C\)'nin böleni seç (ör. \(C=48\) için \(G=8\) ya da 6).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Tam bağlı çıktıda InstanceNorm</span>Belirti: çıktı neredeyse sıfır, kayıp düşmüyor (PyTorch'un <code>InstanceNorm</code>'u eğitimde <code>ValueError: Expected more than 1 spatial element when training</code> verir). Neden: \(H=W=1\) ise her küme tek elemanlıdır (bölüm "Elle örnek"). Düzeltme: LayerNorm ya da GroupNorm kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Pre-norm modelde son normalizasyonu unutmak</span>Belirti: pre-norm yığının çıktısı büyük ve ölçeksiz; sınıflandırma başı kararsız. Neden: akım normalleşmeden derinlikle büyür (Şekil 4). Düzeltme: başlık katmanından önce bir LayerNorm ya da RMSNorm ekle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: LayerNorm'dan önce sapma</span>Belirti: gereksiz parametre. Neden: LayerNorm ortalama çıkarır; doğrusal katmanın sapması her satıra ortak olsaydı silinirdi, ancak sapma özellik başına farklı olduğundan LayerNorm onu <em>silmez</em>. BatchNorm'daki "sapma gereksiz" sonucu buraya doğrudan taşınmaz. Düzeltme: LayerNorm öncesi sapmayı bırakmak ya da kaldırmak bir tasarım tercihidir; ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Değişmezliği her ağırlığa yaymak</span>Belirti: "ağırlık ölçeği önemsiz" diyerek çıkış katmanını ya da \(\gamma\)'yı ölçekleyip sonuç değişmesine şaşırmak. Düzeltme: değişmezlik yalnız normalizasyondan <em>hemen önceki</em> ağırlıklar için geçerlidir.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. GroupNorm: \(C=64\) kanal, \(G=16\) grup, \(H=W=16\). Tek bir ortalama kaç değerden hesaplanır?</p>
+    <button>256 değerden (yalnız H·W)</button>
+    <button>4096 değerden (G·H·W)</button>
+    <button>1024 değerden ((C/G)·H·W)</button>
+    <button>16384 değerden (C·H·W)</button>
+    <p class="aciklama">Doğru: 1024. Grup başına \(C/G=4\) kanal vardır; her kanalda \(16\cdot16=256\) konum; \(4\cdot256=1024\). 256 tek bir kanal olurdu (InstanceNorm). 4096 \(G\) ile çarpar, oysa \(G\) grup sayısıdır ve kümeye girmez. 16384 bütün kanallar demektir (LayerNorm).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Hangisinin çıkarımda eğitimden farklı hesap yapması (kayıtlı istatistik kullanması) gerekir?</p>
+    <button>BatchNorm: çıkarımda hareketli ortalama kullanır</button>
+    <button>LayerNorm: çıkarımda kayıtlı sabit istatistik kullanır</button>
+    <button>RMSNorm: çıkarımda kayıtlı ortalama kare kullanır</button>
+    <button>GroupNorm: çıkarımda kayıtlı grup istatistiği kullanır</button>
+    <p class="aciklama">Doğru: BatchNorm. İstatistiği batch'ten alan tek yöntem odur; çıkarımda batch güvenilmez olduğundan hareketli ortalamaya geçer. Öbür üçü istatistiği tek örneğin içinden hesaplar; eğitim ve çıkarımda aynı formülü uygular, hiçbir şey kaydetmez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. \(x=[1,3,5,7]\), \(\gamma=1\), \(\epsilon=0\). RMSNorm çıktısının ilk elemanı kaçtır?</p>
+    <button>−1,342 (ortalama çıkarılmış değer)</button>
+    <button>0,250 (ortalama 4'e bölmek)</button>
+    <button>0,048 (ortalama kareye, yani 21'e bölmek)</button>
+    <button>0,218 (kök ortalama kareye, √21'e bölmek)</button>
+    <p class="aciklama">Doğru: \(1/\sqrt{21}=0{,}218\). \(\overline{x^2}=21\), RMS \(=\sqrt{21}=4{,}583\). −1,342 LayerNorm'un ilk elemanıdır; RMSNorm ortalamayı çıkarmaz. 0,25 ortalamayla bölmek. 0,048 karekökü unutmak.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. LayerNorm'dan hemen önceki \(W\) matrisini 2 ile çarparsak (\(\epsilon\approx0\)) ne olur?</p>
+    <button>Gradyan iki katına çıkar, çıktı aynı kalır</button>
+    <button>Gradyan yarıya iner, çıktı aynı kalır</button>
+    <button>Gradyan aynı kalır, çıktı iki katına çıkar</button>
+    <button>Gradyan ve çıktı sıfıra gider</button>
+    <p class="aciklama">Doğru: ikinci seçenek. \(L(aW)=L(W)\) olduğundan çıktı değişmez; her iki yanın \(W\)'ya göre türevi \(a\,\nabla L(aW)=\nabla L(W)\) verir, yani \(\nabla L(2W)=\nabla L(W)/2\). Gradyanın iki katına çıkması, ölçeğin gradyanı büyüttüğü normalizasyonsuz ağdaki sezgidir; burada tersi olur. Bu yüzden normu büyüyen ağırlığın etkin öğrenme oranı düşer.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Pre-norm yerleşiminde kimlik (artık) yolunun önemi nedir?</p>
+    <button>Kimlik yolu da LayerNorm'dan geçer; gradyan her blokta ölçeklenir</button>
+    <button>Normalizasyon toplamdan sonra gelir, bu yüzden warmup gerekmez</button>
+    <button>Kimlik yolu normalizasyondan geçmez; gradyan doğrudan girişe akabilir</button>
+    <button>Alt blok atlanır; yalnız LayerNorm uygulanır, parametre gerekmez</button>
+    <p class="aciklama">Doğru: üçüncü seçenek. Pre-norm'da \(x_{l+1}=x_l+F(\mathrm{LN}(x_l))\); Jacobian'da \(I\) terimi vardır ve normalizasyon Jacobian'ı bu yolda yoktur. İlk seçenek post-norm'u anlatır. İkincisi post-norm'un tanımıdır ve warmup ihtiyacı post-norm'da daha fazladır. Dördüncüsü anlamsızdır: alt blok atlanmaz, toplanır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kaynağa bakmadan yaz.</strong> Tek bir <code>normalle(x, eksen)</code> işleviyle BatchNorm, LayerNorm, InstanceNorm ve GroupNorm yaz. \((N,C,H,W)=(4,6,5,5)\) girdide her yöntem için kümenin boyutunu ve istatistik sayısını yazdır; GroupNorm \(G=1\)'in LayerNorm'a, \(G=C\)'nin InstanceNorm'a eşit olduğunu <code>np.allclose</code> ile doğrula. Beklenen: boyutlar 100, 150, 25, 75 ve sayılar 6, 4, 24, 8.</li>
+    <li><strong>Bozup ölç.</strong> Girdi vektörüne sabit \(c\) ekle (\(c=0,1,10,100\)). LayerNorm çıktısı ve RMSNorm çıktısı nasıl değişir? Beklenen: LayerNorm çıktısı hiç değişmez (ortalama çıkarılır). RMSNorm çıktısı \(c\) büyüdükçe \([1,1,1,1]\) vektörüne yaklaşır (çünkü \(\mathrm{RMS}\approx c\) ve her eleman \(\approx c\)). Bu, RMSNorm'un ortalama bilgisini koruduğunun ölçümüdür; bölüm 4 ile bağdaştır.</li>
+    <li><strong>Medium yazısı.</strong> Başlık önerisi: "Dört normalizasyon, tek fikir: istatistiği hangi eksende alıyorsun?" Üç şekil fikri: (1) Şekil 1'deki dört panel, her panelde kümenin boyutu ve batch bağımlılığı ile; (2) \(D=2\) geometrisi: RMSNorm çemberi ve LayerNorm'un iki noktası; (3) kendi ölçümünle \(\|W\|\) büyümesi ve etkin öğrenme oranı eğrisi (Şekil 2 gibi, ama farklı \(\eta\) değerleriyle).</li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1607.06450">Layer Normalization (2016)</a> — LayerNorm'un tanımı ve BatchNorm'dan farkı; ağırlık ve veri dönüşümlerine karşı değişmezlik özelliklerinin analizi.</li>
+    <li><a href="https://arxiv.org/abs/1910.07467">Root Mean Square Layer Normalization (2019)</a> — RMSNorm'un tanımı, yeniden ölçeklemenin yeterli olduğu varsayımı ve değişmezlik analizi.</li>
+    <li><a href="https://arxiv.org/abs/1502.03167">Batch Normalization (2015)</a> — karşılaştırma için Bölüm 3.</li>
+    <li><a href="https://karpathy.ai/zero-to-hero.html">Neural Networks: Zero to Hero (Karpathy)</a> — "Let's build GPT: from scratch, in code, spelled out" (LayerNorm'un ve pre-norm yerleşiminin transformer içinde kullanılışı).</li>
+    <li><a href="https://udlbook.github.io/udlbook/">Understanding Deep Learning (Prince)</a> — Bölüm 11'de normalizasyon yöntemlerinin karşılaştırıldığı kısım.</li>
+    <li><a href="https://d2l.ai/">Dive into Deep Learning</a> — 7.3.4 "Normalization without Batch Statistics" (Layer, Group ve Instance Normalization) ve 11.1.2 "Normalization" (pre-norm, post-norm, RMSNorm).</li>
+  </ul>
+  <p>GroupNorm (Wu ve He, 2018), InstanceNorm (Ulyanov ve ark., 2016) ve pre-norm analizi (Xiong ve ark., 2020) bu listede bağlantısı olmayan makalelerdir; adları ve yılları metinde verildi.</p>
+  <p class="kutu">Takıldığın yeri Claude'a sor: "Ders 17, şu adımı anlamadım". Öğretmenin o; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0016-batchnorm.html">← Batch Normalization</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0018-artik-baglantilar.html">Artık bağlantılar →</a>
+</nav>
+
+</main>
+</body>
+</html>
