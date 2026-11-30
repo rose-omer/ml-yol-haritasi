@@ -62,6 +62,7 @@ Bir simge değiştirilirken dersin elle örnekleri, şekilleri, sınavları ve k
 
 ## Ortam
 - Python: `py -3.12`. Çalışma alanında `.venv` var; içinde NumPy ve PyTorch 2.15 (yalnız CPU) kurulu.
+- `.venv-gpu`: PyTorch 2.15 (CUDA 13.2) ve torchvision 0.29; GPU: RTX 5070 Ti 16 GB.
 - Kod çalıştırma: `.venv\Scripts\python.exe dosya.py`.
 - GPU sürümü süreç başına birkaç GB commit bellek ister: aynı anda tek GPU süreci çalıştır; önce boş commit'e bak (en az 8 GB).
 - MSVC Build Tools 2022 kurulu; `cl` PATH'te değil. `torch.compile` için `vcvars64.bat` ortamı gerekir.

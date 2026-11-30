@@ -4,8 +4,12 @@
 #   ... --denetle      ders ile üretilen parçaları karşılaştırır (başlık, şekil, kod, soru, sayı)
 #   ... --onizleme     parçaları 700 px Medium sütununda PNG'ye çevirir
 #   ... --gorselsiz    PNG üretmeden yalnız metin dosyalarını yazar
-# Çıktı: yazilar\dersler\<aşama.ders>\{parca-N.html, parca-N.md, gorsel\*.png, donusum-raporu.txt}
+#   ... --cikti KLASOR çıktıyı yazilar\dersler\<ders> yerine KLASOR'e yazar (elle.json oradan okunur)
+# Çıktı: yazilar\dersler\<aşama.ders>\{parca-N.html, parca-N.md, gorsel\*.png, gist\*, donusum-raporu.txt}
 # Elle yazılan metinler: yazilar\dersler\<aşama.ders>\elle.json (betik bu dosyaya yazmaz).
+# Gist: dersteki her <pre> (8 satır ve üstü) gist\ altına dosya olur; parçada yalnız Gist adresi (ya da GIST:<dosya>
+#   yer tutucusu) durur. Adresleri gist\gistler.json içine elle yaz; betik yeniden çalışınca yerine koyar.
+# Yayın haritası: yazilar\yayin.json  {"3.01": {"1": "<Medium adresi>", "2": "..."}}  (gezinme bağlantıları)
 import argparse, hashlib, html, json, math, os, re, shutil, subprocess, sys, tempfile
 from collections import Counter
 from html.parser import HTMLParser
@@ -21,6 +25,13 @@ DK_KELIME = 200        # dakikada kelime
 GORSEL_SN = 12         # görsel başına saniye
 INLINE_KOD = True      # satır içi kod <code> olarak yazılır (planda yok; AKTARMA.md'ye bak)
 NBSP = "\u00a0"
+DIZIN_URL = "https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html"
+BASLIK_MAX = 100       # Medium \u00f6nizleme ba\u015fl\u0131\u011f\u0131 \u00fcst s\u0131n\u0131r\u0131
+KISA_KOD = 8           # bundan az sat\u0131rl\u0131 <pre> Gist olmaz; sat\u0131r i\u00e7i <code> sat\u0131rlar\u0131 olur
+CIKTI_UST = [None]     # --cikti ile verilen klas\u00f6r
+GISTURL = {}           # gist dosya ad\u0131 -> adres (gistler.json)
+YAYIN = {}             # yayin.json
+KAPANIS = "Tak\u0131ld\u0131\u011f\u0131n ad\u0131m\u0131 yorumlara yaz; ders numaras\u0131n\u0131 ve ad\u0131m\u0131 belirt."
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -130,13 +141,14 @@ SYM = {"cdot": ("·", "tight"), "times": ("×", "tight"), "circ": ("∘", "tight
        "lceil": ("⌈", "open"), "rceil": ("⌉", "close"), "%": ("%", "ord"), "&": ("&", "ord"), "_": ("_", "ord"),
        "#": ("#", "ord"), "$": ("$", "ord")}
 FUNC = {"ln", "log", "exp", "max", "min", "sin", "cos", "tan", "tanh", "sinh", "cosh", "sign", "arg", "argmax",
-        "argmin", "lim", "sup", "inf", "det", "dim", "ker", "softmax", "relu"}
+        "argmin", "lim", "sup", "inf", "det", "dim", "ker", "softmax", "relu", "arctan", "arcsin", "arccos"}
 BB = {"R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ", "E": "𝔼", "P": "ℙ", "1": "𝟙"}
 CAL = {"L": "ℒ", "N": "𝒩", "D": "𝒟", "O": "𝒪", "H": "ℋ", "F": "ℱ", "X": "𝒳", "Y": "𝒴"}
 ACCENT = {"hat": "\u0302", "widehat": "\u0302", "bar": "\u0304", "overline": "\u0304", "tilde": "\u0303",
           "widetilde": "\u0303", "vec": "\u20d7", "dot": "\u0307", "ddot": "\u0308"}
 SUP = dict(zip("0123456789+-=()", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾"))
 SUP.update(zip("abcdefghijklmnoprstuvwxyz", "ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ"))
+SUP.update({"∘": "°"})      # ^\circ -> °
 SUP.update({"A": "ᴬ", "B": "ᴮ", "D": "ᴰ", "E": "ᴱ", "G": "ᴳ", "H": "ᴴ", "I": "ᴵ", "J": "ᴶ", "K": "ᴷ", "L": "ᴸ",
             "M": "ᴹ", "N": "ᴺ", "O": "ᴼ", "P": "ᴾ", "R": "ᴿ", "T": "ᵀ", "U": "ᵁ", "V": "ⱽ", "W": "ᵂ",
             "−": "⁻", "⊤": "ᵀ", "∗": "*", "*": "*", "×": "ˣ"})
@@ -223,7 +235,8 @@ class _TP:
     def script(self, arg, kind):
         plain = "".join(p[0] for p in arg if p[1] not in ("sp", "thin"))
         if KOD[0]:
-            plain = plain.replace("⊤", "T")
+            plain = plain.replace("⊤", "T").replace("∗", "*")
+            if plain in ("*", "∘"): return [("*" if plain == "*" else "°", "ord", None)]
             if len(plain) > 12: raise Unconv(f"simge uzun: {plain}")
             op = "_" if kind == "sub" else "^"
             if plain.isalnum() and len(plain) <= 3: return [(op + plain, "ord", None), ("", "thin", None)]
@@ -328,12 +341,15 @@ def _birlestir(ps):
             out.append((t, s))
             if nxt not in (None, "close"): sp()
         elif k in ("fn", "op"):
+            # önceki öğe bir sözcük/sayı ise ayır ("1/N Σ_n"); sonraki simge (_n, ^2) ise bitişik bırak
+            if prev in ("ord", "close") and i and (ps[i - 1][0][-1:].isalnum() or ps[i - 1][0][-1:] == ")"): sp()
             out.append((t, s))
-            if nxt in ("ord", "fn", "op"): sp()
+            if nxt in ("ord", "fn", "op") and not ps[i + 1][0].startswith(("_", "^")): sp()
         elif k == "thin":
             a = ps[i - 1][0][-1:] if i else ""; b = ps[i + 1][0][:1] if i + 1 < n else ""
             if a.isdigit() and b.isdigit(): out.append((NBSP, None))
-            elif i and i + 1 < n and prev in ("ord", "close") and nxt in ("ord", "open", "fn", "op"): sp()
+            elif i and i + 1 < n and prev in ("ord", "close") and nxt in ("ord", "open", "fn", "op"):
+                if b.isalnum() or b in "(√Σ∏∫": sp()
         elif k == "sp":
             out.append((t, None))
         else:
@@ -506,11 +522,48 @@ def marks_of(toks):
 
 
 # =========================================================== ders ayrıştırma
+def svg_onar(svg):
+    """Dersin SVG'sindeki bozuk nokta çiftlerini onarır (örnek: '55.6,24356.5,243' = '55.6,243 56.5,243').
+    Dersin kendisi değişmez; yalnız PNG'ye giden kopya düzelir. Dönüş: (svg, onarılan nokta sayısı)."""
+    n = [0]
+    def fix(m):
+        out = []
+        for t in m.group(2).split():
+            if t.count(",") == 2:
+                a, mid, d = t.split(",")
+                py = float(out[-1].split(",")[1]) if out else None
+                en = None
+                for i in range(1, len(mid)):
+                    try: y1, x2 = float(mid[:i]), float(mid[i:])
+                    except ValueError: continue
+                    if not (0 < x2 - float(a) < 10): continue
+                    sc = abs(y1 - py) if py is not None else 0
+                    if en is None or sc < en[0]: en = (sc, mid[:i], mid[i:])
+                if en:
+                    out += [f"{a},{en[1]}", f"{en[2]},{d}"]; n[0] += 1; continue
+            out.append(t)
+        return m.group(1) + " ".join(out) + '"'
+    return re.sub(r'(points=")([^"]*)"', fix, svg), n[0]
+
+
+def kisa_pre(t):
+    """8 satırdan kısa <pre> Gist olmaz."""
+    return len([x for x in t.split("\n") if x.strip()]) < KISA_KOD
+
+
+def link_ile_basliyor(toks):
+    return bool(toks) and toks[0][0] == "a"
+
+
 class Ders:
     def __init__(self, yol):
         self.yol = yol
         s = open(yol, encoding="utf-8").read()
-        self.svgs = re.findall(r"<svg.*?</svg>", s, flags=re.S)
+        self.svgs = []; self.svg_onarim = []
+        for i, sv in enumerate(re.findall(r"<svg.*?</svg>", s, flags=re.S)):
+            sv, n_on = svg_onar(sv)
+            self.svgs.append(sv)
+            if n_on: self.svg_onarim.append((i + 1, n_on))
         n = [0]
         def yer(m):
             n[0] += 1; return f'<svgref n="{n[0] - 1}"></svgref>'
@@ -538,9 +591,31 @@ class Ders:
             h2 = [k for k in sec.kids if isinstance(k, Node) and k.tag == "h2"][0]
             rest = [k for k in sec.kids if k is not h2]
             self.bolumler.append((sid, strip_ends(inl(h2.kids)), self.bolum_bloklari(sid, rest)))
-        for sid, h2, bl in self.bolumler: self.adlandir(bl)
+        self._kodlar = []
+        for sid, h2, bl in self.bolumler: self.adlandir(bl, h2)
+        self.gist_adlandir()
 
-    def adlandir(self, bl):
+    def gist_adlandir(self):
+        """Her <pre> (>= KISA_KOD satır) için Gist dosya adı ve açıklaması verir (belge sırasıyla)."""
+        ad = ELLE.get("gist_kisa_ad") or re.sub(r"^\d+-", "", os.path.splitext(os.path.basename(self.yol))[0])
+        onek = f"ders-{self.asama}-{self.no:02d}-{ad}"
+        eh = [(b, h) for b, h in self._kodlar if not kisa_pre(b["t"])]
+        nk = sum(1 for b, h in eh if not b["cikti"]); nc = sum(1 for b, h in eh if b["cikti"])
+        self.gistler = []; ik = ic = 0
+        for b, h in self._kodlar: b["gist"] = None
+        for b, h in eh:
+            hm = t_plain(h or [])
+            ht = re.sub(r"^Kod:\s*", "", hm).strip()
+            ac = (ht + " kod" if ht else "kod") if hm.startswith("Kod") else ((hm + " kodu") if hm else "kod")
+            if b["cikti"]:
+                ic += 1; sfx = f"-{ic}" if nc > 1 else ""
+                b["gist"] = f"{onek}{sfx}-cikti.txt"; ac += " çıktısı" + (f" ({ic})" if nc > 1 else "")
+            else:
+                ik += 1; sfx = f"-{ik}" if nk > 1 else ""
+                b["gist"] = f"{onek}{sfx}.py"; ac += (f" ({ik})" if nk > 1 else "")
+            self.gistler.append({"dosya": b["gist"], "aciklama": f"{SERI} {self.kod} — {self.baslik}: {ac}", "icerik": b["t"]})
+
+    def adlandir(self, bl, h2=None):
         """Görsel dosya adları belge sırasıyla verilir (parça sınırından bağımsız, kararlı)."""
         for b in bl:
             k = b["k"]
@@ -548,7 +623,8 @@ class Ders:
             elif k == "sekil": b["dosya"] = self.dosya("sek")
             elif k == "turetme": b["dosya"] = self.dosya("tur")
             elif k == "tablo" and b["resim"]: b["dosya"] = self.dosya("tab")
-            elif k == "kutu": self.adlandir(b["bloklar"])
+            elif k == "kod": self._kodlar.append((b, h2))
+            elif k == "kutu": self.adlandir(b["bloklar"], h2)
 
     def dosya(self, onek):
         self.cnt[onek] += 1
@@ -618,7 +694,10 @@ class Ders:
             if tg == "h3":
                 out.append({"k": "h3", "t": strip_ends(inl(k.kids)), "raw": ser(k.kids)})
             elif tg == "p":
-                out += self.bloklar(k.kids)
+                if re.match(r"\s*Takıldığın yeri Claude", text_of(k)):
+                    out.append({"k": "p", "t": [("t", KAPANIS)], "raw": KAPANIS})   # Medium'da "Claude" yok
+                else:
+                    out += self.bloklar(k.kids)
             elif tg in ("ul", "ol"):
                 items = [x for x in k.kids if isinstance(x, Node) and x.tag == "li"]
                 if "adim" in k.cls():
@@ -730,9 +809,9 @@ def ogeler(b):
     if k == "h2": return [("h", 2, b["t"])]
     if k == "h3": return [("h", 3, b["t"])]
     if k == "p": return [("p", b["t"])]
-    if k == "list": return [("list", b["ord"], b["items"])]
+    if k == "list": return liste_ogeleri(b["ord"], b["items"])
     if k == "formul": return [("img", s_img(b["dosya"]), formul_alt(b["tex"]), None)]
-    if k == "kod": return [("pre", b["t"])]
+    if k == "kod": return [("kod", b["t"], b["gist"])]
     if k == "sekil":
         return [("img", s_img(b["dosya"]), b["aria"], [("em", b["cap"])] if b["cap"] else None)]
     if k == "tablo": return [("img", s_img(b["dosya"]), "Tablo", None)]
@@ -746,6 +825,17 @@ def ogeler(b):
             o.append(("p", [("t", "abcd"[i] + ") ")] + op))
         return o
     raise ValueError(k)
+
+
+def liste_ogeleri(ordered, items, onek=None):
+    """Medium'da öğesi bağlantıyla başlayan liste düşer: böyle liste paragraflara çevrilir."""
+    if any(link_ile_basliyor(strip_ends(x)) for x in items):
+        o = []
+        for i, x in enumerate(items, 1):
+            on = onek(i) if onek else (f"{i}. " if ordered else "• ")
+            o.append(("p", [("t", on)] + strip_ends(x)))
+        return o
+    return [("list", ordered, items)]
 
 
 def kutu_ogeleri(b, kart=False):
@@ -782,7 +872,13 @@ def ser_html(og, ind=""):
             o.append(f'<figure><img src="{e[1]}" alt="{esca(e[2])}"></figure>')
             if e[3]:
                 o.append(f"<p>{t_html(e[3])}</p>")
-        elif k == "pre": o.append(f"<pre>{esc(e[1])}</pre>")
+        elif k == "kod":
+            # Medium <pre> içe aktarmaz (uzun olan her şeyi bozar, kısa olan satır sonlarını kaybeder):
+            # 8 satır ve üstü blok Gist olur, parçada yalnız adresi durur; kısa blok satır satır <code>.
+            if e[2]:
+                o.append(f"<p>{esc(GISTURL.get(e[2]) or 'GIST:' + e[2])}</p>")
+            else:
+                o += [f"<p><code>{esc(ln.rstrip())}</code></p>" for ln in e[1].split("\n") if ln.strip()]
         elif k == "bq": o.append("<blockquote>" + ser_html(e[1]).replace("\n", "") + "</blockquote>")
         elif k == "c": o.append(f"<!-- {e[1]} -->")
     return "\n".join(o)
@@ -798,7 +894,7 @@ def ser_md(og, pre=""):
             o.append("\n".join((f"{i + 1}. " if e[1] else "- ") + t_md(strip_ends(x)) for i, x in enumerate(e[2])))
         elif k == "img":
             o.append(f"![{e[2]}]({e[1]})" + (f"\n\n{t_md(e[3])}" if e[3] else ""))
-        elif k == "pre": o.append("```\n" + e[1] + "\n```")
+        elif k == "kod": o.append("```\n" + e[1] + "\n```")   # okuma kopyasında kod tam metin kalır
         elif k == "bq": o.append("\n".join("> " + ln if ln else ">" for ln in ser_md(e[1]).split("\n")))
         elif k == "c": o.append(f"<!-- {e[1]} -->")
     return "\n\n".join(o)
@@ -856,23 +952,41 @@ def parca_basligi(d, n, N, alt):
     return f"{SERI} {d.kod} · {n}/{N} — {d.baslik}" + (f": {alt}" if alt else "")
 
 
+def parca_sayisi(kod):
+    """Komşu dersin parça sayısı: onun elle.json dosyasındaki parça sayısı (yoksa 1)."""
+    yol = os.path.join(YAZI, "dersler", kod, "elle.json")
+    try: return max(1, len(json.load(open(yol, encoding="utf-8")).get("parcalar", {})))
+    except (OSError, ValueError): return 1
+
+
+def onizleme_basligi(tam, e):
+    """Medium önizleme başlığı (<= 100 karakter): elle.json'daki değer; yoksa tam başlık 100'ü geçmiyorsa tam başlık."""
+    ob = e.get("onizleme_baslik")
+    if ob: return ob
+    return tam if len(tam) <= BASLIK_MAX else None
+
+
 def sonraki_onceki(d, parca_no, N, elle):
-    def bag(anahtar, metin):
-        url = ELLE["baglantilar"].get(anahtar)
+    def bag(url, metin):
+        # yayımlanmışsa ad bağlantı olur; yayımlanmamışsa bağlantısız ad ve "(yakında)"
         return [("a", url, [("t", metin)])] if url else [("t", metin + " (yakında)")]
     def pb(n): return parca_basligi(d, n, N, elle.get(str(n), {}).get("baslik_alt", ""))
+    def yurl(kod, n): return YAYIN.get(kod, {}).get(str(n))
+    def ders_kod(no): return f"{d.asama}.{no:02d}"
     o = []
     if parca_no > 1:
-        o.append([("t", "Önceki parça: ")] + bag(f"{d.kod}/{parca_no - 1}", pb(parca_no - 1)))
+        o.append([("t", "Önceki parça: ")] + bag(yurl(d.kod, parca_no - 1), pb(parca_no - 1)))
     elif d.onceki:
-        o.append([("t", "Önceki ders: ")] + bag(f"{d.asama}.{d.no - 1:02d}", f"{SERI} {d.asama}.{d.no - 1:02d} — {d.onceki}"))
+        pk = ders_kod(d.no - 1)
+        o.append([("t", "Önceki ders: ")] + bag(yurl(pk, parca_sayisi(pk)), f"{SERI} {pk} — {d.onceki}"))
     else:
         o.append([("t", "Önceki parça: yok (dizinin ilk yazısı)")])
     if parca_no < N:
-        o.append([("t", "Sonraki parça: ")] + bag(f"{d.kod}/{parca_no + 1}", pb(parca_no + 1)))
+        o.append([("t", "Sonraki parça: ")] + bag(yurl(d.kod, parca_no + 1), pb(parca_no + 1)))
     elif d.sonraki:
-        o.append([("t", "Sonraki ders: ")] + bag(f"{d.asama}.{d.no + 1:02d}", f"{SERI} {d.asama}.{d.no + 1:02d} — {d.sonraki}"))
-    o.append([("t", "Aşama dizini: ")] + bag("dizin", f"{SERI} {d.asama} — Derin öğrenme çekirdeği: dizin"))
+        sk = ders_kod(d.no + 1)
+        o.append([("t", "Sonraki ders: ")] + bag(yurl(sk, 1), f"{SERI} {sk} — {d.sonraki}"))
+    o.append([("t", "Aşama dizini: ")] + bag(DIZIN_URL, f"{SERI} {d.asama} — Derin öğrenme çekirdeği: dizin"))
     o.append([("t", "Kod (depo): "), ("a", DEPO, [("t", DEPO)])])
     return o
 
@@ -890,6 +1004,7 @@ def parca_yap(d, parts, i, elle_p):
     sorular = [b for b in govde if b["k"] == "soru"]
     sure = sure_dk(govde + [dict(b) for b in hat] + kaynak_atom)
     dk = max(1, round(sure))
+    ob = onizleme_basligi(parca_basligi(d, n, N, e.get("baslik_alt", "")), e)
     o = []
     # 1 künye
     o.append(("p", [("t", f"Derin Öğrenme Türkçe · Aşama {d.asama} · Ders {d.no:02d} · Parça {n}/{N} · Okuma süresi: yaklaşık {dk} dk")]))
@@ -936,12 +1051,16 @@ def parca_yap(d, parts, i, elle_p):
     # 8 kaynaklar (yalnız son parça)
     for sid, h2, bl in kaynak:
         o.append(("h", 2, h2))
-        for b in bl: o += ogeler(b)
+        for b in bl:
+            if b["k"] == "list":    # kaynak listesi: "Kaynak N: <bağlantı> — ..." paragrafları
+                o += liste_ogeleri(b["ord"], b["items"], onek=lambda i: f"Kaynak {i}: ")
+            else: o += ogeler(b)
     return {"n": n, "N": N, "dk": dk, "kelime": sum(kelime(b) for b in govde + hat + kaynak_atom),
             "resim": sum(resim_say(b) for b in govde + kaynak_atom),
             "baslik": parca_basligi(d, n, N, e.get("baslik_alt", "")), "baslik_eksik": not e.get("baslik_alt"),
+            "onizleme": ob, "onizleme_eksik": ob is None or len(ob) > BASLIK_MAX,
             "ogeler": o, "atoms": govde, "tum": govde + hat + [x for sid, h2, bl in kaynak for x in bl], "yer_tutucu": sum(1 for x in o if x[0] == "c" and x[1].startswith("YAZ")) +
-                                                      (0 if e.get("baslik_alt") else 1)}
+                                                      (0 if e.get("baslik_alt") else 1) + (1 if ob is None or len(ob) > BASLIK_MAX else 0)}
 
 
 def tum_bloklar(parca):
@@ -998,8 +1117,12 @@ SHRINK = ("var m=document.querySelectorAll('.m');m.forEach(function(e){var fs=pa
 
 
 def sayfa_html(govde, math):
-    kirp = ("var sv=document.querySelector('.sayfa>svg');if(sv){var bb=sv.getBBox();sv.setAttribute('viewBox',[bb.x-10,bb.y-10,bb.width+20,bb.height+20].join(' '));"
-            "sv.style.width=Math.min(1336,(bb.width+20)*2.4)+'px';sv.style.margin='0 auto';}")
+    # getBBox kırpılmış (clip-path) öğeleri de sayar; kırpma dersin kendi viewBox'ı ile sınırlanır
+    kirp = ("var sv=document.querySelector('.sayfa>svg');if(sv){var bb=sv.getBBox();var vb=sv.viewBox.baseVal;"
+            "var x0=bb.x-10,y0=bb.y-10,x1=bb.x+bb.width+10,y1=bb.y+bb.height+10;"
+            "if(vb&&vb.width){x0=Math.max(x0,vb.x);y0=Math.max(y0,vb.y);x1=Math.min(x1,vb.x+vb.width);y1=Math.min(y1,vb.y+vb.height);}"
+            "sv.setAttribute('viewBox',[x0,y0,x1-x0,y1-y0].join(' '));"
+            "sv.style.width=Math.min(1336,(x1-x0)*2.4)+'px';sv.style.margin='0 auto';}")
     olc = kirp + "document.body.dataset.h=Math.ceil(document.querySelector('.sayfa').getBoundingClientRect().height);"
     if math:
         cfg = ("<script>window.MathJax={tex:{inlineMath:[['\\\\(','\\\\)']],displayMath:[['\\\\[','\\\\]']]},"
@@ -1120,7 +1243,38 @@ def gorselleri_uret(d, cikti):
 
 
 # =========================================================== ana akış
-def cikti_klasoru(d): return os.path.join(YAZI, "dersler", d.kod)
+def cikti_klasoru(d): return CIKTI_UST[0] or os.path.join(YAZI, "dersler", d.kod)
+
+
+def yayin_yukle():
+    """yayin.json: {"3.01": {"1": url, ...}}; yoksa pilot haritasıyla oluşturulur."""
+    global YAYIN
+    yol = os.path.join(YAZI, "yayin.json")
+    if not os.path.exists(yol):
+        json.dump({"3.01": {"1": "https://medium.com/p/bdb21e304474", "2": "https://medium.com/p/94fd13cf9217"}},
+                  open(yol, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    YAYIN = json.load(open(yol, encoding="utf-8"))
+    return YAYIN
+
+
+def gist_yukle(d, cikti):
+    """gist\\gistler.json'daki dolu adresleri okur; GISTURL'i doldurur."""
+    GISTURL.clear()
+    yol = os.path.join(cikti, "gist", "gistler.json")
+    if os.path.exists(yol):
+        for g in json.load(open(yol, encoding="utf-8")):
+            if g.get("url"): GISTURL[g["dosya"]] = g["url"]
+
+
+def gist_yaz(d, cikti):
+    """Her Gist bloğunu gist\\ altına dosya olarak yazar; gistler.json'u günceller (dolu adresler korunur)."""
+    kl = os.path.join(cikti, "gist"); os.makedirs(kl, exist_ok=True)
+    for g in d.gistler:
+        with open(os.path.join(kl, g["dosya"]), "w", encoding="utf-8", newline="\n") as f: f.write(g["icerik"] + "\n")
+    liste = [{"dosya": g["dosya"], "aciklama": g["aciklama"], "url": GISTURL.get(g["dosya"])} for g in d.gistler]
+    with open(os.path.join(kl, "gistler.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(liste, f, ensure_ascii=False, indent=2); f.write("\n")
+    return liste
 
 
 def elle_yukle(cikti):
@@ -1137,7 +1291,8 @@ def yukle_ders(yol):
     # elle.json çıktı klasöründe; klasör adı dosya adından bilinir
     no = int(re.match(r"(\d+)", os.path.basename(yol)).group(1))
     m = re.search(r"asama-(\d+)", KOK.replace("\\", "/")); asama = int(m.group(1)) if m else 3
-    elle_yukle(os.path.join(YAZI, "dersler", f"{asama}.{no:02d}"))
+    kl = CIKTI_UST[0] or os.path.join(YAZI, "dersler", f"{asama}.{no:02d}")
+    elle_yukle(kl); yayin_yukle(); gist_yukle(None, kl)
     return Ders(yol)
 
 
@@ -1149,6 +1304,7 @@ def uret(yol, gorselsiz=False):
     if parca_elle and len(parca_elle) != N:
         uyar.append(f"elle.json {len(parca_elle)} parça için yazılmış, ders şimdi {N} parça: elle metinleri gözden geçir")
     sonuc = [parca_yap(d, parts, i, parca_elle) for i in range(N)]
+    gliste = gist_yaz(d, cikti)
     for p in sonuc:
         open(os.path.join(cikti, f"parca-{p['n']}.html"), "w", encoding="utf-8").write(parca_html(p))
         open(os.path.join(cikti, f"parca-{p['n']}.md"), "w", encoding="utf-8").write(parca_md(p))
@@ -1161,6 +1317,16 @@ def uret(yol, gorselsiz=False):
     for p in sonuc:
         L.append(f"  parça {p['n']}/{N}: ~{p['dk']} dk, {p['kelime']} kelime, {p['resim']} görsel, "
                  f"{p['yer_tutucu']} elle yazılacak yer")
+    L += ["", "Başlıklar (tam başlık <h1> ve <title> olur; Medium önizleme başlığı <= %d karakter olmalı, elle.json: onizleme_baslik):" % BASLIK_MAX]
+    for p in sonuc:
+        ob = p["onizleme"]
+        L.append(f"  parça {p['n']}/{N} tam ({len(p['baslik'])} karakter): {p['baslik']}")
+        L.append(f"    önizleme ({len(ob) if ob else 0} karakter): " + (ob if ob else "YAZ: onizleme_baslik (elle.json: parcalar.%d.onizleme_baslik)" % p["n"])
+                 + (f"   <- {BASLIK_MAX} karakteri geçiyor" if ob and len(ob) > BASLIK_MAX else ""))
+    L += ["", f"Gist dosyaları: {len(gliste)} (gist\\gistler.json; adresi yazılan {sum(1 for g in gliste if g['url'])})"]
+    L += [f"  {g['dosya']}  |  {g['aciklama']}  |  {g['url'] or 'adres yok'}" for g in gliste]
+    kisa = [b for b in d._kodlar if kisa_pre(b[0]["t"])]
+    if kisa: L.append(f"  Gist olmayan kısa blok: {len(kisa)} (satır içi <code> satırları)")
     toplam, oto, elle = ST["toplam"], ST["oto"], ST["elle"]
     isaretli = []
     for p in sonuc:
@@ -1173,6 +1339,8 @@ def uret(yol, gorselsiz=False):
           f"  otomatik olanların {ST['yedek']} tanesinde Unicode alt/üst simge yok; kural: <code> içinde düz ASCII simge (x_D, W_M, 1_N, R^(D_in)); ℝᵐˣⁿ gibi Unicode yazılabilenler düz kalır:"]
     L += [f"    {t}   ->   <code>{c}</code>" for t, c in sorted(ST["yedek_liste"].items())]
     L += [f"Görsel: {len(man)} dosya ({sayac['üretildi']} üretildi, {sayac['önbellek']} önbellekten)"]
+    for i, k in d.svg_onarim:
+        L.append(f"  DERS HATASI: şekil {i} SVG'sinde {k} bozuk nokta çifti (aralarında boşluk eksik) PNG'de onarıldı; dersin kaynağı düzeltilmeli")
     if isaretli:
         L += ["", "İŞARETLİ satır içi formüller (parca-N.html içinde <mark data-tex=...>):"]
         L += [f"  parça {n}: {t}" for n, t in isaretli]
@@ -1207,7 +1375,9 @@ SAYI = re.compile(r"\d+")
 
 def sayilar(s):
     s = s.replace("{,}", ",")
-    s = re.sub(r"[₀-₉⁰¹²³⁴-⁹]+", lambda m: " " + "".join(SCRIPT_REV.get(c, c) for c in m.group()) + " ", s)
+    s = re.sub(r"\\[dt]?frac(\d)(\d)", r"\1 \2", s)       # TeX: \tfrac12 = 1/2 (iki ayrı sayı)
+    # alt ve üst simge dizileri ayrı sayıdır (x₀²x₁ -> 0, 2, 1); aynı türden ardışık simge tek sayıdır (10⁻¹¹)
+    s = re.sub(r"[₀-₉]+|[⁰¹²³⁴-⁹]+", lambda m: " " + "".join(SCRIPT_REV.get(c, c) for c in m.group()) + " ", s)
     return Counter(SAYI.findall(s))
 
 
@@ -1221,6 +1391,12 @@ def denetle(yol):
     ders_h2 = [t_plain(h2) for sid, h2, bl in d.bolumler]
     ders_h3 = [t_plain(b["t"]) for sid, h2, bl in d.bolumler for b in bl if b["k"] == "h3"]
     ders_pre = [x.strip("\n") for x in (text_of(n) for n in find_all(d.dom, "pre"))]
+    # 8 satırdan kısa bloklar parçada satır satır <code> olur (boş satırlar atılır); uzunlar Gist dosyasından okunur
+    ders_pre_k = ["\n".join(l.rstrip() for l in x.split("\n") if l.strip()) if kisa_pre(x) else x for x in ders_pre]
+    yol_gl = os.path.join(cikti, "gist", "gistler.json")
+    gliste = json.load(open(yol_gl, encoding="utf-8")) if os.path.exists(yol_gl) else []
+    g_dosya = {g["dosya"] for g in gliste}; g_url = {g["url"]: g["dosya"] for g in gliste if g.get("url")}
+    g_gecti = set()
     ders_svg = len(d.svgs)
     ders_quiz = len(find_all(d.dom, "div", "quiz"))
     ders_hatirla = len(find_all(d.dom, "details"))
@@ -1231,20 +1407,49 @@ def denetle(yol):
     ham = re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)
     ham = re.sub(r"<pre.*?</pre>", "", ham, flags=re.S)
     govde = re.search(r"</header>(.*)<nav class=\"alt\">", ham, re.S).group(1)
+    govde = re.sub(r'<p class="kutu">Takıldığın yeri Claude.*?</p>', "", govde, flags=re.S)   # parçada başka cümle olur
     ders_say = sayilar(html.unescape(re.sub(r"<[^>]+>", " ", govde)))
     # parça tarafı
     p_h2, p_h3, p_pre, p_say = [], [], [], Counter()
     p_img = Counter(); p_soru = p_secenek = p_hat = p_ali = 0; p_kaynak = 0
     kalan_isaret = kalan_yaz = 0; p_cevap = 0
     bulunan_img = set()
+    for ad, v in man.items():
+        if v["boyut"][1] > 6000 or v["boyut"][0] != 2800 and v["tur"] != "formul": eksik.append(f"görsel boyutu şüpheli: {ad} {v['boyut']}")
+    for i, k in d.svg_onarim: bilgi.append(f"BİLGİ  şekil {i}: dersin SVG'sinde {k} bozuk nokta çifti PNG'de onarıldı (dersin kaynağını düzelt)")
     for f in dosyalar:
         s = open(os.path.join(cikti, f), encoding="utf-8").read()
         kalan_isaret += s.count("<mark"); kalan_yaz += s.count("YAZ:")
+        yorumsuz = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+        # Medium içe aktarma kuralları (YAZI-PLANI.md "Medium'a aktarma")
+        if "<pre" in s: eksik.append(f"{f}: <pre> var (kod Gist olmalı)")
+        if "<figcaption" in s: eksik.append(f"{f}: <figcaption> var (alt yazı ayrı <p><em> olmalı)")
+        if "Claude" in yorumsuz: eksik.append(f"{f}: 'Claude' geçiyor")
+        if re.search(r"<li>\s*<a[\s>]", yorumsuz): eksik.append(f"{f}: bağlantıyla başlayan <li> var (paragraf olmalı)")
+        if re.search(r"<p>\s*</p>", yorumsuz): eksik.append(f"{f}: boş <p> var")
+        gv = re.search(r"<body>\n(.*)\n</body>", s, re.S)
+        if gv and any(not ln.strip() for ln in gv.group(1).split("\n")): eksik.append(f"{f}: boş satır var")
+        for dsy in re.findall(r"<p>GIST:([^<]+)</p>", s):
+            g_gecti.add(dsy)
+            if dsy not in g_dosya: eksik.append(f"{f}: GIST:{dsy} gistler.json'da yok")
+            elif any(g["dosya"] == dsy and g.get("url") for g in gliste):
+                eksik.append(f"{f}: GIST:{dsy} yer tutucusu duruyor ama url dolu: betiği yeniden çalıştır")
+        for u in re.findall(r"<p>(https://gist\.github\.com/[^<\s]+)</p>", s):
+            if u not in g_url: eksik.append(f"{f}: {u} gistler.json'da yok")
+            else: g_gecti.add(g_url[u])
+        tm = re.search(r"<title>(.*?)</title>", s, re.S)
+        if tm:
+            n_i = int(re.findall(r"\d+", f)[0])
+            ob = onizleme_basligi(html.unescape(tm.group(1)), ELLE.get("parcalar", {}).get(str(n_i), {}))
+            if ob is None: eksik.append(f"{f}: tam başlık {BASLIK_MAX} karakteri geçiyor ve elle.json'da onizleme_baslik yok")
+            elif len(ob) > BASLIK_MAX: eksik.append(f"{f}: onizleme_baslik {len(ob)} karakter (en çok {BASLIK_MAX})")
         b = parse_html(re.sub(r"<!--.*?-->", "", s, flags=re.S))
         body = find_all(b, "body")[0]
-        gen = False; bolum = ""; baslangic = True
+        gen = False; bolum = ""; baslangic = True; tampon = []
         for k in body.kids:
             if not isinstance(k, Node): continue
+            ks = (k.tag == "p" and len(k.kids) == 1 and isinstance(k.kids[0], Node) and k.kids[0].tag == "code")
+            if not ks and tampon: p_pre.append("\n".join(tampon)); tampon = []
             if k.tag == "h1": continue
             if k.tag == "h2":
                 bolum = text_of(k).strip(); baslangic = False
@@ -1252,6 +1457,16 @@ def denetle(yol):
                 if not gen and bolum != "Cevaplar": p_h2.append(bolum)
                 continue
             if baslangic or gen: continue
+            if ks: tampon.append(text_of(k).rstrip()); continue      # kısa blok: satır satır <code>
+            if k.tag == "p":
+                tt = text_of(k).strip(); dsy = None
+                if tt.startswith("GIST:"): dsy = tt[5:]
+                elif tt in g_url: dsy = g_url[tt]
+                if dsy is not None:                                  # Gist bloğu: dosyanın içeriği karşılaştırılır
+                    yol_g = os.path.join(cikti, "gist", dsy)
+                    if os.path.exists(yol_g): p_pre.append(open(yol_g, encoding="utf-8").read().strip("\n"))
+                    else: p_pre.append(""); eksik.append(f"Gist dosyası yok: {dsy}")
+                    continue
             def tara(n):
                 nonlocal p_say, p_soru, p_secenek, p_hat, p_ali, p_kaynak, p_cevap
                 for x in ([n] if isinstance(n, Node) else []):
@@ -1275,6 +1490,7 @@ def denetle(yol):
                     for y in x.kids: tara(y)
             tara(k)
             p_say.update(sayilar(text_of(k) if k.tag != "pre" else ""))
+        if tampon: p_pre.append("\n".join(tampon))
     # karşılaştırmalar
     def kars(ad, a, b):
         ok = a == b
@@ -1289,7 +1505,10 @@ def denetle(yol):
     kars("şekil (SVG -> PNG)", ders_svg, p_img["sek"])
     kars("tablo (table -> PNG)", len(find_all(d.dom, "table")), p_img["tab"])
     kars("kod ve çıktı blokları (sayı)", len(ders_pre), len(p_pre))
-    kars("kod ve çıktı blokları (birebir metin)", ders_pre, p_pre)
+    kars("kod ve çıktı blokları (birebir metin; Gist dosyaları ve satır içi kod)", ders_pre_k, p_pre)
+    kars("Gist dosyası (8+ satırlı blok)", sum(1 for x in ders_pre if not kisa_pre(x)), len(gliste))
+    yok = sorted(g_dosya - g_gecti)
+    if yok: eksik.append("gistler.json'da olup parçalarda geçmeyen: " + ", ".join(yok))
     kars("sınav sorusu", ders_quiz, p_soru)
     kars("sınav şıkkı", ders_quiz * 4, p_secenek)
     kars("hatırla sorusu", ders_hatirla, p_hat)
@@ -1357,7 +1576,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Dersi Medium parçalarına dönüştürür.")
     ap.add_argument("ders"); ap.add_argument("--denetle", action="store_true")
     ap.add_argument("--onizleme", action="store_true"); ap.add_argument("--gorselsiz", action="store_true")
+    ap.add_argument("--cikti", default=None, help="çıktı klasörü (varsayılan yazilar\\dersler\\<ders>)")
     a = ap.parse_args()
+    if a.cikti: CIKTI_UST[0] = os.path.abspath(a.cikti)
     yol = a.ders if os.path.isabs(a.ders) else os.path.join(KOK, a.ders)
     if a.denetle: sys.exit(0 if denetle(yol) else 1)
     elif a.onizleme: onizleme(yol)

@@ -69,6 +69,8 @@ Anlatım düz yazı ve numaralı adımlarla; tablo yalnız karşılaştırmada. 
 | Adım | Kim | Çıktı |
 |---|---|---|
 | 1 | Dönüştürücü betik (`yazilar/donustur.py`) | Dersi parçalar; formül kartı, tablo ve şekilleri PNG yapar; satır içi TeX'i Unicode'a çevirir; çeviremediğini işaretler |
+| 1b | Dönüştürücü betik | Her kod ve çıktı bloğunu `gist/` altına dosya yapar, `gist/gistler.json` üretir; parçada yalnız Gist adresi (ya da `GIST:<dosya>` yer tutucusu) durur |
+| 1c | Ömer | Gist'leri oluşturur, adresleri `gistler.json` içindeki `url` alanlarına yazar; betik yeniden çalışınca adresleri parçaya koyar |
 | 2 | Yazı ajanı (ders başına) | İşaretli yerleri elle düzeltir; künye, "bu parçada", özet ve gezinmeyi yazar; her PNG'yi gözle denetler |
 | 3 | Denetçi ajan | Parçayı dersle karşılaştırır: eksik bölüm, değişen sayı, bozuk formül var mı |
 | 4 | Ana model | Plan, yerleşim kararları, örnekleme ile son okuma |
@@ -112,10 +114,18 @@ Sınırlar (denendi):
 - Medium yazının sonuna "Originally published at rose-omer.github.io" satırı ekler.
 - Pages yeni sürümü yaklaşık 30-40 saniyede yayımlar; aktarmadan önce adres denetlenmeli.
 
-Yapılacak: `donustur.py` kod bloklarını Gist dosyası olarak ayrı çıkarsın ve parça HTML'ine Gist adresini yazsın (şu an `parca-2-gist.html` elle üretildi).
-- Aktarmadan sonra sayfadan hemen çıkılmaz: görseller Medium'a yüklenene kadar (yaklaşık 20-30 sn) beklenir. Erken çıkılırsa taslak yarım kaydedilir (başlık boş, görseller yok, metin kırpık). Denetim: sayfa yeniden yüklenir; bütün görsellerin adresi `cdn-images` olmalı, kelime sayısı tutmalı.
-- Öğeleri bağlantıyla başlayan liste (ör. kaynak listesi) aktarmada tümüyle düşer: kaynaklar "Kaynak 1: …" biçiminde paragraf olarak yazılır.
-- Derslerdeki "Takıldığın yeri Claude'a sor" cümlesi Medium'da "Takıldığın adımı yorumlara yaz" olur.
-- Açık kusur: Medium her başlığın altına boş bir başlık satırı ekliyor (boşluk olarak görünür); nedeni bulunamadı.
+Tamamlandı (2026-11-30, `donustur.py`):
+- Kod ve çıktı blokları: 8 satır ve üstü her `<pre>` `yazilar/dersler/<ders>/gist/` altına dosya olur (`ders-3-02-<kisa-ad>.py`, `...-cikti.txt`; birden çok blok varsa `-1`, `-2`). `gist/gistler.json`: `[{"dosya", "aciklama", "url"}]`. Parçada yalnız `<p>URL</p>`; `url` boşken `<p>GIST:<dosya></p>`. Betik yeniden çalışınca dolu `url` değerlerini korur ve parçaya koyar. 8 satırdan kısa blok Gist olmaz: her satır `<p><code>…</code></p>`. `.md` kopyasında kod tam metin kalır.
+- Kaynak listesi: öğesi bağlantıyla başlayan her liste paragraflara çevrilir; "Birincil kaynak" bölümü `Kaynak N: <bağlantı> — …` olur.
+- Kapanış cümlesi: "Takıldığın yeri Claude'a sor" kutusu "Takıldığın adımı yorumlara yaz; ders numarasını ve adımı belirt." olur.
+- Gezinme: `yazilar/yayin.json` (`{"3.01": {"1": "<Medium adresi>", "2": "…"}}`) okunur. Yayımlanmış parça bağlantı olur; yayımlanmamış olan "(yakında)" kalır. Önceki ders bağlantısı o dersin son parçasına, sonraki ders bağlantısı 1. parçasına gider. Aşama dizini `https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html` adresine bağlanır.
+- Başlık: Medium önizleme başlığı en çok 100 karakter. `elle.json` içinde parça başına `onizleme_baslik`; tam başlık 100'ü geçmiyorsa yazılmasa da olur. `donusum-raporu.txt` her ikisini listeler. Tam başlığı da 100'ün altında tut.
+- `--denetle` şunları da denetler: parçada `<pre>`, `<figcaption>`, "Claude", boş `<p>`/boş satır, bağlantıyla başlayan `<li>` yok; her `GIST:` yer tutucusu `gistler.json`'da var; önizleme başlığı <= 100; şüpheli görsel boyutu yok.
+- SVG: dersteki bozuk nokta çiftleri (boşluk eksik) PNG'de onarılır ve raporda "DERS HATASI" olarak yazılır. Kırpma, dersin kendi `viewBox`'ı ile sınırlanır.
 
-Yapılacak (betik): kaynak listesi ve kapanış cümlesi dönüşümü şu an elle yapıldı; `donustur.py`'ye eklenmeli.
+Yapılacak (Ömer): Gist adreslerini `gistler.json` içine yaz; aktarmadan sonra taslakta her adresin sonunda Enter'a bas.
+
+Ek sınırlar (denendi):
+- Aktarmadan sonra sayfadan hemen çıkılmaz: görseller Medium'a yüklenene kadar (yaklaşık 20-30 sn) beklenir. Erken çıkılırsa taslak yarım kaydedilir (başlık boş, görseller yok, metin kırpık). Denetim: sayfa yeniden yüklenir; bütün görsellerin adresi `cdn-images` olmalı, kelime sayısı tutmalı.
+- Başlık 100 karakteri geçerse Medium önizleme başlığını ilk ayırıcıda keser.
+- Açık kusur: Medium her başlığın altına boş bir başlık satırı ekliyor (boşluk olarak görünür); nedeni bulunamadı.
