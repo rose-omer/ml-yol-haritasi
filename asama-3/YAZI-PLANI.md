@@ -136,3 +136,4 @@ Ek sınırlar (denendi):
 - Temizlik ve Gist gömme, sayfada çalışan tek bir betikle yapılır: boş başlık seçilir ve düzenleyiciye `Backspace` tuş olayı gönderilir; yalnız Gist adresi içeren paragrafın sonuna gidilip `Enter` tuş olayı gönderilir (her Gist için yaklaşık 7 sn beklenir). Medium bu olayları işler ve kaydeder.
 - Sayfadan çıkmadan önce üst çubukta "Saved" yazısı beklenir; sonra sayfa yeniden yüklenip görsel sayısı (hepsi `cdn-images`), Gist sayısı ve boş başlık sayısı (0) kaynakla karşılaştırılır.
 - Taslak adresleri `yazilar/taslaklar.json` dosyasında; yayımlanınca `yazilar/yayin.json` dosyasına ve portfolyodaki `dersler.ts` dosyasına eklenir.
+- Medium günlük sınırı: 24 saatte en çok 5 yazı yayımlanır ya da zamanlanır (2026-11-30'da 6. yazıda görüldü: "maximum number of stories allowed in the past 24 hours"). Zamanlama da sayılır. Tempo planı buna göre: günde en çok 5 parça.
