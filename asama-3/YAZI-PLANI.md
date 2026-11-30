@@ -129,3 +129,10 @@ Ek sınırlar (denendi):
 - Aktarmadan sonra sayfadan hemen çıkılmaz: görseller Medium'a yüklenene kadar (yaklaşık 20-30 sn) beklenir. Erken çıkılırsa taslak yarım kaydedilir (başlık boş, görseller yok, metin kırpık). Denetim: sayfa yeniden yüklenir; bütün görsellerin adresi `cdn-images` olmalı, kelime sayısı tutmalı.
 - Başlık 100 karakteri geçerse Medium önizleme başlığını ilk ayırıcıda keser.
 - Açık kusur: Medium her başlığın altına boş bir başlık satırı ekliyor (boşluk olarak görünür); nedeni bulunamadı.
+
+## Aktarma sonrası temizlik: tek adım (2026-11-30, Ders 3.02-3.04)
+
+- Boş başlık satırlarının nedeni kaynaktaki satır sonları değil (sıkıştırılmış HTML ile denendi; aynı). Medium her başlığın altına kendisi ekliyor.
+- Temizlik ve Gist gömme, sayfada çalışan tek bir betikle yapılır: boş başlık seçilir ve düzenleyiciye `Backspace` tuş olayı gönderilir; yalnız Gist adresi içeren paragrafın sonuna gidilip `Enter` tuş olayı gönderilir (her Gist için yaklaşık 7 sn beklenir). Medium bu olayları işler ve kaydeder.
+- Sayfadan çıkmadan önce üst çubukta "Saved" yazısı beklenir; sonra sayfa yeniden yüklenip görsel sayısı (hepsi `cdn-images`), Gist sayısı ve boş başlık sayısı (0) kaynakla karşılaştırılır.
+- Taslak adresleri `yazilar/taslaklar.json` dosyasında; yayımlanınca `yazilar/yayin.json` dosyasına ve portfolyodaki `dersler.ts` dosyasına eklenir.
