@@ -34,6 +34,7 @@
 | genelleme | generalization |
 | artık bağlantı | residual connection |
 | karışık duyarlık | mixed precision |
+| KL sapması | KL divergence |
 | tohum | seed |
 | çıkarım | inference |
 
