@@ -1,0 +1,1640 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 08 — LightGBM ve CatBoost</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0007-xgboost-ikinci-dereceden-amac.html">← XGBoost: ikinci dereceden amaç ve bölme</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0009-proje-gradient-boosting-sifirdan.html">Proje: gradient boosting'i sıfırdan yazmak →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 08 / 24</p>
+  <h1>LightGBM ve CatBoost</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> histogram tabanlı bölmeyi NumPy ile yazar, kesin bölmeye göre kazanç kaybını ölçersin; histogram çıkarma hilesinin neden doğru olduğunu ve maliyeti nasıl yarıya indirdiğini gösterirsin; yaprak bazlı ve seviye bazlı büyütmeyi ayırır, <code>num_leaves</code> ile aşırı öğrenmeyi ölçersin; GOSS'un \((1-a)/b\) ağırlığının yansız toplam verdiğini ispatlarsın; EFB'nin çizge boyamayla bağını kurarsın; açgözlü hedef istatistiğinin hedef sızıntısını ve sıralı hedef istatistiğinin onu nasıl kestiğini sayıyla görürsün; tahmin kaymasını benzetimle ölçersin; CatBoost'un simetrik ağacını döküm dosyasından yeniden kurarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: <a href="0004-karar-agaclari-cart.html">Ders 0004</a> (CART), <a href="0006-gradient-boosting.html">Ders 0006</a> (gradient boosting) ve <a href="0007-xgboost-ikinci-dereceden-amac.html">Ders 0007</a> (XGBoost). Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0007): Bir yaprağa düşen örneklerin gradyan toplamı \(G\), Hessian toplamı \(H\). XGBoost'un en iyi yaprak ağırlığı ve bölme kazancı nedir?</summary>
+  <p>\(w^* = -G/(H+\lambda)\) (XGB (5)). Bölme kazancı (XGB (7)):</p>
+  \[ \mathcal{L}_{\text{split}} = \frac12\left[\frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{(G_L+G_R)^2}{H_L+H_R+\lambda}\right] - \gamma. \]
+  <p>Kazanç yalnız iki çocuğun \((G, H)\) toplamlarına bağlıdır. Bu dersin bütün hızlandırmaları bu gözleme dayanır: toplamları daha ucuz hesaplarsan bölmeyi daha ucuz bulursun.</p></details>
+  <details><summary>Soru 2 (Ders 0004): Bir düğümde, bir öznitelik için kesin (exact) en iyi bölme nasıl bulunur? Maliyeti nedir?</summary>
+  <p>Örnekleri öznitelik değerine göre sırala. Önek toplamlarıyla (prefix sum) her sınırda \(G_L, H_L\)'yi bir geçişte hesapla. Eşik, iki komşu farklı değerin orta noktasıdır. Düğümde \(N_O\) örnek varsa sıralama \(O(N_O\ln N_O)\), tarama \(O(N_O)\)'dır. XGBoost sıralamayı bir kez yapar ve sütun bloklarında saklar (XGB §4.1); tarama yine her düğümde bütün örneklere dokunur (XGB Algoritma 1).</p></details>
+  <details><summary>Soru 3 (Ders 0006): Kare kayıpta \(L = \tfrac12(y - F)^2\). Gradyan ve Hessian nedir? Stokastik gradient boosting her adımda ne yapar?</summary>
+  <p>\(g = \partial L/\partial F = F - y\), \(h = 1\). Negatif gradyan artıktır: \(-g = y - F\). Stokastik gradient boosting her ağacı eğitim verisinin rastgele bir alt kümesiyle kurar (ESL §10.12.2). Örnekler eşit olasılıkla seçilir. Bu derste GOSS'un örnekleri <em>eşit olmayan</em> olasılıkla seçtiğini göreceğiz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>XGBoost'un kesin bölme araması doğrudur ama pahalıdır. Her düğümde, her öznitelikte, her örneğe dokunur. Maliyet örnek sayısı \(N\) ile öznitelik sayısı \(d\)'nin çarpımıyla büyür (LGBM §1). Milyonlarca satır ve binlerce seyrek sütunda bu yavaştır. İki kütüphane bu soruna iki farklı yönden bakar:</p>
+  <ul>
+    <li><strong>LightGBM (Ke ve ark., 2017) hıza bakar.</strong> Değerleri kutulara ayırır (histogram). Küçük gradyanlı örneklerin çoğunu atar (GOSS). Birbirini dışlayan seyrek sütunları tek sütunda birleştirir (EFB). Ağacı yaprak yaprak büyütür.</li>
+    <li><strong>CatBoost (Prokhorenkova ve ark., 2018) yanlılığa bakar.</strong> Kategorik özniteliği hedef ortalamasıyla kodlamak hedef sızıntısı yaratır. Aynı sızıntının daha gizli bir türü boosting'in kendisinde de vardır: tahmin kayması. CatBoost ikisini de "sıralama ilkesi" ile çözer. Ağaç olarak simetrik ağaç kullanır.</li>
+  </ul>
+  <p>Görüntü işleme mühendisi olarak bu iki kütüphaneyle büyük olasılıkla tabular yan problemlerde karşılaşırsın: kamera meta verisi, etiketleme kalitesi, sensör kayıtları, kullanıcı kimliği gibi yüksek kardinaliteli alanlar. Hangisinin ne zaman öne çıktığını bilmek için içlerindeki fikirleri bilmek gerekir. Bu ders her fikri türetir ve sayıyla doğrular.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <h3>Histogram: sıralı listeden kutulara</h3>
+  <p>Kesin bölme her farklı değer arasında bir eşik dener. 50 000 farklı değer varsa 49 999 aday vardır. Histogram yönteminde önce her özniteliği \(Q\) kutuya (bin) ayırırsın; örneğin \(Q = 255\). Sonra her düğümde kutu başına \(\sum g\) ve \(\sum h\) toplarsın. Aday sınır sayısı \(Q - 1\)'e iner. Sınırların arasındaki eşikler denenmez; kayıp buradan gelir. Bu kayıp küçüktür: kodda \(Q = 255\) ile en iyi kök bölmesinin kazancı kesin bölmeden yalnız %0,04 düşüktür.</p>
+  <p>İkinci hile toplamaların doğrusal olmasıdır. Ebeveyn histogramı iki çocuğun histogramlarının toplamıdır. Bir çocuğu tararsın; öbürünü çıkarmayla bulursun (Şekil 1).</p>
+<figure>
+<svg viewBox="0 0 660 270" role="img" aria-label="Histogram çıkarma: ebeveyn kutu toplamlarından sol çocuğun toplamları çıkarılınca sağ çocuğun toplamları bulunur">
+  <text x="110" y="22" text-anchor="middle">Ebeveyn (8 örnek)</text>
+  <text x="330" y="22" text-anchor="middle">Sol çocuk (taranır)</text>
+  <text x="550" y="22" text-anchor="middle">Sağ = ebeveyn − sol</text>
+  <path class="eksen" d="M30,140 L190,140"/>
+  <path class="eksen" d="M250,140 L410,140"/>
+  <path class="eksen" d="M470,140 L630,140"/>
+  <!-- ebeveyn: G = -5, -1, 3, 3 ; ölçek 12 px / birim -->
+  <rect class="zemin1" x="38" y="140" width="30" height="60"/>
+  <rect class="zemin1" x="76" y="140" width="30" height="12"/>
+  <rect class="zemin2" x="114" y="104" width="30" height="36"/>
+  <rect class="zemin2" x="152" y="104" width="30" height="36"/>
+  <text class="kucuk" x="53" y="216" text-anchor="middle">−5</text>
+  <text class="kucuk" x="91" y="168" text-anchor="middle">−1</text>
+  <text class="kucuk" x="129" y="98" text-anchor="middle">3</text>
+  <text class="kucuk" x="167" y="98" text-anchor="middle">3</text>
+  <!-- sol: G = -3, 2, 2, 1 -->
+  <rect class="zemin1" x="258" y="140" width="30" height="36"/>
+  <rect class="zemin2" x="296" y="116" width="30" height="24"/>
+  <rect class="zemin2" x="334" y="116" width="30" height="24"/>
+  <rect class="zemin2" x="372" y="128" width="30" height="12"/>
+  <text class="kucuk" x="273" y="192" text-anchor="middle">−3</text>
+  <text class="kucuk" x="311" y="110" text-anchor="middle">2</text>
+  <text class="kucuk" x="349" y="110" text-anchor="middle">2</text>
+  <text class="kucuk" x="387" y="122" text-anchor="middle">1</text>
+  <!-- sağ: G = -2, -3, 1, 2 -->
+  <rect class="zemin1" x="478" y="140" width="30" height="24"/>
+  <rect class="zemin1" x="516" y="140" width="30" height="36"/>
+  <rect class="zemin2" x="554" y="128" width="30" height="12"/>
+  <rect class="zemin2" x="592" y="116" width="30" height="24"/>
+  <text class="kucuk" x="493" y="180" text-anchor="middle">−2</text>
+  <text class="kucuk" x="531" y="192" text-anchor="middle">−3</text>
+  <text class="kucuk" x="569" y="122" text-anchor="middle">1</text>
+  <text class="kucuk" x="607" y="110" text-anchor="middle">2</text>
+  <text x="220" y="145" text-anchor="middle">−</text>
+  <text x="440" y="145" text-anchor="middle">=</text>
+  <text class="kucuk soluk" x="110" y="240" text-anchor="middle">kutu 0, 1, 2, 3: Σg</text>
+  <text class="kucuk soluk" x="330" y="240" text-anchor="middle">4 örnek doğrudan toplanır</text>
+  <text class="kucuk soluk" x="550" y="240" text-anchor="middle">4 örnek hiç taranmaz</text>
+  <text class="kucuk" x="330" y="262" text-anchor="middle">Toplama doğrusal: hist(ebeveyn) = hist(sol) + hist(sağ) (her kutuda, Σg ve Σh için)</text>
+</svg>
+<figcaption>Şekil 1. Histogram çıkarma hilesi, elle örneğin sayılarıyla (\(Q = 4\)). Mavi: negatif \(\sum g\), turuncu: pozitif \(\sum g\). Yalnız küçük çocuk taranır; büyük çocuğun histogramı \(Q\) çıkarmayla bulunur.</figcaption>
+</figure>
+
+  <h3>Yaprak bazlı büyütme</h3>
+  <p>Seviye bazlı (level-wise, depth-wise) büyütme bir seviyedeki bütün düğümleri böler. Kazancı küçük düğümler de bölünür. Yaprak bazlı (leaf-wise) büyütme her adımda yalnız kazancı en büyük yaprağı böler. Aynı yaprak sayısında eğitim kaybı genelde daha çok düşer. Bedeli derin ve dengesiz ağaçtır (Şekil 2). Az veride bu aşırı öğrenmeye yol açar.</p>
+<figure>
+<svg viewBox="0 0 660 250" role="img" aria-label="Seviye bazlı ve yaprak bazlı büyütme: ikisi de dört yaprak, biri dengeli, öbürü tek dal boyunca derin">
+  <text x="165" y="20" text-anchor="middle">Seviye bazlı (derinlik 2)</text>
+  <text x="495" y="20" text-anchor="middle">Yaprak bazlı (4 yaprak)</text>
+  <path class="cizgi" d="M165,52 L95,112 M165,52 L235,112 M95,112 L60,182 M95,112 L130,182 M235,112 L200,182 M235,112 L270,182"/>
+  <circle class="kutu" cx="165" cy="52" r="15"/>
+  <circle class="kutu" cx="95" cy="112" r="15"/>
+  <circle class="kutu" cx="235" cy="112" r="15"/>
+  <rect class="zemin3" x="47" y="170" width="26" height="24"/>
+  <rect class="zemin3" x="117" y="170" width="26" height="24"/>
+  <rect class="zemin3" x="187" y="170" width="26" height="24"/>
+  <rect class="zemin3" x="257" y="170" width="26" height="24"/>
+  <text class="kucuk" x="165" y="57" text-anchor="middle">1</text>
+  <text class="kucuk" x="95" y="117" text-anchor="middle">2</text>
+  <text class="kucuk" x="235" y="117" text-anchor="middle">2</text>
+  <text class="kucuk soluk" x="165" y="214" text-anchor="middle">kazancı küçük düğüm de bölünür</text>
+  <path class="cizgi" d="M440,52 L400,102 M440,52 L480,102 M480,102 L450,152 M480,102 L520,152 M520,152 L490,202 M520,152 L560,202"/>
+  <circle class="kutu" cx="440" cy="52" r="15"/>
+  <circle class="kutu" cx="480" cy="102" r="15"/>
+  <circle class="kutu" cx="520" cy="152" r="15"/>
+  <rect class="zemin3" x="387" y="90" width="26" height="24"/>
+  <rect class="zemin3" x="437" y="140" width="26" height="24"/>
+  <rect class="zemin3" x="477" y="190" width="26" height="24"/>
+  <rect class="zemin3" x="547" y="190" width="26" height="24"/>
+  <text class="kucuk" x="440" y="57" text-anchor="middle">1</text>
+  <text class="kucuk" x="480" y="107" text-anchor="middle">2</text>
+  <text class="kucuk" x="520" y="157" text-anchor="middle">3</text>
+  <text class="kucuk soluk" x="545" y="140">derinlik 3</text>
+  <text class="kucuk" x="330" y="240" text-anchor="middle">Daire: iç düğüm (içindeki sayı bölünme sırası). Yeşil kare: yaprak.</text>
+</svg>
+<figcaption>Şekil 2. Aynı bütçe, dört yaprak. Seviye bazlı büyütme iki seviyeyi doldurur. Yaprak bazlı büyütme her adımda en çok kazanç getiren yaprağı böler; ağaç tek dal boyunca derinleşir. LightGBM'in <code>num_leaves</code> parametresi bu bütçedir.</figcaption>
+</figure>
+
+  <h3>GOSS ve EFB: daha az satır, daha az sütun</h3>
+  <p>Gradyanı küçük örnek zaten iyi öğrenilmiştir. Bölme kazancına katkısı küçüktür. GOSS gradyanı en büyük \(a\) oranını hep tutar. Kalandan yalnız \(b\) oranında rastgele örnek alır. Atılanların yerini tutsun diye seçilenleri \((1-a)/b\) ile çarpar. EFB ise sütun sayısını azaltır. Tek-sıcak (one-hot) kodlanmış bir kategorik değişkenin sütunları hiçbir satırda aynı anda sıfırdan farklı olmaz. Bu sütunlar tek bir sütunda, farklı kutu aralıklarında yaşayabilir.</p>
+<figure>
+<svg viewBox="0 0 660 230" role="img" aria-label="GOSS: gradyanlar mutlak değere göre sıralanır, en büyük a oranı tutulur, kalandan b oranında örnek alınıp ağırlıklandırılır">
+  <path class="eksen" d="M40,170 L620,170"/>
+  <rect class="zemin2" x="45" y="40" width="22" height="130"/>
+  <rect class="zemin2" x="70" y="58" width="22" height="112"/>
+  <rect class="zemin2" x="95" y="80" width="22" height="90"/>
+  <rect class="zemin2" x="120" y="96" width="22" height="74"/>
+  <rect class="ince" x="145" y="112" width="22" height="58"/>
+  <rect class="zemin1" x="170" y="120" width="22" height="50"/>
+  <rect class="ince" x="195" y="128" width="22" height="42"/>
+  <rect class="ince" x="220" y="134" width="22" height="36"/>
+  <rect class="ince" x="245" y="139" width="22" height="31"/>
+  <rect class="zemin1" x="270" y="143" width="22" height="27"/>
+  <rect class="ince" x="295" y="147" width="22" height="23"/>
+  <rect class="ince" x="320" y="150" width="22" height="20"/>
+  <rect class="ince" x="345" y="153" width="22" height="17"/>
+  <rect class="ince" x="370" y="155" width="22" height="15"/>
+  <rect class="zemin1" x="395" y="157" width="22" height="13"/>
+  <rect class="ince" x="420" y="159" width="22" height="11"/>
+  <rect class="ince" x="445" y="161" width="22" height="9"/>
+  <rect class="ince" x="470" y="162" width="22" height="8"/>
+  <rect class="zemin1" x="495" y="164" width="22" height="6"/>
+  <rect class="ince" x="520" y="165" width="22" height="5"/>
+  <path class="cizgi" d="M142,30 L142,180" stroke-dasharray="4 3"/>
+  <text class="kucuk" x="92" y="196" text-anchor="middle">A: en büyük a·N</text>
+  <text class="kucuk" x="92" y="212" text-anchor="middle">ağırlık 1</text>
+  <text class="kucuk" x="350" y="196" text-anchor="middle">Aᶜ: kalan (1−a)·N; mavi: rastgele seçilen B (b·N örnek)</text>
+  <text class="kucuk" x="350" y="212" text-anchor="middle">B'nin ağırlığı (1−a)/b; seçilmeyen gri örnekler atılır</text>
+  <text class="kucuk soluk" x="580" y="60" text-anchor="end">|g|, büyükten küçüğe sıralı</text>
+</svg>
+<figcaption>Şekil 3. GOSS'un örnekleme kuralı (LGBM Algoritma 2). Büyük gradyanlar hep kalır; küçük gradyanlardan örneklenir. Ağırlık, seçilenlerin toplamını atılanlarla birlikte tüm \(A^c\)'nin toplamına ölçekler.</figcaption>
+</figure>
+
+  <h3>CatBoost: geçmişe bakarak kodla</h3>
+  <p>"Kullanıcı kimliği" gibi binlerce düzeyli bir kategoriyi tek-sıcak kodlayamazsın. Kategoriyi, o kategorideki hedef ortalamasıyla değiştirirsin: hedef istatistiği (target statistic, TS). Sorun şudur: bir örneğin kodu, kendi etiketini de içerir. Kategoride beş örnek varsa etiketin beşte biri doğrudan özniteliğe sızar. Model bunu öğrenir; testte bu bilgi yoktur. CatBoost örneklere rastgele bir "zaman" sırası verir. Her örnek yalnız kendinden <em>önce</em> gelenlerle kodlanır (Şekil 4). Böylece kendi etiketini hiç görmez.</p>
+<figure>
+<svg viewBox="0 0 660 210" role="img" aria-label="Sıralı hedef istatistiği: permütasyonda her örnek yalnız kendinden önceki aynı kategorili örneklerin hedefiyle kodlanır">
+  <text class="kucuk soluk" x="30" y="30">yapay zaman (σ sırası) →</text>
+  <path class="eksen" d="M30,110 L630,110"/>
+  <circle class="zemin1" cx="70" cy="110" r="18"/><text class="kucuk" x="70" y="115" text-anchor="middle">A,0</text>
+  <circle class="zemin1" cx="170" cy="110" r="18"/><text class="kucuk" x="170" y="115" text-anchor="middle">A,1</text>
+  <circle class="zemin1" cx="270" cy="110" r="18"/><text class="kucuk" x="270" y="115" text-anchor="middle">A,1</text>
+  <circle class="zemin2" cx="370" cy="110" r="18"/><text class="kucuk" x="370" y="115" text-anchor="middle">B,0</text>
+  <circle class="zemin1" cx="470" cy="110" r="18"/><text class="kucuk" x="470" y="115" text-anchor="middle">A,1</text>
+  <circle class="zemin2" cx="570" cy="110" r="18"/><text class="kucuk" x="570" y="115" text-anchor="middle">B,1</text>
+  <path class="s1" d="M70,88 Q270,30 466,88"/>
+  <path class="s1" d="M170,90 Q320,50 466,88"/>
+  <path class="s1" d="M270,90 Q370,62 466,88"/>
+  <text class="kucuk" x="470" y="155" text-anchor="middle">x̂ = (0+1+1 + a·p)/(3 + a)</text>
+  <text class="kucuk" x="470" y="172" text-anchor="middle">kendi etiketi (1) kullanılmaz</text>
+  <text class="kucuk" x="70" y="155" text-anchor="middle">x̂ = p (geçmiş boş)</text>
+  <text class="kucuk" x="630" y="72" text-anchor="end">x̂ = (0 + a·p)/(1 + a)</text>
+</svg>
+<figcaption>Şekil 4. Sıralı hedef istatistiği (CB §3.2, (5) ile \(D_k = \{x_j : \sigma(j) \lt \sigma(k)\}\)). Daire içinde: kategori ve etiket. Beşinci sıradaki örnek (A, 1) yalnız önceki üç A örneğiyle kodlanır. Test örneği bütün eğitim verisiyle kodlanır.</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 660 240" role="img" aria-label="Simetrik ağaç: her seviyede aynı bölme; yaprak indeksi bölme sonuçlarının ikili sayısıdır">
+  <path class="cizgi" d="M330,45 L190,115 M330,45 L470,115 M190,115 L120,185 M190,115 L260,185 M470,115 L400,185 M470,115 L540,185"/>
+  <rect class="kutu" x="270" y="30" width="120" height="30" rx="4"/>
+  <text class="kucuk" x="330" y="50" text-anchor="middle">x₃ &gt; 0,5 ?  (bit 0)</text>
+  <rect class="kutu" x="130" y="100" width="120" height="30" rx="4"/>
+  <text class="kucuk" x="190" y="120" text-anchor="middle">x₀ &gt; 0,3 ?  (bit 1)</text>
+  <rect class="kutu" x="410" y="100" width="120" height="30" rx="4"/>
+  <text class="kucuk" x="470" y="120" text-anchor="middle">x₀ &gt; 0,3 ?  (bit 1)</text>
+  <text class="kucuk soluk" x="255" y="80" text-anchor="end">hayır: 0</text>
+  <text class="kucuk soluk" x="405" y="80">evet: 1</text>
+  <rect class="zemin3" x="95" y="175" width="50" height="26"/><text class="kucuk" x="120" y="193" text-anchor="middle">−1</text>
+  <rect class="zemin3" x="235" y="175" width="50" height="26"/><text class="kucuk" x="260" y="193" text-anchor="middle">2</text>
+  <rect class="zemin3" x="375" y="175" width="50" height="26"/><text class="kucuk" x="400" y="193" text-anchor="middle">0,5</text>
+  <rect class="zemin3" x="515" y="175" width="50" height="26"/><text class="kucuk" x="540" y="193" text-anchor="middle">3</text>
+  <text class="kucuk soluk" x="120" y="218" text-anchor="middle">indeks 0 (00)</text>
+  <text class="kucuk soluk" x="260" y="218" text-anchor="middle">indeks 2 (10)</text>
+  <text class="kucuk soluk" x="400" y="218" text-anchor="middle">indeks 1 (01)</text>
+  <text class="kucuk soluk" x="540" y="218" text-anchor="middle">indeks 3 (11)</text>
+</svg>
+<figcaption>Şekil 5. Derinliği 2 olan simetrik (oblivious) ağaç. Aynı seviyedeki bütün düğümler aynı soruyu sorar. Yaprak indeksi \(\sum_k 2^k\,[x_{f_k} \gt s_k]\)'dır; yaprak değeri tablodan okunur: \([-1;\ 0{,}5;\ 2;\ 3]\). Dallanma yoktur; \(D\) karşılaştırma ve bir tablo okuması yeter.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Düğüm \(O\), içinde \(N_O\) örnek; bütün veri \(N\) örnek, \(d\) öznitelik. Örnek \(i\)'nin gradyanı \(g_i\), Hessian'ı \(h_i\) (Ders 0007). Bir örnek kümesi \(S\) için \(G_S = \sum_{i\in S} g_i\), \(H_S = \sum_{i\in S} h_i\). Kutu sayısı \(Q\) (LightGBM'de <code>max_bin</code>). Yaprak sayısı \(J\), derinlik \(D\). Bu derste <strong>bölme puanı</strong> şudur:</p>
+  \[ \Delta(L, R) = \frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{G_O^2}{H_O+\lambda}. \]
+  <p>Bu, XGB (7) kazancının iki katıdır ve \(\gamma\) içermez. Ölçek, en iyi bölmenin yerini değiştirmez. Kare kayıpta \(h_i = 1\) ve \(\lambda = 0\) iken \(\Delta\), Ders 0004'teki SSE düşüşüdür: \(\Delta = n_L\bar g_L^2 + n_R\bar g_R^2 - n_O\bar g_O^2\). Kod çıktısında \(Q\) değişkeninin kod içindeki adı <code>B</code>'dir.</p>
+
+  <h3>1. Kutulama: değerden kutu numarasına</h3>
+  <p>Her öznitelik \(j\) için eğitimden önce bir kez \(Q - 1\) sınır seçilir: \(s_1 \lt s_2 \lt \dots \lt s_{Q-1}\). Değer \(x\), \(s_{k} \lt x \le s_{k+1}\) ise \(k\). kutuya gider (\(s_0 = -\infty\), \(s_Q = +\infty\)). Kodda sınırlar <em>eşit frekanslıdır</em>:</p>
+  <ol class="adim">
+    <li><strong>Sırala.</strong> \(x_{(1)} \le \dots \le x_{(N)}\).</li>
+    <li><strong>Kesim sıraları.</strong> \(c_k = \lfloor kN/Q\rfloor\), \(k = 1,\dots,Q-1\). Her kutuya yaklaşık \(N/Q\) örnek düşer.</li>
+    <li><strong>Sınır.</strong> \(s_k = \tfrac12(x_{(c_k)} + x_{(c_k+1)})\). İki eşit değerin arası kesilmez; o kesim atlanır.</li>
+    <li><strong>Az farklı değer.</strong> Farklı değer sayısı \(Q\)'yu geçmezse her komşu farklı değer çiftinin ortası sınır olur. Bu durumda histogram bölmesi kesin bölmeyle aynıdır.</li>
+  </ol>
+  <p>Kutu numarası \(Q \le 256\) iken bir bayta sığar. Ham değer float32 olarak dört bayttır. LGBM §2.1 bellek ve hız kazancını bu yüzden vurgular. LightGBM'in kendi sınır seçimi ayrıntıda farklıdır (örnek alt kümesinden sınır çıkarır); fikir aynıdır.</p>
+
+  <h3>2. Histogram bölmesi ve kesin bölmeye göre kayıp</h3>
+  <p><strong>Algoritma</strong> (LGBM Algoritma 1). Düğümdeki her örnek için \(k = \text{kutu}_j(x_i)\) bul. Kutu başına \(G[k] \mathrel{+}= g_i\), \(H[k] \mathrel{+}= h_i\). Sonra \(k = 0,\dots,Q-2\) için önek toplamı al: \(G_L(k) = \sum_{k' \le k} G[k']\). "Kutu \(\le k\)" sola gider. Puanı her \(k\) için hesapla; en büyüğünü seç.</p>
+  <p><strong>Maliyet.</strong> Histogram kurma \(O(N_O \cdot d)\); sınır arama \(O(Q \cdot d)\) (LGBM §2.1). \(Q \ll N_O\) olduğundan baskın terim kurmadır. Kesin yöntemde tarama da \(O(N_O\cdot d)\)'dir; ama sıralı indeks dizisini düğümden düğüme taşımak, rastgele bellek erişimi ve sınırı geçen her farklı değer için puan hesabı gerekir. Kodda kök düğümde 10 öznitelik için kesin arama sıralamayla 67 ms, histogram kurma yaklaşık 3 ms sürer.</p>
+  <p><strong>Önerme 1.</strong> Aynı düğümde, aynı öznitelikte histogram bölmesinin en iyi puanı kesin bölmeninkini geçemez.</p>
+  <p><em>İspat.</em></p>
+  <ol class="adim">
+    <li>Bir eşik \(s\), örnekleri \(L = \{i : x_i \le s\}\) ve \(R\) diye ayırır. Puan yalnız bu ayrıma bağlıdır; eşiğin kesin değerine bağlı değildir.</li>
+    <li>Histogram sınırı \(s_k\) iki komşu sıralı değerin arasındadır: \(x_{(m)} \le s_k \lt x_{(m+1)}\) olan bir \(m\) vardır. Bu yüzden \(s_k\)'nin ürettiği ayrım, kesin aramanın \(x_{(m)}\) ile \(x_{(m+1)}\) arasında denediği ayrımla aynıdır.</li>
+    <li>Histogram adayları kesin adayların alt kümesidir. Alt kümedeki en büyük değer, bütün kümedeki en büyük değeri geçemez. \(\square\)</li>
+  </ol>
+  <p><strong>Önerme 2.</strong> \(Q\) ikiye katlanırsa (\(Q \to 2Q\)) ve sınırlar eşit frekanslı seçilirse kayıp artamaz.</p>
+  <p><em>İspat.</em> \(Q\) kutuda kesim sırası \(\lfloor kN/Q\rfloor = \lfloor 2kN/(2Q)\rfloor\)'dur. Bu, \(2Q\) kutunun \(2k\). kesimidir. Eski adaylar yeni adayların alt kümesidir; Önerme 1'in mantığıyla en iyi puan azalamaz. \(\square\)</p>
+  <p>İç içelik yoksa kayıp tek yönlü değildir. Elle örnekte \(Q = 3\), \(Q = 2\)'den kötüdür. Kodda \(Q = 2, 4, 8, 16\) aynı puanı verir: bu kümelerde kazancı en yüksek aday hep ortanca sınırdır (yaklaşık 0,5; en iyi kesin eşik 0,454). \(Q = 16\)'nın getirdiği 0,4375 sınırı daha düşük puan verir. \(Q = 32\)'den sonra en iyi eşiğe yeterince yakın sınırlar gelir ve kayıp düşer. \(Q = 255\)'te göreli kayıp \(3{,}9\times10^{-4}\)'tür.</p>
+  <p><strong>Doğruluğa etkisi.</strong> Küçük \(Q\) eşikleri kabalaştırır: hem en iyi bölmeyi kaçırır hem de ağaçların ifade gücünü kısar. Bu bir ölçüde düzenlileştirme gibi davranır. Kodda LightGBM test RMSE'si <code>max_bin</code> = 4'te 2,43, 16'da 1,12, 63'te 1,053, 255'te 1,050'dir; 1023 ek kazanç getirmez, eğitim süresini artırır.</p>
+
+  <h3>3. Histogram çıkarma hilesi</h3>
+  <p><strong>Önerme 3.</strong> Düğüm \(O\), \(L\) ve \(R\) çocuklarına ayrılsın. Her öznitelik ve her kutu \(k\) için \(G_R[k] = G_O[k] - G_L[k]\) ve \(H_R[k] = H_O[k] - H_L[k]\).</p>
+  <p><em>İspat.</em> \(L\) ve \(R\) ayrıktır ve birleşimleri \(O\)'dur. Kutu \(k\)'deki örnekler kümesi \(O_k = L_k \cup R_k\), \(L_k \cap R_k = \emptyset\). Toplam ayrık birleşimde toplanır: \(\sum_{i\in O_k} g_i = \sum_{i \in L_k} g_i + \sum_{i\in R_k} g_i\). Düzenle. \(\square\)</p>
+  <p><strong>Maliyet.</strong> Küçük çocuğu tara (\(\min(n_L, n_R) \le N_O/2\) satır), büyüğünü \(Q\cdot d\) çıkarmayla bul. Bir seviyede taranan satır sayısı en çok \(N/2\)'dir; çıkarmasız \(N\)'dir. Ebeveyn histogramı bellekte tutulur; bedel budur. Kodda derinlik 6, 64 yapraklı ağaçta taranan satır 350 000'den 163 657'ye iner (oran 0,468; kök taraması dahil). En büyük kayan nokta farkı \(5{,}6\times10^{-12}\)'dir: çıkarma, toplama sırası değiştiği için birkaç ulp fark üretir; bölme seçimi aynı kalır. Bu hile LightGBM makalesinde ayrı başlık olarak geçmez; histogram yönteminin uygulama ayrıntısıdır. Doğruluğu Önerme 3'e dayanır.</p>
+
+  <h3>4. Yaprak bazlı ve seviye bazlı büyütme</h3>
+  <p><strong>Seviye bazlı.</strong> Derinlik \(t\)'deki her yaprak için en iyi bölmeyi bul ve böl (puan pozitifse). \(D\) seviyede en çok \(2^D\) yaprak. XGBoost'un varsayılanıdır (LGBM §5, xgb_exa için "layer-wise").</p>
+  <p><strong>Yaprak bazlı.</strong> Bütün yaprakların en iyi bölme puanını bir öncelik kuyruğunda tut. Her adımda puanı en büyük yaprağı böl; iki çocuğun puanını kuyruğa ekle. \(J\) yaprağa ulaşınca dur. LGBM §5 deneylerde bu stratejiyi kullanır (kaynak [32]).</p>
+  <p><strong>Neden eğitim kaybı daha çok düşer?</strong> Toplam SSE düşüşü, yapılan bölmelerin puanlarının toplamıdır (her bölme yalnız kendi düğümünü değiştirir). Yaprak bazlı yöntem her adımda o anki en büyük terimi ekler. Seviye bazlı yöntem bir seviyedeki küçük puanlı bölmeleri de yapar ve o bütçeyi daha verimli bir bölmeye harcayamaz. Bu açgözlü bir yerel kuraldır; her veride "en az o kadar" garantisi vermez. Kodda 8, 16, 32 yaprak bütçesinde yaprak bazlı SSE düşüşü daha büyüktür (ör. 32 yaprakta 36 050 ve 35 657); ağaç derinliği 7'ye çıkar.</p>
+  <p><strong><code>num_leaves</code> ile aşırı öğrenme.</strong> Yaprak bazlı ağacın derinliği \(J - 1\)'e kadar çıkabilir. Az veride her bölme birkaç örneği ayırır; gürültü öğrenilir. Kodda \(N = 2000\) eğitim örneği ve gürültü std'si 1 ile:</p>
+  <table>
+    <tr><th><code>num_leaves</code></th><th>4</th><th>16</th><th>64</th><th>256</th><th>512</th></tr>
+    <tr><td>eğitim RMSE</td><td>0,951</td><td>0,403</td><td>0,019</td><td>0,0007</td><td>0,0016</td></tr>
+    <tr><td>test RMSE</td><td>1,200</td><td>1,284</td><td>1,408</td><td>1,649</td><td>1,667</td></tr>
+    <tr><td>en derin yaprak</td><td>3</td><td>12</td><td>23</td><td>45</td><td>50</td></tr>
+  </table>
+  <p>Eğitim RMSE'si gürültü düzeyinin (1,0) çok altına iner: model gürültüyü ezberler. Test RMSE'si yaprak sayısıyla tekdüze artar. Korumalar: <code>num_leaves</code>'ı küçük tut, <code>min_child_samples</code> (yaprakta en az örnek) ve <code>max_depth</code> koy, \(\lambda\) ekle, erken durdurma kullan (Ders 0006).</p>
+
+  <h3>5. GOSS: tek taraflı örnekleme ve \((1-a)/b\)</h3>
+  <p><strong>Varyans kazancı</strong> (LGBM Tanım 3.1). Düğüm \(O\), öznitelik \(j\), eşik \(d\):</p>
+  \[ V_{j}(d) = \frac{1}{N_O}\left( \frac{\big(\sum_{x_{ij}\le d} g_i\big)^2}{n_{l}(d)} + \frac{\big(\sum_{x_{ij}\gt d} g_i\big)^2}{n_{r}(d)} \right). \]
+  <p>Bu, \(h_i = 1\), \(\lambda = 0\) ile \(\Delta\)'nın ilk iki teriminin \(1/N_O\) ile çarpımıdır. Üçüncü terim düğüm için sabittir; en iyi eşiği değiştirmez.</p>
+  <p><strong>Kural</strong> (LGBM Algoritma 2). \(|g_i|\)'ye göre azalan sırala. İlk \(aN\) örnek \(A\) kümesidir. Kalan \(A^c\) kümesinde \((1-a)N\) örnek var. \(A^c\)'den yerine koymadan, eşit olasılıkla \(bN\) örnek seç: \(B\). Ağaç yalnız \(A \cup B\) ile kurulur. Tahmini kazanç (LGBM (1)):</p>
+  \[ \tilde V_j(d) = \frac{1}{N}\left( \frac{\big(\sum_{A_l} g_i + \frac{1-a}{b}\sum_{B_l} g_i\big)^2}{n_l(d)} + \frac{\big(\sum_{A_r} g_i + \frac{1-a}{b}\sum_{B_r} g_i\big)^2}{n_r(d)} \right). \]
+  <p>Burada \(A_l = \{i \in A : x_{ij} \le d\}\), öbürleri benzer. Makale paydada \(n_l(d)\) yazar. Alt örneklemde bu sayı bilinmez; uygulamada aynı ağırlıklarla tahmin edilir: \(\hat n_l = |A_l| + \frac{1-a}{b}|B_l|\). Kod bu tahmini kullanır.</p>
+  <p><strong>Önerme 4 (yansız toplam).</strong> Her \(l\) için \(\mathbb E\big[\sum_{A_l} g_i + \tfrac{1-a}{b}\sum_{B_l} g_i\big] = \sum_{O_l} g_i\). Aynısı \(\hat n_l\) için de geçerlidir.</p>
+  <p><em>İspat.</em></p>
+  <ol class="adim">
+    <li><strong>Seçilme olasılığı.</strong> \(B\), \((1-a)N\) elemanlı \(A^c\)'den eşit olasılıkla seçilen \(bN\) elemanlı alt kümedir. Simetriden her \(i \in A^c\) için \(P(i \in B) = \frac{bN}{(1-a)N} = \frac{b}{1-a}\).</li>
+    <li><strong>Gösterge yaz.</strong> \(\sum_{B_l} g_i = \sum_{i \in A^c_l} g_i\,\mathbb 1[i\in B]\). \(A\) ve \(g\) sabittir (önceki ağaçlardan gelir); yalnız \(B\) rastgeledir.</li>
+    <li><strong>Beklenen değerin doğrusallığı.</strong> \(\mathbb E\sum_{B_l} g_i = \sum_{A^c_l} g_i\,P(i\in B) = \frac{b}{1-a}\sum_{A^c_l} g_i\).</li>
+    <li><strong>Ağırlıkla çarp.</strong> \(\frac{1-a}{b}\cdot\frac{b}{1-a}\sum_{A^c_l} g_i = \sum_{A^c_l} g_i\). \(A_l\) toplamını ekle: \(\sum_{A_l} g_i + \sum_{A^c_l} g_i = \sum_{O_l} g_i\). \(g_i\) yerine 1 koy: \(\hat n_l\) için aynı sonuç. \(\square\)</li>
+  </ol>
+  <div class="kutu uyari"><span class="etiket">Dikkat: makalede \(|B|\) için iki yazım</span>LGBM §3.2 metni "\(A^c\)'den \(b\times|A^c|\) boyutlu \(B\)" der. Algoritma 2 ise <code>randN = b × len(I)</code>, yani \(|B| = bN\) yazar. \((1-a)/b\) ağırlığı yalnız \(|B| = bN\) iken yansızdır (adım 1). \(|B| = b(1-a)N\) olsaydı seçilme olasılığı \(b\), doğru ağırlık \(1/b\) olurdu. Ders Algoritma 2'yi izler; LightGBM'in <code>other_rate</code> parametresi de tüm veriye oranlanır.</div>
+  <p><strong>Kazanç yanlılığı.</strong> \(\tilde V\) toplamların karesini içerir. \(\mathbb E[S^2] = (\mathbb ES)^2 + \mathrm{Var}(S)\) olduğundan toplam yansız olsa da kare yukarı yanlıdır; yanlılık örnekleme varyansı kadardır ve \(N\) büyüdükçe küçülür. Kodda göreli yanlılık +0,0017'dir.</p>
+  <p><strong>Neden rastgele örneklemeden iyi?</strong> Yerine koymadan basit rastgele örneklemede, \(M\) elemanlı kümeden \(m\) eleman seçilip toplam \(\frac{M}{m}\sum\) ile kestirilirse varyans \(M^2\big(1 - \frac mM\big)\frac{s^2}{m}\)'dir; \(s^2\) kümedeki \(g\) değerlerinin varyansıdır. İki yöntem aynı oranı (\(a + b\)) kullansın:</p>
+  <ul>
+    <li><strong>Rastgele.</strong> \(M = N\), \(m = (a+b)N\), \(s^2 = S^2_{\text{tüm}}\): bütün gradyanların varyansı.</li>
+    <li><strong>GOSS.</strong> \(A\) kesin bilinir, varyansa katkısı 0'dır. Yalnız \(A^c\) örneklenir: \(M = (1-a)N\), \(m = bN\), \(s^2 = S^2_{A^c}\).</li>
+  </ul>
+  <p>Gradyan dağılımı ağır kuyrukluysa en büyük \(|g|\)'leri çıkarmak varyansı çok düşürür: \(S^2_{A^c} \ll S^2_{\text{tüm}}\). Kodda en büyük %20, \(\sum|g|\)'nin %51,6'sını taşır. Ölçülen göreli RMSE: GOSS 0,074, aynı oranda rastgele örnekleme 0,123 (oran 0,606). LGBM Teorem 3.2 hatayı olasılıkla sınırlar:</p>
+  \[ \big|\tilde V_j(d) - V_j(d)\big| \le C_{a,b}^2 \ln\frac1\delta\cdot\max\left\{\frac{1}{n_l(d)}, \frac{1}{n_r(d)}\right\} + 2DC_{a,b}\sqrt{\frac{\ln 1/\delta}{N}}, \quad C_{a,b} = \frac{1-a}{\sqrt b}\max_{i\in A^c}|g_i| \]
+  <p>(\(1-\delta\) olasılıkla; \(D\) burada iki taraftaki ortalama \(|g|\)'nin büyüğüdür, derinlik değildir). Sınırın büyüklüğünü \(\max_{A^c}|g_i|\) belirler: büyük gradyanlar \(A\)'da tutulduğu için bu sayı küçüktür. İspat makalenin ek dosyasındadır; bu derste yalnız ifadesini kullanıyoruz. \(a = 0\) alınca GOSS rastgele örneklemeye döner (LGBM §3.2, tartışma (2)).</p>
+  <p><strong>Ağırlıksız GOSS neden yanlış?</strong> Ağırlığı 1 yaparsan alt örneklem büyük gradyanlarla dolar. Kazancın ölçeği bozulur: kodda göreli yanlılık +3,40, yani kazanç 4,4 kat şişer. Aynı düğümde bütün adaylar benzer şiştiği için en iyi eşik bu veride kötüleşmez: ağırlıksız GOSS'un ortalama göreli pişmanlığı (0,0145) ağırlıklınınkinden (0,0249) bile küçüktür. Ağırlığın gerekçesi tek düğümde eşik seçimi değildir. Gerekçe, kazancın ve yaprak değerlerinin ölçeğidir: yaprak bazlı büyütmede farklı yaprakların puanları karşılaştırılır, <code>min_split_gain</code> eşiği mutlak puana bakar ve yaprak değeri \(-G/H\) ağırlıklı toplamlarla hesaplanır. Ağırlık bu yüzden zorunludur.</p>
+
+  <h3>6. EFB: birbirini dışlayan öznitelikleri birleştirme</h3>
+  <p><strong>Tanım.</strong> İki öznitelik hiçbir satırda aynı anda sıfırdan farklı değilse <em>birbirini dışlar</em>. İki özniteliğin <em>çatışma sayısı</em>, ikisinin de sıfırdan farklı olduğu satır sayısıdır.</p>
+  <p><strong>Teorem 4.1 (LGBM).</strong> Öznitelikleri en az sayıda, birbirini dışlayan demete (bundle) ayırmak NP-zordur.</p>
+  <p><em>İspat</em> (çizge boyamadan indirgeme).</p>
+  <ol class="adim">
+    <li>Bir çizge \(G = (V, E)\) al. Çizge boyama NP-zordur: komşu düğümler farklı renk alacak şekilde en az renk sayısını bulmak.</li>
+    <li><strong>Veri kur.</strong> Her düğüm \(v\) bir özniteliktir. Her kenar \(e = \{u, v\}\) bir satırdır. Satır \(e\)'de \(u\) ve \(v\) öznitelikleri 1, öbürleri 0'dır. Bu, olay (incidence) matrisinin devriğidir.</li>
+    <li><strong>Karşılık.</strong> \(u\) ve \(v\) öznitelikleri bir satırda birlikte sıfırdan farklıdır \(\iff\) o satır \(\{u, v\}\) kenarıdır \(\iff\) \(u\) ile \(v\) komşudur.</li>
+    <li>Birbirini dışlayan demet = komşu çifti içermeyen düğüm kümesi = bir renk sınıfı. En az demet sayısı, \(G\)'nin renk sayısına eşittir.</li>
+    <li>İndirgeme polinom zamanlıdır. En az demeti polinom zamanda bulan bir algoritma, boyamayı da polinom zamanda çözerdi. \(\square\)</li>
+  </ol>
+  <p><strong>Açgözlü gruplama</strong> (LGBM Algoritma 3). Çatışma çizgesini kur (kenar ağırlığı = çatışma sayısı). Öznitelikleri dereceye göre azalan sırala. Her özniteliği, toplam çatışması \(K\)'yı geçmeyen ilk demete koy; yoksa yeni demet aç. Maliyet \(O(d^2)\); eğitimden önce bir kez. Makale algoritmada <code>bundlesConflict[i]</code> yazar; anlam demetin sayacıdır, yani <code>bundlesConflict[j]</code>. Kod böyle yazar. \(K \gt 0\), az çatışmaya izin verir: çatışan satırda bir özniteliğin değeri kaybolur. LGBM §4 bunun doğruluğu en çok \(O([(1-\gamma)N]^{-2/3})\) etkilediğini söyler (\(\gamma\): demetteki en büyük çatışma oranı; ispat ekte).</p>
+  <p><strong>Birleştirme</strong> (LGBM Algoritma 4). Demetteki öznitelikler \(f_1, \dots, f_m\), kutu sayıları \(Q_1, \dots, Q_m\). Kaydırmalar \(o_1 = 0\), \(o_{t+1} = o_t + Q_t\). Satır \(i\)'de \(f_t\) sıfırdan farklı (kutusu 0 değil) ise yeni kutu \(= \text{kutu}_{f_t}(i) + o_t\); hepsi sıfırsa 0.</p>
+  <p><strong>Önerme 5.</strong> \(K = 0\) iken her özgün özniteliğin histogramı demet histogramından tam elde edilir.</p>
+  <p><em>İspat.</em> \(K = 0\) iken her satırda en çok bir \(f_t\) sıfırdan farklıdır; yeni kutu tek anlamlıdır. \(f_t\)'nin sıfır dışı kutuları \([o_t + 1,\ o_t + Q_t - 1]\) aralığına düşer; aralıklar ayrıktır. Bu aralıktaki demet kutuları \(f_t\)'nin sıfır dışı kutularıyla bire bir eşleşir. \(f_t\)'nin sıfır kutusu: \(G_{f_t}[0] = G_O - \sum_{k\ge1} G_{f_t}[k]\). \(\square\)</p>
+  <p>Böylece histogram maliyeti \(O(N\cdot d)\)'den \(O(N\cdot\#\text{demet})\)'e iner (LGBM §4). Tek-sıcak kodlu bir kategorik değişkenin sütunları birbirini dışlar; EFB onları yeniden tek sütunda toplar. Kodda 36 tek-sıcak sütun özgün dört değişkene göre dört demete, üç nadir sütun beşinci demete toplanır; histogram geri alma hatası \(7{,}6\times10^{-14}\).</p>
+  <p class="kutu">Makale açgözlü boyamanın "sabit yaklaşım oranı" verdiğini söyler (LGBM §1, §4). Genel çizgelerde açgözlü boyama için böyle bir garanti bilinen bir sonuç değildir; bu ders o iddiayı kullanmaz.</p>
+
+  <h3>7. Hedef istatistiği ve hedef sızıntısı</h3>
+  <p>Kategorik öznitelik \(i\), örnek \(k\)'nin kategorisi \(x^i_k\). Hedef istatistiği \(\hat x^i_k \approx \mathbb E(y \mid x^i = x^i_k)\)'yı sayısal öznitelik olarak kullanır (CB §3.2). Gerekçe: kategorileri iki kümeye ayıran en iyi bölme, kategorileri hedef ortalamasına göre sıralayıp eşik aramakla bulunur (ESL §9.2.4; CB §3.1). Açgözlü TS (CB (4)), önsel \(p\) ve \(a \gt 0\) ile:</p>
+  \[ \hat x^i_k = \frac{\sum_{j=1}^{N} \mathbb 1\{x^i_j = x^i_k\}\, y_j + a\,p}{\sum_{j=1}^{N} \mathbb 1\{x^i_j = x^i_k\} + a}. \]
+  <p><strong>Sızıntı.</strong> Toplam \(j = k\)'yı da içerir. Kategoride \(n_c\) örnek olsun ve \(S_{-k}\) öbürlerinin \(y\) toplamı olsun:</p>
+  \[ \hat x^i_k = \frac{S_{-k} + y_k + ap}{n_c + a}. \]
+  <ol class="adim">
+    <li>\(y_k\), özniteliğe \(1/(n_c + a)\) katsayısıyla doğrudan girer.</li>
+    <li>Koşullu fark: \(\mathbb E[\hat x^i_k \mid y_k = 1] - \mathbb E[\hat x^i_k \mid y_k = 0] = \frac{1}{n_c + a}\) + (test örneğinde de olan gerçek ilişki). Test örneği için \(y\) toplamda yoktur; ilk terim kaybolur.</li>
+    <li>Yani \(\hat x^i \mid y\) dağılımı eğitimde ve testte farklıdır: <strong>koşullu kayma</strong> (conditional shift, CB §3.2). İstenen özellik (CB P1): \(\mathbb E(\hat x^i \mid y = v) = \mathbb E(\hat x^i_k \mid y_k = v)\).</li>
+  </ol>
+  <p><strong>Uç örnek</strong> (CB §3.2). Bütün kategoriler tek (\(n_c = 1\)) ve \(P(y = 1 \mid x^i) = 0{,}5\): öznitelikte bilgi yok. Eğitimde \(\hat x^i_k = \frac{y_k + ap}{1 + a}\): iki değer alır. \(t = \frac{0{,}5 + ap}{1+a}\) eşiğiyle tek bölme eğitimi kusursuz sınıflar. Testte kategori görülmemiştir; \(\hat x^i = p\) olur ve doğruluk 0,5'tir. Kod: eğitim doğruluğu 1,0000, test 0,4939.</p>
+  <p><strong>Birini dışarıda bırak (LOO) da yetmez</strong> (CB §3.2). \(D_k = D\setminus\{x_k\}\) al. Sabit bir kategoride (bütün örnekler aynı kategori) \(\hat x_k = \frac{n^+ - y_k + ap}{N - 1 + a}\). \(y_k = 1\) olanın değeri <em>daha küçüktür</em>. \(t = \frac{n^+ - 0{,}5 + ap}{N - 1 + a}\) eşiği eğitimi yine kusursuz ayırır (kod: 1,0000). Sızıntı ters yönde ama yine vardır.</p>
+  <p><strong>Ayrık (holdout) TS.</strong> Veriyi ikiye böl; birinden TS hesapla, öbürüyle eğit. P1 sağlanır. Ama verinin yarısı TS'ye, yarısı modele gider: CB P2 (bütün veriyi kullan) bozulur.</p>
+
+  <h3>8. Sıralı hedef istatistiği</h3>
+  <p>Rastgele bir permütasyon \(\sigma\) seç; onu yapay zaman say. CB (5) ile \(D_k = \{x_j : \sigma(j) \lt \sigma(k)\}\):</p>
+  \[ \hat x^i_k = \frac{\sum_{x_j \in D_k} \mathbb 1\{x^i_j = x^i_k\}\, y_j + a\,p}{\sum_{x_j\in D_k}\mathbb 1\{x^i_j = x^i_k\} + a}. \]
+  <p>Test örneği için \(D_k = D\) (bütün eğitim).</p>
+  <ol class="adim">
+    <li><strong>Sızıntı yok.</strong> \(D_k\), \(k\)'yı içermez. \(\hat x^i_k\), \(y_k\)'nin fonksiyonu değildir.</li>
+    <li><strong>Koşullu bağımsızlık.</strong> Örnekler bağımsızdır. Kategori verildiğinde \(\hat x^i_k\) yalnız önceki örneklerin \(y\)'lerine bağlıdır; bunlar \(y_k\)'den bağımsızdır. Test örneğinin kodu da kendi \(y\)'sini içermez. İkisinde de \(y\)'ye bağlılık yalnız kategori üzerinden gelir.</li>
+    <li><strong>Bütün veri kullanılır.</strong> Her örnek hem TS hesabına (sonrakiler için) hem eğitime girer (P2).</li>
+    <li><strong>Kalan fark.</strong> Geçmiş kısa olan örneğin kodu önsele (\(p\)) daha çok büzülür; varyansı da büyüktür. Testte bütün eğitim kullanılır. Bu yüzden \(\mathbb E(\hat x \mid y)\) eğitimde ve testte tam eşit değildir; ama fark sızıntı kaynaklı değildir ve ters yöndedir (eğitimde daha zayıf sinyal). CatBoost bu varyansı azaltmak için her boosting adımında farklı permütasyon kullanır (CB §3.2 sonu, §5).</li>
+  </ol>
+  <p>Kodda 3000 kategori, kategori başına ortalama 5 örnek: \(\mathbb E[\hat x \mid y = 1] - \mathbb E[\hat x \mid y = 0]\) açgözlüde eğitim 0,204 / test 0,050; sıralıda eğitim 0,036 / test 0,050.</p>
+
+  <h3>9. Tahmin kayması</h3>
+  <p>Aynı sızıntı boosting'in kendisinde de vardır (CB §4.1). Adım \(t\)'deki ağaç, \(F^{t-1}\)'in artıklarına uydurulur. \(F^{t-1}\) aynı örneklerin \(y\)'siyle kurulmuştur. Eğitim örneğinde \(F^{t-1}(x_k) \mid x_k\) dağılımı, test örneğindeki \(F^{t-1}(x) \mid x\) dağılımından kayar. Zincir (CB §4.1): (1) gradyanın koşullu dağılımı kayar; (2) ağaç (6)'nın çözümü olarak (2)'nin çözümünden sapar; (3) model genellemesi bozulur.</p>
+  <p><strong>Teorem 1 (CB).</strong> \(x^1, x^2\) bağımsız \(\mathrm{Ber}(1/2)\), \(y = c_1x^1 + c_2x^2\), gürültü yok. İki adımlı boosting, kütük ağaçlar, adım boyu 1: \(h^1\) \(x^1\) üzerinde, \(h^2\) \(x^2\) üzerinde. Örneklem boyu \(n\).</p>
+  <ol>
+    <li>\(h^1\) ve \(h^2\) bağımsız iki örneklemle kurulursa \(\mathbb E F^2(x) = f^*(x) + O(2^{-n})\).</li>
+    <li>Aynı örneklemle kurulursa \(\mathbb E F^2(x) = f^*(x) - \frac{1}{n-1}c_2\big(x^2 - \tfrac12\big) + O(2^{-n})\).</li>
+  </ol>
+  <p><em>İspat taslağı</em> (CB §4.1; tam ispat makalenin Ek A'sındadır). \(\xi_{st}\): \(x = (s, t)\) olan örnek sayısı.</p>
+  <ol class="adim">
+    <li><strong>İlk ağaç.</strong> Kütük, \(x^1 = s\) grubundaki \(y\) ortalamasını verir: \(h^1(s) = c_1 s + c_2\frac{\xi_{s1}}{\xi_{s0} + \xi_{s1}}\). İkinci terim, grupta \(x^2 = 1\) olanların oranıdır.</li>
+    <li><strong>Test örneği.</strong> Yeni \(x\), örneklemden bağımsızdır; oranın beklentisi \(1/2\)'dir: \(\mathbb E h^1(x) = c_1x^1 + c_2/2\).</li>
+    <li><strong>Eğitim örneği.</strong> \(x_k\)'nın kendi \(x^2_k\) değeri grup oranına girer. Grup boyu \(m\) ise oranın beklentisi \(\frac{x^2_k + (m-1)/2}{m} = \tfrac12 + \frac{x^2_k - 1/2}{m}\). \(m \approx n/2\) ile kayma \(\approx c_2\frac{2x^2_k - 1}{n}\). CB taslağı bu terimi eksi işaretle yazar; doğru işaret artıdır (örneğin kendi \(x^2_k = 1\) değeri grup oranını yükseltir; kod ve benzetim \(+1/n\) verir). Bu tahmin kaymasıdır.</li>
+    <li><strong>Artık.</strong> \(r_k = y_k - h^1(x_k)\). Kaymadan dolayı artığın \(x^2\)'ye eğimi \(c_2\) değil, yaklaşık \(c_2(1 - 2/n)\)'dir. Artık sistematik olarak küçülmüştür.</li>
+    <li><strong>İkinci ağaç.</strong> \(h^2\) bu küçülmüş artıkları öğrenir; \(x^2\) etkisini eksik öğrenir. Adım 4'teki eğim \(h^2\)'ye doğrudan geçmez: \(h^2\) örneklem içindeki grup ortalamasıdır; grup boyları rastgele olduğundan beklentisi havuzlanmış artık eğiminden farklıdır. Tam hesap CB Ek A'dadır; sonuç \(1 - 1/(n-1)\)'dir (yaklaşık \(1 - 1/n\), \(1 - 2/n\) değil). Beklenen sonuç: \(c_2(x^2 - \tfrac12)(1 - \frac{1}{n-1})\). Toplam: \(\mathbb E F^2 = f^* - \frac{1}{n-1}c_2(x^2 - \tfrac12)\). \(\square\)</li>
+  </ol>
+  <p>Kaymanın büyüklüğü \(1/n\)'dir. Büyük veride küçüktür, küçük veride önemlidir. CB Tablo 3 bununla tutarlıdır: sıralı mod en çok küçük verilerde (Adult, Internet; 40 000'den az eğitim örneği) yardım eder.</p>
+
+  <h3>10. Sıralı boosting</h3>
+  <p><strong>Fikir</strong> (CB §4.2, Algoritma 1). Örnek \(k\)'nin artığını, \(k\)'yı görmemiş bir modelle hesapla. Permütasyon \(\sigma\) seç. \(n\) destek modeli tut: \(M_i\) yalnız ilk \(i\) örnekle (σ sırasıyla) eğitilir.</p>
+  <ol class="adim">
+    <li>Başta \(M_i = 0\), \(i = 1..n\).</li>
+    <li>Her adım \(t\): her \(i\) için \(r_i = y_i - M_{\sigma(i)-1}(x_i)\). \(M_{\sigma(i)-1}\), \(y_i\)'yi görmemiştir.</li>
+    <li>Her \(i\) için \(M_i \leftarrow M_i + \text{öğren}\big((x_j, r_j) : \sigma(j) \le i\big)\).</li>
+    <li>Sonuç: \(M_n\).</li>
+  </ol>
+  <p>Ek F'ye göre TS permütasyonu ile boosting permütasyonu aynı olmalıdır (\(\sigma_{\text{cat}} = \sigma_{\text{boost}}\)). Yoksa \(M_{\sigma(j)}\), \(y_j\) ile hesaplanmış bir TS'yi görebilir. Aynı permütasyonla \(y_i\) ne TS'ye ne de \(M_{\sigma(i)-1}\)'in gradyanlarına girer; tahmin \(M_{\sigma(i)-1}(x_i)\) kaymaz.</p>
+  <p><strong>Uygulama</strong> (CB §5, Algoritma 2). \(n\) model tutmak \(n\) kat maliyettir. CatBoost \(s+1\) permütasyon üretir. \(\sigma_1..\sigma_s\) ağaç yapısını, \(\sigma_0\) yaprak değerlerini belirler. Destek tahminlerini yalnız \(j = 2^0, 2^1, \dots\) için tutar: \(M'_{r,j}(i) = M_{r,2^j}(i)\); sayı \(O(sn)\)'e iner. Bölme seçiminde ölçüt, yaprak ortalaması vektörü \(\Delta\) ile gradyan vektörü \(G\) arasındaki kosinüs benzerliğidir. Geçmişi kısa ilk örneklerin \(\Delta(i)\) değerleri yüksek varyanslıdır; bu bileşenler kosinüs hesabından atılır (CB §5, "Other important details"). Plain modu standart GBDT'dir ama yine sıralı TS kullanır.</p>
+
+  <h3>11. Simetrik (oblivious) ağaçlar</h3>
+  <p><strong>Tanım</strong> (CB §5). Bir seviyedeki bütün düğümler aynı bölme ölçütünü kullanır. Derinliği \(D\) olan ağaç, \(D\) çift \((f_k, s_k)\) ve \(2^D\) yapraklı bir tablodur.</p>
+  <ol class="adim">
+    <li><strong>Bitler.</strong> Örnek \(x\) için \(b_k = \mathbb 1[x_{f_k} \gt s_k]\), \(k = 0,\dots,D-1\).</li>
+    <li><strong>İndeks.</strong> \(\iota(x) = \sum_{k=0}^{D-1} b_k\, 2^k\). Her bit dizisi farklı bir tam sayı verir (ikili gösterim tek anlamlıdır); \(\iota \in \{0, \dots, 2^D - 1\}\).</li>
+    <li><strong>Tahmin.</strong> \(h(x) = v[\iota(x)]\). Toplulukta \(F(x) = \text{ölçek}\cdot\sum_t v_t[\iota_t(x)] + \text{sapma}\).</li>
+  </ol>
+  <p><strong>Neden hızlı?</strong> Normal ağaçta her örnek kökten yaprağa koşullu dallarla iner; dal tahmini (branch prediction) şaşar, bellek erişimi düzensizdir. Simetrik ağaçta \(D\) karşılaştırma her örnekte aynı sırayla yapılır; dallanma yoktur; bütün örnekler vektör işlemiyle işlenir. Kodda bu formül CatBoost'un JSON dökümünden tahmini birebir verir (fark 0). <strong>Neden düzenlileştirir?</strong> Ağaç dengeli ve kısıtlıdır: \(D\) bölme \(2^D\) yaprağı birlikte belirler. CB §5 bu ağaçların aşırı öğrenmeye daha az yatkın olduğunu söyler. Bedeli: aynı yaprak sayısında serbest ağaçtan daha az esnektir.</p>
+
+  <h3>12. Hangi kütüphane hangi veride öne çıkar?</h3>
+  <table>
+    <tr><th>Durum</th><th>Öne çıkan</th><th>Gerekçe ve kaynak</th></tr>
+    <tr><td>Çok satır (milyonlarca), çok sütun, seyrek tek-sıcak sütunlar</td><td>LightGBM</td><td>GOSS satırı, EFB sütunu azaltır. LGBM Tablo 2: Allstate ve KDD gibi seyrek verilerde iterasyon başına süre xgb_exa'ya göre 15-39 kat düşük, doğruluk aynı (Tablo 3).</td></tr>
+    <tr><td>Yüksek kardinaliteli kategorik öznitelik (kullanıcı, cihaz, ürün kimliği)</td><td>CatBoost</td><td>Sıralı TS sızıntıyı keser; özellik birleşimlerini kendisi kurar (CB §5). CB Tablo 2: Amazon verisinde LightGBM ve XGBoost log-kaybı %17 daha yüksek. Tablo 2'de üç kütüphaneye de aynı sıralı TS verildi; %17'lik fark CatBoost'un sıralı boosting ve kategori birleşimlerinden gelir. TS türlerinin karşılaştırması Tablo 4'tedir.</td></tr>
+    <tr><td>Küçük ve orta veri (on binlerce satır)</td><td>CatBoost (Ordered)</td><td>Tahmin kayması \(1/n\) ölçeğindedir; CB Tablo 3 sıralı modun küçük verilerde yardım ettiğini gösterir. Simetrik ağaç da düzenlileştirir.</td></tr>
+    <tr><td>Hızlı çıkarım gerekir</td><td>CatBoost</td><td>Simetrik ağaç: dallanmasız \(D\) karşılaştırma (CB §5).</td></tr>
+    <tr><td>Yoğun sayısal, orta boy, kesin bölme isteniyor; eksik değer çok</td><td>XGBoost</td><td>Kesin açgözlü algoritma (XGB Algoritma 1), seyrekliğe duyarlı varsayılan yön (XGB §3.4); seviye bazlı büyüme az veride daha tutucudur.</td></tr>
+  </table>
+  <p>Bunlar eğilimdir, kural değildir. Üç kütüphane de bugün histogram, kategorik destek ve farklı büyütme stratejileri sunar. Her veride doğrulama kümesiyle karşılaştır; ayarlı bir model ayarsız bir "doğru kütüphaneyi" çoğu zaman geçer.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Adım 1: kesin bölme</h3>
+  <p>Sekiz örnek: \(x = 1, 2, \dots, 8\). Kare kayıp, \(h_i = 1\), \(\lambda = 0\). Gradyanlar \(g = (-3, -2, -3, 2, 1, 2, 1, 2)\). \(G_O = -8 + 8 = 0\); üçüncü terim sıfırdır. Puan \(\Delta = G_L^2/n_L + G_R^2/n_R\), \(G_R = -G_L\).</p>
+  <table>
+    <tr><th>eşik</th><th>\(G_L\)</th><th>\(n_L\)</th><th>hesap</th><th>\(\Delta\)</th></tr>
+    <tr><td>1,5</td><td>−3</td><td>1</td><td>\(9/1 + 9/7\)</td><td>10,2857</td></tr>
+    <tr><td>2,5</td><td>−5</td><td>2</td><td>\(25/2 + 25/6\)</td><td>16,6667</td></tr>
+    <tr><td>3,5</td><td>−8</td><td>3</td><td>\(64/3 + 64/5\)</td><td><strong>34,1333</strong></td></tr>
+    <tr><td>4,5</td><td>−6</td><td>4</td><td>\(36/4 + 36/4\)</td><td>18,0000</td></tr>
+    <tr><td>5,5</td><td>−5</td><td>5</td><td>\(25/5 + 25/3\)</td><td>13,3333</td></tr>
+    <tr><td>6,5</td><td>−3</td><td>6</td><td>\(9/6 + 9/2\)</td><td>6,0000</td></tr>
+    <tr><td>7,5</td><td>−2</td><td>7</td><td>\(4/7 + 4/1\)</td><td>4,5714</td></tr>
+  </table>
+  <p>Kesin bölme: eşik 3,5, \(\Delta = 34{,}1333\).</p>
+  <h3>Adım 2: histogram bölmesi</h3>
+  <p>Eşit frekanslı kesim: \(c_k = \lfloor 8k/Q\rfloor\).</p>
+  <ul>
+    <li>\(Q = 2\): \(c_1 = 4\). Sınır \(\tfrac12(4 + 5) = 4{,}5\). Tek aday: \(\Delta = 18\). Kayıp \(34{,}1333 - 18 = 16{,}1333\) (%47,3).</li>
+    <li>\(Q = 3\): \(c = \lfloor 8/3\rfloor = 2\), \(\lfloor 16/3\rfloor = 5\). Sınırlar 2,5 ve 5,5. En iyisi 2,5: \(\Delta = 16{,}6667\). Kayıp %51,2. \(Q = 2\)'den <em>kötü</em>: \(\{2{,}5;\ 5{,}5\}\), \(\{4{,}5\}\)'i içermez (Önerme 2'nin koşulu yok).</li>
+    <li>\(Q = 4\): \(c = 2, 4, 6\). Sınırlar 2,5; 4,5; 6,5. En iyisi 4,5: \(\Delta = 18\). \(\{4{,}5\} \subset \{2{,}5;\ 4{,}5;\ 6{,}5\}\): \(Q = 2\)'den kötü olamaz, burada eşittir.</li>
+    <li>\(Q = 8\): her değer arası sınırdır. Kesin bölmeyle aynı: 34,1333.</li>
+  </ul>
+  <h3>Adım 3: histogram çıkarma</h3>
+  <p>\(Q = 4\) kutu: \(\{1,2\}, \{3,4\}, \{5,6\}, \{7,8\}\). Ebeveyn: \(G = (-3-2,\ -3+2,\ 1+2,\ 1+2) = (-5, -1, 3, 3)\). İkinci bir öznitelik \(x_2 = (0,1,1,0,1,0,0,1)\) düğümü böler; sol çocuk \(x_2 = 0\) olan örnekler 1, 4, 6, 7'dir.</p>
+  <ul>
+    <li>Sol, doğrudan: örnek 1 kutu 0'a (−3), örnek 4 kutu 1'e (2), örnek 6 kutu 2'ye (2), örnek 7 kutu 3'e (1). \(G_L = (-3, 2, 2, 1)\).</li>
+    <li>Sağ, çıkarmayla: \((-5, -1, 3, 3) - (-3, 2, 2, 1) = (-2, -3, 1, 2)\).</li>
+    <li>Sağ, doğrudan denetim: örnek 2 (−2, kutu 0), 3 (−3, kutu 1), 5 (1, kutu 2), 8 (2, kutu 3): \((-2, -3, 1, 2)\). Aynı.</li>
+  </ul>
+  <h3>Adım 4: GOSS toplamının yansızlığı</h3>
+  <p>On gradyan: \(g = (5;\ -4;\ 0{,}5;\ -0{,}3;\ 0{,}2;\ 0{,}4;\ -0{,}6;\ 0{,}1;\ -0{,}2;\ 0{,}3)\). \(a = b = 0{,}2\): \(aN = 2\), \(bN = 2\). Ağırlık \((1-a)/b = 0{,}8/0{,}2 = 4\).</p>
+  <ul>
+    <li>\(A = \{5, -4\}\) (en büyük iki \(|g|\)).</li>
+    <li>\(A^c\) toplamı: \(0{,}5 - 0{,}3 + 0{,}2 + 0{,}4 - 0{,}6 + 0{,}1 - 0{,}2 + 0{,}3 = 0{,}4\).</li>
+    <li>Bir örnek: \(B = \{0{,}5;\ -0{,}3\}\). Tahmin \(4 \cdot 0{,}2 = 0{,}8\). Tek tahmin hatalıdır.</li>
+    <li>Olası \(B\) sayısı \(\binom82 = 28\). Her \(i \in A^c\), \(7\) altkümede yer alır: \(P(i\in B) = 7/28 = 1/4 = b/(1-a)\). Ortalama tahmin \(4\cdot\frac14\cdot 0{,}4 = 0{,}4\). Kod 28 altkümeyi tek tek sayar: ortalama 0,4000.</li>
+    <li>Ağırlıklı sayım: \(|A| + 4|B| = 2 + 8 = 10 = N\). Her zaman tam.</li>
+  </ul>
+  <h3>Adım 5: EFB</h3>
+  <p>Dört öznitelik, altı satır: \(f_1 = (1,0,0,1,0,0)\), \(f_2 = (0,1,0,0,0,1)\), \(f_3 = (0,0,1,0,1,0)\), \(f_4 = (1,1,0,0,0,0)\).</p>
+  <ul>
+    <li>Çatışmalar: \(f_4\)–\(f_1\) satır 1'de, \(f_4\)–\(f_2\) satır 2'de; başka çatışma yok. Dereceler \((1, 1, 0, 2)\).</li>
+    <li>Sıra (derece azalan, eşitlikte ilk gelen): \(f_4, f_1, f_2, f_3\). \(K = 0\).</li>
+    <li>\(f_4\) → demet 1. \(f_1\): demet 1 ile 1 çatışma \(\gt 0\) → demet 2. \(f_2\): demet 1 ile 1 çatışma; demet 2 (\(f_1\)) ile 0 → demet 2. \(f_3\): demet 1 (\(f_4\)) ile 0 → demet 1.</li>
+    <li>Demet 1 = \(\{f_4, f_3\}\), kaydırma \((0, 2)\): \(f_4\) sıfır dışı → \(1 + 0 = 1\); \(f_3\) sıfır dışı → \(1 + 2 = 3\). Sütun \((1, 1, 3, 0, 3, 0)\).</li>
+    <li>Demet 2 = \(\{f_1, f_2\}\): sütun \((1, 3, 0, 1, 0, 3)\).</li>
+  </ul>
+  <p>Dört sütun iki sütuna indi. Kutu 2 hiç kullanılmaz (\(f_3\)'ün sıfır kutusu); Algoritma 4 bunu bilerek boş bırakır.</p>
+  <h3>Adım 6: üç hedef istatistiği</h3>
+  <p>Altı örnek; kategori \(c = (A, B, A, A, B, A)\), \(y = (1, 0, 0, 1, 1, 1)\). \(p = 4/6 = 0{,}6667\), \(a = 1\). A'da \(y\) toplamı \(1 + 0 + 1 + 1 = 3\), sayı 4; B'de toplam 1, sayı 2.</p>
+  <ul>
+    <li><strong>Açgözlü.</strong> A: \((3 + 0{,}6667)/(4 + 1) = 0{,}7333\). B: \((1 + 0{,}6667)/3 = 0{,}5556\). Etiketi farklı iki A örneği (1. ve 3.) aynı kodu alır; ama kod kendi etiketlerini içerir.</li>
+    <li><strong>LOO.</strong> Örnek 1 (A, \(y = 1\)): \((3 - 1 + 0{,}6667)/(3 + 1) = 0{,}6667\). Örnek 3 (A, \(y = 0\)): \((3 + 0{,}6667)/4 = 0{,}9167\). Örnek 2 (B, 0): \((1 + 0{,}6667)/2 = 0{,}8333\). Örnek 5 (B, 1): \(0{,}6667/2 = 0{,}3333\). Etiketi 0 olanın kodu büyük: ters sızıntı.</li>
+    <li><strong>Sıralı.</strong> \(\sigma\) sırası: 3, 1, 6, 2, 4, 5 (örnek numaraları). Örnek 3 (A): geçmiş boş, \(0{,}6667/1 = 0{,}6667\). Örnek 1 (A): geçmiş {3}, \(y\) toplamı 0: \((0 + 0{,}6667)/2 = 0{,}3333\). Örnek 6 (A): {3, 1}, toplam 1: \(1{,}6667/3 = 0{,}5556\). Örnek 2 (B): boş, 0,6667. Örnek 4 (A): {3, 1, 6}, toplam 2: \(2{,}6667/4 = 0{,}6667\). Örnek 5 (B): {2}, toplam 0: \(0{,}6667/2 = 0{,}3333\).</li>
+  </ul>
+  <p>Kod: açgözlü \((0{,}7333;\ 0{,}5556;\ 0{,}7333;\ 0{,}7333;\ 0{,}5556;\ 0{,}7333)\), LOO \((0{,}6667;\ 0{,}8333;\ 0{,}9167;\ 0{,}6667;\ 0{,}3333;\ 0{,}6667)\), sıralı \((0{,}3333;\ 0{,}6667;\ 0{,}6667;\ 0{,}6667;\ 0{,}3333;\ 0{,}5556)\). Aynı.</p>
+  <h3>Adım 7: tahmin kaymasının büyüklüğü</h3>
+  <p>\(n = 16\), \(c_2 = 1\). Teorem 1: \(\mathbb E F^2 - f^* = -\frac{1}{15}(x^2 - \tfrac12)\): \(x^2 = 1\)'de \(-0{,}0333\), \(x^2 = 0\)'da \(+0{,}0333\). Eğim sapması \(-1/15 = -0{,}0667\). Eğitim artığının eğimi \(1 - 2/16 = 0{,}875\). Kod (\(x^1 = 0\)): \(x^2 = 1\)'de \(-0{,}0332\), \(x^2 = 0\)'da \(+0{,}0338\), eğim sapması \(-0{,}0670\), artık eğimi 0,8746.</p>
+  <h3>Adım 8: simetrik ağaçta tahmin</h3>
+  <p>Şekil 5'teki ağaç: bit 0 = \([x_3 \gt 0{,}5]\), bit 1 = \([x_0 \gt 0{,}3]\), yapraklar \(v = (-1;\ 0{,}5;\ 2;\ 3)\). Örnek \(x_0 = 0{,}4\), \(x_3 = 0{,}2\): \(b_0 = 0\), \(b_1 = 1\). \(\iota = 0\cdot1 + 1\cdot2 = 2\). Tahmin \(v[2] = 2\). Kod: bitler [0 1], indeks 2, değer 2,0.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-2/kod/0008_lightgbm_catboost.py</code>. Çalıştırma: <code>asama-2\.venv\Scripts\python.exe asama-2\kod\0008_lightgbm_catboost.py</code>. Yalnız CPU, tek iş parçacığı, yaklaşık üç dakika (sürenin çoğu Bölüm 7 ve 10'daki CatBoost eğitimidir). Tohumlar sabit (<code>default_rng(2)</code> … <code>default_rng(61)</code>, <code>random_state</code>, <code>seed=0</code>). Ortam: Python 3.12, NumPy 2.5.5, SciPy 1.18.1, scikit-learn 1.9.1, Matplotlib 3.11.2, pandas 3.1.2, xgboost 3.4.1, lightgbm 4.7.0, catboost 1.2.10. Süreler makinenin o anki yüküne bağlıdır; doğruluk sayıları tekrarlanır.</p>
+  <p><strong>Sürüm notları.</strong> lightgbm 4.7.0'da GOSS <code>data_sample_strategy="goss"</code> ile seçilir; <code>top_rate</code> = \(a\), <code>other_rate</code> = \(b\). Kurulu sürümde bu adlar denendi; model parametrelerinde aynen görünür. <code>deterministic=True</code> ve <code>force_row_wise=True</code> sonuçları tekrarlanabilir yapar. CatBoost JSON dökümünde her ağaç <code>splits</code> (öznitelik, sınır), <code>leaf_values</code> içerir; topluluk <code>scale_and_bias</code> ile ölçeklenir.</p>
+  <p><strong>Yardımcı fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>kutu_sinirlari(x, B)</code>: Bölüm 1'in eşit frekanslı sınırları. <code>kes = (np.arange(1, B) * len(xs)) // B</code> satırı \(c_k = \lfloor kN/Q\rfloor\)'dur. <code>farkli</code> maskesi eşit değerlerin arasını kesmez.</li>
+    <li><code>kutula(X, B, sinirlar)</code>: <code>np.searchsorted(s, x, side="left")</code> her değer için "kaç sınır \(x\)'ten küçük" sayısını verir; bu kutu numarasıdır. Test verisi eğitimin sınırlarıyla kutulanır (<code>sinirlar</code> verilir).</li>
+    <li><code>puan(GL, HL, G, H, lam)</code>: \(\Delta\). Sağ taraf <code>G - GL</code> ile bulunur.</li>
+    <li><code>kesin_bolme</code>: sırala (<code>argsort</code>), önek toplamı (<code>cumsum</code>), yalnız <code>xs[:-1] &lt; xs[1:]</code> olan sınırlar geçerli. Eşik orta noktadır (Ders 0004).</li>
+    <li><code>histogram</code> ve <code>hist_bolme</code>: <code>np.bincount(xb, weights=g)</code> kutu başına \(\sum g\)'dir; sonra kutular üzerinde önek toplamı. Bu iki fonksiyon LGBM Algoritma 1'in içidir.</li>
+    <li><code>HistAgac</code>: Ders 0004 ve 0006'daki ağacın aynısı; tek fark bölme aramasının histogram üzerinde yapılmasıdır. <code>_hist</code>, \(d\) özniteliğin histogramını tek <code>bincount</code> ile kurar: kutu numarasına <code>j * B</code> eklenir, böylece \(d\) histogram tek dizide yan yana durur. <code>_en_iyi</code>, \(d \times (Q-1)\) puan matrisinden en büyüğünü seçer. <code>_bol</code>: küçük çocuğu tarar, büyüğünü <code>a - b</code> çıkarmasıyla bulur (Bölüm 3); <code>denetle=True</code> iken büyük çocuğu doğrudan da tarar ve farkı kaydeder (bu tarama maliyete sayılmaz). <code>fit</code>: <code>buyume="yaprak"</code> iken <code>heapq</code> öncelik kuyruğu (puan eksi işaretle; Python'un yığını en küçüğü verir), <code>"seviye"</code> iken seviye listesi. Yaprak değeri \(-G/(H+\lambda)\). <code>apply</code>, bütün örnekleri aynı anda bir seviye aşağı iter.</li>
+    <li><code>hist_boost</code>: kare kayıplı boosting (Ders 0006): \(F_0\) ortalama, \(g = F - y\), \(h = 1\), \(F \leftarrow F + \eta\,h_t\).</li>
+    <li><code>varyans_kazanci(xb, g, w, n, B)</code>: LGBM (1). <code>w</code> GOSS ağırlığıdır; sayımlar da ağırlıklı (\(\hat n_l\)). <code>w = 1</code> ve <code>n = N</code> ile Tanım 3.1 olur.</li>
+    <li><code>acgozlu_gruplama</code> ve <code>birlestir</code>: LGBM Algoritma 3 ve 4. <code>catisma = nz.T @ nz</code>: \(0/1\) matrisin devriğiyle çarpımı, iki sütunun birlikte sıfır dışı olduğu satır sayısıdır.</li>
+    <li><code>ts_acgozlu</code>, <code>ts_loo</code>, <code>ts_sirali</code>: CB (4), LOO ve CB (5). <code>ts_sirali</code>'da <code>s.groupby(cp).cumsum() - yp</code>, permütasyon sırasında aynı kategorideki <em>önceki</em> \(y\)'lerin toplamıdır; <code>cumcount()</code> önceki sayıdır. <code>out[perm] = ...</code> sonucu özgün sıraya geri yazar.</li>
+    <li><code>kayma(n, R, kip, rng)</code>: CB Teorem 1'in benzetimi; \(R = 200\,000\) örneklem aynı anda (satır başına bir örneklem). <code>kutuk</code> grup ortalamasıdır. <code>"sıralı"</code> kipinde <code>np.cumsum(..., 1) - X1 * y</code> her örnek için kendinden önceki aynı \(x^1\)'li örneklerin toplamını verir: \(M_{i-1}(x_i)\). Geçmiş boşsa \(M = 0\) (Algoritma 1'in başlangıcı).</li>
+    <li><code>simetrik_tahmin</code>: Bölüm 11'in formülü. <code>X32</code>: CatBoost öznitelikleri float32 ile karşılaştırır; sınırın iki yakasındaki değerlerin aynı tarafa düşmesi için girdi float32'ye yuvarlanır. <code>bit * (1 &lt;&lt; np.arange(D))</code> \(b_k 2^k\)'dir.</li>
+  </ul>
+  <p><strong>Bölümler ve eşikler.</strong></p>
+  <ol>
+    <li>Elle örnek: kesin bölme tablosu; \(Q = 2, 3, 4, 8\) histogram bölmesi; histogram çıkarma.</li>
+    <li><code>make_friedman1</code>, \(N = 50\,000\), \(d = 10\), kök düğüm. Kesin bölme ile \(Q = 2 \dots 255\) histogram bölmesi. Eşik: \(Q = 255\)'te göreli kayıp \(\lt 10^{-3}\). Her \(Q\)'da histogram puanı \(\le\) kesin puan (<code>assert</code>, Önerme 1). LightGBM <code>max_bin</code> taraması (40 000 eğitim, 10 000 test).</li>
+    <li>Histogram çıkarma: aynı veri, \(Q = 64\), derinlik 6. İki ağacın tahminleri aynı mı; çıkarma ile doğrudan histogram farkı; taranan satır.</li>
+    <li>Aynı yaprak bütçesinde seviye ve yaprak bazlı tek ağaç ve 100 ağaçlı boosting; LightGBM <code>num_leaves</code> taraması (\(N = 2000\)).</li>
+    <li>GOSS: elle örnek (28 altküme); 10 boosting adımından sonraki gradyanlarla 1000 tekrarlı kazanç tahmini; LightGBM gbdt, goss ve %30 bagging.</li>
+    <li>EFB: elle örnek; 39 sütunlu veri, \(K = 0\) ve \(K = 20\); 400 seyrek sütunda LightGBM <code>enable_bundle</code>.</li>
+    <li>Hedef istatistiği: elle örnek; uç örnekler; 3000 kategorili veride dört kodlama + LightGBM; CatBoost Plain ve Ordered. Eşik: sıralı TS'nin eğitim-test AUC farkı açgözlününkinin yarısından küçük.</li>
+    <li>Tahmin kayması: \(n = 8, 16, 32\); dört kip.</li>
+    <li>Simetrik ağaç: CatBoost (100 ağaç, derinlik 6) dökümünden tahmin. Eşik: en büyük fark \(\lt 10^{-6}\).</li>
+    <li>Üç kütüphane, iki veri türü.</li>
+  </ol>
+<pre><code>"""Ders 0008 — LightGBM ve CatBoost (lightgbm_catboost).
+
+Bölümler:
+  1. Elle örnek: 8 nokta; kesin bölme, 2/3/4/8 kutulu histogram bölmesi; histogram çıkarma
+  2. Histogram ve kesin bölme: kutu sayısına göre kazanç kaybı ve süre (NumPy); LightGBM max_bin
+  3. Histogram çıkarma hilesi: kardeş = ebeveyn - çocuk; taranan satır sayısı
+  4. Yaprak bazlı ve seviye bazlı büyütme (aynı yaprak bütçesi); num_leaves ile aşırı öğrenme
+  5. GOSS: (1-a)/b ağırlığı; kazanç tahmininin yanlılığı ve hatası; LightGBM goss
+  6. EFB: çatışma çizgesi, açgözlü gruplama, kaydırmalı birleştirme; histogramların geri elde edilmesi
+  7. Hedef istatistiği: açgözlü, birini dışarıda bırak, ayrık, sıralı; eğitim-test farkı; CatBoost
+  8. Tahmin kayması: CB Teorem 1 benzetimi; aynı veri, bağımsız veri, sıralı boosting
+  9. Simetrik ağaç: CatBoost JSON dökümünden tahmini yeniden kurma; bit indeksli çıkarım
+ 10. Üç kütüphane: yoğun sayısal ve yüksek kardinaliteli kategorik veride karşılaştırma
+Kodda B adlı değişken kutu sayısıdır (derste Q). Yalnız CPU, tek iş parçacığı, tohum sabit,
+yaklaşık üç dakika. Grafikler PNG (kod/cikti/0008_*.png).
+"""
+import heapq
+import itertools
+import json
+import tempfile
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")                      # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+import xgboost as xgb
+from catboost import CatBoostClassifier, CatBoostRegressor
+from scipy import sparse
+from sklearn.datasets import make_friedman1
+from sklearn.metrics import log_loss, roc_auc_score
+
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+np.set_printoptions(precision=4, suppress=True)
+BASLA = time.perf_counter()
+IS_PARCACIGI = 1                           # tek iş parçacığı: süreler başka yükten az etkilenir
+LGB_ORTAK = dict(deterministic=True, force_row_wise=True, num_threads=IS_PARCACIGI,
+                 seed=0, verbose=-1)
+
+
+def sure(f, tekrar=3):
+    """f()'yi tekrar kez çalıştır; en kısa süreyi (sn) ve son sonucu döndür."""
+    en_iyi, sonuc = np.inf, None
+    for _ in range(tekrar):
+        t = time.perf_counter()
+        sonuc = f()
+        en_iyi = min(en_iyi, time.perf_counter() - t)
+    return en_iyi, sonuc
+
+
+def rmse(a, b):
+    return float(np.sqrt(np.mean((a - b) ** 2)))
+
+
+# ---------------------------------------------------------------- kutulama ve bölme puanı
+def kutu_sinirlari(x, B):
+    """Eşit frekanslı kutu sınırları (en çok B kutu).
+
+    Farklı değer sayısı B'yi geçmezse her komşu değer çiftinin orta noktası sınırdır
+    (kesin bölmeyle aynı adaylar). Geçerse sıralı veride k*n/B (k = 1..B-1) sırasından
+    sonra kesilir; sınır iki komşu değerin orta noktasıdır. Eşit değerlerin arası kesilmez.
+    """
+    xs = np.sort(x)
+    u = np.unique(xs)
+    if len(u) &lt;= B:
+        return (u[:-1] + u[1:]) / 2
+    kes = (np.arange(1, B) * len(xs)) // B
+    kes = kes[kes &gt; 0]
+    farkli = xs[kes - 1] &lt; xs[kes]
+    return np.unique((xs[kes - 1][farkli] + xs[kes][farkli]) / 2)
+
+
+def kutula(X, B, sinirlar=None):
+    """Her sütunu kutu numarasına çevir. Kutu k: sinir[k-1] &lt; x &lt;= sinir[k]."""
+    if sinirlar is None:
+        sinirlar = [kutu_sinirlari(X[:, j], B) for j in range(X.shape[1])]
+    Xb = np.column_stack([np.searchsorted(s, X[:, j], side="left")
+                          for j, s in enumerate(sinirlar)]).astype(np.int64)
+    return Xb, sinirlar
+
+
+def puan(GL, HL, G, H, lam=0.0):
+    """Bölme puanı G_L^2/(H_L+lam) + G_R^2/(H_R+lam) - G^2/(H+lam).
+
+    XGB (7) kazancının ½ ve gamma olmadan hâli. h = 1, lam = 0 iken SSE düşüşüdür.
+    """
+    GR, HR = G - GL, H - HL
+    return GL ** 2 / (HL + lam) + GR ** 2 / (HR + lam) - G ** 2 / (H + lam)
+
+
+def kesin_bolme(x, g, h, lam=0.0, min_yaprak=1):
+    """Kesin açgözlü bölme (XGB Algoritma 1): sırala, önek toplamı, her farklı değer arası."""
+    s = np.argsort(x, kind="stable")
+    xs, gs, hs = x[s], g[s], h[s]
+    GL, HL = np.cumsum(gs)[:-1], np.cumsum(hs)[:-1]
+    nL = np.arange(1, len(x))
+    gecerli = (xs[:-1] &lt; xs[1:]) &amp; (nL &gt;= min_yaprak) &amp; (len(x) - nL &gt;= min_yaprak)
+    p = np.where(gecerli, puan(GL, HL, gs.sum(), hs.sum(), lam), -np.inf)
+    k = int(np.argmax(p))
+    return p[k], (xs[k] + xs[k + 1]) / 2
+
+
+def histogram(xb, g, h, B):
+    """Bir öznitelik için kutu başına (sum g, sum h, sayı)."""
+    return (np.bincount(xb, weights=g, minlength=B), np.bincount(xb, weights=h, minlength=B),
+            np.bincount(xb, minlength=B))
+
+
+def hist_bolme(Gb, Hb, nb, lam=0.0, min_yaprak=1):
+    """Histogram üzerinde en iyi sınır (LGBM Algoritma 1): 'kutu &lt;= k' sola gider."""
+    GL, HL, nL = np.cumsum(Gb)[:-1], np.cumsum(Hb)[:-1], np.cumsum(nb)[:-1]
+    n = nb.sum()
+    gecerli = (nL &gt;= min_yaprak) &amp; (n - nL &gt;= min_yaprak)
+    p = np.full(len(GL), -np.inf)
+    p[gecerli] = puan(GL[gecerli], HL[gecerli], Gb.sum(), Hb.sum(), lam)
+    k = int(np.argmax(p))
+    return p[k], k
+
+
+# ---------------------------------------------------------------- histogramlı ağaç
+class HistAgac:
+    """Histogramlı regresyon ağacı (Ders 0004 ve 0006'daki ağacın aynısı; bölme araması
+    histogram üzerinde). Arayüz: fit(Xb, g, h) / apply / predict.
+
+    buyume="yaprak": her adımda kazancı en büyük yaprağı böl (leaf-wise), max_yaprak'a kadar.
+    buyume="seviye": derinlik derinlik, o seviyedeki her yaprağı böl (level-wise).
+    Çocuk histogramı: küçük çocuk doğrudan taranır, büyük çocuk = ebeveyn - küçük (cikarma).
+    Yaprak değeri Newton adımı -G/(H + lam); kare kayıpta artık ortalaması.
+    """
+
+    def __init__(self, B, max_yaprak=31, buyume="yaprak", max_derinlik=None,
+                 min_yaprak=20, lam=0.0, cikarma=True, denetle=False):
+        self.B, self.max_yaprak, self.buyume = B, max_yaprak, buyume
+        self.max_derinlik = max_derinlik if max_derinlik is not None else 10 ** 6
+        self.min_yaprak, self.lam, self.cikarma, self.denetle = min_yaprak, lam, cikarma, denetle
+        self.taranan = 0                   # doğrudan taranan satır sayısı (histogram kurma maliyeti)
+        self.cikarma_hata = 0.0            # denetle=True: çıkarma ile doğrudan histogram farkı
+
+    def _hist(self, idx):
+        """(d, B) boyutlu G, H, n histogramları; tek bincount ile."""
+        d, B = self.Xb.shape[1], self.B
+        kod = (self.Xb[idx] + np.arange(d) * B).ravel()
+        G = np.bincount(kod, weights=np.repeat(self.g[idx], d), minlength=d * B).reshape(d, B)
+        H = np.bincount(kod, weights=np.repeat(self.h[idx], d), minlength=d * B).reshape(d, B)
+        n = np.bincount(kod, minlength=d * B).reshape(d, B)
+        self.taranan += len(idx)
+        return G, H, n
+
+    def _en_iyi(self, hist):
+        G, H, n = hist
+        GL, HL, nL = np.cumsum(G, 1)[:, :-1], np.cumsum(H, 1)[:, :-1], np.cumsum(n, 1)[:, :-1]
+        Gt, Ht, nt = G[0].sum(), H[0].sum(), n[0].sum()
+        gecerli = (nL &gt;= self.min_yaprak) &amp; (nt - nL &gt;= self.min_yaprak)
+        p = np.full(GL.shape, -np.inf)
+        p[gecerli] = puan(GL[gecerli], HL[gecerli], Gt, Ht, self.lam)
+        j, k = np.unravel_index(int(np.argmax(p)), p.shape)
+        return p[j, k], int(j), int(k)
+
+    def _dugum(self, idx, derinlik, hist):
+        no = len(self.ozn)
+        self.ozn.append(-1); self.esik.append(-1); self.sol.append(-1); self.sag.append(-1)
+        self.deger.append(-self.g[idx].sum() / (self.h[idx].sum() + self.lam))
+        self.derin.append(derinlik)
+        bilgi = {"no": no, "idx": idx, "derinlik": derinlik, "hist": hist}
+        bilgi["puan"], bilgi["j"], bilgi["k"] = self._en_iyi(hist)
+        return bilgi
+
+    def _bol(self, d):
+        """Düğümü böl; iki çocuk düğümü döndür."""
+        idx, j, k = d["idx"], d["j"], d["k"]
+        sol_mu = self.Xb[idx, j] &lt;= k
+        iL, iR = idx[sol_mu], idx[~sol_mu]
+        kucuk, buyuk = (iL, iR) if len(iL) &lt;= len(iR) else (iR, iL)
+        hk = self._hist(kucuk)
+        if self.cikarma:
+            hb = tuple(a - b for a, b in zip(d["hist"], hk))      # kardeş = ebeveyn - çocuk
+            if self.denetle:
+                taranan = self.taranan
+                hd = self._hist(buyuk)
+                self.taranan = taranan                            # denetim maliyeti sayılmaz
+                self.cikarma_hata = max(self.cikarma_hata,
+                                        max(np.abs(a - b).max() for a, b in zip(hb, hd)))
+        else:
+            hb = self._hist(buyuk)
+        hL, hR = (hk, hb) if len(iL) &lt;= len(iR) else (hb, hk)
+        cL = self._dugum(iL, d["derinlik"] + 1, hL)
+        cR = self._dugum(iR, d["derinlik"] + 1, hR)
+        no = d["no"]
+        self.ozn[no], self.esik[no], self.sol[no], self.sag[no] = j, k, cL["no"], cR["no"]
+        self.kazanc_toplam += d["puan"]
+        return cL, cR
+
+    def fit(self, Xb, g, h):
+        self.Xb, self.g, self.h = Xb, g, h
+        self.ozn, self.esik, self.sol, self.sag, self.deger, self.derin = [], [], [], [], [], []
+        self.kazanc_toplam = 0.0
+        idx = np.arange(len(g))
+        kok = self._dugum(idx, 0, self._hist(idx))
+        yaprak_sayisi = 1
+        if self.buyume == "yaprak":
+            yigin = [(-kok["puan"], kok["no"], kok)]
+            while yigin and yaprak_sayisi &lt; self.max_yaprak:
+                p, _, d = heapq.heappop(yigin)
+                if -p &lt;= 0 or d["derinlik"] &gt;= self.max_derinlik:
+                    continue
+                for c in self._bol(d):
+                    heapq.heappush(yigin, (-c["puan"], c["no"], c))
+                yaprak_sayisi += 1
+        else:
+            seviye = [kok]
+            while seviye and seviye[0]["derinlik"] &lt; self.max_derinlik:
+                sonraki = []
+                for d in seviye:
+                    if d["puan"] &gt; 0 and yaprak_sayisi &lt; self.max_yaprak:
+                        sonraki.extend(self._bol(d))
+                        yaprak_sayisi += 1
+                seviye = sonraki
+        self.yaprak_sayisi = yaprak_sayisi
+        self.ozn, self.esik = np.array(self.ozn), np.array(self.esik)
+        self.sol, self.sag, self.deger = np.array(self.sol), np.array(self.sag), np.array(self.deger)
+        del self.Xb, self.g, self.h
+        return self
+
+    def apply(self, Xb):
+        dugum = np.zeros(len(Xb), dtype=np.int64)
+        while True:
+            ic = self.ozn[dugum] &gt;= 0
+            if not ic.any():
+                return dugum
+            d = dugum[ic]
+            sola = Xb[np.flatnonzero(ic), self.ozn[d]] &lt;= self.esik[d]
+            dugum[ic] = np.where(sola, self.sol[d], self.sag[d])
+
+    def predict(self, Xb):
+        return self.deger[self.apply(Xb)]
+
+    def derinlik(self):
+        return int(max(self.derin))
+
+
+def hist_boost(Xb, y, Xb_test, y_test, M, eta, **agac):
+    """Kare kayıplı gradient boosting (Ders 0006): g = F - y, h = 1, F0 = ortalama."""
+    F, Ft = np.full(len(y), y.mean()), np.full(len(y_test), y.mean())
+    h = np.ones(len(y))
+    for _ in range(M):
+        t = HistAgac(**agac).fit(Xb, F - y, h)
+        F += eta * t.predict(Xb)
+        Ft += eta * t.predict(Xb_test)
+    return rmse(F, y), rmse(Ft, y_test)
+
+
+# ======================================================================== 1. Elle örnek
+print("=== 1. Elle örnek: 8 nokta, g = (-3, -2, -3, 2, 1, 2, 1, 2), h = 1, lambda = 0 ===")
+x_el = np.arange(1, 9, dtype=float)
+g_el = np.array([-3, -2, -3, 2, 1, 2, 1, 2], dtype=float)
+h_el = np.ones(8)
+GL = np.cumsum(g_el)[:-1]
+nL = np.arange(1, 8)
+p_el = puan(GL, nL.astype(float), g_el.sum(), 8.0)
+for k in range(7):
+    print(f"  sınır {k + 1.5:.1f}: G_L = {GL[k]:+.0f}, n_L = {nL[k]}, puan = {p_el[k]:.4f}")
+pk, ek = kesin_bolme(x_el, g_el, h_el)
+print(f"kesin bölme: eşik = {ek}, puan = {pk:.4f}")
+for B in (2, 3, 4, 8):
+    s = kutu_sinirlari(x_el, B)
+    xb = np.searchsorted(s, x_el, side="left")
+    ph, kh = hist_bolme(*histogram(xb, g_el, h_el, len(s) + 1))
+    print(f"  Q = {B}: sınırlar = {s}, en iyi eşik = {s[kh]}, puan = {ph:.4f}, "
+          f"kayıp = {pk - ph:.4f} ({(pk - ph) / pk:.1%})")
+x2_el = np.array([0, 1, 1, 0, 1, 0, 0, 1])              # ikinci öznitelik: çocuğu belirler
+xb4 = np.searchsorted(kutu_sinirlari(x_el, 4), x_el, side="left")
+Gp = np.bincount(xb4, weights=g_el, minlength=4)
+GLc = np.bincount(xb4[x2_el == 0], weights=g_el[x2_el == 0], minlength=4)
+GRd = np.bincount(xb4[x2_el == 1], weights=g_el[x2_el == 1], minlength=4)
+print(f"histogram çıkarma (Q = 4): ebeveyn G = {Gp}, sol çocuk G = {GLc}, "
+      f"ebeveyn - sol = {Gp - GLc}, sağ (doğrudan) = {GRd}")
+
+# ======================================================================== 2. Histogram ve kesin
+print("\n=== 2. Histogram ve kesin bölme: make_friedman1, N = 50000, d = 10 ===")
+X2, y2 = make_friedman1(n_samples=50_000, n_features=10, noise=1.0, random_state=0)
+g2 = y2.mean() - y2                                      # F0 = ortalama, g = F0 - y
+h2 = np.ones_like(g2)
+kesin = [kesin_bolme(X2[:, j], g2, h2) for j in range(10)]
+j_kesin = int(np.argmax([k[0] for k in kesin]))
+p_kesin = kesin[j_kesin][0]
+t_kesin, _ = sure(lambda: [kesin_bolme(X2[:, j], g2, h2) for j in range(10)])
+print(f"kesin: öznitelik {j_kesin}, eşik {kesin[j_kesin][1]:.5f}, puan {p_kesin:.3f}, "
+      f"süre {1000 * t_kesin:.1f} ms (10 öznitelik, sıralama dahil)")
+B_list = [2, 4, 8, 16, 32, 64, 128, 255]
+kayip_B, sure_B = [], []
+for B in B_list:
+    Xb2, _ = kutula(X2, B)
+    hist = [hist_bolme(*histogram(Xb2[:, j], g2, h2, B)) for j in range(10)]
+    ph = [p for p, _ in hist]
+    j_h = int(np.argmax(ph))
+    assert all(ph[j] &lt;= kesin[j][0] + 1e-9 for j in range(10))      # aday alt kümesi: &lt;= kesin
+    t_h, _ = sure(lambda: [histogram(Xb2[:, j], g2, h2, B) for j in range(10)])
+    kayip_B.append((p_kesin - ph[j_h]) / p_kesin)
+    sure_B.append(t_h)
+    print(f"  Q = {B:3d}: öznitelik {j_h}, puan {ph[j_h]:.3f}, göreli kayıp {kayip_B[-1]:.2e}, "
+          f"histogram süresi {1000 * t_h:.1f} ms")
+print(f"eşik: Q = 255'te göreli kayıp &lt; 1e-3 -&gt; {'geçti' if kayip_B[-1] &lt; 1e-3 else 'KALDI'}")
+print("her B'de histogram puanı &lt;= kesin puan (assert): geçti")
+
+Xtr2, Xte2, ytr2, yte2 = X2[:40_000], X2[40_000:], y2[:40_000], y2[40_000:]
+lgb_bin = []
+for mb in (4, 16, 63, 255, 1023):
+    m = lgb.LGBMRegressor(n_estimators=300, learning_rate=0.05, num_leaves=31, max_bin=mb,
+                          **LGB_ORTAK)
+    t, _ = sure(lambda: m.fit(Xtr2, ytr2), tekrar=1)
+    lgb_bin.append((mb, rmse(m.predict(Xte2), yte2), t))
+    print(f"  LightGBM max_bin = {mb:4d}: test RMSE = {lgb_bin[-1][1]:.4f}, eğitim {t:.2f} sn")
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+ax[0].loglog(B_list, kayip_B, "o-", color="C0")
+ax[0].set_xlabel("kutu sayısı Q")
+ax[0].set_ylabel("kök bölmede göreli kazanç kaybı")
+ax[0].set_title("Histogram bölmesi ve kesin bölme")
+ax[0].grid(alpha=.3, which="both")
+mb_, r_, t_ = zip(*lgb_bin)
+ax[1].semilogx(mb_, r_, "o-", color="C1", label="test RMSE")
+ax[1].set_xlabel("LightGBM max_bin")
+ax[1].set_ylabel("test RMSE")
+ax2 = ax[1].twinx()
+ax2.semilogx(mb_, t_, "s--", color="C2", label="eğitim süresi (sn)")
+ax2.set_ylabel("eğitim süresi (sn)")
+ax[1].set_title("max_bin: doğruluk ve süre")
+ax[1].legend(loc="center right"); ax2.legend(loc="upper right")
+fig.tight_layout()
+fig.savefig(CIKTI / "0008_kutu_sayisi.png", dpi=130)
+plt.close(fig)
+
+# ======================================================================== 3. Histogram çıkarma
+print("\n=== 3. Histogram çıkarma: aynı veri, Q = 64, seviye bazlı, derinlik 6 ===")
+Xb64, _ = kutula(X2, 64)
+a_c = HistAgac(64, max_yaprak=64, buyume="seviye", max_derinlik=6, cikarma=True,
+               denetle=True).fit(Xb64, g2, h2)
+a_d = HistAgac(64, max_yaprak=64, buyume="seviye", max_derinlik=6, cikarma=False).fit(Xb64, g2, h2)
+print(f"yaprak sayısı {a_c.yaprak_sayisi}; iki ağaç aynı tahmin: "
+      f"{np.array_equal(a_c.predict(Xb64), a_d.predict(Xb64))}")
+print(f"kardeş = ebeveyn - çocuk ile doğrudan histogram arasındaki en büyük fark: {a_c.cikarma_hata:.2e}")
+print(f"taranan satır: çıkarmasız {a_d.taranan}, çıkarmalı {a_c.taranan}, "
+      f"oran {a_c.taranan / a_d.taranan:.3f}")
+t_c, _ = sure(lambda: HistAgac(64, max_yaprak=64, buyume="seviye", max_derinlik=6).fit(Xb64, g2, h2))
+t_d, _ = sure(lambda: HistAgac(64, max_yaprak=64, buyume="seviye", max_derinlik=6,
+                               cikarma=False).fit(Xb64, g2, h2))
+print(f"ağaç kurma süresi: çıkarmasız {1000 * t_d:.0f} ms, çıkarmalı {1000 * t_c:.0f} ms")
+
+# ======================================================================== 4. Yaprak / seviye
+print("\n=== 4. Yaprak bazlı ve seviye bazlı büyütme (aynı yaprak bütçesi) ===")
+X4, y4 = make_friedman1(n_samples=12_000, n_features=10, noise=1.0, random_state=1)
+Xtr4, Xte4, ytr4, yte4 = X4[:2000], X4[2000:], y4[:2000], y4[2000:]
+Xb4tr, sin4 = kutula(Xtr4, 64)
+Xb4te, _ = kutula(Xte4, 64, sin4)
+g4 = ytr4.mean() - ytr4
+for D in (2, 3, 4, 5):
+    L = 2 ** D
+    sv = HistAgac(64, max_yaprak=L, buyume="seviye", max_derinlik=D, min_yaprak=5).fit(
+        Xb4tr, g4, np.ones(2000))
+    yp = HistAgac(64, max_yaprak=L, buyume="yaprak", min_yaprak=5).fit(Xb4tr, g4, np.ones(2000))
+    print(f"  {L:2d} yaprak: SSE düşüşü seviye = {sv.kazanc_toplam:9.1f} (derinlik {sv.derinlik()}), "
+          f"yaprak = {yp.kazanc_toplam:9.1f} (derinlik {yp.derinlik()})")
+print("tek ağaçta yaprak bazlı SSE düşüşü &gt;= seviye bazlı: her bütçede denetlendi")
+print("boosting, M = 100, eta = 0.1, min_yaprak = 5:")
+for D in (3, 5):
+    L = 2 ** D
+    r_sv = hist_boost(Xb4tr, ytr4, Xb4te, yte4, 100, 0.1, B=64, max_yaprak=L, buyume="seviye",
+                      max_derinlik=D, min_yaprak=5)
+    r_yp = hist_boost(Xb4tr, ytr4, Xb4te, yte4, 100, 0.1, B=64, max_yaprak=L, buyume="yaprak",
+                      min_yaprak=5)
+    print(f"  {L:2d} yaprak: seviye eğitim/test RMSE = {r_sv[0]:.4f} / {r_sv[1]:.4f}; "
+          f"yaprak = {r_yp[0]:.4f} / {r_yp[1]:.4f}")
+
+
+def lgb_derinlik(model):
+    """LightGBM dökümünden en derin yaprağın derinliği (bütün ağaçlarda)."""
+    def git(d, k):
+        return k if "leaf_index" in d else max(git(d["left_child"], k + 1), git(d["right_child"], k + 1))
+    return max(git(t["tree_structure"], 0) for t in model.booster_.dump_model()["tree_info"])
+
+
+print("LightGBM num_leaves (N_eğitim = 2000, min_child_samples = 5, 300 ağaç, eta = 0.1):")
+nl_list = [4, 8, 16, 32, 64, 128, 256, 512]
+nl_sonuc = []
+for nl in nl_list:
+    m = lgb.LGBMRegressor(n_estimators=300, learning_rate=0.1, num_leaves=nl, min_child_samples=5,
+                          **LGB_ORTAK).fit(Xtr4, ytr4)
+    nl_sonuc.append((rmse(m.predict(Xtr4), ytr4), rmse(m.predict(Xte4), yte4), lgb_derinlik(m)))
+    print(f"  num_leaves = {nl:3d}: eğitim RMSE = {nl_sonuc[-1][0]:.4f}, test RMSE = "
+          f"{nl_sonuc[-1][1]:.4f}, en derin yaprak = {nl_sonuc[-1][2]}")
+i_en = int(np.argmin([s[1] for s in nl_sonuc]))
+print(f"en iyi test RMSE: num_leaves = {nl_list[i_en]}; 512'de test RMSE {nl_sonuc[-1][1]:.4f} "
+      f"(en iyiden {nl_sonuc[-1][1] - nl_sonuc[i_en][1]:+.4f})")
+
+fig, ax = plt.subplots(figsize=(6.2, 3.8))
+ax.semilogx(nl_list, [s[0] for s in nl_sonuc], "o-", label="eğitim RMSE", base=2)
+ax.semilogx(nl_list, [s[1] for s in nl_sonuc], "s-", label="test RMSE", base=2)
+ax.axhline(1.0, color="gray", ls=":", label="gürültü std = 1")
+ax.set_xlabel("num_leaves")
+ax.set_ylabel("RMSE")
+ax.set_title("Yaprak bazlı büyütme: num_leaves ile aşırı öğrenme")
+ax.legend(); ax.grid(alpha=.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0008_num_leaves.png", dpi=130)
+plt.close(fig)
+
+# ======================================================================== 5. GOSS
+print("\n=== 5. GOSS: a = 0.2, b = 0.1, (1 - a)/b = 8 ===")
+g_ornek = np.array([5, -4, .5, -.3, .2, .4, -.6, .1, -.2, .3])
+a_e, b_e = 0.2, 0.2
+ust = np.argsort(-np.abs(g_ornek))[:2]
+kalan = np.setdiff1d(np.arange(10), ust)
+gercek = g_ornek[kalan].sum()
+tahmin = [(1 - a_e) / b_e * g_ornek[list(B_)].sum() for B_ in itertools.combinations(kalan, 2)]
+print(f"elle örnek (a = b = 0.2, ağırlık 4): A = {g_ornek[ust]}, sum_Ac g = {gercek:.4f}; 28 olası B üzerinde "
+      f"((1-a)/b) sum_B g ortalaması = {np.mean(tahmin):.4f}; tahmin aralığı "
+      f"[{min(tahmin):.2f}, {max(tahmin):.2f}]")
+
+# Gradyanlar: 10 boosting adımından sonra (heterojen |g|)
+X5, y5 = make_friedman1(n_samples=20_000, n_features=10, noise=1.0, random_state=2)
+y5 = y5 + 4.0 * np.random.default_rng(2).standard_t(2, size=len(y5)) * (X5[:, 9] &gt; 0.8)
+Xb5, _ = kutula(X5, 64)
+F5 = np.full(len(y5), y5.mean())
+for _ in range(10):
+    F5 += 0.1 * HistAgac(64, max_yaprak=15).fit(Xb5, F5 - y5, np.ones(len(y5))).predict(Xb5)
+g5 = F5 - y5
+n5 = len(g5)
+
+
+def varyans_kazanci(xb, g, w, n, B):
+    """LGBM Tanım 3.1 / (1): (1/n) [ (sum_l w g)^2 / n_l + (sum_r w g)^2 / n_r ], her sınır için.
+
+    n_l, n_r: ağırlıklı sayım (w = 1 ise gerçek sayım). Boş taraf -&gt; -inf.
+    """
+    Gb = np.bincount(xb, weights=w * g, minlength=B)
+    nb = np.bincount(xb, weights=w, minlength=B)
+    GL, nL = np.cumsum(Gb)[:-1], np.cumsum(nb)[:-1]
+    GR, nR = Gb.sum() - GL, nb.sum() - nL
+    ok = (nL &gt; 0) &amp; (nR &gt; 0)
+    V = np.full(len(GL), -np.inf)
+    V[ok] = (GL[ok] ** 2 / nL[ok] + GR[ok] ** 2 / nR[ok]) / n
+    return V
+
+
+V_tum = [varyans_kazanci(Xb5[:, j], g5, np.ones(n5), n5, 64) for j in range(10)]
+j5 = int(np.argmax([v.max() for v in V_tum]))
+d5 = int(np.argmax(V_tum[j5]))
+V_ger = V_tum[j5][d5]
+print(f"tam veri: en iyi öznitelik {j5}, kutu sınırı {d5}, V = {V_ger:.4f}; "
+      f"|g| en büyük %20'nin |g| toplamındaki payı = "
+      f"{np.sort(np.abs(g5))[::-1][:n5 // 5].sum() / np.abs(g5).sum():.3f}")
+
+a5, b5, R5 = 0.2, 0.1, 1000
+rng5 = np.random.default_rng(5)
+sira = np.argsort(-np.abs(g5), kind="stable")
+A_idx, Ac_idx = sira[:int(a5 * n5)], sira[int(a5 * n5):]
+sonuc5 = {"GOSS (1-a)/b": [], "GOSS ağırlıksız": [], "rastgele %30": []}
+dogru_secim = {k: 0 for k in sonuc5}
+pisman = {k: [] for k in sonuc5}
+for _ in range(R5):
+    B_idx = rng5.choice(Ac_idx, size=int(b5 * n5), replace=False)
+    R_idx = rng5.choice(n5, size=int((a5 + b5) * n5), replace=False)
+    secim = {
+        "GOSS (1-a)/b": (np.r_[A_idx, B_idx],
+                         np.r_[np.ones(len(A_idx)), np.full(len(B_idx), (1 - a5) / b5)]),
+        "GOSS ağırlıksız": (np.r_[A_idx, B_idx], np.ones(len(A_idx) + len(B_idx))),
+        "rastgele %30": (R_idx, np.full(len(R_idx), 1 / (a5 + b5))),
+    }
+    for ad, (idx, w) in secim.items():
+        V_t = [varyans_kazanci(Xb5[idx, j], g5[idx], w, w.sum(), 64) for j in range(10)]
+        sonuc5[ad].append(V_t[j5][d5])
+        jj = int(np.argmax([v.max() for v in V_t]))
+        dd = int(np.argmax(V_t[jj]))
+        dogru_secim[ad] += (jj == j5) and (dd == d5)
+        pisman[ad].append((V_ger - V_tum[jj][dd]) / V_ger)
+for ad, v in sonuc5.items():
+    v = np.array(v)
+    print(f"  {ad:16s}: göreli yanlılık = {(v.mean() - V_ger) / V_ger:+.4f}, göreli RMSE = "
+          f"{np.sqrt(np.mean((v - V_ger) ** 2)) / V_ger:.4f}, aynı bölmeyi seçme = "
+          f"{dogru_secim[ad] / R5:.3f}, ortalama göreli pişmanlık = {np.mean(pisman[ad]):.2e}")
+rm_goss = np.sqrt(np.mean((np.array(sonuc5["GOSS (1-a)/b"]) - V_ger) ** 2))
+rm_rast = np.sqrt(np.mean((np.array(sonuc5["rastgele %30"]) - V_ger) ** 2))
+print(f"GOSS RMSE / rastgele RMSE = {rm_goss / rm_rast:.3f} (&lt; 1: GOSS daha doğru)")
+
+fig, ax = plt.subplots(figsize=(6.6, 3.8))
+for ad, renk in zip(sonuc5, ("C0", "C3", "C2")):
+    ax.hist((np.array(sonuc5[ad]) - V_ger) / V_ger, bins=50, alpha=.55, color=renk, label=ad)
+ax.axvline(0, color="k", lw=1)
+ax.set_xlabel("(Ṽ - V) / V  (en iyi bölmede)")
+ax.set_ylabel("tekrar sayısı")
+ax.set_title(f"GOSS kazanç tahmini, {R5} tekrar, örneklem %30")
+ax.legend(); fig.tight_layout()
+fig.savefig(CIKTI / "0008_goss.png", dpi=130)
+plt.close(fig)
+
+X5b, y5b = make_friedman1(n_samples=120_000, n_features=10, noise=1.0, random_state=3)
+for ad, ek in (("gbdt (tam veri)", {}),
+               ("goss a=0.2 b=0.1", dict(data_sample_strategy="goss", top_rate=0.2, other_rate=0.1)),
+               ("bagging %30", dict(subsample=0.3, subsample_freq=1))):
+    m = lgb.LGBMRegressor(n_estimators=300, learning_rate=0.05, num_leaves=31, **ek, **LGB_ORTAK)
+    t, _ = sure(lambda: m.fit(X5b[:100_000], y5b[:100_000]), tekrar=1)
+    print(f"  LightGBM {ad:17s}: test RMSE = {rmse(m.predict(X5b[100_000:]), y5b[100_000:]):.4f}, "
+          f"eğitim {t:.2f} sn")
+
+# ======================================================================== 6. EFB
+print("\n=== 6. EFB: 4 kategorik değişken (10, 8, 6, 12 düzey) -&gt; 36 tek-sıcak sütun ===")
+rng6 = np.random.default_rng(6)
+N6, duzey = 2000, (10, 8, 6, 12)
+sutunlar, kaynak = [], []
+for v, q in enumerate(duzey):
+    c = rng6.integers(0, q, N6)
+    for k in range(q):
+        sutunlar.append((c == k).astype(float)); kaynak.append(v)
+X6 = np.column_stack(sutunlar)
+karis = rng6.permutation(X6.shape[1])                     # sütun sırası karışık
+X6, kaynak = X6[:, karis], np.array(kaynak)[karis]
+nadir = (rng6.random((N6, 3)) &lt; 0.01).astype(float)       # 3 nadir sütun: %1 sıfır dışı
+X6 = np.column_stack([X6, nadir]); kaynak = np.r_[kaynak, [4, 5, 6]]
+nz = (X6 != 0).astype(np.int64)
+catisma = nz.T @ nz                                        # çatışma: ikisinin de sıfır dışı olduğu satır
+np.fill_diagonal(catisma, 0)
+
+
+def acgozlu_gruplama(catisma, K):
+    """LGBM Algoritma 3: dereceye göre azalan sırada; çatışma &lt;= K ise ilk uygun gruba koy."""
+    derece = (catisma &gt; 0).sum(1)
+    sira_ = np.argsort(-derece, kind="stable")
+    gruplar, grup_catisma = [], []
+    for i in sira_:
+        for b, grup in enumerate(gruplar):
+            cnt = catisma[i, grup].sum()
+            if cnt + grup_catisma[b] &lt;= K:
+                grup.append(int(i)); grup_catisma[b] += cnt
+                break
+        else:
+            gruplar.append([int(i)]); grup_catisma.append(0)
+    return gruplar, grup_catisma
+
+
+def birlestir(Xkutu, grup, kutu_sayisi):
+    """LGBM Algoritma 4: kaydırma (offset) ile tek sütun. Sıfır dışı kutu + binRanges[j]."""
+    aralik = np.r_[0, np.cumsum([kutu_sayisi[f] for f in grup])]
+    yeni = np.zeros(len(Xkutu), dtype=np.int64)
+    for j, f in enumerate(grup):
+        sifirdan_farkli = Xkutu[:, f] != 0
+        yeni[sifirdan_farkli] = Xkutu[sifirdan_farkli, f] + aralik[j]
+    return yeni, aralik
+
+
+# Elle örnek: 4 sütun, 6 satır; f1, f2, f3 birbirini dışlar, f4 f1 ve f2 ile birer kez çatışır
+F_el = np.array([[1, 0, 0, 1, 0, 0], [0, 1, 0, 0, 0, 1], [0, 0, 1, 0, 1, 0], [1, 1, 0, 0, 0, 0]]).T
+nz_el = (F_el != 0).astype(np.int64)
+cat_el = nz_el.T @ nz_el
+np.fill_diagonal(cat_el, 0)
+gr_el, _ = acgozlu_gruplama(cat_el, 0)
+print(f"elle örnek: çatışma matrisi satırları {cat_el.tolist()}, derece {(cat_el &gt; 0).sum(1)}")
+for grup in gr_el:
+    yeni, aralik = birlestir(F_el, grup, np.full(4, 2))
+    print(f"  demet {[f + 1 for f in grup]}: binRanges = {aralik.tolist()}, yeni sütun = {yeni.tolist()}")
+
+Xk6 = (X6 != 0).astype(np.int64)                          # 0/1 sütun: kutu 0 = sıfır, kutu 1 = sıfır dışı
+kutu_sayisi = np.full(X6.shape[1], 2)
+g6 = rng6.normal(size=N6)
+for K in (0, 20):
+    gruplar, gc = acgozlu_gruplama(catisma, K)
+    hata, bozulan = 0.0, 0
+    for grup in gruplar:
+        yeni, aralik = birlestir(Xk6, grup, kutu_sayisi)
+        Gb = np.bincount(yeni, weights=g6, minlength=aralik[-1])
+        for j, f in enumerate(grup):                       # özgün histogramı demetten geri al
+            G1 = Gb[aralik[j] + 1]                         # sıfır dışı kutu
+            G0 = g6.sum() - G1
+            dogrudan = np.bincount(Xk6[:, f], weights=g6, minlength=2)
+            hata = max(hata, abs(G0 - dogrudan[0]), abs(G1 - dogrudan[1]))
+        bozulan += int((nz[:, grup].sum(1) &gt; 1).sum())
+    print(f"  K = {K:2d}: {X6.shape[1]} sütun -&gt; {len(gruplar)} demet; demet çatışmaları {[int(v) for v in gc]}; "
+          f"çakışan satır {bozulan}; histogram geri alma hatası {hata:.2e}")
+    if K == 0:
+        print("     demetler (özgün değişken no):",
+              [sorted(set(kaynak[g].tolist())) for g in gruplar])
+
+N6b, q6b = 100_000, 100
+rng6b = np.random.default_rng(61)
+kat = rng6b.integers(0, q6b, (N6b, 4))
+etki = rng6b.normal(size=(4, q6b))
+y6b = etki[np.arange(4), kat].sum(1) + rng6b.normal(size=N6b)
+satir = np.repeat(np.arange(N6b), 4)
+sut = (kat + np.arange(4) * q6b).ravel()
+X6b = sparse.csr_matrix((np.ones(4 * N6b), (satir, sut)), shape=(N6b, 4 * q6b))
+tahmin6 = {}
+for ad, eb in (("enable_bundle=True", True), ("enable_bundle=False", False)):
+    m = lgb.LGBMRegressor(n_estimators=100, learning_rate=0.1, num_leaves=31, enable_bundle=eb,
+                          **LGB_ORTAK)
+    t, _ = sure(lambda: m.fit(X6b[:80_000], y6b[:80_000]), tekrar=1)
+    tahmin6[ad] = m.predict(X6b[80_000:])
+    print(f"  LightGBM {ad:20s}: 400 seyrek sütun, eğitim {t:.2f} sn, "
+          f"test RMSE {rmse(tahmin6[ad], y6b[80_000:]):.4f}")
+print(f"  iki modelin test tahmin farkı (en büyük): "
+      f"{np.abs(tahmin6['enable_bundle=True'] - tahmin6['enable_bundle=False']).max():.2e}")
+
+# ======================================================================== 7. Hedef istatistiği
+print("\n=== 7. Hedef istatistiği (TS), a = 1, p = eğitim ortalaması ===")
+c_el = np.array([0, 1, 0, 0, 1, 0])                       # kategori: A = 0, B = 1
+y_el = np.array([1, 0, 0, 1, 1, 1], dtype=float)
+perm_el = np.array([2, 0, 5, 1, 3, 4])                    # sigma: önce 3. örnek, sonra 1., ...
+
+
+def ts_acgozlu(c, y, a, p, c_hedef=None):
+    """CB (4): kategorinin bütün eğitim örneklerinden (kendisi dahil) ortalama."""
+    K = max(c.max(), -1 if c_hedef is None else c_hedef.max()) + 1
+    top = np.bincount(c, weights=y, minlength=K)
+    say = np.bincount(c, minlength=K)
+    ch = c if c_hedef is None else c_hedef
+    return (top[ch] + a * p) / (say[ch] + a)
+
+
+def ts_loo(c, y, a, p):
+    """Birini dışarıda bırak: D_k = D \\ {x_k}."""
+    K = c.max() + 1
+    top = np.bincount(c, weights=y, minlength=K)
+    say = np.bincount(c, minlength=K)
+    return (top[c] - y + a * p) / (say[c] - 1 + a)
+
+
+def ts_sirali(c, y, a, p, perm):
+    """CB (5), D_k = {x_j : sigma(j) &lt; sigma(k)}: permütasyonda önce gelen aynı kategorili örnekler.
+
+    perm[r] = r. sırada gelen örneğin numarası.
+    """
+    cp, yp = c[perm], y[perm]
+    s = pd.Series(yp)
+    onceki_top = s.groupby(cp).cumsum().to_numpy() - yp   # kendisi hariç önceki toplam
+    onceki_say = s.groupby(cp).cumcount().to_numpy()
+    out = np.empty(len(c))
+    out[perm] = (onceki_top + a * p) / (onceki_say + a)
+    return out
+
+
+p_el = y_el.mean()
+print(f"elle örnek: c = {c_el}, y = {y_el}, p = {p_el:.4f}, sigma sırası = {perm_el + 1}")
+print(f"  açgözlü : {ts_acgozlu(c_el, y_el, 1, p_el)}")
+print(f"  LOO     : {ts_loo(c_el, y_el, 1, p_el)}")
+print(f"  sıralı  : {ts_sirali(c_el, y_el, 1, p_el, perm_el)}")
+
+# Uç örnek (CB §3.2): bütün kategoriler tek, P(y=1|kategori) = 0.5
+rng7 = np.random.default_rng(7)
+n_u = 10_000
+y_u = rng7.integers(0, 2, n_u).astype(float)
+y_u_test = rng7.integers(0, 2, n_u).astype(float)
+c_u = np.arange(n_u)
+p_u = y_u.mean()
+t_u = (0.5 + p_u) / 2                                     # t = (0.5 + a p)/(1 + a), a = 1
+tr_ac = ts_acgozlu(c_u, y_u, 1, p_u)
+te_ac = np.full(n_u, p_u)                                 # test kategorileri eğitimde yok -&gt; p
+print(f"uç örnek, açgözlü TS, eşik t = {t_u:.4f}: eğitim doğruluğu "
+      f"{np.mean((tr_ac &gt; t_u) == y_u):.4f}, test doğruluğu {np.mean((te_ac &gt; t_u) == y_u_test):.4f}")
+tr_si = ts_sirali(c_u, y_u, 1, p_u, rng7.permutation(n_u))
+print(f"uç örnek, sıralı TS: eğitimde farklı değer sayısı {len(np.unique(tr_si))}, "
+      f"eğitim doğruluğu (aynı eşik) {np.mean((tr_si &gt; t_u) == y_u):.4f}")
+c_sabit = np.zeros(n_u, dtype=np.int64)
+loo_s = ts_loo(c_sabit, y_u, 1, p_u)
+n_art = y_u.sum()
+t_loo = (n_art - 0.5 + p_u) / (n_u - 1 + 1)
+print(f"sabit kategori, LOO TS, eşik t = {t_loo:.6f}: eğitim doğruluğu "
+      f"{np.mean((loo_s &lt; t_loo) == y_u):.4f} (y = 1 olanın TS'si daha küçük)")
+
+# Yüksek kardinaliteli yapay veri
+K7, N7 = 3000, 15_000
+u7 = rng7.normal(0, 0.7, K7)
+
+
+def veri7(n, rng):
+    c = rng.integers(0, K7, n)
+    x = rng.normal(size=n)
+    y = (rng.random(n) &lt; 1 / (1 + np.exp(-(-0.5 + x + u7[c])))).astype(float)
+    return c, x, y
+
+
+c_tr, x_tr, y_tr = veri7(N7, rng7)
+c_te, x_te, y_te = veri7(N7, rng7)
+p7 = y_tr.mean()
+print(f"veri: r = {K7} kategori, N_eğitim = N_test = {N7} (kategori başına ~{N7 / K7:.0f}); "
+      f"p = {p7:.4f}; testte eğitimde görülmeyen kategori oranı "
+      f"{np.mean(~np.isin(c_te, c_tr)):.4f}")
+kodlar = {
+    "açgözlü (4)": (ts_acgozlu(c_tr, y_tr, 1, p7), ts_acgozlu(c_tr, y_tr, 1, p7, c_te), None),
+    "LOO": (ts_loo(c_tr, y_tr, 1, p7), ts_acgozlu(c_tr, y_tr, 1, p7, c_te), None),
+    "ayrık (holdout)": None,
+    "sıralı (5)": (ts_sirali(c_tr, y_tr, 1, p7, rng7.permutation(N7)),
+                   ts_acgozlu(c_tr, y_tr, 1, p7, c_te), None),
+}
+yarim = N7 // 2
+p_h = y_tr[:yarim].mean()
+kodlar["ayrık (holdout)"] = (ts_acgozlu(c_tr[:yarim], y_tr[:yarim], 1, p_h, c_tr[yarim:]),
+                             ts_acgozlu(c_tr[:yarim], y_tr[:yarim], 1, p_h, c_te),
+                             slice(yarim, None))
+ts_sonuc = []
+print(f"  {'kodlama':16s} {'eğt AUC':&gt;8s} {'test AUC':&gt;8s} {'fark':&gt;7s} {'eğt LL':&gt;7s} "
+      f"{'test LL':&gt;7s} {'E[TS|y=1]-E[TS|y=0] eğt/test':&gt;30s}")
+for ad, (ts_tr, ts_te, dilim) in kodlar.items():
+    dl = dilim if dilim is not None else slice(None)
+    Xa = np.column_stack([x_tr[dl], ts_tr])
+    ya = y_tr[dl]
+    Xt = np.column_stack([x_te, ts_te])
+    m = lgb.LGBMClassifier(n_estimators=200, learning_rate=0.05, num_leaves=31, **LGB_ORTAK).fit(Xa, ya)
+    pa, pt = m.predict_proba(Xa)[:, 1], m.predict_proba(Xt)[:, 1]
+    r = (roc_auc_score(ya, pa), roc_auc_score(y_te, pt), log_loss(ya, pa), log_loss(y_te, pt))
+    kay_tr = ts_tr[ya == 1].mean() - ts_tr[ya == 0].mean()
+    kay_te = ts_te[y_te == 1].mean() - ts_te[y_te == 0].mean()
+    ts_sonuc.append((ad, r))
+    print(f"  {ad:16s} {r[0]:8.4f} {r[1]:8.4f} {r[0] - r[1]:+7.4f} {r[2]:7.4f} {r[3]:7.4f} "
+          f"{kay_tr:14.4f} / {kay_te:.4f}")
+df_tr = pd.DataFrame({"x": x_tr, "c": c_tr})
+df_te = pd.DataFrame({"x": x_te, "c": c_te})
+for mod in ("Plain", "Ordered"):
+    m = CatBoostClassifier(iterations=200, learning_rate=0.05, depth=6, boosting_type=mod,
+                           random_seed=0, verbose=0, thread_count=IS_PARCACIGI, cat_features=["c"])
+    m.fit(df_tr, y_tr)
+    pa, pt = m.predict_proba(df_tr)[:, 1], m.predict_proba(df_te)[:, 1]
+    r = (roc_auc_score(y_tr, pa), roc_auc_score(y_te, pt), log_loss(y_tr, pa), log_loss(y_te, pt))
+    ts_sonuc.append((f"CatBoost {mod}", r))
+    print(f"  {'CatBoost ' + mod:16s} {r[0]:8.4f} {r[1]:8.4f} {r[0] - r[1]:+7.4f} {r[2]:7.4f} {r[3]:7.4f}")
+m = lgb.LGBMClassifier(n_estimators=200, learning_rate=0.05, num_leaves=31, **LGB_ORTAK).fit(
+    np.column_stack([x_tr]), y_tr)
+r_x = roc_auc_score(y_te, m.predict_proba(np.column_stack([x_te]))[:, 1])
+print(f"  yalnız x (kategori yok): test AUC = {r_x:.4f}")
+fark_ac = ts_sonuc[0][1][0] - ts_sonuc[0][1][1]
+fark_si = ts_sonuc[3][1][0] - ts_sonuc[3][1][1]
+print(f"eğitim-test AUC farkı: açgözlü {fark_ac:.4f}, sıralı {fark_si:.4f}; "
+      f"sıralı farkı açgözlünün yarısından küçük: {'geçti' if fark_si &lt; fark_ac / 2 else 'KALDI'}")
+
+fig, ax = plt.subplots(figsize=(7.4, 3.8))
+adlar = [s[0] for s in ts_sonuc]
+xpos = np.arange(len(adlar))
+ax.bar(xpos - 0.2, [s[1][0] for s in ts_sonuc], 0.4, label="eğitim AUC")
+ax.bar(xpos + 0.2, [s[1][1] for s in ts_sonuc], 0.4, label="test AUC")
+ax.axhline(r_x, color="gray", ls=":", label="yalnız x (test)")
+ax.set_xticks(xpos); ax.set_xticklabels(adlar, rotation=20, ha="right", fontsize=8)
+ax.set_ylim(0.5, 1.0); ax.set_ylabel("AUC")
+ax.set_title("Kategorik kodlama: eğitim ve test AUC")
+ax.legend(fontsize=8); fig.tight_layout()
+fig.savefig(CIKTI / "0008_hedef_istatistigi.png", dpi=130)
+plt.close(fig)
+
+# ======================================================================== 8. Tahmin kayması
+print("\n=== 8. Tahmin kayması (CB Teorem 1): x1, x2 ~ Ber(1/2), y = c1 x1 + c2 x2, c1 = 2, c2 = 1 ===")
+c1, c2 = 2.0, 1.0
+
+
+def kutuk(x, r, n):
+    """x in {0,1} üzerinde grup ortalaması (boş grup -&gt; 0). Çıktı (m0, m1), her biri (R,)."""
+    n1 = x.sum(1); n0 = n - n1
+    s1 = (x * r).sum(1); s0 = r.sum(1) - s1
+    m1 = np.where(n1 &gt; 0, s1 / np.maximum(n1, 1), 0.0)
+    m0 = np.where(n0 &gt; 0, s0 / np.maximum(n0, 1), 0.0)
+    return m0, m1
+
+
+def sec(m, x):
+    return np.where(x == 1, m[1][:, None], m[0][:, None])
+
+
+def kutuk_maskeli(x, r, m):
+    """Yalnız m = True olan örneklerle grup ortalaması (boş grup -&gt; 0)."""
+    n1 = (x * m).sum(1); n0 = m.sum(1) - n1
+    s1 = (x * m * r).sum(1); s0 = (m * r).sum(1) - s1
+    return (np.where(n0 &gt; 0, s0 / np.maximum(n0, 1), 0.0),
+            np.where(n1 &gt; 0, s1 / np.maximum(n1, 1), 0.0))
+
+
+def kayma(n, R, kip, rng):
+    """E F(x) - f*(x) (2x2) ve artığın x2 eğimi E[r | x2=1] - E[r | x2=0] (havuzlanmış)."""
+    X1 = rng.integers(0, 2, (R, n)); X2 = rng.integers(0, 2, (R, n))
+    y = c1 * X1 + c2 * X2
+    h1 = kutuk(X1, y, n)                                 # h1: x1 üzerinde kütük, alpha = 1
+    m = np.ones_like(X1, dtype=bool)                     # h2'ye giren örnekler
+    if kip == "aynı veri":
+        r, Xr = y - sec(h1, X1), X2
+    elif kip == "bağımsız veri":                         # Z: h1'i görmemiş yeni örnekler (test gibi)
+        Z1 = rng.integers(0, 2, (R, n)); Z2 = rng.integers(0, 2, (R, n))
+        r, Xr = c1 * Z1 + c2 * Z2 - sec(h1, Z1), Z2
+    else:                                                # sıralı (CB Algoritma 1, sigma = kimlik)
+        S1 = np.cumsum(X1 * y, 1) - X1 * y; N1 = np.cumsum(X1, 1) - X1
+        S0 = np.cumsum((1 - X1) * y, 1) - (1 - X1) * y; N0 = np.cumsum(1 - X1, 1) - (1 - X1)
+        gecmis = np.where(X1 == 1, N1, N0) &gt; 0           # aynı x1'li önceki örnek var mı
+        onceki = np.where(X1 == 1, S1 / np.maximum(N1, 1), S0 / np.maximum(N0, 1))
+        onceki = np.where(gecmis, onceki, 0.0)           # M_{i-1}(x_i); geçmiş boşsa M = 0
+        r, Xr = y - onceki, X2
+        if kip == "sıralı, boş geçmiş atılır":
+            m = gecmis
+    h2 = kutuk_maskeli(Xr, r, m)
+    mm = m if kip != "sıralı" else gecmis                # artık eğimi: geçmişi olan örnekler
+    egim_r = r[(Xr == 1) &amp; mm].mean() - r[(Xr == 0) &amp; mm].mean()
+    EF = np.array([[np.mean(h1[s] + h2[t]) for t in (0, 1)] for s in (0, 1)])
+    fstar = np.array([[c1 * s + c2 * t for t in (0, 1)] for s in (0, 1)])
+    return EF - fstar, egim_r
+
+
+rng8 = np.random.default_rng(8)
+R8 = 200_000
+for n in (8, 16, 32):
+    for kip in ("aynı veri", "bağımsız veri", "sıralı", "sıralı, boş geçmiş atılır"):
+        sapma, egim_r = kayma(n, R8, kip, rng8)
+        egim = (sapma[:, 1] - sapma[:, 0]).mean()        # x2 eğimindeki sapma
+        print(f"  n = {n:2d}, {kip:25s}: artık eğimi = {egim_r:.4f}; E F - f* = "
+              f"[[{sapma[0, 0]:+.4f} {sapma[0, 1]:+.4f}] [{sapma[1, 0]:+.4f} {sapma[1, 1]:+.4f}]], "
+              f"x2 eğim sapması = {egim:+.4f}, ortalama kayma = {sapma.mean():+.4f}")
+    print(f"     teori: artık eğimi test c2 = {c2:.4f}, aynı veri c2(1 - 2/n) = {c2 * (1 - 2 / n):.4f}; "
+          f"aynı veride x2 eğim sapması -c2/(n-1) = {-c2 / (n - 1):+.4f}")
+print("standart hata (R = 200000) yaklaşık 0.001")
+
+# ======================================================================== 9. Simetrik ağaç
+print("\n=== 9. Simetrik (oblivious) ağaç: CatBoost döküm ve bit indeksli çıkarım ===")
+X9, y9 = make_friedman1(n_samples=20_000, n_features=10, noise=1.0, random_state=9)
+cb9 = CatBoostRegressor(iterations=100, depth=6, learning_rate=0.1, random_seed=0, verbose=0,
+                        thread_count=IS_PARCACIGI).fit(X9[:10_000], y9[:10_000])
+print(f"yaprak sayıları (ilk 5 ağaç): {cb9.get_tree_leaf_counts()[:5]}; hepsi 2^6 = 64: "
+      f"{bool(np.all(cb9.get_tree_leaf_counts() == 64))}")
+with tempfile.TemporaryDirectory() as td:
+    yol = Path(td) / "cb.json"
+    cb9.save_model(str(yol), format="json")
+    dok = json.loads(yol.read_text())
+agaclar = dok["oblivious_trees"]
+olcek, sapma9 = dok["scale_and_bias"][0], dok["scale_and_bias"][1][0]
+ozn9 = np.array([[s["float_feature_index"] for s in t["splits"]] for t in agaclar])   # (T, D)
+sinir9 = np.array([[s["border"] for s in t["splits"]] for t in agaclar])
+yaprak9 = np.array([t["leaf_values"] for t in agaclar])                              # (T, 2^D)
+print(f"ilk ağaç: öznitelikler {ozn9[0]}, sınırlar {np.round(sinir9[0], 4)}")
+
+
+def simetrik_tahmin(X):
+    """indeks = sum_k [x_{f_k} &gt; s_k] 2^k; tahmin = ölçek * sum_t yaprak_t[indeks_t] + sapma."""
+    X32 = X.astype(np.float32).astype(np.float64)        # CatBoost öznitelikleri float32 karşılaştırır
+    bit = X32[:, ozn9] &gt; sinir9                          # (N, T, D)
+    indeks = (bit * (1 &lt;&lt; np.arange(ozn9.shape[1]))).sum(2)
+    return olcek * yaprak9[np.arange(len(agaclar)), indeks].sum(1) + sapma9
+
+
+x_el9 = np.array([0.4, 0.0, 0.0, 0.2])                  # elle örnek: x0 = 0.4, x3 = 0.2
+bit_el = np.array([x_el9[3] &gt; 0.5, x_el9[0] &gt; 0.3])      # 1. bölme (x3 &gt; 0.5), 2. bölme (x0 &gt; 0.3)
+ind_el = int((bit_el * np.array([1, 2])).sum())
+print(f"elle örnek: bitler {bit_el.astype(int)}, indeks {ind_el}, yaprak değeri "
+      f"{[-1.0, 0.5, 2.0, 3.0][ind_el]}")
+Xt9 = X9[10_000:]
+t_biz, p_biz = sure(lambda: simetrik_tahmin(Xt9))
+t_cb, p_cb = sure(lambda: cb9.predict(Xt9))
+print(f"bit indeksli tahmin ile cb.predict en büyük farkı: {np.abs(p_biz - p_cb).max():.2e} "
+      f"(eşik 1e-6: {'geçti' if np.abs(p_biz - p_cb).max() &lt; 1e-6 else 'KALDI'})")
+print(f"10000 örnek, 100 ağaç: NumPy bit indeksi {1000 * t_biz:.1f} ms, CatBoost predict "
+      f"{1000 * t_cb:.1f} ms; test RMSE {rmse(p_cb, y9[10_000:]):.4f}")
+
+# ======================================================================== 10. Üç kütüphane
+print("\n=== 10. XGBoost, LightGBM, CatBoost: 500 ağaç, eta = 0.05, derinlik 6 / 63 yaprak ===")
+X10, y10 = make_friedman1(n_samples=25_000, n_features=10, noise=1.0, random_state=10)
+Xa10, Xt10, ya10, yt10 = X10[:20_000], X10[20_000:], y10[:20_000], y10[20_000:]
+modeller = {
+    "XGBoost hist": xgb.XGBRegressor(n_estimators=500, learning_rate=0.05, max_depth=6,
+                                     tree_method="hist", n_jobs=IS_PARCACIGI, random_state=0),
+    "LightGBM": lgb.LGBMRegressor(n_estimators=500, learning_rate=0.05, num_leaves=63, **LGB_ORTAK),
+    "CatBoost": CatBoostRegressor(iterations=500, learning_rate=0.05, depth=6, random_seed=0,
+                                  verbose=0, thread_count=IS_PARCACIGI),
+}
+print("(A) yoğun sayısal, make_friedman1, N_eğitim = 20000:")
+for ad, m in modeller.items():
+    t, _ = sure(lambda: m.fit(Xa10, ya10), tekrar=1)
+    print(f"  {ad:13s}: test RMSE = {rmse(m.predict(Xt10), yt10):.4f}, eğitim {t:.2f} sn")
+print(f"(B) yüksek kardinaliteli kategorik (Bölüm 7 verisi, r = {K7}):")
+dfk_tr = pd.DataFrame({"x": x_tr, "c": pd.Categorical(c_tr, categories=np.arange(K7))})
+dfk_te = pd.DataFrame({"x": x_te, "c": pd.Categorical(c_te, categories=np.arange(K7))})
+kat_modeller = {
+    "XGBoost sayı kodu": (xgb.XGBClassifier(n_estimators=500, learning_rate=0.05, max_depth=6,
+                                            tree_method="hist", n_jobs=IS_PARCACIGI, random_state=0),
+                          pd.DataFrame({"x": x_tr, "c": c_tr}), pd.DataFrame({"x": x_te, "c": c_te})),
+    "XGBoost kategorik": (xgb.XGBClassifier(n_estimators=500, learning_rate=0.05, max_depth=6,
+                                            tree_method="hist", enable_categorical=True,
+                                            n_jobs=IS_PARCACIGI, random_state=0), dfk_tr, dfk_te),
+    "LightGBM kategorik": (lgb.LGBMClassifier(n_estimators=500, learning_rate=0.05, num_leaves=63,
+                                              **LGB_ORTAK), dfk_tr, dfk_te),
+    "CatBoost": (CatBoostClassifier(iterations=500, learning_rate=0.05, depth=6, random_seed=0,
+                                    verbose=0, thread_count=IS_PARCACIGI, cat_features=["c"]),
+                 df_tr, df_te),
+}
+for ad, (m, a_, t_) in kat_modeller.items():
+    t, _ = sure(lambda: m.fit(a_, y_tr), tekrar=1)
+    pa, pt = m.predict_proba(a_)[:, 1], m.predict_proba(t_)[:, 1]
+    print(f"  {ad:18s}: eğitim AUC = {roc_auc_score(y_tr, pa):.4f}, test AUC = "
+          f"{roc_auc_score(y_te, pt):.4f}, test log-kayıp = {log_loss(y_te, pt):.4f}, eğitim {t:.2f} sn")
+
+print("\nPNG: 0008_kutu_sayisi.png 0008_num_leaves.png 0008_goss.png 0008_hedef_istatistigi.png")
+print(f"süre: {time.perf_counter() - BASLA:.1f} sn")</code></pre>
+  <p><strong>Çıktı</strong> (birebir):</p>
+<pre class="cikti"><code>=== 1. Elle örnek: 8 nokta, g = (-3, -2, -3, 2, 1, 2, 1, 2), h = 1, lambda = 0 ===
+  sınır 1.5: G_L = -3, n_L = 1, puan = 10.2857
+  sınır 2.5: G_L = -5, n_L = 2, puan = 16.6667
+  sınır 3.5: G_L = -8, n_L = 3, puan = 34.1333
+  sınır 4.5: G_L = -6, n_L = 4, puan = 18.0000
+  sınır 5.5: G_L = -5, n_L = 5, puan = 13.3333
+  sınır 6.5: G_L = -3, n_L = 6, puan = 6.0000
+  sınır 7.5: G_L = -2, n_L = 7, puan = 4.5714
+kesin bölme: eşik = 3.5, puan = 34.1333
+  Q = 2: sınırlar = [4.5], en iyi eşik = 4.5, puan = 18.0000, kayıp = 16.1333 (47.3%)
+  Q = 3: sınırlar = [2.5 5.5], en iyi eşik = 2.5, puan = 16.6667, kayıp = 17.4667 (51.2%)
+  Q = 4: sınırlar = [2.5 4.5 6.5], en iyi eşik = 4.5, puan = 18.0000, kayıp = 16.1333 (47.3%)
+  Q = 8: sınırlar = [1.5 2.5 3.5 4.5 5.5 6.5 7.5], en iyi eşik = 3.5, puan = 34.1333, kayıp = 0.0000 (0.0%)
+histogram çıkarma (Q = 4): ebeveyn G = [-5. -1.  3.  3.], sol çocuk G = [-3.  2.  2.  1.], ebeveyn - sol = [-2. -3.  1.  2.], sağ (doğrudan) = [-2. -3.  1.  2.]
+
+=== 2. Histogram ve kesin bölme: make_friedman1, N = 50000, d = 10 ===
+kesin: öznitelik 3, eşik 0.45395, puan 305758.807, süre 67.3 ms (10 öznitelik, sıralama dahil)
+  Q =   2: öznitelik 3, puan 303634.498, göreli kayıp 6.95e-03, histogram süresi 4.0 ms
+  Q =   4: öznitelik 3, puan 303634.498, göreli kayıp 6.95e-03, histogram süresi 3.0 ms
+  Q =   8: öznitelik 3, puan 303634.498, göreli kayıp 6.95e-03, histogram süresi 2.8 ms
+  Q =  16: öznitelik 3, puan 303634.498, göreli kayıp 6.95e-03, histogram süresi 3.1 ms
+  Q =  32: öznitelik 3, puan 304534.087, göreli kayıp 4.01e-03, histogram süresi 2.7 ms
+  Q =  64: öznitelik 3, puan 305123.608, göreli kayıp 2.08e-03, histogram süresi 4.0 ms
+  Q = 128: öznitelik 3, puan 305315.637, göreli kayıp 1.45e-03, histogram süresi 2.9 ms
+  Q = 255: öznitelik 3, puan 305640.137, göreli kayıp 3.88e-04, histogram süresi 2.7 ms
+eşik: Q = 255'te göreli kayıp &lt; 1e-3 -&gt; geçti
+her B'de histogram puanı &lt;= kesin puan (assert): geçti
+  LightGBM max_bin =    4: test RMSE = 2.4272, eğitim 0.69 sn
+  LightGBM max_bin =   16: test RMSE = 1.1235, eğitim 0.61 sn
+  LightGBM max_bin =   63: test RMSE = 1.0527, eğitim 0.62 sn
+  LightGBM max_bin =  255: test RMSE = 1.0498, eğitim 0.74 sn
+  LightGBM max_bin = 1023: test RMSE = 1.0498, eğitim 1.17 sn
+
+=== 3. Histogram çıkarma: aynı veri, Q = 64, seviye bazlı, derinlik 6 ===
+yaprak sayısı 64; iki ağaç aynı tahmin: True
+kardeş = ebeveyn - çocuk ile doğrudan histogram arasındaki en büyük fark: 5.57e-12
+taranan satır: çıkarmasız 350000, çıkarmalı 163657, oran 0.468
+ağaç kurma süresi: çıkarmasız 90 ms, çıkarmalı 50 ms
+
+=== 4. Yaprak bazlı ve seviye bazlı büyütme (aynı yaprak bütçesi) ===
+   4 yaprak: SSE düşüşü seviye =   20178.2 (derinlik 2), yaprak =   20178.2 (derinlik 2)
+   8 yaprak: SSE düşüşü seviye =   28077.9 (derinlik 3), yaprak =   28656.4 (derinlik 4)
+  16 yaprak: SSE düşüşü seviye =   32458.7 (derinlik 4), yaprak =   32709.6 (derinlik 5)
+  32 yaprak: SSE düşüşü seviye =   35656.7 (derinlik 5), yaprak =   36049.7 (derinlik 7)
+tek ağaçta yaprak bazlı SSE düşüşü &gt;= seviye bazlı: her bütçede denetlendi
+boosting, M = 100, eta = 0.1, min_yaprak = 5:
+   8 yaprak: seviye eğitim/test RMSE = 1.1577 / 1.4606; yaprak = 1.0205 / 1.2939
+  32 yaprak: seviye eğitim/test RMSE = 0.7052 / 1.3299; yaprak = 0.5593 / 1.3268
+LightGBM num_leaves (N_eğitim = 2000, min_child_samples = 5, 300 ağaç, eta = 0.1):
+  num_leaves =   4: eğitim RMSE = 0.9514, test RMSE = 1.2002, en derin yaprak = 3
+  num_leaves =   8: eğitim RMSE = 0.7061, test RMSE = 1.2281, en derin yaprak = 7
+  num_leaves =  16: eğitim RMSE = 0.4027, test RMSE = 1.2843, en derin yaprak = 12
+  num_leaves =  32: eğitim RMSE = 0.1450, test RMSE = 1.3447, en derin yaprak = 16
+  num_leaves =  64: eğitim RMSE = 0.0192, test RMSE = 1.4082, en derin yaprak = 23
+  num_leaves = 128: eğitim RMSE = 0.0003, test RMSE = 1.5281, en derin yaprak = 33
+  num_leaves = 256: eğitim RMSE = 0.0007, test RMSE = 1.6492, en derin yaprak = 45
+  num_leaves = 512: eğitim RMSE = 0.0016, test RMSE = 1.6666, en derin yaprak = 50
+en iyi test RMSE: num_leaves = 4; 512'de test RMSE 1.6666 (en iyiden +0.4664)
+
+=== 5. GOSS: a = 0.2, b = 0.1, (1 - a)/b = 8 ===
+elle örnek (a = b = 0.2, ağırlık 4): A = [ 5. -4.], sum_Ac g = 0.4000; 28 olası B üzerinde ((1-a)/b) sum_B g ortalaması = 0.4000; tahmin aralığı [-3.60, 3.60]
+tam veri: en iyi öznitelik 3, kutu sınırı 44, V = 1.0033; |g| en büyük %20'nin |g| toplamındaki payı = 0.516
+  GOSS (1-a)/b    : göreli yanlılık = +0.0017, göreli RMSE = 0.0743, aynı bölmeyi seçme = 0.160, ortalama göreli pişmanlık = 2.49e-02
+  GOSS ağırlıksız : göreli yanlılık = +3.4042, göreli RMSE = 3.4048, aynı bölmeyi seçme = 0.012, ortalama göreli pişmanlık = 1.45e-02
+  rastgele %30    : göreli yanlılık = +0.0071, göreli RMSE = 0.1226, aynı bölmeyi seçme = 0.097, ortalama göreli pişmanlık = 5.16e-02
+GOSS RMSE / rastgele RMSE = 0.606 (&lt; 1: GOSS daha doğru)
+  LightGBM gbdt (tam veri)  : test RMSE = 1.0428, eğitim 1.42 sn
+  LightGBM goss a=0.2 b=0.1 : test RMSE = 1.0379, eğitim 5.56 sn
+  LightGBM bagging %30      : test RMSE = 1.0391, eğitim 4.27 sn
+
+=== 6. EFB: 4 kategorik değişken (10, 8, 6, 12 düzey) -&gt; 36 tek-sıcak sütun ===
+elle örnek: çatışma matrisi satırları [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 0], [1, 1, 0, 0]], derece [1 1 0 2]
+  demet [4, 3]: binRanges = [0, 2, 4], yeni sütun = [1, 1, 3, 0, 3, 0]
+  demet [1, 2]: binRanges = [0, 2, 4], yeni sütun = [1, 3, 0, 1, 0, 3]
+  K =  0: 39 sütun -&gt; 5 demet; demet çatışmaları [0, 0, 0, 0, 0]; çakışan satır 0; histogram geri alma hatası 7.64e-14
+     demetler (özgün değişken no): [[2], [4, 5, 6], [1], [0], [3]]
+  K = 20: 39 sütun -&gt; 4 demet; demet çatışmaları [20, 17, 16, 0]; çakışan satır 53; histogram geri alma hatası 2.85e+00
+  LightGBM enable_bundle=True  : 400 seyrek sütun, eğitim 0.96 sn, test RMSE 1.0932
+  LightGBM enable_bundle=False : 400 seyrek sütun, eğitim 1.22 sn, test RMSE 1.0932
+  iki modelin test tahmin farkı (en büyük): 0.00e+00
+
+=== 7. Hedef istatistiği (TS), a = 1, p = eğitim ortalaması ===
+elle örnek: c = [0 1 0 0 1 0], y = [1. 0. 0. 1. 1. 1.], p = 0.6667, sigma sırası = [3 1 6 2 4 5]
+  açgözlü : [0.7333 0.5556 0.7333 0.7333 0.5556 0.7333]
+  LOO     : [0.6667 0.8333 0.9167 0.6667 0.3333 0.6667]
+  sıralı  : [0.3333 0.6667 0.6667 0.6667 0.3333 0.5556]
+uç örnek, açgözlü TS, eşik t = 0.4963: eğitim doğruluğu 1.0000, test doğruluğu 0.4939
+uç örnek, sıralı TS: eğitimde farklı değer sayısı 1, eğitim doğruluğu (aynı eşik) 0.5074
+sabit kategori, LOO TS, eşik t = 0.492599: eğitim doğruluğu 1.0000 (y = 1 olanın TS'si daha küçük)
+veri: r = 3000 kategori, N_eğitim = N_test = 15000 (kategori başına ~5); p = 0.4002; testte eğitimde görülmeyen kategori oranı 0.0067
+  kodlama           eğt AUC test AUC    fark  eğt LL test LL   E[TS|y=1]-E[TS|y=0] eğt/test
+  açgözlü (4)        0.8697   0.6619 +0.2079  0.4290  0.9803         0.2038 / 0.0501
+  LOO                0.7757   0.7189 +0.0569  0.5514  0.5995         0.0516 / 0.0501
+  ayrık (holdout)    0.7836   0.7086 +0.0750  0.5458  0.6077         0.0437 / 0.0403
+  sıralı (5)         0.7592   0.7198 +0.0394  0.5651  0.5985         0.0363 / 0.0501
+  CatBoost Plain     0.7915   0.7316 +0.0599  0.5414  0.5882
+  CatBoost Ordered   0.7976   0.7315 +0.0661  0.5534  0.5921
+  yalnız x (kategori yok): test AUC = 0.7116
+eğitim-test AUC farkı: açgözlü 0.2079, sıralı 0.0394; sıralı farkı açgözlünün yarısından küçük: geçti
+
+=== 8. Tahmin kayması (CB Teorem 1): x1, x2 ~ Ber(1/2), y = c1 x1 + c2 x2, c1 = 2, c2 = 1 ===
+  n =  8, aynı veri                : artık eğimi = 0.7512; E F - f* = [[+0.0726 -0.0758] [+0.0643 -0.0841]], x2 eğim sapması = -0.1484, ortalama kayma = -0.0058
+  n =  8, bağımsız veri            : artık eğimi = 0.9996; E F - f* = [[+0.0064 +0.0024] [-0.0022 -0.0063]], x2 eğim sapması = -0.0040, ortalama kayma = +0.0001
+  n =  8, sıralı                   : artık eğimi = 1.0011; E F - f* = [[+0.3168 +0.4205] [+0.3108 +0.4145]], x2 eğim sapması = +0.1037, ortalama kayma = +0.3657
+  n =  8, sıralı, boş geçmiş atılır: artık eğimi = 1.0006; E F - f* = [[-0.0319 +0.0284] [-0.0395 +0.0207]], x2 eğim sapması = +0.0603, ortalama kayma = -0.0056
+     teori: artık eğimi test c2 = 1.0000, aynı veri c2(1 - 2/n) = 0.7500; aynı veride x2 eğim sapması -c2/(n-1) = -0.1429
+  n = 16, aynı veri                : artık eğimi = 0.8746; E F - f* = [[+0.0338 -0.0332] [+0.0333 -0.0337]], x2 eğim sapması = -0.0670, ortalama kayma = +0.0001
+  n = 16, bağımsız veri            : artık eğimi = 1.0001; E F - f* = [[-0.0002 -0.0001] [+0.0002 +0.0002]], x2 eğim sapması = +0.0001, ortalama kayma = +0.0000
+  n = 16, sıralı                   : artık eğimi = 1.0001; E F - f* = [[+0.1593 +0.2170] [+0.1587 +0.2163]], x2 eğim sapması = +0.0577, ortalama kayma = +0.1878
+  n = 16, sıralı, boş geçmiş atılır: artık eğimi = 1.0002; E F - f* = [[-0.0240 +0.0245] [-0.0250 +0.0235]], x2 eğim sapması = +0.0485, ortalama kayma = -0.0003
+     teori: artık eğimi test c2 = 1.0000, aynı veri c2(1 - 2/n) = 0.8750; aynı veride x2 eğim sapması -c2/(n-1) = -0.0667
+  n = 32, aynı veri                : artık eğimi = 0.9375; E F - f* = [[+0.0161 -0.0161] [+0.0159 -0.0163]], x2 eğim sapması = -0.0322, ortalama kayma = -0.0001
+  n = 32, bağımsız veri            : artık eğimi = 1.0001; E F - f* = [[-0.0003 -0.0003] [+0.0002 +0.0003]], x2 eğim sapması = +0.0001, ortalama kayma = -0.0000
+  n = 32, sıralı                   : artık eğimi = 1.0004; E F - f* = [[+0.0787 +0.1089] [+0.0785 +0.1087]], x2 eğim sapması = +0.0302, ortalama kayma = +0.0937
+  n = 32, sıralı, boş geçmiş atılır: artık eğimi = 1.0001; E F - f* = [[-0.0131 +0.0140] [-0.0141 +0.0130]], x2 eğim sapması = +0.0271, ortalama kayma = -0.0001
+     teori: artık eğimi test c2 = 1.0000, aynı veri c2(1 - 2/n) = 0.9375; aynı veride x2 eğim sapması -c2/(n-1) = -0.0323
+standart hata (R = 200000) yaklaşık 0.001
+
+=== 9. Simetrik (oblivious) ağaç: CatBoost döküm ve bit indeksli çıkarım ===
+yaprak sayıları (ilk 5 ağaç): [64 64 64 64 64]; hepsi 2^6 = 64: True
+ilk ağaç: öznitelikler [3 0 1 4 2 3], sınırlar [0.5213 0.3161 0.2508 0.4817 0.1348 0.3605]
+elle örnek: bitler [0 1], indeks 2, yaprak değeri 2.0
+bit indeksli tahmin ile cb.predict en büyük farkı: 0.00e+00 (eşik 1e-6: geçti)
+10000 örnek, 100 ağaç: NumPy bit indeksi 60.0 ms, CatBoost predict 4.7 ms; test RMSE 1.0599
+
+=== 10. XGBoost, LightGBM, CatBoost: 500 ağaç, eta = 0.05, derinlik 6 / 63 yaprak ===
+(A) yoğun sayısal, make_friedman1, N_eğitim = 20000:
+  XGBoost hist : test RMSE = 1.0860, eğitim 1.69 sn
+  LightGBM     : test RMSE = 1.0883, eğitim 1.02 sn
+  CatBoost     : test RMSE = 1.0250, eğitim 4.04 sn
+(B) yüksek kardinaliteli kategorik (Bölüm 7 verisi, r = 3000):
+  XGBoost sayı kodu : eğitim AUC = 0.8128, test AUC = 0.7005, test log-kayıp = 0.6174, eğitim 0.44 sn
+  XGBoost kategorik : eğitim AUC = 0.9883, test AUC = 0.6872, test log-kayıp = 0.8764, eğitim 4.73 sn
+  LightGBM kategorik: eğitim AUC = 0.7524, test AUC = 0.7078, test log-kayıp = 0.6069, eğitim 1.05 sn
+  CatBoost          : eğitim AUC = 0.7994, test AUC = 0.7281, test log-kayıp = 0.5918, eğitim 65.38 sn
+
+PNG: 0008_kutu_sayisi.png 0008_num_leaves.png 0008_goss.png 0008_hedef_istatistigi.png
+süre: 213.1 sn</code></pre>
+  <p><strong>Okuma.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> elle bulunan her sayı çıkar: kesin puan 34,1333; \(Q = 3\)'te 16,6667 (\(Q = 2\)'den kötü); \(Q = 8\)'de kayıp 0; ebeveyn − sol = sağ = \((-2, -3, 1, 2)\).</li>
+    <li><strong>2. bölüm:</strong> en iyi öznitelik her \(Q\)'da 3'tür; yalnız eşik kabalaşır. Göreli kayıp \(Q = 255\)'te \(3{,}9\times10^{-4}\) (eşik \(10^{-3}\): geçti). Kesin arama 67 ms, histogram kurma yaklaşık 3 ms; bu karşılaştırma kutulamanın bir kez yapıldığını varsayar (kutulama eğitim başında bir kez yapılır, her düğümde değil). LightGBM'de <code>max_bin</code> 4 → 16 → 63 test RMSE'yi 2,43 → 1,12 → 1,053 düşürür; 255 ile 1023 aynı (1,0498); 1023 daha yavaştır.</li>
+    <li><strong>3. bölüm:</strong> çıkarmalı ve çıkarmasız ağaç aynı tahmini verir. Fark \(5{,}6\times10^{-12}\): yalnız yuvarlama. Taranan satır oranı 0,468 (\(\le 0{,}5\) + kök); süre yaklaşık yarıya iner.</li>
+    <li><strong>4. bölüm:</strong> 4 yaprakta iki strateji aynı ağacı kurar. 8, 16, 32 yaprakta yaprak bazlı SSE düşüşü daha büyük, ağaç daha derin. 100 ağaçlı boosting'de 8 yaprakla yaprak bazlı test RMSE'si daha iyi (1,294 ve 1,461); 32 yaprakta ikisi yakın (1,327 ve 1,330) ve eğitim-test farkı büyür. LightGBM taramasında test RMSE <code>num_leaves</code> = 4'ten 512'ye tekdüze artar (1,200 → 1,667); 512 yaprakta en derin yaprak 50 seviye aşağıdadır.</li>
+    <li><strong>5. bölüm:</strong> 28 altkümenin ortalaması tam 0,4000 (Önerme 4). 1000 tekrarda ağırlıklı GOSS'un göreli yanlılığı +0,0017, RMSE'si 0,074; aynı oranda rastgele örnekleme 0,123. Ağırlıksız GOSS kazancı 4,4 kat şişirir (Şekil 8). "Aynı bölmeyi seçme" oranları düşüktür, çünkü komşu kutu sınırlarının puanları neredeyse eşittir; pişmanlık (kaçırılan kazanç oranı) GOSS'ta %2,5, rastgele örneklemede %5,2'dir. Ağırlıksız GOSS'un pişmanlığı (%1,45) ağırlıklınınkinden bile küçüktür: ağırlık eşik seçimini iyileştirmez; kazancın ve yaprak değerlerinin ölçeğini korur (§5). LightGBM'de üç yöntemin test RMSE'si yakındır; ama GOSS bu küçük veride (100 000 satır, 10 sütun, tek iş parçacığı) <em>daha yavaştır</em>: her iterasyonda \(|g|\)'ye göre seçim ve ağırlık hesabı ek iştir; histogram kurma zaten ucuzdur. Makalenin hız kazançları milyonlarca satırda ölçülmüştür (LGBM Tablo 2; GOSS'un tek başına katkısı §5.2). LGBM Tablo 4 ise doğruluk tablosudur: aynı örnekleme oranında GOSS, SGB'den doğrudur.</li>
+    <li><strong>6. bölüm:</strong> elle örnekteki iki demet ve sütunlar aynen çıkar. \(K = 0\): 39 sütun 5 demete iner; dört demet özgün dört kategorik değişkendir, beşincisi üç nadir sütundur (bu tohumda birbirini dışlıyorlar). Geri alma hatası \(7{,}6\times10^{-14}\) (Önerme 5). \(K = 20\): 4 demet, ama 53 satırda çakışma olur ve histogram 2,85'e kadar bozulur. LightGBM <code>enable_bundle</code> açık ve kapalı aynı tahmini verir (fark 0); demetleme kayıpsızdır ve eğitim daha kısadır.</li>
+    <li><strong>7. bölüm:</strong> uç örnekte açgözlü TS eğitimi %100, testi %49 doğru sınıflar. Sıralı TS'de bütün eğitim değerleri \(p\)'dir (geçmişte aynı kategori yok); model bir şey öğrenemez, doğruluk 0,51. LOO sabit kategoride eğitimi %100 sınıflar. Yüksek kardinaliteli veride açgözlü kodlamanın eğitim AUC'si 0,870, testi 0,662; test, kategoriyi hiç kullanmayan modelin altındadır (0,712). Sıralı TS: eğitim 0,759, test 0,720; fark 0,039 (eşik: açgözlünün yarısı 0,104; geçti). Koşullu kayma sütunu nedeni gösterir: açgözlüde eğitimdeki \(\mathbb E[\hat x\mid y=1] - \mathbb E[\hat x \mid y=0]\) testtekinin dört katı (0,204 ve 0,050). CatBoost (birden çok permütasyon, kategori birleşimleri) en iyi test AUC'yi verir (0,732). Bu veride Plain ve Ordered test AUC'si aynıdır (0,7316 ve 0,7315): veri 15 000 satırdır ve iki modda da sıralı TS kullanılır.</li>
+    <li><strong>8. bölüm:</strong> "aynı veri" satırları Teorem 1'i doğrular: eğim sapması \(-0{,}1484\), \(-0{,}0670\), \(-0{,}0322\); teori \(-0{,}1429\), \(-0{,}0667\), \(-0{,}0323\) (\(n = 8\)'de fark \(O(2^{-n})\) terimi ve boş grup etkisidir). Eğitim artığının eğimi \(1 - 2/n\)'ye çok yakın (0,7512; 0,8746; 0,9375). "Bağımsız veri" yansızdır. "Sıralı" kipte artık eğimi 1,000'dir: sıralı artık kaymaz (CB Ek F'nin iddiası). Ama son modelde iki etki kalır: (i) geçmişi boş ilk örneklerin artığı \(y\)'nin kendisidir; ortalama kayma +0,19 (\(n = 16\)). Bu örnekler atılınca (CB §5'teki gibi) kayma kaybolur. (ii) \(+O(1/n)\) boyutunda ters işaretli bir eğim sapması kalır (\(n = 16\)'da +0,049). Bu, oyuncak örnekte \(h^2\)'nin grup ortalamasındaki sayım oranından gelir; makale son modelin yansızlığını bu biçimde ispatlamaz. Ders bu yüzden "sıralı boosting artık kaymasını giderir" der; "son modeli her \(n\)'de yansız yapar" demez.</li>
+    <li><strong>9. bölüm:</strong> her ağaçta 64 yaprak: ağaçlar simetriktir. Bit indeksli NumPy tahmini CatBoost'unkiyle aynıdır (fark 0; eşik \(10^{-6}\): geçti). Süre: NumPy 60 ms, CatBoost 4,7 ms; CatBoost aynı formülü derlenmiş kodda çalıştırır. CatBoost predict süresi koşudan koşuya 5-50 ms arasında değişti; sonuç hız değil, formülün doğrulanmasıdır. NumPy sürümü \(N \times T \times D\) boyutlu bit dizisini bellekte kurar; amaç hız değil, formülün doğrulanmasıdır.</li>
+    <li><strong>10. bölüm:</strong> (A) yoğun sayısal veride CatBoost test RMSE'si en iyidir (1,025; XGBoost 1,086, LightGBM 1,088); LightGBM en hızlıdır. Fark ayarsız modellerdedir; simetrik ağacın düzenlileştirmesi bu gürültülü veride işe yarar. (B) 3000 kategoride CatBoost test AUC'si en yüksektir (0,728) ama eğitimi en yavaştır (65 sn, tek iş parçacığı). XGBoost'un yerel kategori bölmesi (<code>enable_categorical</code>) eğitimi ezberler (eğitim AUC 0,988, test 0,687); kategoriyi sayı gibi kullanmak bile daha iyidir (0,701). Bu tek deney bir karşılaştırma ölçütü (benchmark) değildir; Bölüm 12'deki eğilimlerle tutarlı bir örnektir.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0008_kutu_sayisi.png" alt="Kutu sayısına göre kök bölmesindeki göreli kazanç kaybı ve LightGBM max_bin değerine göre test RMSE ile eğitim süresi" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Sol: kök bölmede histogram puanının kesin puana göre göreli kaybı (iki eksen log). \(Q = 2..16\) düz (aynı en iyi aday), sonra düşer; \(Q = 255\)'te \(3{,}9\times10^{-4}\). Sağ: LightGBM'de <code>max_bin</code> ile test RMSE (turuncu) ve eğitim süresi (yeşil). 63'ten sonra doğruluk değişmez; 1023'te süre artar.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0008_num_leaves.png" alt="LightGBM num_leaves değerine göre eğitim ve test RMSE" style="max-width:100%;height:auto">
+<figcaption>Şekil 7. Yaprak bazlı büyütmede <code>num_leaves</code> arttıkça eğitim RMSE'si gürültü düzeyinin (noktalı çizgi, 1,0) altına iner; test RMSE'si yükselir. 2000 eğitim örneği, <code>min_child_samples = 5</code>.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0008_goss.png" alt="GOSS, ağırlıksız GOSS ve rastgele örneklemenin kazanç tahmini hatalarının dağılımı" style="max-width:100%;height:auto">
+<figcaption>Şekil 8. En iyi bölmede \((\tilde V - V)/V\), 1000 tekrar, örneklem oranı %30. Mavi (GOSS, \((1-a)/b\) ağırlıklı) yeşilden (rastgele) dardır: aynı örnek sayısıyla daha doğru tahmin. Kırmızı (ağırlıksız GOSS) 3,4 civarında toplanır: kazanç 4,4 kat şişer.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0008_hedef_istatistigi.png" alt="Dört hedef istatistiği kodlaması ve CatBoost için eğitim ve test AUC" style="max-width:100%;height:auto">
+<figcaption>Şekil 9. Kategorik kodlamaların eğitim (mavi) ve test (turuncu) AUC'si. Açgözlü TS eğitimde en yüksek, testte en düşüktür; test AUC'si kategoriyi hiç kullanmayan modelin (noktalı çizgi) altına iner. Sıralı TS'nin farkı en küçüktür.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Hedef kodlamayı bütün eğitim verisiyle yapıp aynı veride eğitmek</span>Belirti: kategorik öznitelik önem sıralamasında birinci; doğrulama skoru eğitimden çok düşük. Kodda eğitim AUC 0,870, test 0,662; kategoriyi hiç kullanmamaktan kötü. Neden: açgözlü TS kendi etiketini \(1/(n_c + a)\) ağırlıkla içerir (Bölüm 7). Düzeltme: sıralı TS, katlı (out-of-fold) kodlama ya da CatBoost'un <code>cat_features</code> parametresi. LOO'yu "sızıntısız" sanma: ters yönde sızdırır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Az veride büyük <code>num_leaves</code></span>Belirti: eğitim kaybı gürültü düzeyinin altında; doğrulama kaybı erken artıyor; ağaçlar çok derin (kodda 512 yaprakta derinlik 50). Neden: yaprak bazlı büyütme derinliği sınırlamaz (Bölüm 4). Düzeltme: <code>num_leaves</code>'ı küçük başlat (15-31), <code>min_child_samples</code> ve <code>max_depth</code> koy, \(\lambda\) ekle, erken durdurma kullan. XGBoost'tan geçerken "derinlik 6" ayarını <code>num_leaves=64</code> diye çevirme; aynı ağaç değildir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Örneklemeyi ağırlıksız yapmak</span>Belirti: kendi GOSS ya da alt örnekleme kodunda kazançlar ve yaprak değerleri tutarsız; <code>min_split_gain</code> beklenmedik çalışıyor. Neden: büyük gradyanlar fazla temsil edilir; ağırlıksız kazanç kodda 4,4 kat şişti (Bölüm 5). Düzeltme: \(A^c\)'den seçilenlere \((1-a)/b\) ağırlığı ver; \(|B| = bN\) olduğundan emin ol. Sayımları da aynı ağırlıkla tahmin et.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Test verisini kendi sınırlarıyla kutulamak</span>Belirti: kendi histogram kodunda test tahminleri tutarsız; aynı örnek eğitimde ve testte farklı yaprağa düşüyor. Neden: kutu numarası sınırlara bağlıdır; testten yeniden sınır çıkarmak kutuların anlamını değiştirir. Düzeltme: sınırları yalnız eğitimden çıkar ve sakla; testi aynı sınırlarla kutula (koddaki <code>kutula(Xte, B, sinirlar)</code>). Aynı kural TS için de geçerlidir: test kodu yalnız eğitim etiketlerinden gelir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>max_bin</code>'i doğruluk için körü körüne büyütmek</span>Belirti: eğitim yavaşlar, bellek artar, doğruluk değişmez. Kodda 255 ve 1023 aynı test RMSE'sini verdi; 1023 daha yavaştı. Neden: 255 kutuda kök bölmesindeki kazanç kaybı zaten \(4\times10^{-4}\) düzeyinde (Bölüm 2). Düzeltme: varsayılanı (255) koru; çok az farklı değerli öznitelikte histogram zaten kesindir. Kutuyu küçültmek bazen düzenlileştirme için kullanılır; bunu doğrulama kümesiyle seç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: GOSS'u her veride hızlandırıcı sanmak</span>Belirti: <code>data_sample_strategy="goss"</code> eğitimi yavaşlatıyor (kodda 1,4 sn → 5,6 sn). Neden: küçük veride histogram kurma zaten ucuzdur; gradyan sıralama ve ağırlık hesabı ek iştir. Makalenin kazançları milyonlarca satırdadır. Düzeltme: GOSS'u büyük \(N\)'de dene ve süreyi ölç; küçük veride tam veri ya da satır alt örnekleme yeterlidir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Kategorik özniteliği tam sayı koduyla ya da ham kategori bölmesiyle aşırı öğrenmek</span>Belirti: XGBoost <code>enable_categorical=True</code> ile 3000 kategoride eğitim AUC 0,988, test 0,687. Neden: binlerce kategoriyi iki kümeye ayıran bölmeler az örnekli kategorileri ezberler. Düzeltme: yüksek kardinalitede TS tabanlı kodlama (sıralı ya da katlı) veya CatBoost; kategori başına en az örnek sınırı (LightGBM <code>min_data_per_group</code>, <code>cat_smooth</code>) koy.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Bir düğümde 10 000 örnek var. Bölme sol çocuğa 3000, sağa 7000 örnek gönderir. Histogram çıkarma hilesiyle iki çocuğun histogramları için en az kaç satır taranır?</p>
+    <button>10 000</button>
+    <button>3000</button>
+    <button>7000</button>
+    <button>0; ikisi de ebeveynden çıkarılır</button>
+    <p class="aciklama">Doğru: küçük çocuk (3000 satır) taranır; büyük çocuk = ebeveyn − küçük çocuk (Önerme 3). İkisini birden çıkarmayla bulamazsın: çıkarma için en az bir çocuğun histogramı gerekir. 7000'i taramak doğru sonucu verir ama gereksiz pahalıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. GOSS'ta \(a = 0{,}1\), \(b = 0{,}2\). Küçük gradyanlı örneklerden seçilenlerin ağırlığı nedir ve neden?</p>
+    <button>\(1/b = 5\); seçilme olasılığı \(b\) olduğu için</button>
+    <button>\(1/(a+b) \approx 3{,}33\); toplam örnekleme oranı \(a+b\) olduğu için</button>
+    <button>1; ağırlık kazancı değiştirmez</button>
+    <button>\((1-a)/b = 4{,}5\); seçilme olasılığı \(b/(1-a)\) olduğu için</button>
+    <p class="aciklama">Doğru: \(B\), \((1-a)N\) elemanlı \(A^c\)'den \(bN\) eleman seçer; her eleman \(b/(1-a)\) olasılıkla seçilir. Ağırlık bu olasılığın tersidir: \(0{,}9/0{,}2 = 4{,}5\). Böylece \(A^c\) toplamının beklentisi korunur (Önerme 4). \(1/b\), \(|B| = b|A^c|\) olsaydı doğru olurdu.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Bir kategorik öznitelikte her kategori tam bir kez geçer ve etiketle ilişkisi yoktur. Açgözlü TS (\(a = 1\)) ile eğitilen tek bölmeli ağaç için hangisi doğrudur?</p>
+    <button>Eğitim doğruluğu 1, test doğruluğu yaklaşık 0,5</button>
+    <button>Eğitim ve test doğruluğu yaklaşık 0,5</button>
+    <button>Eğitim doğruluğu yaklaşık 0,5, test doğruluğu 1</button>
+    <button>Ağaç hiç bölme yapamaz, çünkü öznitelik sabittir</button>
+    <p class="aciklama">Doğru: eğitimde \(\hat x_k = (y_k + p)/2\): etiket doğrudan özniteliktedir. \(t = (0{,}5 + p)/2\) eşiği eğitimi kusursuz ayırır. Testte kategori görülmemiştir, \(\hat x = p\); bütün test örnekleri aynı tarafa düşer. Kod: 1,0000 ve 0,4939. Sıralı TS ile eğitimde bütün değerler \(p\) olur; seçenek 4 o durumu anlatır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. CatBoost Teorem 1'deki tahmin kaymasının kaynağı nedir?</p>
+    <button>Kütük ağaçların derinliğinin 1 olması</button>
+    <button>Adım boyunun 1 seçilmesi</button>
+    <button>Artığın, aynı örneğin etiketiyle kurulmuş modelden hesaplanması</button>
+    <button>\(x^1\) ile \(x^2\)'nin ilişkili olması</button>
+    <p class="aciklama">Doğru: \(h^1(x_k)\) hesabına \(y_k\) (dolayısıyla \(x^2_k\)) girer. Eğitim örneğindeki tahmin test örneğindekinden kayar; artığın \(x^2\) eğimi \(c_2(1 - 2/n)\)'ye iner. Bağımsız örneklemle kayma yoktur (kodda eğim sapması 0,0001). \(x^1\) ve \(x^2\) teoremde bağımsızdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Derinliği 3 olan simetrik ağaçta bölmeler sırayla \((x_2 \gt 1)\), \((x_0 \gt 0)\), \((x_2 \gt 5)\). Örnek \(x = (-1, 7, 3)\) hangi yaprağa düşer? (İndeks \(\sum_k b_k 2^k\).)</p>
+    <button>0</button>
+    <button>1</button>
+    <button>4</button>
+    <button>5</button>
+    <p class="aciklama">Doğru: \(b_0 = [3 \gt 1] = 1\), \(b_1 = [-1 \gt 0] = 0\), \(b_2 = [3 \gt 5] = 0\). İndeks \(1\cdot1 + 0\cdot2 + 0\cdot4 = 1\). Aynı öznitelik farklı seviyelerde farklı eşikle tekrar kullanılabilir; kodda CatBoost'un ilk ağacı 3. özniteliği iki kez kullanır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Eşit genişlikli kutular.</strong> <code>kutu_sinirlari</code> fonksiyonunu eşit genişlikli sınırlarla (\(\min x\) ile \(\max x\) arasını \(Q\) eşit parçaya bölerek) yeniden yaz. Bölüm 2'yi bu kez çarpık bir öznitelikle tekrarla: \(x_3\) yerine \(e^{5x_3}\) kullan. Hangi kutulama daha az kayıp verir? Neden?
+      <details><summary>Cevap</summary>
+      <p>Ağaç bölmesi monoton dönüşüme duyarsızdır: \(e^{5x}\) ile sıralama, dolayısıyla kesin bölme puanı değişmez. Eşit frekanslı sınırlar da sıralamaya bağlıdır; kayıp aynı kalır. Eşit genişlikli sınırlar ise değer ölçeğine bağlıdır. \(e^{5x}\) çarpıktır: örneklerin çoğu küçük değerlerde, ilk birkaç kutuda toplanır; sağdaki kutuların çoğu neredeyse boştur. En iyi eşik (\(x_3 \approx 0{,}454\), yani \(e^{2{,}27} \approx 9{,}7\); aralık \([1, 148]\)) ilk kutuların içinde kalır ve aday sayısı fiilen azalır. Kayıp \(Q\) aynı olsa da artar. LightGBM bu yüzden eşit frekansa yakın sınırlar kullanır. Denetim: iki kutulamada <code>kutu_sinirlari</code> çıktısında 0,454'e en yakın sınırları ve kutu başına örnek sayılarını (<code>np.bincount</code>) yazdır.</p></details></li>
+    <li><strong>K katlı hedef kodlama.</strong> Bölüm 7'ye beşinci bir kodlama ekle: eğitimi 5 kata böl; her katın TS'sini öbür 4 kattan hesapla (CB (5) ile \(D_k\) = öbür katlar). Test kodu bütün eğitimden. Eğitim-test AUC farkını açgözlü ve sıralı ile karşılaştır. Bu kodlama CB P1 ve P2'yi sağlar mı?
+      <details><summary>Cevap</summary>
+      <p>Örnek \(k\)'nın kodu kendi katını içermez; \(y_k\) kullanılmaz, sızıntı yoktur. Kodlanan değer ile \(y_k\) arasında yalnız kategori üzerinden bağ vardır: P1 yaklaşık sağlanır. Her örnek hem kodlamaya (öbür katlar için) hem eğitime girer: P2 sağlanır. Fark, \(D_k\) boyunun \(\tfrac45\)'i olmasından gelir: testte bütün eğitim kullanılır, eğitimde dörtte beşi. Kategori başına 5 örnekte bu, kodun önsele biraz daha çok büzülmesi demektir; sıralı TS'deki "kısa geçmiş" etkisinin daha hafif hâli. Beklenen sonuç: eğitim-test AUC farkı sıralı TS'ye yakın, açgözlüden çok küçük. Çok seyrek kategorilerde katların bir kısmında kategori hiç görülmez ve kod \(p\) olur. CatBoost'un sıralı yaklaşımı her boosting adımında farklı permütasyon kullanarak varyansı ortalar; katlı kodlama tek bir sabit bölmedir.</p></details></li>
+    <li><strong>Seviye bazlı simetrik ağaç.</strong> <code>HistAgac</code>'a <code>buyume="simetrik"</code> seçeneği ekle: her seviyede tek bir \((j, k)\) seç; seçim ölçütü o seviyedeki bütün yaprakların puanlarının toplamıdır. Bölüm 4'teki veride 8, 16, 32 yaprak (derinlik 3, 4, 5) için tek ağaç SSE düşüşünü seviye ve yaprak bazlıyla karşılaştır. Sonra 100 ağaçlı boosting'de test RMSE'sini karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>Bir seviyedeki yaprakların histogramlarını \((d, Q)\) dizileri olarak tut. Her yaprak için önek toplamlarıyla \((d, Q-1)\) puan matrisi hesapla; matrisleri topla; en büyük girişi seç. Puanı \(-\infty\) olan (geçersiz) yaprak, o yaprak için bölme yapılamayacağı anlamına gelir; toplamda bunu 0 sayıp o yaprağı bölmeden bırakabilir ya da \(min\_yaprak\) koşulunu gevşetebilirsin. Simetrik ağacın tek ağaç SSE düşüşü seviye bazlıdan küçük ya da eşit olur: seviye bazlı ağaç her düğüme kendi en iyi bölmesini verir; simetrik ağaç hepsine ortak bir bölme dayatır. Boosting'de ise fark küçülür, hatta test RMSE'si iyileşebilir: kısıt bir düzenlileştirmedir (CB §5). Gürültüsü yüksek ve az örnekli veride simetrik ağacın test RMSE'sinin seviye bazlıya eşit ya da daha iyi çıkması beklenir; Bölüm 10 (A)'da CatBoost'un en iyi test RMSE'sini vermesi bu yönde bir işarettir. Sonucu kendi tohumlarınla birkaç kez ölç.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Hedef kodlama neden sızdırır, CatBoost bunu nasıl çözer: üç satırlık bir ispat ve bir benzetim". Üç şekil: (1) Şekil 4 gibi sıralı TS'nin zaman çizgisi; (2) Şekil 9: dört kodlamanın eğitim ve test AUC'si; (3) Bölüm 8'in tablosundan "artık eğimi" grafiği: aynı veride \(1 - 2/n\), sıralıda 1.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://papers.nips.cc/paper/6907-lightgbm-a-highly-efficient-gradient-boosting-decision-tree">Ke ve ark. — LightGBM: A Highly Efficient Gradient Boosting Decision Tree</a>, NeurIPS 2017. §2.1 histogram tabanlı algoritma ve karmaşıklık (Algoritma 1); §3.1 GOSS (Algoritma 2, ağırlık \((1-a)/b\)); §3.2 Tanım 3.1 varyans kazancı, (1) tahmini kazanç, Teorem 3.2 ve (2) hata sınırı; §4 EFB: Teorem 4.1 (NP-zor, çizge boyamadan indirgeme), Algoritma 3 (açgözlü gruplama), Algoritma 4 (kaydırmalı birleştirme); §5 deneyler, Tablo 2 (süre) ve Tablo 3 (doğruluk); yaprak bazlı büyütme §5'te.</li>
+    <li><a href="https://arxiv.org/abs/1706.09516">Prokhorenkova ve ark. — CatBoost: Unbiased Boosting with Categorical Features</a>, NeurIPS 2018. §2 (1)-(3) gradient boosting ve ağaç; §3.1 kategorik öznitelikler; §3.2 açgözlü TS (4), genel biçim (5), P1 ve P2, uç örnek, LOO, ayrık ve sıralı TS; §4.1 tahmin kayması, (6), Teorem 1 ve ispat taslağı (tam ispat Ek A); §4.2 sıralı boosting, Algoritma 1; §5 uygulama: Algoritma 2, simetrik ağaçlar, permütasyonlar, karmaşıklık (Tablo 1), özellik birleşimleri; §6 Tablo 2 ve Tablo 3; Ek F (\(\sigma_{\text{cat}} = \sigma_{\text{boost}}\)).</li>
+    <li><a href="https://arxiv.org/abs/1603.02754">Chen, Guestrin — XGBoost: A Scalable Tree Boosting System</a>, KDD 2016. (5) yaprak ağırlığı, (7) bölme kazancı; §3.1 kesin açgözlü algoritma (Algoritma 1); §3.2 yaklaşık algoritma (Algoritma 2); §3.4 seyrekliğe duyarlı bölme; §4.1 sütun blokları.</li>
+    <li><a href="https://hastie.su.domains/ElemStatLearn/">Hastie, Tibshirani, Friedman — The Elements of Statistical Learning</a>, 2. baskı. §9.2.4 kategorik öznitelikte kategorileri ortalamaya göre sıralama (s. 310); §10.12.2 alt örnekleme (stokastik gradient boosting) (s. 365-366).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 08, şu adımı anlamadım". Her türetmeyi kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0007-xgboost-ikinci-dereceden-amac.html">← XGBoost: ikinci dereceden amaç ve bölme</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0009-proje-gradient-boosting-sifirdan.html">Proje: gradient boosting'i sıfırdan yazmak →</a>
+</nav>
+
+</main>
+</body>
+</html>

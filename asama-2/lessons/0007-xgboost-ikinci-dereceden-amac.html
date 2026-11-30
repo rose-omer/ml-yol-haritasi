@@ -1,0 +1,1380 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 07 — XGBoost: ikinci dereceden amaç ve bölme</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0006-gradient-boosting.html">← Gradient boosting: fonksiyon uzayında gradyan inişi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0008-lightgbm-ve-catboost.html">LightGBM ve CatBoost →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 07 / 24</p>
+  <h1>XGBoost: ikinci dereceden amaç ve bölme</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> XGBoost'un düzenlileştirilmiş (regularization) amacını ikinci dereceden Taylor açılımıyla yaprak başına bir parabole indirirsin; en iyi yaprak ağırlığını \(w_j^* = -G_j/(H_j+\lambda)\), amaç değerini ve bölme kazancını kâğıtta türetirsin; log-kayıpta \(g = p - y\) ve \(h = p(1-p)\)'yi çıkarırsın; <code>min_child_weight</code>'i Hessian toplamı olarak okursun; eksik değer için varsayılan yönün nasıl öğrenildiğini, \(h_i\)'nin kuantil adaylarında neden ağırlık olduğunu ve sütun bloklarının sıralama maliyetini nasıl kaldırdığını açıklarsın; kendi ağacını <code>xgboost</code> (<code>tree_method="exact"</code>) dökümüyle düğüm düğüm karşılaştırırsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0006-gradient-boosting.html">Ders 0006</a>): Gradient boosting'de \(t\). ağaç neye uydurulur? Log-kayıpta bu değer nedir?</summary>
+  <p>Sözde artığa (pseudo-residual) uydurulur: \(r_i = -\partial \ell(y_i, F)/\partial F\), \(F = F_{t-1}(x_i)\) noktasında (ESL (10.35), Tablo 10.2). Log-kayıpta \(r_i = y_i - p_i\), \(p_i = \sigma(F_{t-1}(x_i))\). Ağaç kare hatayla uydurulur (ESL (10.37)); yaprak değeri sonra kayba göre yeniden hesaplanır (ESL Algoritma 10.3, adım 2(c)). Log-kayıpta bu değer tek Newton adımıdır: \(\sum r_i / \sum p_i(1-p_i)\). Bu derste bu Newton adımı ağacın <em>kendisini</em> kurar.</p></details>
+  <details><summary>Soru 2 (<a href="0003-lojistik-regresyon-ve-glm.html">Ders 0003</a>): Lojistik regresyonda log-kaybın \(F = x^\top\beta\)'ya göre ikinci türevi nedir? Newton adımı nasıl yazılır?</summary>
+  <p>Tek örnekte \(\partial^2\ell/\partial F^2 = p(1-p)\). Newton adımı birinci türevi ikinci türeve böler: \(\Delta = -\ell'/\ell''\). Çok değişkenli biçimde \(\beta \leftarrow \beta - (X^\top W X)^{-1}X^\top(p - y)\), \(W = \mathrm{diag}(p_i(1-p_i))\) (IRLS). Bu derste aynı \(p(1-p)\) her örneğin ağırlığı olur.</p></details>
+  <details><summary>Soru 3 (Ders 0004): Kare hatalı regresyon ağacında bir bölmenin kazancı önek toplamlarıyla nasıl yazılır?</summary>
+  <p>\(S\) düğümdeki \(y\) toplamı, \(N\) örnek sayısıdır. SSE düşüşü \(S_L^2/N_L + S_R^2/N_R - S^2/N\)'dir. Örnekler bir öznitelikte sıralanır; \(S_L\) önek toplamıdır; bütün eşikler tek geçişte taranır. XGBoost'un kazancı aynı biçimdedir: \(S\) yerine \(G = \sum g_i\), \(N\) yerine \(H + \lambda = \sum h_i + \lambda\) gelir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Tabular veride en çok kazanan model ailesi gradient boosting'dir. XGBoost bu ailenin standart uygulamasıdır. Makale (Chen, Guestrin 2016) iki tür katkı getirir:</p>
+  <ul>
+    <li><strong>Algoritma.</strong> Amaç fonksiyonuna ağaç karmaşıklığı cezası eklenir: \(\gamma J + \tfrac12\lambda\|w\|^2\). Kayıp ikinci dereceden açılır. Sonuç: her türevlenebilir kayıp için <em>aynı</em> bölme ölçütü ve kapalı biçimli yaprak ağırlığı. Ders 0006'daki "önce ağaç, sonra doğru araması" iki adımı tek adım olur.</li>
+    <li><strong>Sistem.</strong> Eksik değer için öğrenilen varsayılan yön (seyrekliğe duyarlı bölme), \(h_i\) ağırlıklı kuantil adayları (ağırlıklı kuantil eskizi), bir kez sıralanmış sütun blokları, önbellek farkındalığı ve paralel bölme araması.</li>
+  </ul>
+  <p>Görüntü işleme mühendisi için de günlük araçtır: görüntüden çıkarılan özniteliklerle kalite sınıflandırma, meta veriyle arıza tahmini, bir derin modelin çıktılarını birleştiren ikinci aşama model. Parametrelerini (<code>lambda</code>, <code>gamma</code>, <code>min_child_weight</code>, <code>subsample</code>) doğru ayarlamak için formülün içini bilmek gerekir. Bu derste her parametreyi bir formüle bağlarız.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Ders 0006'dan farkı.</strong> Gradient boosting her adımda kaybın eğimini (birinci türev) kullanır. Ağaç eğime göre kurulur; yaprak değeri sonra ayrıca bulunur. XGBoost eğriliği de (ikinci türev) baştan kullanır. Her yaprakta kayıp bir parabolle yaklaşıklanır. Parabolün tepesi kapalı biçimde bilinir: yaprak ağırlığı odur. Parabolün tepedeki değeri yaprağın "puanıdır". Bölme, iki çocuğun puan toplamı ebeveyninkinden yeterince iyi ise yapılır.</p>
+  <p><strong>Yaprak ağırlığı bir oylamadır.</strong> \(w^* = -G/(H+\lambda)\). Her örnek pay kısmına \(-g_i\) (istediği yön), payda kısmına \(h_i\) (güveni) ekler. \(\lambda\), paydaya eklenen sahte bir "güven" miktarıdır: az örnekli yaprağın ağırlığını sıfıra doğru çeker. Kare kayıpta \(h_i = 1\) olduğu için \(\lambda\) tam olarak \(\lambda\) tane sahte sıfır artık eklemek demektir.</p>
+  <p><strong>Neden ikinci türev?</strong> Log-kayıpta \(h = p(1-p)\). Model bir örnekte zaten eminse (\(p\) 0'a ya da 1'e yakın) \(h\) küçüktür. Bu örnek yaprağın paydasına az katkı verir. Kararsız örnekler (\(p \approx 0{,}5\)) en büyük ağırlığı alır. Ağaç, modelin en çok kararsız olduğu yerde ince çalışır.</p>
+<figure>
+<svg viewBox="0 0 680 290" role="img" aria-label="Elle örnekte yapı puanı: kök, x küçüktür 3,5 bölmesi ve iki yaprağın G, H, w ve puan değerleri">
+<defs>
+<marker id="ok07a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="kutu" x="140" y="12" width="400" height="76" rx="6"/>
+<text x="340" y="32" text-anchor="middle">kök: x = 1..6, y = (0, 1, 0, 1, 1, 1)</text>
+<text class="kucuk" x="340" y="52" text-anchor="middle">g = (0,5; −0,5; 0,5; −0,5; −0,5; −0,5), her h = 0,25</text>
+<text class="kucuk" x="340" y="72" text-anchor="middle">G = −1, H = 1,5, w* = 0,4, G²/(H+λ) = 0,4</text>
+<path class="cizgi" d="M300,88 L160,140" marker-end="url(#ok07a)"/>
+<path class="cizgi" d="M380,88 L520,140" marker-end="url(#ok07a)"/>
+<text x="200" y="118" text-anchor="middle">x &lt; 3,5</text>
+<text x="482" y="118" text-anchor="middle">x ≥ 3,5</text>
+<rect class="zemin1" x="20" y="142" width="280" height="96" rx="6"/>
+<text x="160" y="162" text-anchor="middle">I_L = {1, 2, 3}</text>
+<text class="kucuk" x="160" y="182" text-anchor="middle">g = (0,5; −0,5; 0,5) → G_L = 0,5</text>
+<text class="kucuk" x="160" y="200" text-anchor="middle">H_L = 0,75 → w_L* = −0,5/1,75 = −0,2857</text>
+<text class="kucuk" x="160" y="218" text-anchor="middle">G_L²/(H_L+λ) = 0,1429</text>
+<rect class="zemin2" x="380" y="142" width="280" height="96" rx="6"/>
+<text x="520" y="162" text-anchor="middle">I_R = {4, 5, 6}</text>
+<text class="kucuk" x="520" y="182" text-anchor="middle">g = (−0,5; −0,5; −0,5) → G_R = −1,5</text>
+<text class="kucuk" x="520" y="200" text-anchor="middle">H_R = 0,75 → w_R* = 1,5/1,75 = 0,8571</text>
+<text class="kucuk" x="520" y="218" text-anchor="middle">G_R²/(H_R+λ) = 1,2857</text>
+<text x="340" y="266" text-anchor="middle">kazanç (½'siz) = 0,1429 + 1,2857 − 0,4 = 1,0286</text>
+<text class="kucuk soluk" x="340" y="284" text-anchor="middle">amaç düşüşü (XGB (7), γ = 0) = ½ · 1,0286 = 0,5143</text>
+</svg>
+<figcaption>Şekil 1. Yapı puanı (XGB Şekil 2'nin elle örneği). \(p_0 = 0{,}5\), \(\lambda = 1\). Her yaprakta yalnız iki toplam gerekir: \(G_j = \sum g_i\), \(H_j = \sum h_i\). Yaprak ağırlığı ve puan bu iki sayıdan çıkar. Elle örnek bölümü her sayıyı adım adım türetir.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(N\) örnek, \(d\) öznitelik: \(\{(x_i, y_i)\}_{i=1}^N\). \(\ell(y, F)\) örnek başına kayıptır; \(F\) modelin ham çıktısıdır (log-kayıpta log-odds). Ağaç indeksi \(t = 1, \dots, M\). \(F_{t-1}(x_i)\), ilk \(t-1\) ağacın toplamıdır; makale bunu \(\hat y_i^{(t-1)}\) diye yazar. Bir ağacın yaprak sayısı \(J\)'dir; makale \(T\) yazar, biz \(T\)'yi kullanmayız. Yaprak indeksi \(j\), öznitelik indeksi \(k\).</p>
+
+  <h3>1. Model ve düzenlileştirilmiş amaç</h3>
+  <p>Model \(M\) ağacın toplamıdır (XGB (1)):</p>
+  \[ F(x_i) = \sum_{t=1}^{M} f_t(x_i), \qquad f_t(x) = w_{q(x)}, \quad q : \mathbb{R}^d \to \{1,\dots,J\},\ w \in \mathbb{R}^J. \]
+  <p>\(q\) ağacın yapısıdır: örneği bir yaprağa gönderir. \(w_j\), \(j\). yaprağın sürekli puanıdır. Sınıflandırma ağacının aksine yaprak bir sınıf değil, bir sayı taşır. Öğrenilecek amaç (XGB (2)):</p>
+  \[ \mathcal{L}(F) = \sum_{i=1}^N \ell\big(y_i, F(x_i)\big) + \sum_{t=1}^M \Omega(f_t), \qquad \Omega(f) = \gamma J + \tfrac12 \lambda \|w\|^2 . \]
+  <ul>
+    <li>\(\gamma J\): her yaprak için sabit bir ceza. Az yapraklı ağaç ister.</li>
+    <li>\(\tfrac12\lambda\|w\|^2 = \tfrac12\lambda\sum_j w_j^2\): yaprak ağırlıklarına L2 cezası. Büyük adımları engeller.</li>
+    <li>Varsayım: \(\ell\), \(F\)'ye göre iki kez türevlenebilir ve dışbükeydir (makale "differentiable convex loss" der). Dışbükeylik \(h_i \ge 0\) verir; 5. bölümde bunu kullanacağız.</li>
+    <li>\(\gamma = \lambda = 0\) ise amaç sıradan gradient boosting'e döner (XGB §2.1).</li>
+  </ul>
+
+  <h3>2. Toplamsal eğitim</h3>
+  <p>\(\mathcal{L}\) fonksiyonları parametre alır. Öklid uzayında gradyan inişi uygulanamaz. Bu yüzden model ileri aşamalı kurulur (Ders 0006; ESL (10.29)): önceki ağaçlar sabit tutulur, yalnız \(f_t\) seçilir.</p>
+  \[ \mathcal{L}^{(t)} = \sum_{i=1}^N \ell\big(y_i,\ F_{t-1}(x_i) + f_t(x_i)\big) + \Omega(f_t). \]
+  <p>Önceki ağaçların \(\Omega\) terimleri \(f_t\)'ye bağlı değildir; atılır.</p>
+
+  <h3>3. İkinci dereceden Taylor açılımı</h3>
+  <p>Tek değişkenli Taylor açılımı: \(\phi(a + \delta) = \phi(a) + \phi'(a)\delta + \tfrac12\phi''(a)\delta^2 + O(\delta^3)\). Bunu her örnekte \(\phi(F) = \ell(y_i, F)\), \(a = F_{t-1}(x_i)\), \(\delta = f_t(x_i)\) ile uygula:</p>
+  \[ \ell\big(y_i, F_{t-1}(x_i) + f_t(x_i)\big) \approx \ell\big(y_i, F_{t-1}(x_i)\big) + g_i f_t(x_i) + \tfrac12 h_i f_t(x_i)^2, \]
+  \[ g_i = \left.\frac{\partial \ell(y_i, F)}{\partial F}\right|_{F = F_{t-1}(x_i)}, \qquad h_i = \left.\frac{\partial^2 \ell(y_i, F)}{\partial F^2}\right|_{F = F_{t-1}(x_i)} . \]
+  <p>\(g_i\) ve \(h_i\) yalnız önceki modele bağlıdır; \(f_t\) seçilirken sabittir. \(\ell(y_i, F_{t-1}(x_i))\) de sabittir; atılır. Kalan amaç (XGB (3)):</p>
+  \[ \tilde{\mathcal{L}}^{(t)} = \sum_{i=1}^N \Big[ g_i f_t(x_i) + \tfrac12 h_i f_t(x_i)^2 \Big] + \Omega(f_t). \]
+  <p><strong>Yaklaşımın sınırı.</strong> Atılan terim \(O(f_t(x_i)^3)\)'tür. Adım küçükse yaklaşım iyidir. Büzülme \(\eta\) adımı küçültür; bu da yaklaşımı iyileştirir. Kodun 2. bölümü bunu ölçer: bütün \(F\)'lere \(0{,}1\) eklenince fark \(3{,}6\times10^{-5}\), \(2\) eklenince \(2{,}09\)'dur. Atılan terim küçük adım \(\delta\) için \(O(\delta^3)\)'tür. Bu veride \(p\)'ler iki yana dağıldığı için üçüncü türevler toplamda birbirini götürür. Hatayı çoğunlukla 4. derece terim belirler: adım iki katına çıkınca fark yaklaşık 14 kat büyür.</p>
+  <p><strong>Ders 0006 ile bağ.</strong> \(g_i = -r_i\): birinci türev sözde artığın eksi işaretlisidir. Fark, \(h_i\)'nin artık ağacı kurarken de kullanılmasıdır. Makale bu ikinci dereceden yöntemi Friedman, Hastie, Tibshirani'ye dayandırır (XGB §2, kaynak [12]).</p>
+
+  <h3>4. Amacı yapraklara göre toplamak</h3>
+  <p>\(I_j = \{i : q(x_i) = j\}\), \(j\). yaprağa düşen örneklerdir. Her örnek tam bir yaprağa düşer; \(I_1, \dots, I_J\) örnek kümesinin bir bölüntüsüdür.</p>
+  <ol class="adim">
+    <li><strong>Ağacı yaz.</strong> \(i \in I_j\) ise \(f_t(x_i) = w_j\).</li>
+    <li><strong>Toplamı yapraklara böl.</strong> Bölüntü olduğu için \(\sum_{i=1}^N a_i = \sum_{j=1}^J \sum_{i \in I_j} a_i\).</li>
+    <li><strong>Yerine koy.</strong> \(\sum_i g_i f_t(x_i) = \sum_j \sum_{i\in I_j} g_i w_j = \sum_j w_j \sum_{i \in I_j} g_i\). Aynı yolla \(\sum_i \tfrac12 h_i f_t(x_i)^2 = \sum_j \tfrac12 w_j^2 \sum_{i\in I_j} h_i\).</li>
+    <li><strong>Kısaltma.</strong> \(G_j = \sum_{i \in I_j} g_i\), \(H_j = \sum_{i\in I_j} h_i\).</li>
+    <li><strong>\(\Omega\)'yı aç.</strong> \(\Omega(f_t) = \gamma J + \tfrac12\lambda\sum_j w_j^2\). \(w_j^2\) terimlerini 3. adımdakilerle birleştir (XGB (4)):</li>
+  </ol>
+  \[ \tilde{\mathcal{L}}^{(t)} = \sum_{j=1}^J \Big[ G_j w_j + \tfrac12 (H_j + \lambda) w_j^2 \Big] + \gamma J . \]
+  <p>Yapı \(q\) sabitse amaç, birbirinden bağımsız \(J\) tane tek değişkenli ikinci dereceden fonksiyonun toplamıdır.</p>
+
+  <h3>5. En iyi yaprak ağırlığı ve amaç değeri</h3>
+  <p>Bir yaprağı al: \(\psi(w) = G w + \tfrac12 (H+\lambda) w^2\).</p>
+  <ol class="adim">
+    <li><strong>Dışbükeylik.</strong> \(\psi''(w) = H + \lambda\). \(\ell\) dışbükey olduğundan her \(h_i \ge 0\), yani \(H \ge 0\). \(\lambda &gt; 0\) ya da \(H &gt; 0\) ise \(H + \lambda &gt; 0\): \(\psi\) kesin dışbükeydir; tek en küçük noktası vardır.</li>
+    <li><strong>Türevi sıfırla.</strong> \(\psi'(w) = G + (H+\lambda)w = 0\). Çözüm (XGB (5)):
+    \[ w_j^* = -\frac{G_j}{H_j + \lambda}. \]</li>
+    <li><strong>Geri koy.</strong> \(\psi(w^*) = G\left(-\frac{G}{H+\lambda}\right) + \tfrac12(H+\lambda)\frac{G^2}{(H+\lambda)^2} = -\frac{G^2}{H+\lambda} + \frac12\frac{G^2}{H+\lambda} = -\frac12\frac{G^2}{H+\lambda}\).</li>
+    <li><strong>Yaprakları topla.</strong> Yapı \(q\) için en iyi amaç (XGB (6)):
+    \[ \tilde{\mathcal{L}}^{(t)}(q) = -\frac12 \sum_{j=1}^J \frac{G_j^2}{H_j + \lambda} + \gamma J . \]</li>
+  </ol>
+  <p>(6) bir yapı puanıdır (structure score): karar ağacındaki safsızlık gibi, ama her iki kez türevlenebilir kayıp için geçerlidir. Küçük olan iyidir.</p>
+  <p><strong>Üç özel durum.</strong></p>
+  <ul>
+    <li><strong>Newton adımı.</strong> \(\lambda = 0\): \(w^* = -\sum g_i / \sum h_i\). Bu, yapraktaki sabit için tek Newton adımıdır. Log-kayıpta \(-g_i = r_i = y_i - p_i\) ve \(h_i = p_i(1-p_i)\): Ders 0006'daki \(\sum r_i/\sum p_i(1-p_i)\) yaprak değerinin aynısı.</li>
+    <li><strong>Kare kayıp.</strong> \(\ell = \tfrac12(y - F)^2\): \(g_i = F_{t-1}(x_i) - y_i\), \(h_i = 1\). \(w^* = \sum_{i\in I_j}(y_i - F_{t-1}(x_i))/(|I_j| + \lambda)\). \(\lambda = 0\) iken artık ortalaması, yani Ders 0006'nın yaprağı. Kodun 4. bölümü bunu doğrular (0,972838 = 0,972838).</li>
+    <li><strong>\(\lambda\) büzer.</strong> \(|w^*| = |G|/(H+\lambda)\) \(\lambda\) ile azalır. \(H\) küçükse (az örnek ya da emin örnekler) etki büyüktür. Şekil 4 sağ panel bunu çizer.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç: yaprak</span>Her yaprakta \(G_j, H_j\) yeterlidir. \(w_j^* = -G_j/(H_j+\lambda)\); yaprağın amaç katkısı \(-\tfrac12 G_j^2/(H_j+\lambda) + \gamma\).</div>
+
+  <h3>6. Bölme kazancı ve \(\gamma\)'nın budama eşiği olması</h3>
+  <p>Bütün yapıları denemek olanaksızdır. Ağaç tek yapraktan başlar, açgözlü biçimde bölünür. Bir yaprak \(I\), \(I_L\) ve \(I_R\)'ye bölünsün (\(I = I_L \cup I_R\)). Diğer yapraklar değişmez; onların katkısı farkta sadeleşir.</p>
+  <ol class="adim">
+    <li><strong>Önce.</strong> Yaprağın katkısı \(-\tfrac12\frac{G^2}{H+\lambda} + \gamma\).</li>
+    <li><strong>Sonra.</strong> İki yaprak: \(-\tfrac12\frac{G_L^2}{H_L+\lambda} - \tfrac12\frac{G_R^2}{H_R+\lambda} + 2\gamma\). \(G = G_L + G_R\), \(H = H_L + H_R\).</li>
+    <li><strong>Fark (önce − sonra).</strong> Amaçtaki düşüş (XGB (7)):
+    \[ \mathcal{L}_{\text{split}} = \frac12\left[ \frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{G^2}{H+\lambda} \right] - \gamma . \]</li>
+    <li><strong>Karar.</strong> Bölme amacı ancak \(\mathcal{L}_{\text{split}} &gt; 0\) ise düşürür. Yani köşeli ayraçtaki terimin yarısı \(\gamma\)'yı aşmalıdır. \(\gamma\) bölme için en küçük amaç düşüşüdür: bir budama eşiği.</li>
+  </ol>
+  <p><strong>\(\lambda = 0\) iken kazanç negatif olamaz.</strong> Sedrakyan (Cauchy-Schwarz) eşitsizliği: \(c, e &gt; 0\) için</p>
+  \[ \frac{a^2}{c} + \frac{b^2}{e} - \frac{(a+b)^2}{c+e} = \frac{(ae - bc)^2}{c\,e\,(c+e)} \ge 0 . \]
+  <p>İspat: sol yanı ortak payda \(ce(c+e)\) ile yaz. Pay \(a^2e(c+e) + b^2c(c+e) - (a+b)^2ce = a^2e^2 + b^2c^2 - 2abce = (ae - bc)^2\). \(a = G_L\), \(b = G_R\), \(c = H_L\), \(e = H_R\) koy: \(\lambda=0\) iken köşeli ayraç \(\ge 0\). Eşitlik \(G_L/H_L = G_R/H_R\) iken olur: iki çocuğun Newton adımı aynıysa bölme bir şey kazandırmaz.</p>
+  <p><strong>\(\lambda &gt; 0\) iken kazanç negatif olabilir.</strong> Ayracı şöyle ayır (\(c = H_L+\lambda\), \(e = H_R+\lambda\), \(c + e = H + 2\lambda\)):</p>
+  \[ [\cdot] = \underbrace{\left[\frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{G^2}{H+2\lambda}\right]}_{\ge 0 \text{ (Sedrakyan)}} - \underbrace{\left[\frac{G^2}{H+\lambda} - \frac{G^2}{H+2\lambda}\right]}_{\ge 0} . \]
+  <p>İkinci terim, iki yaprağın her birinin \(\lambda\) cezası almasından gelir. \(\lambda\) bu yüzden bölmeye karşı ek bir frendir. Elle örnekte eşik 5,5'in kazancı \(-0{,}0889\)'dur.</p>
+  <p><strong>Budama: önce büyüt, sonra alttan buda.</strong> XGBoost (exact) ağacı <code>max_depth</code>'e kadar büyütür. Sonra alttan yukarı bakar: iki çocuğu da yaprak olan bir düğümün kazancı \(\gamma\)'dan küçükse iki yaprak birleşir; ebeveyne geçilir. Bu, Ders 0004'teki XOR sorununu çözer. Kodun 4. bölümünde XOR verisinde kök kazancı 4,58'dir. \(\gamma = 5\) ile ön kesme kökte dururdu. Alttan budama çocukların kazancına (161 ve 159) bakar; çocuklar kalır, kök de kalır. \(\gamma = 200\) iken üç bölme de budanır.</p>
+  <div class="kutu uyari"><span class="etiket">Dikkat: xgboost'ta ½ çarpanı ve \(\gamma\)'nın ölçeği</span><code>get_dump(with_stats=True)</code> içindeki <code>gain</code> ½ çarpansızdır: \(\frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{G^2}{H+\lambda}\). <code>gamma</code> parametresi bu ½'siz kazançla karşılaştırılır. Elle örnekte ½'siz kazanç 1,0286'dır: <code>gamma=0.9</code> bölmeyi tutar, <code>gamma=1.1</code> budar (kod, 1. bölüm). Makalenin (7)'si ise ½'li kazancı (0,5143) \(\gamma\) ile karşılaştırır. Sonuç: xgboost'un <code>gamma</code>'sı makaledeki \(\gamma\)'nın iki katı ölçektedir. Yaprak ağırlığı değişmez; <code>lambda</code> iki yerde aynıdır.</div>
+
+  <h3>7. Log-kayıp: \(g = p - y\), \(h = p(1-p)\)</h3>
+  <p>\(y \in \{0, 1\}\), \(F\) log-odds, \(p = \sigma(F) = 1/(1+e^{-F})\).</p>
+  <ol class="adim">
+    <li><strong>Kaybı \(F\) ile yaz.</strong> \(\ell = -[y\ln p + (1-y)\ln(1-p)]\). \(\ln p = -\ln(1+e^{-F})\) ve \(\ln(1-p) = \ln\frac{e^{-F}}{1+e^{-F}} = -F - \ln(1+e^{-F})\). Yerine koy: \(\ell = y\ln(1+e^{-F}) + (1-y)\big(F + \ln(1+e^{-F})\big) = \ln(1+e^{-F}) + (1-y)F\). Son olarak \(\ln(1+e^{-F}) + F = \ln(e^F + 1)\) kullan: \(\ell = \ln(1+e^F) - yF\).</li>
+    <li><strong>Birinci türev.</strong> \(\frac{d}{dF}\ln(1+e^F) = \frac{e^F}{1+e^F} = \sigma(F) = p\). O hâlde \(g = p - y\).</li>
+    <li><strong>Sigmoid'in türevi.</strong> \(\sigma'(F) = \frac{e^{-F}}{(1+e^{-F})^2} = \frac{1}{1+e^{-F}}\cdot\frac{e^{-F}}{1+e^{-F}} = p(1-p)\).</li>
+    <li><strong>İkinci türev.</strong> \(h = \frac{d}{dF}(p - y) = \sigma'(F) = p(1-p)\).</li>
+    <li><strong>Aralık.</strong> \(p(1-p)\), \(p = \tfrac12\)'de en büyük değeri \(\tfrac14\)'ü alır; \(p \to 0\) ya da \(1\) iken \(0\)'a gider. \(h &gt; 0\): log-kayıp \(F\)'de kesin dışbükeydir.</li>
+  </ol>
+  <p>Kod (2. bölüm) iki formülü merkezi sonlu farkla denetler: \(g\) farkı \(1{,}6\times10^{-10}\), \(h\) farkı \(5{,}4\times10^{-8}\). xgboost \(p\)'yi float32 hesaplar ve \(h\)'yi alttan \(10^{-16}\) ile sınırlar.</p>
+
+  <h3>8. <code>min_child_weight</code>: Hessian toplamı</h3>
+  <p><code>min_child_weight</code> bir çocukta izin verilen en küçük \(H = \sum h_i\)'dir. Bölme adayı ancak \(H_L \ge\) <code>min_child_weight</code> ve \(H_R \ge\) <code>min_child_weight</code> ise değerlendirilir. Dökümdeki <code>cover</code> da düğümün \(H\)'sidir.</p>
+  <ul>
+    <li><strong>Kare kayıp:</strong> \(h_i = 1\). \(H\) örnek sayısıdır. <code>min_child_weight</code> = yaprakta en az örnek sayısı. Kodun 4. bölümü <code>min_child_weight=40</code> ile yaprak boylarını 49, 42, 71, 74, 64 bulur; hepsi \(\ge 40\).</li>
+    <li><strong>Log-kayıp:</strong> \(h_i \le \tfrac14\). Varsayılan değer 1 ise yaprakta en az 4 örnek gerekir; o da hepsi \(p = 0{,}5\) iken. Model eminleştikçe \(h_i\) küçülür; aynı eşik daha çok örnek ister. \(p = 0{,}99\) olan örnekte \(h = 0{,}0099\): en az 102 örnek gerekir (\(1/0{,}0099 = 101{,}01\)).</li>
+    <li><strong>Neden?</strong> \(w^* = -G/(H+\lambda)\). \(H\) çok küçük ve \(\lambda\) küçükse \(w^*\) patlar. Emin örneklerden oluşan küçük bir bölgeyi ayırmak çoğu zaman gürültüyü ezberlemektir. <code>min_child_weight</code>, Newton adımının paydası güvenilir olmayan yaprakları yasaklar. Ayrıca xgboost, \(H\) eşiğin altındaysa yaprak ağırlığını 0 yapar.</li>
+  </ul>
+  <p>Elle örnekte her \(h_i = 0{,}25\) ve 6 örnek var. Varsayılan <code>min_child_weight=1</code> ile her çocuk en az 4 örnek ister; 6 örnek iki çocuğa böyle bölünemez. xgboost tek yaprak döker (kod, 1. bölüm).</p>
+
+  <h3>9. Seyrekliğe duyarlı bölme: varsayılan yön</h3>
+  <p>Gerçek veride eksik değer, çok sayıda sıfır ve one-hot kodlama seyrek girdi üretir (XGB §3.4). XGBoost her iç düğüme bir <strong>varsayılan yön</strong> (default direction) ekler. Bölme özniteliği eksik olan örnek bu yöne gider. Yön veriden öğrenilir (Algoritma 3):</p>
+  <ol class="adim">
+    <li>\(I\) düğümün örnekleri, \(I_k = \{i \in I : x_{ik}\ \text{eksik değil}\}\). \(G, H\) bütün \(I\) üzerinden toplanır; eksikler dahil.</li>
+    <li><strong>Eksikler sağa.</strong> \(I_k\)'yı artan sırada tara. \(G_L, H_L\) yalnız var olan küçük değerleri toplar; \(G_R = G - G_L\) eksikleri de içerir. Her eşikte kazancı hesapla.</li>
+    <li><strong>Eksikler sola.</strong> \(I_k\)'yı azalan sırada tara. Bu kez \(G_R, H_R\) var olan büyük değerleri toplar; \(G_L = G - G_R\) eksikleri içerir.</li>
+    <li>İki taramanın en iyisini al. Kazanan tarama varsayılan yönü belirler.</li>
+  </ol>
+  <p>Maliyet yalnız var olan girdi sayısıyla orantılıdır: eksikler tek tek gezilmez, \(G - G_L\) farkıyla topluca hesaba girer. Makale bu yolla Allstate-10K verisinde 50 kattan fazla hız ölçer (XGB Şekil 5).</p>
+  <p><strong>xgboost 3.4.1'in ayrıntıları</strong> (kodda aynısı kuruldu, 20 ağaçta fark 0):</p>
+  <ul>
+    <li>Eğitimde hiç eksiği olmayan sütunda yalnız azalan tarama yapılır. Varsayılan yön bu yüzden soldur (elle örnek dökümünde <code>missing=1</code>, yani <code>yes</code> dalı).</li>
+    <li>Eksiği olan sütunda önce artan, sonra azalan tarama yapılır. Eşit kazançta ilk bulunan kalır.</li>
+    <li>Ek bir uç aday da denenir: var olanların hepsi bir yanda, eksikler öbür yanda. Eşiği \(x_{\max} + (|x_{\max}| + 10^{-6})\) ya da \(x_{\min} - (|x_{\min}| + 10^{-6})\)'dır.</li>
+    <li>Kural: \(x &lt; \text{eşik}\) ise sol (<code>yes</code>). Eşik, iki komşu farklı değerin float32 orta noktasıdır.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 680 270" role="img" aria-label="Seyrekliğe duyarlı bölme: iki tarama ve öğrenilen varsayılan yön">
+<defs>
+<marker id="ok07b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+<marker id="ok07c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="d1" d="M0,0 L8,4 L0,8 z"/></marker>
+<marker id="ok07d" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="d2" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="20" y="24">var olan değerler (sıralı)</text>
+<rect class="kutu" x="20" y="34" width="36" height="28"/><text x="38" y="53" text-anchor="middle">−1,2</text>
+<rect class="kutu" x="60" y="34" width="36" height="28"/><text x="78" y="53" text-anchor="middle">−0,3</text>
+<rect class="kutu" x="100" y="34" width="36" height="28"/><text x="118" y="53" text-anchor="middle">0,4</text>
+<rect class="kutu" x="140" y="34" width="36" height="28"/><text x="158" y="53" text-anchor="middle">0,9</text>
+<rect class="kutu" x="180" y="34" width="36" height="28"/><text x="198" y="53" text-anchor="middle">1,7</text>
+<text x="270" y="24">eksikler</text>
+<rect class="zemin2" x="270" y="34" width="36" height="28"/><text x="288" y="53" text-anchor="middle">?</text>
+<rect class="zemin2" x="310" y="34" width="36" height="28"/><text x="328" y="53" text-anchor="middle">?</text>
+<text class="kucuk soluk" x="270" y="78">G_m, H_m: topluca</text>
+<path class="s1" d="M20,98 L210,98" marker-end="url(#ok07c)"/>
+<text class="kucuk" x="20" y="116">1) artan tarama: G_L = var olan küçükler</text>
+<text class="kucuk" x="20" y="132">G_R = G − G_L (eksikler sağda)</text>
+<path class="s2" d="M216,160 L26,160" marker-end="url(#ok07d)"/>
+<text class="kucuk" x="20" y="178">2) azalan tarama: G_R = var olan büyükler</text>
+<text class="kucuk" x="20" y="194">G_L = G − G_R (eksikler solda)</text>
+<text class="kucuk" x="20" y="222">iki taramanın en büyük kazancı → eşik ve yön</text>
+<rect class="kutu" x="470" y="40" width="150" height="40" rx="6"/>
+<text x="545" y="65" text-anchor="middle">x_k &lt; 0,65 ?</text>
+<path class="cizgi" d="M510,80 L455,150" marker-end="url(#ok07b)"/>
+<path class="cizgi" d="M580,80 L635,150" marker-end="url(#ok07b)"/>
+<text class="kucuk" x="462" y="118" text-anchor="end">evet</text>
+<text class="kucuk" x="628" y="118">hayır</text>
+<path class="s2" d="M545,80 Q560,130 615,152" stroke-dasharray="5,4" marker-end="url(#ok07d)"/>
+<text class="kucuk" x="560" y="104">eksik</text>
+<rect class="zemin1" x="400" y="152" width="110" height="34" rx="6"/><text x="455" y="174" text-anchor="middle">sol yaprak</text>
+<rect class="zemin1" x="580" y="152" width="90" height="34" rx="6"/><text x="625" y="174" text-anchor="middle">sağ yaprak</text>
+<text class="kucuk soluk" x="545" y="214" text-anchor="middle">dökümde: missing = no düğümü</text>
+<text class="kucuk soluk" x="545" y="232" text-anchor="middle">(kazanan tarama 1 ise)</text>
+</svg>
+<figcaption>Şekil 2. Algoritma 3'ün iki taraması. Eksik örnekler hiç sıralanmaz; toplamları \(G_m = G - \sum_{\text{var}} g_i\) farkıyla bir yana eklenir. Kazanan taramanın yönü düğüme yazılır. Testte eksik değerli örnek kesikli oku izler.</figcaption>
+</figure>
+
+  <h3>10. Ağırlıklı kare kayıp yazımı ve \(h_i\)'nin ağırlık olması</h3>
+  <p>(3)'teki toplamın her terimini tam kareye tamamla. \(h_i &gt; 0\) olsun:</p>
+  <ol class="adim">
+    <li>\(\tfrac12 h_i f^2 + g_i f = \tfrac12 h_i\left(f^2 + 2\frac{g_i}{h_i}f\right)\).</li>
+    <li>Parantezi tamamla: \(f^2 + 2\frac{g_i}{h_i}f = \left(f + \frac{g_i}{h_i}\right)^2 - \frac{g_i^2}{h_i^2}\).</li>
+    <li>Geri koy: \(g_i f + \tfrac12 h_i f^2 = \tfrac12 h_i\left(f - \left(-\frac{g_i}{h_i}\right)\right)^2 - \frac{g_i^2}{2h_i}\).</li>
+  </ol>
+  \[ \tilde{\mathcal{L}}^{(t)} = \sum_{i=1}^N \tfrac12 h_i \Big(f_t(x_i) - \big(-g_i/h_i\big)\Big)^2 + \Omega(f_t) + \text{sabit}. \]
+  <p>Bu, etiketi \(-g_i/h_i\) ve ağırlığı \(h_i\) olan ağırlıklı kare kayıptır. \(-g_i/h_i\) örneğin kendi Newton adımıdır. Ağaç bu etiketlere, \(h_i\) ağırlıklarıyla uydurulur. Kod (2. bölüm) iki yanı 10 basamak aynı bulur: 3,7022672517.</p>
+  <div class="kutu uyari"><span class="etiket">Dikkat: makaledeki işaret</span>XGB §3.3 bu ifadeyi \(\sum_i \tfrac12 h_i(f_t(x_i) - g_i/h_i)^2\) diye yazar ve etiketi "\(g_i/h_i\)" diye adlandırır. Tam kare yukarıdaki gibi açılınca etiket \(-g_i/h_i\) çıkar. Makaledeki işaret bir yazım hatasıdır; ağırlık sonucu (\(h_i\)) değişmez.</div>
+  <p><strong>Ağırlığın sonucu.</strong> Ağırlıklı kare kayıpta bir bölgedeki "kütle" \(\sum h_i\)'dir. Aday eşikler veriyi örnek sayısına göre değil, \(h\) kütlesine göre eşit parçalara bölmelidir. Böylece modelin kararsız olduğu (büyük \(h\)) bölgede adaylar sıklaşır; emin olduğu bölgede seyrekleşir.</p>
+
+  <h3>11. Kesin açgözlü ve yaklaşık bölme</h3>
+  <p><strong>Kesin açgözlü algoritma</strong> (Algoritma 1): her öznitelikte örnekler sıralanır; \(G_L, H_L\) önek toplamı olarak büyütülür; her farklı komşu çift arası bir adaydır. Ders 0004'ün önek toplamlı aramasıyla aynıdır; yalnız puan farklıdır. Sorun: veri belleğe sığmazsa ya da dağıtıksa her düğümde bütün değerleri sıralı taramak olanaksızdır (XGB §3.2).</p>
+  <p><strong>Yaklaşık algoritma</strong> (Algoritma 2):</p>
+  <ol class="adim">
+    <li>Her öznitelik \(k\) için aday eşikler \(S_k = \{s_{k1}, \dots, s_{kl}\}\) öner (yüzdeliklerle).</li>
+    <li>Örnekleri kovalara at: \((s_{k,v-1}, s_{kv}]\). Her kovada \(G_{kv} = \sum g_j\), \(H_{kv} = \sum h_j\) topla.</li>
+    <li>Kova toplamlarıyla (7)'yi yalnız aday eşiklerde hesapla; en iyisini seç.</li>
+  </ol>
+  <p><strong>Global ve yerel öneri.</strong> Global öneri adayları ağaç başında bir kez üretir; bütün düzeylerde aynısı kullanılır. Yerel öneri her bölmeden sonra düğümün kendi örneklerinden yeniden üretir. Global daha az öneri adımı ister ama daha çok aday gerekir; çünkü adaylar derin düğümlerde inceltilmez. Yerel derin ağaçta daha uygundur (XGB §3.2, Şekil 3: Higgs 10M'de yerel \(\epsilon = 0{,}3\), global \(\epsilon = 0{,}05\) ile kesin açgözlüye yaklaşır).</p>
+
+  <h3>12. Ağırlıklı kuantil adayları</h3>
+  <p>Öznitelik \(k\) için çoklu küme \(\mathcal{D}_k = \{(x_{1k}, h_1), \dots, (x_{Nk}, h_N)\}\). Sıra fonksiyonu (XGB (8)):</p>
+  \[ r_k(z) = \frac{1}{\sum_{(x,h)\in \mathcal{D}_k} h} \sum_{(x,h) \in \mathcal{D}_k,\ x &lt; z} h . \]
+  <p>\(r_k(z)\), değeri \(z\)'den küçük örneklerin \(h\) kütlesi payıdır. Aday eşikler şu koşulu sağlar (XGB (9)):</p>
+  \[ |r_k(s_{k,j}) - r_k(s_{k,j+1})| &lt; \epsilon, \qquad s_{k1} = \min_i x_{ik}, \quad s_{kl} = \max_i x_{ik} . \]
+  <p>Ardışık iki aday arasında kütlenin en çok \(\epsilon\) payı kalır; yaklaşık \(1/\epsilon\) aday çıkar. Kod (6. bölüm) \(\epsilon = 0{,}3;\ 0{,}1;\ 0{,}05\) için 5, 12 ve 22 aday sayar. Tek bir örneğin \(h\) payı \(\epsilon\)'u aşarsa koşul o noktada sağlanamaz; kod bu durumda yine bir sonraki değere ilerler.</p>
+  <p><strong>Eskiz (sketch).</strong> Büyük veride bu kuantilleri tam sıralamayla bulmak pahalıdır. Eşit ağırlıklı veri için kuantil eskizi (GK) vardır; ağırlıklı veri için yoktu. Makale ağırlıklı bir kuantil özeti önerir (Ek A): iki özeti hatası \(\max(\epsilon_1, \epsilon_2)\) olan tek özete birleştirme (merge) ve özeti \(b+1\) elemana indirip hatayı \(\epsilon + 1/b\)'ye çıkaran budama (prune). Bu iki işlem dağıtık ve akış hâlinde hesabı mümkün kılar. Kodumuz eskizi kurmaz; ağırlıklı kuantilleri tam sıralamayla hesaplar. Eskiz sıraları kendi yaklaşıklık hatasıyla (\(\epsilon_{\text{eskiz}}\)) verir; bu hata (9)'daki aday aralığından ayrıdır.</p>
+<figure>
+<svg viewBox="0 0 680 250" role="img" aria-label="Ağırlıklı ve ağırlıksız kuantil adayları: x 1'den 8'e, ilk dört örneğin h değeri 0,01, son dördününki 0,25">
+<path class="eksen" d="M40,150 L640,150"/>
+<rect class="zemin3" x="62" y="146" width="36" height="4"/>
+<rect class="zemin3" x="132" y="146" width="36" height="4"/>
+<rect class="zemin3" x="202" y="146" width="36" height="4"/>
+<rect class="zemin3" x="272" y="146" width="36" height="4"/>
+<rect class="zemin3" x="342" y="50" width="36" height="100"/>
+<rect class="zemin3" x="412" y="50" width="36" height="100"/>
+<rect class="zemin3" x="482" y="50" width="36" height="100"/>
+<rect class="zemin3" x="552" y="50" width="36" height="100"/>
+<text class="kucuk" x="80" y="168" text-anchor="middle">1</text>
+<text class="kucuk" x="150" y="168" text-anchor="middle">2</text>
+<text class="kucuk" x="220" y="168" text-anchor="middle">3</text>
+<text class="kucuk" x="290" y="168" text-anchor="middle">4</text>
+<text class="kucuk" x="360" y="168" text-anchor="middle">5</text>
+<text class="kucuk" x="430" y="168" text-anchor="middle">6</text>
+<text class="kucuk" x="500" y="168" text-anchor="middle">7</text>
+<text class="kucuk" x="570" y="168" text-anchor="middle">8</text>
+<text class="kucuk soluk" x="180" y="110" text-anchor="middle">h = 0,01 (emin örnekler)</text>
+<text class="kucuk soluk" x="465" y="42" text-anchor="middle">h = 0,25 (kararsız örnekler)</text>
+<path class="s1" d="M395,182 L395,60"/><path class="s1" d="M465,182 L465,60"/><path class="s1" d="M535,182 L535,60"/>
+<path class="s2" d="M185,182 L185,120" stroke-dasharray="5,4"/><path class="s2" d="M325,182 L325,120" stroke-dasharray="5,4"/>
+<text class="kucuk" x="40" y="200">h ağırlıklı (ε = 0,3): x &lt; 6, x &lt; 7, x &lt; 8</text>
+<text class="kucuk" x="40" y="220">ağırlıksız (ε = 0,3): x &lt; 3, x &lt; 5, x &lt; 7, x &lt; 8</text>
+<text class="kucuk soluk" x="40" y="240">sürekli çizgi: ağırlıklı aday; kesikli: ağırlıksız aday (x &lt; 7 ve x &lt; 8 ikisinde ortak)</text>
+</svg>
+<figcaption>Şekil 3. Ağırlıklı kuantil adayları; çubuk boyu \(h_i\). Dört emin örneğin toplam kütlesi \(0{,}04/1{,}04 = \%3{,}8\)'dir. Ağırlıklı adaylar kütlenin bulunduğu 5-8 arasına yerleşir; ağırlıksız adaylar iki adayı emin bölgeye harcar. Sayılar kodun 6. bölümündendir.</figcaption>
+</figure>
+
+  <h3>13. Sütun blokları, önbellek farkındalığı, paralel arama</h3>
+  <p><strong>Sütun bloğu</strong> (XGB §4.1). Ağaç öğrenmenin en pahalı işi veriyi sıralamaktır. XGBoost veriyi bellekte bloklara koyar. Blokta veri sıkıştırılmış sütun (CSC) biçimindedir; her sütun öznitelik değerine göre <em>bir kez</em> sıralanır. Bu düzen eğitimden önce kurulur, bütün ağaçlarda yeniden kullanılır.</p>
+  <ul>
+    <li>Kesin açgözlüde bütün veri tek bloktadır. Bir düzeydeki bütün yaprakların bölme araması <em>tek</em> doğrusal taramayla yapılır: tarama sırasında her girdinin hangi yaprakta olduğuna bakılır; istatistik o yaprağın toplamına eklenir.</li>
+    <li>Karmaşıklık (XGB §4.1): \(\|x\|_0\) eksik olmayan girdi sayısı, \(M\) ağaç, \(D\) en büyük derinlik. Özgün seyrekliğe duyarlı algoritma \(O(MD\|x\|_0 \ln N)\); blokla \(O(MD\|x\|_0 + \|x\|_0\ln N)\). (Makale \(K\) ve \(d\) yazar.) \(\ln N\) çarpanı yalnız bir kez ödenir. (Makale \(\log\) yazar; taban sabit çarpandır.)</li>
+    <li>Sütunlar birbirinden bağımsız taranır: <strong>paralel bölme araması</strong> öznitelikler üzerinden yapılır. Sütun alt örneklemesi blokta kolaydır: yalnız seçilen sütunlar taranır.</li>
+    <li>Yaklaşık algoritmada her blok satırların bir alt kümesidir; bloklar makinelere ya da diske dağılabilir. Kuantil bulma sıralı sütunda doğrusal tarama olur.</li>
+  </ul>
+  <p><strong>Önbellek farkındalığı</strong> (XGB §4.2). Sıralı sütunu tararken \(g_i, h_i\) satır numarasıyla dolaylı okunur: bellekte dağınık erişimdir. Toplama işlemi her okumayı bekler; istatistikler CPU önbelleğine sığmazsa her okuma önbellek ıskası olur. Çözüm: her iş parçacığı istatistikleri önce küçük bir ara belleğe toplu getirir (prefetch), sonra mini-batch hâlinde toplar. Büyük veride bu, kesin açgözlüyü yaklaşık iki kat hızlandırır (XGB Şekil 7). Yaklaşık algoritmada blok boyu \(2^{16}\) örnek seçilir: küçük blok paralelliği bozar, büyük blok önbelleğe sığmaz (Şekil 9). Kodun 7. bölümü dağınık erişimin maliyetini kabaca ölçer: \(4\times10^6\) elemanda rastgele indeksle okuma bitişik okumadan 2,0 kat yavaştır.</p>
+  <p>Dış bellek (out-of-core) için blok sıkıştırma ve parçalama (sharding) da vardır (§4.3); bu dersin kodu onu denemez.</p>
+
+  <h3>14. Büzülme, satır ve sütun alt örnekleme</h3>
+  <p>Düzenlileştirilmiş amaca ek iki teknik vardır (XGB §2.3):</p>
+  <ul>
+    <li><strong>Büzülme</strong> (shrinkage): her yeni ağacın ağırlıkları \(\eta\) ile çarpılır: \(F_t = F_{t-1} + \eta f_t\). Ders 0006'daki öğrenme oranıyla (learning rate) aynıdır (ESL (10.41)). Dökümdeki <code>leaf</code> değeri \(\eta w^*\)'dir. Küçük adım Taylor yaklaşımını da iyileştirir (3. bölüm).</li>
+    <li><strong>Satır alt örnekleme</strong> (<code>subsample</code>): her ağaç örneklerin rastgele bir payıyla kurulur (Ders 0006, stokastik gradient boosting).</li>
+    <li><strong>Sütun alt örnekleme</strong>: rastgele ormandan alınır (Ders 0005). xgboost'ta üç düzeyi vardır: ağaç başına (<code>colsample_bytree</code>), derinlik düzeyi başına (<code>colsample_bylevel</code>), düğüm başına (<code>colsample_bynode</code>). Makaleye göre kullanıcılar sütun alt örneklemesini satır alt örneklemesinden daha etkili bulur; ayrıca paralel algoritmayı hızlandırır. Makalenin Higgs deneyinde ise az sayıda önemli öznitelik olduğu için sütun alt örneklemesi biraz kötüleştirir (§6.3). Etki veriye bağlıdır.</li>
+  </ul>
+  <p>xgboost 3.4.1'de <code>colsample_bynode</code> <code>tree_method="exact"</code> ile çalışmaz; hata verir (kod, 8. bölüm). Yaklaşık yöntemler ve histogram yöntemi (Ders 0008) onu destekler.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Ders 0006'nın verisi: \(x = (1, 2, 3, 4, 5, 6)\), \(y = (0, 1, 0, 1, 1, 1)\), log-kayıp. Başlangıç <code>base_score=0.5</code>: \(p_0 = 0{,}5\), \(F_0 = \ln(0{,}5/0{,}5) = 0\). \(\lambda = 1\), \(\gamma = 0\), tek bölme (derinlik 1).</p>
+
+  <h3>Adım 1: \(g_i\) ve \(h_i\)</h3>
+  <ul>
+    <li>\(g_i = p_0 - y_i = 0{,}5 - y_i\): \(g = (0{,}5;\ -0{,}5;\ 0{,}5;\ -0{,}5;\ -0{,}5;\ -0{,}5)\).</li>
+    <li>\(h_i = p_0(1-p_0) = 0{,}25\), her örnekte.</li>
+    <li>\(G = 0{,}5 - 0{,}5 + 0{,}5 - 0{,}5 - 0{,}5 - 0{,}5 = -1\). \(H = 6 \cdot 0{,}25 = 1{,}5\).</li>
+    <li>Tek yaprak: \(w^* = -(-1)/(1{,}5 + 1) = 0{,}4\). Puan \(G^2/(H+\lambda) = 1/2{,}5 = 0{,}4\).</li>
+  </ul>
+
+  <h3>Adım 2: beş eşiğin kazancı</h3>
+  <p>Eşik \(s\), \(x &lt; s\) solda. \(G_R = G - G_L\), \(H_R = H - H_L\). Kazanç ½'siz: \(G_L^2/(H_L+1) + G_R^2/(H_R+1) - 0{,}4\).</p>
+  <table>
+    <tr><th>\(s\)</th><th>\(G_L\)</th><th>\(H_L\)</th><th>\(G_R\)</th><th>\(H_R\)</th><th>\(\frac{G_L^2}{H_L+1}\)</th><th>\(\frac{G_R^2}{H_R+1}\)</th><th>kazanç</th><th>½ kazanç</th></tr>
+    <tr><td>1,5</td><td>0,5</td><td>0,25</td><td>−1,5</td><td>1,25</td><td>0,25/1,25 = 0,2</td><td>2,25/2,25 = 1</td><td>0,8</td><td>0,4</td></tr>
+    <tr><td>2,5</td><td>0</td><td>0,5</td><td>−1</td><td>1</td><td>0</td><td>1/2 = 0,5</td><td>0,1</td><td>0,05</td></tr>
+    <tr><td>3,5</td><td>0,5</td><td>0,75</td><td>−1,5</td><td>0,75</td><td>0,25/1,75 = 0,142857</td><td>2,25/1,75 = 1,285714</td><td><strong>1,028571</strong></td><td>0,514286</td></tr>
+    <tr><td>4,5</td><td>0</td><td>1</td><td>−1</td><td>0,5</td><td>0</td><td>1/1,5 = 0,666667</td><td>0,266667</td><td>0,133333</td></tr>
+    <tr><td>5,5</td><td>−0,5</td><td>1,25</td><td>−0,5</td><td>0,25</td><td>0,25/2,25 = 0,111111</td><td>0,25/1,25 = 0,2</td><td>−0,088889</td><td>−0,044444</td></tr>
+  </table>
+  <p>Örnek satır, \(s = 3{,}5\): sol \(\{1,2,3\}\), \(G_L = 0{,}5 - 0{,}5 + 0{,}5 = 0{,}5\), \(H_L = 0{,}75\). Sağ \(G_R = -1 - 0{,}5 = -1{,}5\), \(H_R = 0{,}75\). Kazanç \(0{,}142857 + 1{,}285714 - 0{,}4 = 1{,}028571\). En iyi eşik 3,5'tir. Eşik 5,5'in kazancı negatiftir: \(\lambda\) freni (Matematik, bölüm 6).</p>
+
+  <h3>Adım 3: yaprak ağırlıkları ve amaç</h3>
+  <ul>
+    <li>\(w_L^* = -0{,}5/1{,}75 = -0{,}285714\). \(w_R^* = 1{,}5/1{,}75 = 0{,}857143\).</li>
+    <li>XGB (6): tek yaprak \(-\tfrac12\cdot 0{,}4 = -0{,}2\). Bölünmüş \(-\tfrac12(0{,}142857 + 1{,}285714) = -0{,}714286\). Fark \(0{,}514286\) = ½ kazanç. (7) ile aynı.</li>
+    <li>Gerçek kayıpla karşılaştır (\(\eta = 1\)): ikinci dereceden amaç değişimi \(-0{,}714286\); gerçek değişim (log-kayıp + \(\tfrac12\lambda\|w\|^2\)) \(-0{,}722432\). Tek yaprakta \(-0{,}200000\) ve \(-0{,}200792\). Yaklaşım iyidir, çünkü adımlar küçüktür.</li>
+  </ul>
+  <p>Şekil 4 sol paneli sağ yaprağın parabolünü gerçek kayıpla çizer. \(\lambda = 0\) iken gerçek kaybın en küçüğü sonsuzdadır: yaprakta hep \(y = 1\) var, kayıp \(w \to \infty\)'da azalmaya devam eder. Parabol ise \(w = 2\)'de durur. \(\lambda = 1\) gerçek amaca da sonlu bir en küçük verir; parabol onu iyi yaklaşıklar.</p>
+
+  <h3>Adım 4: xgboost dökümü</h3>
+  <p>\(\eta = 0{,}3\). Döküm satırı: <code>0:[f0&lt;3.5] yes=1,no=2,missing=1,gain=1.02857149,cover=1.5</code>; yapraklar <code>leaf=-0.0857142955,cover=0.75</code> ve <code>leaf=0.257142872,cover=0.75</code>.</p>
+  <ul>
+    <li><code>gain</code> = 1,028571: ½'siz kazanç.</li>
+    <li><code>cover</code> = \(H\): kök 1,5, yapraklar 0,75.</li>
+    <li><code>leaf</code> = \(\eta w^*\): \(0{,}3\cdot(-0{,}285714) = -0{,}0857143\) ve \(0{,}3\cdot 0{,}857143 = 0{,}2571429\). Farklar float32 yuvarlamasıdır.</li>
+    <li><code>missing=1</code>: sütunda eksik yok; yalnız azalan tarama yapıldı; varsayılan yön sol.</li>
+  </ul>
+
+  <h3>Adım 5: <code>min_child_weight</code> ve <code>gamma</code></h3>
+  <ul>
+    <li><code>min_child_weight=1</code> (varsayılan): her çocuk \(H \ge 1\), yani en az 4 örnek ister. 6 örnek bölünemez. Döküm: tek yaprak <code>leaf=0.120000005</code> = \(0{,}3\cdot0{,}4\).</li>
+    <li><code>min_child_weight=0.75</code>: yalnız \(s = 3{,}5\) (\(H_L = H_R = 0{,}75\)) geçerlidir; aynı bölme çıkar.</li>
+    <li><code>gamma=0.9</code>: \(1{,}0286 &gt; 0{,}9\), bölme kalır. <code>gamma=1.1</code>: budanır. Makalenin ölçeğinde (½ kazanç = 0,5143) her iki \(\gamma\) da bölmeyi budardı. xgboost'un <code>gamma</code>'sı ½'siz kazançla karşılaştırılır.</li>
+  </ul>
+
+  <h3>Adım 6: ağırlıklı kuantil adayları</h3>
+  <p>\(x = 1, \dots, 8\); \(h = (0{,}01;\ 0{,}01;\ 0{,}01;\ 0{,}01;\ 0{,}25;\ 0{,}25;\ 0{,}25;\ 0{,}25)\); \(\sum h = 1{,}04\); \(\epsilon = 0{,}3\).</p>
+  <ul>
+    <li>Sıralar: \(r(z) = \sum_{x &lt; z} h / 1{,}04\). \(r(1) = 0\), \(r(5) = 0{,}04/1{,}04 = 0{,}0385\), \(r(6) = 0{,}29/1{,}04 = 0{,}2788\), \(r(7) = 0{,}54/1{,}04 = 0{,}5192\), \(r(8) = 0{,}79/1{,}04 = 0{,}7596\).</li>
+    <li>Ağırlıklı açgözlü seçim: 1'den başla. \(r &lt; 0 + 0{,}3\) olan en uzak değer 6'dır (\(r = 0{,}2788\)). 6'dan: \(r &lt; 0{,}5788\) olan en uzak 7. 7'den: \(r &lt; 0{,}8192\) olan en uzak 8. Adaylar \(\{1, 6, 7, 8\}\). \(x &lt; 1\) boş bölmedir; işe yarayan eşikler \(x &lt; 6, 7, 8\).</li>
+    <li>Ağırlıksız (her \(h = 1\)): sıra \(r = 0;\ 0{,}125;\ \dots;\ 0{,}875\). Adım 0,25'lik iki değer atlar: adaylar \(\{1, 3, 5, 7, 8\}\).</li>
+    <li>Ağırlıksız adayların \(h\) sıraları \(0;\ 0{,}0192;\ 0{,}0385;\ 0{,}5192;\ 0{,}7596\)'dır: 5 ile 7 arasında \(0{,}48\) kütle kalır; (9) koşulu bozulur. Kod aynı sayıları basar.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-2/kod/0007_xgboost_ikinci_derece.py</code>. Çalıştırma: <code>asama-2\.venv\Scripts\python.exe asama-2\kod\0007_xgboost_ikinci_derece.py</code>. Yalnız CPU, yaklaşık 45 saniye. Tohumlar sabit (<code>default_rng(2)</code> … <code>default_rng(9)</code>). Ortam: Python 3.12, NumPy 2.5.5, SciPy 1.18.1, scikit-learn 1.9.1, Matplotlib 3.11.2, xgboost 3.4.1.</p>
+  <p><strong>Ağaç.</strong> <code>XGBAgaci</code>, Ders 0004/0006'daki ağacın aynısıdır: düğümler dizilerde tutulur, büyütme yinelemelidir, <code>apply</code> örnekleri yapraklara indirir. Başka dersin dosyası içe aktarılmaz; arayüz bu dosyada yeniden kurulur. Değişen yalnız şunlardır:</p>
+  <ul>
+    <li><code>fit(X, g, h)</code>: hedef yerine \(g\) ve \(h\) alır. Her düğümde <code>G</code>, <code>H</code> saklanır (dökümdeki <code>cover</code> = <code>H</code>).</li>
+    <li><code>_puan(G, H)</code> = \(G^2/(H+\lambda)\). <code>_agirlik(G, H)</code> = \(-G/(H+\lambda)\); \(H\) <code>min_child_weight</code>'ın altındaysa 0 (xgboost kuralı).</li>
+    <li><code>_oznitelik_bolme(x, g, h, G, H, j)</code>: tek öznitelikte en iyi bölme. Satır satır:
+      <ul>
+        <li><code>var = ~np.isnan(x)</code>: eksik olmayanlar. Yalnız onlar sıralanır (<code>argsort</code>, <code>kind="stable"</code>).</li>
+        <li>Kesin modda aday konumlar <code>kL</code>: iki komşu değerin farklı olduğu yerler; solda <code>kL</code> örnek kalır. Eşik float32 orta noktadır: <code>(xs[kL-1] + xs[kL]) * F32(0.5)</code>.</li>
+        <li>Yaklaşık modda adaylar <code>kuantil_aday</code>'dan gelir; <code>np.searchsorted(xs, s, side="left")</code>, \(x &lt; s\) olan örnek sayısını verir.</li>
+        <li><code>cG, cH</code>: başına 0 eklenmiş önek toplamları; <code>cG[kL]</code> soldaki var olanların \(g\) toplamıdır.</li>
+        <li><code>Gm, Hm = G - cG[-1], H - cH[-1]</code>: eksiklerin toplamı; hiç gezilmeden bulunur.</li>
+        <li>İleri tarama (eksikler sağa) yalnız eğitim sütununda eksik varsa eklenir; geri tarama (eksikler sola) her zaman eklenir. Geri taramada diziler <code>[::-1]</code> ile ters çevrilir: xgboost'un değerlendirme sırası budur. Eksik varsa uç aday dizinin sonuna eklenir.</li>
+        <li><code>gecerli</code>: iki çocukta da \(H \ge\) <code>mcw</code>. Geçersiz adayın kazancı \(-\infty\).</li>
+        <li><code>np.argmax</code> eşitlikte ilk konumu verir; yön ancak kesin iyileşmede değişir. İkisi de xgboost'un eşitlik kuralıdır.</li>
+      </ul></li>
+    <li><code>_buyut</code>: öznitelikleri sırayla dener; kazanç <code>RT_EPS</code> = \(10^{-6}\)'yı aşmazsa yaprak bırakır. Sol kümeyi <code>np.where(np.isnan(x), vsol, x &lt; esik)</code> ile ayırır: eksikler varsayılan yöne.</li>
+    <li><code>_buda</code>: iki çocuğu yaprak ve kazancı \(\gamma\)'dan küçük düğümü yaprak yapar; değişiklik bitene dek yineler (xgboost'un <code>prune</code> güncelleyicisi).</li>
+  </ul>
+  <p><strong>Diğer parçalar.</strong></p>
+  <ul>
+    <li><code>gradyan_hessian(y, F)</code>: xgboost gibi float32 \(p\), \(g = p - y\), \(h = \max(p(1-p), 10^{-16})\).</li>
+    <li><code>kuantil_aday(x, h, eps, agirlikli)</code>: (8)-(9). <code>np.unique(..., return_index=True)</code> farklı değerleri ve ilk konumlarını verir; <code>r</code> her farklı değerin sırasıdır. Döngü her adımda <code>np.searchsorted(r, r[i] + eps) - 1</code> ile \(r(u_j) &lt; r(u_i)+\epsilon\) olan en uzak değeri seçer. <code>max(j, i + 1)</code>: tek değerin ağırlığı \(\epsilon\)'u aşsa da ilerler.</li>
+    <li><code>XGBoost</code>: Ders 0006'daki <code>GradientBoosting</code> döngüsünün ikinci dereceden hâli. Her adımda \(g, h\); ağaç; yapraklar \(\eta\) ile çarpılır (dökümdeki <code>leaf</code>); \(F\) float32 tutulur. <code>base_score=0.5</code> → \(F_0 = 0\).</li>
+    <li><code>xgb_egit</code>: <code>base_score=0.5</code>, <code>tree_method="exact"</code>, <code>nthread=1</code> açıkça verilir. <code>dokum</code>: JSON döküm. <code>karsilastir</code>: iki ağacı kökten başlayıp <code>yes</code>/<code>no</code> dallarıyla birlikte iner; öznitelik ya da varsayılan yön farklıysa "yapı farkı" sayar; eşik, kazanç (göreli), cover ve yaprak farklarının en büyüğünü tutar.</li>
+    <li><code>blok_agac</code> (7. bölüm): sütun bloğu. <code>sirali[j]</code> eğitimden önce bir kez hesaplanır. Her düzeyde her öznitelik için: bloğun sırası düğüm numarasına göre kararlı gruplanır (<code>int16</code> anahtarda NumPy kararlı sıralaması taban sıralamasıdır, \(O(N)\)); grup içinde \(x\) sırası korunur. <code>np.searchsorted(nd, np.arange(n_d))</code> grup başlarını verir; grup içi önek toplamı = toplam önek − grup başından önceki önek. Bir düzeydeki bütün düğümlerin adayları tek geçişte hesaplanır.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Elle örnek: kazanç tablosu, \(w^*\), (6), <code>XGBAgaci</code>, beş xgboost ayarı (<code>min_child_weight</code> ve <code>gamma</code>), ikinci dereceden ve gerçek amaç değişimi.</li>
+    <li>\(g, h\) sonlu farkla; tam kare özdeşliği; dört adım boyunda Taylor hatası.</li>
+    <li>ESL (10.2) verisi (\(N = 2000\), %10 etiket gürültüsü, 10 öznitelik), 20 ağaç, iki ayar: (derinlik 4, \(\lambda = 1\), \(\gamma = 0\), mcw 1) ve (derinlik 5, \(\lambda = 5\), \(\gamma = 2\), mcw 3). Her düğüm karşılaştırılır; test marjı farkı eşik \(10^{-5}\).</li>
+    <li>XOR'da \(\gamma\) budaması; kare kayıpta <code>min_child_weight</code> = örnek sayısı ve \(w^*\) = artık ortalaması.</li>
+    <li>\(x_0..x_4\)'te eksik değer (oran 0,155; \(|x| &gt; 1{,}5\) iken eksik olma olasılığı yüksek, yani eksiklik \(y\) ile ilişkili). 20 ağaçta yapı ve yön karşılaştırması.</li>
+    <li>Yaklaşık bölme: kesin, global ve yerel öneri, ağırlıklı ve ağırlıksız adaylar; 60 ağaç, \(N = 4000\); ayrıca 30. adımdan sonra kökte kazanç oranları.</li>
+    <li>Sütun bloğu ile düğüm başına sıralamanın süresi ve aynı ağaç; dağınık erişim; xgboost <code>nthread</code>.</li>
+    <li>Satır ve sütun alt örnekleme: 10 bilgili + 20 gürültü özniteliği, \(\eta = 0{,}1\), derinlik 6, 400 ağaç.</li>
+  </ol>
+<pre><code>"""Ders 0007 — XGBoost: ikinci dereceden amaç ve bölme (xgboost_ikinci_derece).
+
+Bölümler:
+  1. Elle örnek: x = 1..6, y = (0, 1, 0, 1, 1, 1), log-kayıp, p0 = 0,5; g, h, kazanç tablosu,
+     w*, amaç değeri; xgboost (tree_method="exact") dökümüyle karşılaştırma; min_child_weight ve gamma
+  2. Log-kayıp: g = p - y, h = p(1-p) sonlu farkla; ikinci dereceden açılımın hatası;
+     amacın ağırlıklı kare kayıp yazımı (h ağırlık, -g/h etiket)
+  3. Sıfırdan XGBoost (Ders 0006 iskeleti + ikinci dereceden kazanç ve yaprak ağırlığı) ile
+     xgboost exact: ilk ağacın bölmeleri, kazanç, cover, yaprak; bütün ağaçlar; tahmin farkı
+  4. Gamma: büyütmeden sonra alttan budama (XOR); kare kayıpta h = 1 ve cover = örnek sayısı
+  5. Seyrekliğe duyarlı bölme: eksik değer için öğrenilen varsayılan yön; xgboost ile karşılaştırma
+  6. Yaklaşık bölme: h ağırlıklı kuantil adayları; global ve yerel öneri; ağırlıksız adaylar
+  7. Sütun bloğu: bir kez sıralama + seviye seviye doğrusal tarama; aynı ağaç, süre;
+     dağınık bellek erişimi; xgboost iş parçacığı sayısı
+  8. Satır ve sütun alt örnekleme (xgboost): doğrulama log-kaybı
+Yalnız CPU, tohum sabit. Grafikler PNG (kod/cikti/0007_*.png).
+"""
+import json
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")                      # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+import xgboost as xgb
+from scipy import stats
+from sklearn.metrics import roc_auc_score
+
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+np.set_printoptions(precision=6, suppress=True)
+BASLA = time.perf_counter()
+RT_EPS = 1e-6                              # xgboost kRtEps: kazanç bundan büyükse bölünür
+F32 = np.float32
+
+
+# ---------------------------------------------------------------- log-kayıp, g ve h
+def sigmoid(F):
+    """xgboost gibi float32: 1 / (1 + exp(-F))."""
+    F = np.asarray(F, dtype=F32)
+    return F32(1) / (F32(1) + np.exp(-F))
+
+
+def log_kayip(y, F):
+    """Örnek başına l(y, F) = ln(1 + e^F) - y F (F: log-odds, Ders 0003)."""
+    F = np.asarray(F, dtype=float)
+    return np.logaddexp(0.0, F) - y * F
+
+
+def gradyan_hessian(y, F):
+    """g = dl/dF = p - y, h = d2l/dF2 = p(1 - p); xgboost gibi float32 ve h &gt;= 1e-16."""
+    p = sigmoid(F)
+    g = p - y.astype(F32)
+    h = np.maximum(p * (F32(1) - p), F32(1e-16))
+    return g.astype(float), h.astype(float)
+
+
+# ---------------------------------------------------------------- XGBoost ağacı (Ders 0006 iskeleti)
+class XGBAgaci:
+    """Ders 0004/0006'daki ağacın aynısı; y yerine (g, h) alır.
+
+    Ders 0006'dan farklar (yalnız bunlar):
+      - bölme puanı: G_L^2/(H_L+lam) + G_R^2/(H_R+lam) - G^2/(H+lam)   (XGB (7), 1/2 çarpansız)
+      - yaprak değeri: w* = -G/(H+lam)                                (XGB (5))
+      - min_child_weight: her çocukta sum h &gt;= mcw
+      - eksik değer (NaN): Algoritma 3, varsayılan yön öğrenilir
+      - gamma: büyütmeden sonra alttan budama (kazanç &lt; gamma ise iki yaprağı birleştir)
+      - adaylar: None ise kesin açgözlü (Algoritma 1); "global"/"yerel" ise yaklaşık (Algoritma 2)
+    Bölme kuralı xgboost gibi: x &lt; eşik ise sol. Eşik float32 orta nokta.
+    """
+
+    def __init__(self, max_derinlik=3, lam=1.0, gamma=0.0, mcw=1.0, adaylar=None, eps=0.3,
+                 agirlikli=True, eksik_var=None):
+        self.max_derinlik, self.lam, self.gamma, self.mcw = max_derinlik, lam, gamma, mcw
+        self.adaylar, self.eps, self.agirlikli = adaylar, eps, agirlikli
+        self.eksik_var = eksik_var         # öznitelik başına: eğitim sütununda NaN var mı
+
+    # --- düğüm istatistikleri
+    def _puan(self, G, H):
+        return G * G / (H + self.lam)
+
+    def _agirlik(self, G, H):
+        return 0.0 if H &lt; self.mcw or H &lt;= 0 else -G / (H + self.lam)
+
+    def fit(self, X, g, h):
+        X = np.asarray(X, dtype=F32)
+        if self.eksik_var is None:
+            self.eksik_var = np.isnan(X).any(axis=0)
+        alanlar = ("oz", "esik", "sol", "sag", "vsol", "kazanc", "G", "H", "w")
+        for ad in alanlar:
+            setattr(self, ad, [])
+        self.global_aday = None
+        if self.adaylar == "global":       # ağaç başına bir kez öner (XGB §3.2)
+            self.global_aday = [kuantil_aday(X[:, j], h, self.eps, self.agirlikli) for j in range(X.shape[1])]
+        self._buyut(X, g, h, np.arange(len(g)), 0)
+        for ad in alanlar:
+            setattr(self, ad, np.array(getattr(self, ad)))
+        self._buda()
+        return self
+
+    def _yeni(self, G, H):
+        for ad, v in (("oz", -1), ("esik", F32(0)), ("sol", -1), ("sag", -1), ("vsol", True),
+                      ("kazanc", 0.0), ("G", G), ("H", H), ("w", self._agirlik(G, H))):
+            getattr(self, ad).append(v)
+        return len(self.oz) - 1
+
+    def _oznitelik_bolme(self, x, g, h, G, H, j):
+        """Tek öznitelikte en iyi (kazanç, eşik, varsayılan sol mu). Algoritma 1 ve 3."""
+        var = ~np.isnan(x)
+        sira = np.argsort(x[var], kind="stable")
+        xs, gs, hs = x[var][sira], g[var][sira], h[var][sira]
+        n = len(xs)
+        kok = self._puan(G, H)
+        en_iyi = (-np.inf, F32(0), True)
+        if n == 0:
+            return en_iyi
+        if self.adaylar is None:           # kesin: her farklı komşu çifti arası
+            kL = np.flatnonzero(xs[1:] != xs[:-1]) + 1          # solda kL örnek
+            esik = (xs[kL - 1] + xs[kL]) * F32(0.5)
+        else:                              # yaklaşık: yalnız önerilen eşikler (x &lt; s solda)
+            s = self.global_aday[j] if self.adaylar == "global" else kuantil_aday(xs, hs, self.eps, self.agirlikli)
+            kL = np.searchsorted(xs, s, side="left")
+            tut = (kL &gt; 0) &amp; (kL &lt; n)
+            kL, esik = kL[tut], s[tut]
+        cG, cH = np.concatenate([[0.0], np.cumsum(gs)]), np.concatenate([[0.0], np.cumsum(hs)])
+        Gm, Hm = G - cG[-1], H - cH[-1]    # eksik değerli örneklerin toplamı
+        uc = self.eksik_var[j] and self.adaylar is None
+        yonler = []
+        if self.eksik_var[j]:              # ileri tarama (küçükten büyüğe): eksikler sağa
+            GL, HL, es = cG[kL], cH[kL], esik
+            if uc:                         # uç aday: var olanların hepsi solda, eksikler sağda
+                GL, HL = np.append(GL, cG[-1]), np.append(HL, cH[-1])
+                es = np.append(es, F32(xs[-1] + (np.abs(xs[-1]) + F32(RT_EPS))))
+            yonler.append((False, GL, HL, es))
+        # geri tarama (büyükten küçüğe): eksikler sola; sol = küçük değerler + eksikler
+        GL, HL, es = (cG[kL] + Gm)[::-1], (cH[kL] + Hm)[::-1], esik[::-1]
+        if uc:                             # uç aday: var olanların hepsi sağda, eksikler solda
+            GL, HL = np.append(GL, Gm), np.append(HL, Hm)
+            es = np.append(es, F32(xs[0] - (np.abs(xs[0]) + F32(RT_EPS))))
+        yonler.append((True, GL, HL, es))
+        for vsol, GL, HL, es in yonler:    # diziler xgboost'un değerlendirme sırasında
+            if len(GL) == 0:
+                continue
+            GR, HR = G - GL, H - HL
+            gecerli = (HL &gt;= self.mcw) &amp; (HR &gt;= self.mcw)
+            kaz = np.where(gecerli, self._puan(GL, HL) + self._puan(GR, HR) - kok, -np.inf)
+            k = int(np.argmax(kaz))        # eşitlikte ilk değerlendirilen kalır
+            if kaz[k] &gt; en_iyi[0]:         # yalnız kesin iyileşme yönü değiştirir
+                en_iyi = (float(kaz[k]), F32(es[k]), vsol)
+        return en_iyi
+
+    def _buyut(self, X, g, h, idx, derinlik):
+        G, H = g[idx].sum(), h[idx].sum()
+        dugum = self._yeni(G, H)
+        if derinlik &gt;= self.max_derinlik:
+            return dugum
+        en_iyi = (-np.inf, -1, F32(0), True)
+        for j in range(X.shape[1]):
+            kaz, esik, vsol = self._oznitelik_bolme(X[idx, j], g[idx], h[idx], G, H, j)
+            if kaz &gt; en_iyi[0]:            # eşitlikte küçük numaralı öznitelik kalır
+                en_iyi = (kaz, j, esik, vsol)
+        kaz, j, esik, vsol = en_iyi
+        if j &lt; 0 or not kaz &gt; RT_EPS:      # xgboost: kazanç &gt; kRtEps değilse yaprak
+            return dugum
+        x = X[idx, j]
+        sol_mu = np.where(np.isnan(x), vsol, x &lt; esik)
+        self.oz[dugum], self.esik[dugum], self.vsol[dugum], self.kazanc[dugum] = j, esik, vsol, kaz
+        self.sol[dugum] = self._buyut(X, g, h, idx[sol_mu], derinlik + 1)
+        self.sag[dugum] = self._buyut(X, g, h, idx[~sol_mu], derinlik + 1)
+        return dugum
+
+    def _buda(self):
+        """Alttan budama: iki çocuğu yaprak ve kazancı &lt; gamma olan düğüm yaprak olur; tekrar et."""
+        degisti = True
+        while degisti:
+            degisti = False
+            for t in range(len(self.oz)):
+                if self.oz[t] &lt; 0:
+                    continue
+                if self.oz[self.sol[t]] &lt; 0 and self.oz[self.sag[t]] &lt; 0 and self.kazanc[t] &lt; self.gamma:
+                    self.oz[t], self.sol[t], self.sag[t] = -1, -1, -1
+                    degisti = True
+
+    def apply(self, X):
+        X = np.asarray(X, dtype=F32)
+        dugum = np.zeros(len(X), dtype=int)
+        while True:
+            ic = self.oz[dugum] &gt;= 0
+            if not ic.any():
+                return dugum
+            d = dugum[ic]
+            x = X[ic, self.oz[d]]
+            git_sol = np.where(np.isnan(x), self.vsol[d], x &lt; self.esik[d])
+            dugum[ic] = np.where(git_sol, self.sol[d], self.sag[d])
+
+    def predict(self, X):
+        return self.w[self.apply(X)]
+
+    def yaprak_sayisi(self):
+        return int(np.sum(self.oz &lt; 0) - np.sum(self._kopuk()))
+
+    def _kopuk(self):
+        """Budamayla ağaçtan kopan düğümler (kökten ulaşılamayan)."""
+        ulasilir = np.zeros(len(self.oz), dtype=bool)
+        yigin = [0]
+        while yigin:
+            t = yigin.pop()
+            ulasilir[t] = True
+            if self.oz[t] &gt;= 0:
+                yigin += [self.sol[t], self.sag[t]]
+        return ~ulasilir
+
+
+def kuantil_aday(x, h, eps, agirlikli=True):
+    """h ağırlıklı kuantil adayları (XGB (8)-(9)).
+
+    r(z) = sum_{x&lt;z} h / sum h  (8). Adaylar en küçük değerden başlar, en büyük değerde biter;
+    ardışık iki adayın sıra farkı eps'ten küçüktür (9): her adımda r(s_son) + eps'i aşmayan
+    en uzak değer seçilir. Eskiz (sketch) veri yapısı yerine tam sıralama kullanılır; eskiz
+    sıraları kendi yaklaşıklık hatasıyla verir; bu hata (9)'daki eps'ten ayrıdır. Bölme kuralı: x &lt; s ise sol.
+    """
+    var = ~np.isnan(x)
+    x, w = x[var], (h[var] if agirlikli else np.ones(var.sum()))
+    if len(x) == 0:
+        return np.array([], dtype=F32)
+    sira = np.argsort(x, kind="stable")
+    xs, ws = x[sira], w[sira]
+    u, ilk = np.unique(xs, return_index=True)               # farklı değerler, ilk konumları
+    r = np.concatenate([[0.0], np.cumsum(ws)])[ilk] / ws.sum()   # r(u_i) = sum_{x&lt;u_i} h / sum h
+    sec, i = [0], 0
+    while i &lt; len(u) - 1:
+        j = int(np.searchsorted(r, r[i] + eps, side="left")) - 1  # r(u_j) &lt; r(u_i) + eps olan en büyük j
+        i = max(j, i + 1)                  # tek değerin ağırlığı eps'i aşsa da ilerle
+        sec.append(i)
+    return u[sec].astype(F32)
+
+
+class XGBoost:
+    """İkinci dereceden boosting (XGB §2.2): her adımda g, h; ağaç; F += eta * w."""
+
+    def __init__(self, M=10, eta=0.3, base_score=0.5, alt_orn=1.0, tohum=0, **agac_ayar):
+        self.M, self.eta, self.F0 = M, eta, np.log(base_score / (1 - base_score))
+        self.alt_orn, self.tohum, self.agac_ayar = alt_orn, tohum, agac_ayar
+
+    def fit(self, X, y, X_test=None, y_test=None):
+        rng = np.random.default_rng(self.tohum)
+        X = np.asarray(X, dtype=F32)
+        eksik_var = np.isnan(X).any(axis=0)
+        F = np.full(len(y), self.F0, dtype=F32)                 # xgboost gibi float32 marj
+        Ft = None if X_test is None else np.full(len(X_test), self.F0, dtype=F32)
+        self.agaclar, self.egitim_kaybi, self.test_auc = [], [], []
+        for _ in range(self.M):
+            g, h = gradyan_hessian(y, F)                         # XGB (3): g_i, h_i
+            sec = np.arange(len(y))
+            if self.alt_orn &lt; 1.0:
+                sec = np.sort(rng.choice(len(y), int(self.alt_orn * len(y)), replace=False))
+            agac = XGBAgaci(eksik_var=eksik_var, **self.agac_ayar).fit(X[sec], g[sec], h[sec])
+            agac.w = (F32(self.eta) * agac.w.astype(F32)).astype(F32)   # döküm "leaf" = eta * w*
+            F = (F + agac.predict(X)).astype(F32)
+            self.agaclar.append(agac)
+            self.egitim_kaybi.append(log_kayip(y, F).mean())
+            if Ft is not None:
+                Ft = (Ft + agac.predict(X_test)).astype(F32)
+                self.test_auc.append(roc_auc_score(y_test, Ft))
+        return self
+
+    def karar(self, X):
+        F = np.full(len(X), self.F0, dtype=F32)
+        for a in self.agaclar:
+            F = (F + a.predict(X)).astype(F32)
+        return F
+
+
+# ---------------------------------------------------------------- xgboost dökümü
+def xgb_egit(X, y, M, **ayar):
+    p = dict(objective="binary:logistic", tree_method="exact", base_score=0.5, eta=0.3,
+             max_depth=3, reg_lambda=1.0, gamma=0.0, min_child_weight=1.0, nthread=1, seed=0)
+    p.update(ayar)
+    return xgb.train(p, xgb.DMatrix(X, label=y, missing=np.nan), M)
+
+
+def dokum(booster):
+    return [json.loads(t) for t in booster.get_dump(with_stats=True, dump_format="json")]
+
+
+def karsilastir(agac, d, t=0, sonuc=None):
+    """Benim ağacım (düğüm t) ile xgboost JSON düğümü d'yi yinelemeli karşılaştır.
+
+    sonuc: düğüm sayısı, yapı farkı, en büyük |kazanç|, |cover|, |yaprak| farkı (göreli kazanç).
+    """
+    if sonuc is None:
+        sonuc = dict(dugum=0, yapi=0, kazanc=0.0, cover=0.0, yaprak=0.0, esik=0.0)
+    sonuc["dugum"] += 1
+    sonuc["cover"] = max(sonuc["cover"], abs(agac.H[t] - d["cover"]))
+    if "leaf" in d or agac.oz[t] &lt; 0:
+        if not ("leaf" in d and agac.oz[t] &lt; 0):
+            sonuc["yapi"] += 1
+            return sonuc
+        sonuc["yaprak"] = max(sonuc["yaprak"], abs(float(agac.w[t]) - d["leaf"]))
+        return sonuc
+    j = int(d["split"][1:])
+    vsol = d["missing"] == d["yes"]
+    if j != agac.oz[t] or vsol != bool(agac.vsol[t]):
+        sonuc["yapi"] += 1
+        return sonuc
+    sonuc["esik"] = max(sonuc["esik"], abs(float(agac.esik[t]) - d["split_condition"]))
+    sonuc["kazanc"] = max(sonuc["kazanc"], abs(agac.kazanc[t] - d["gain"]) / max(1.0, abs(d["gain"])))
+    cocuk = {c["nodeid"]: c for c in d["children"]}
+    karsilastir(agac, cocuk[d["yes"]], agac.sol[t], sonuc)
+    karsilastir(agac, cocuk[d["no"]], agac.sag[t], sonuc)
+    return sonuc
+
+
+def esl_10_2(N, rng, gurultu=0.0):
+    """ESL (10.2): X ~ N(0, I_10), y = 1 eğer sum x_j^2 &gt; chi2_10(0.5) (Ders 0006'daki üreteç)."""
+    X = rng.normal(size=(N, 10)).astype(F32)
+    y = (np.sum(X.astype(float) ** 2, axis=1) &gt; stats.chi2.ppf(0.5, 10)).astype(float)
+    cevir = rng.random(N) &lt; gurultu
+    y[cevir] = 1 - y[cevir]
+    return X, y
+
+
+# ===================================================================== 1. Elle örnek
+print("=== 1. Elle örnek: x = 1..6, y = (0, 1, 0, 1, 1, 1), log-kayıp, base_score = 0.5 ===")
+x6 = np.arange(1.0, 7.0, dtype=F32).reshape(-1, 1)
+y6 = np.array([0.0, 1.0, 0.0, 1.0, 1.0, 1.0])
+lam = 1.0
+g6, h6 = gradyan_hessian(y6, np.zeros(6))
+G, H = g6.sum(), h6.sum()
+print("g = p - y =", g6, " h = p(1-p) =", h6)
+print(f"G = {G:.6f}  H = {H:.6f}  G^2/(H+lam) = {G**2/(H+lam):.6f}  tek yaprak w* = {-G/(H+lam):.6f}")
+print("eşik   G_L     H_L    G_R     H_R    G_L^2/(H_L+l)  G_R^2/(H_R+l)  kazanç(1/2 yok)  XGB (7) (1/2 var)")
+for k in range(1, 6):
+    GL, HL = g6[:k].sum(), h6[:k].sum()
+    GR, HR = G - GL, H - HL
+    kaz = GL**2 / (HL + lam) + GR**2 / (HR + lam) - G**2 / (H + lam)
+    print(f"{k + 0.5:.1f}  {GL: .4f}  {HL:.4f}  {GR: .4f}  {HR:.4f}   {GL**2/(HL+lam):.6f}       "
+          f"{GR**2/(HR+lam):.6f}       {kaz: .6f}        {0.5*kaz: .6f}")
+GL, HL = g6[:3].sum(), h6[:3].sum()
+GR, HR = G - GL, H - HL
+wL, wR = -GL / (HL + lam), -GR / (HR + lam)
+amac0 = -0.5 * G**2 / (H + lam)
+amac1 = -0.5 * (GL**2 / (HL + lam) + GR**2 / (HR + lam))
+print(f"en iyi eşik 3.5: w_L* = {wL:.6f}  w_R* = {wR:.6f}")
+print(f"XGB (6) amaç: tek yaprak {amac0:.6f}, bölünmüş {amac1:.6f}, fark {amac0 - amac1:.6f} = kazanç/2")
+el = XGBAgaci(max_derinlik=1, lam=1.0, mcw=0.0).fit(x6, g6, h6)
+print(f"XGBAgaci: eşik {el.esik[0]}, kazanç {el.kazanc[0]:.6f}, yapraklar {el.w[el.sol[0]]:.6f} {el.w[el.sag[0]]:.6f}")
+for mcw, gam in ((0.0, 0.0), (1.0, 0.0), (0.75, 0.0), (0.0, 0.9), (0.0, 1.1)):
+    b = xgb_egit(x6, y6, 1, max_depth=1, min_child_weight=mcw, gamma=gam)
+    print(f"xgboost mcw={mcw:&lt;4} gamma={gam:&lt;3}: {b.get_dump(with_stats=True)[0].strip().replace(chr(10), ' | ').replace(chr(9), '')}")
+print(f"eta * w*: sol {0.3 * wL:.7f}  sağ {0.3 * wR:.7f}  tek yaprak {0.3 * (-G / (H + lam)):.7f}")
+# ikinci dereceden yaklaşım ile gerçek kayıp düşüşü (eta = 1)
+for ad, w_ in (("tek yaprak", np.full(6, -G / (H + lam))), ("bölünmüş", np.where(x6[:, 0] &lt; 3.5, wL, wR))):
+    gercek = log_kayip(y6, w_).sum() + 0.5 * lam * np.sum(np.unique(w_) ** 2) - log_kayip(y6, np.zeros(6)).sum()
+    yaklasik = np.sum(g6 * w_ + 0.5 * h6 * w_**2) + 0.5 * lam * np.sum(np.unique(w_) ** 2)
+    print(f"  {ad:10s}: ikinci dereceden amaç değişimi {yaklasik: .6f}, gerçek değişim {gercek: .6f}")
+
+# ===================================================================== 2. g, h ve ağırlıklı kare kayıp
+print("\n=== 2. Log-kayıpta g = p - y, h = p(1-p); ağırlıklı kare kayıp yazımı ===")
+rng = np.random.default_rng(2)
+yb = (rng.random(200) &lt; 0.4).astype(float)
+Fb = rng.normal(scale=2.0, size=200)
+e = 1e-4
+g_say = (log_kayip(yb, Fb + e) - log_kayip(yb, Fb - e)) / (2 * e)
+h_say = (log_kayip(yb, Fb + e) - 2 * log_kayip(yb, Fb) + log_kayip(yb, Fb - e)) / e**2
+p = 1 / (1 + np.exp(-Fb))
+print(f"max |g - sonlu fark| = {np.max(np.abs(p - yb - g_say)):.2e}  max |h - sonlu fark| = {np.max(np.abs(p*(1-p) - h_say)):.2e}")
+print(f"h aralığı [{(p*(1-p)).min():.6f}, {(p*(1-p)).max():.6f}] (üst sınır 1/4)")
+f = rng.normal(scale=0.5, size=200)
+gg, hh = p - yb, p * (1 - p)
+sol_taraf = np.sum(gg * f + 0.5 * hh * f**2)
+sag_taraf = np.sum(0.5 * hh * (f - (-gg / hh)) ** 2) - np.sum(gg**2 / (2 * hh))
+print(f"sum[g f + h f^2/2] = {sol_taraf:.10f}; sum h/2 (f - (-g/h))^2 - sum g^2/(2h) = {sag_taraf:.10f}")
+for d in (0.1, 0.5, 1.0, 2.0):
+    gercek = np.sum(log_kayip(yb, Fb + d) - log_kayip(yb, Fb))
+    yaklasik = np.sum(gg * d + 0.5 * hh * d**2)
+    print(f"  her F'ye f = {d}: gerçek değişim {gercek: .6f}, ikinci dereceden {yaklasik: .6f}, fark {gercek - yaklasik: .2e}")
+
+# ===================================================================== 3. Sıfırdan ve xgboost exact
+print("\n=== 3. Sıfırdan XGBoost ile xgboost tree_method='exact' ===")
+rng = np.random.default_rng(0)
+Xtr, ytr = esl_10_2(2000, rng, gurultu=0.1)
+Xte, yte = esl_10_2(5000, rng, gurultu=0.1)
+for ayar in (dict(max_derinlik=4, lam=1.0, gamma=0.0, mcw=1.0),
+             dict(max_derinlik=5, lam=5.0, gamma=2.0, mcw=3.0)):
+    t0 = time.perf_counter()
+    benim = XGBoost(M=20, eta=0.3, **ayar).fit(Xtr, ytr)
+    t_benim = time.perf_counter() - t0
+    bst = xgb_egit(Xtr, ytr, 20, max_depth=ayar["max_derinlik"], reg_lambda=ayar["lam"],
+                   gamma=ayar["gamma"], min_child_weight=ayar["mcw"])
+    agaclar = dokum(bst)
+    print(f"ayar {ayar}: benim süre {t_benim:.2f} sn")
+    s0 = karsilastir(benim.agaclar[0], agaclar[0])
+    print(f"  ilk ağaç: {s0['dugum']} düğüm, yapı farkı {s0['yapi']}, max |eşik farkı| {s0['esik']:.1e}, "
+          f"max göreli |kazanç farkı| {s0['kazanc']:.1e}, max |cover farkı| {s0['cover']:.1e}, max |yaprak farkı| {s0['yaprak']:.1e}")
+    if ayar["lam"] == 1.0:
+        a0, d0 = benim.agaclar[0], agaclar[0]
+        print(f"  kök: benim f{a0.oz[0]} &lt; {a0.esik[0]:.6f} kazanç {a0.kazanc[0]:.6f} cover {a0.H[0]:.4f} | "
+              f"xgboost {d0['split']} &lt; {d0['split_condition']:.6f} kazanç {d0['gain']:.6f} cover {d0['cover']:.4f}")
+        yap = sorted([t for t in range(len(a0.oz)) if a0.oz[t] &lt; 0], key=lambda t: -a0.H[t])[:2]
+        for t in yap:
+            print(f"  yaprak {t}: G = {a0.G[t]: .6f} H = {a0.H[t]:.6f} w* = {-a0.G[t]/(a0.H[t]+1):.6f} "
+                  f"eta*w* = {a0.w[t]: .7f}")
+    yapi_toplam = sum(karsilastir(a, d)["yapi"] for a, d in zip(benim.agaclar, agaclar))
+    dugum_toplam = sum(karsilastir(a, d)["dugum"] for a, d in zip(benim.agaclar, agaclar))
+    fark = np.max(np.abs(benim.karar(Xte) - bst.predict(xgb.DMatrix(Xte), output_margin=True)))
+    print(f"  20 ağaç: {dugum_toplam} düğüm, yapı farkı {yapi_toplam}; test marjı max farkı {fark:.2e} "
+          f"(eşik 1e-5: {'GEÇTİ' if fark &lt; 1e-5 and yapi_toplam == 0 else 'KALDI'})")
+
+# ===================================================================== 4. Gamma budaması ve kare kayıp
+print("\n=== 4. Gamma: büyüt, sonra alttan buda (XOR); kare kayıpta cover = örnek sayısı ===")
+rng = np.random.default_rng(4)
+Xx = rng.random((400, 2)).astype(F32)
+yx = ((Xx[:, 0] &gt; 0.5) ^ (Xx[:, 1] &gt; 0.5)).astype(float)
+gx, hx = gradyan_hessian(yx, np.zeros(400))
+for gam in (0.0, 5.0, 200.0):
+    a = XGBAgaci(max_derinlik=2, lam=1.0, gamma=gam, mcw=1.0).fit(Xx, gx, hx)
+    b = dokum(xgb_egit(Xx, yx, 1, max_depth=2, gamma=gam))[0]
+    k = karsilastir(a, b)
+    print(f"gamma = {gam:5.1f}: kök kazancı {a.kazanc[0]:.4f}, çocuk kazançları "
+          f"{a.kazanc[a.sol[0]] if a.sol[0] &gt;= 0 else float('nan'):.4f} {a.kazanc[a.sag[0]] if a.sag[0] &gt;= 0 else float('nan'):.4f}; "
+          f"yaprak sayısı {a.yaprak_sayisi()}; xgboost ile yapı farkı {k['yapi']}")
+on_kesme = XGBAgaci(max_derinlik=2, lam=1.0, gamma=0.0, mcw=1.0).fit(Xx, gx, hx)
+print(f"ön kesme (kazanç &lt; 5 ise bölme) kökte durur: kök kazancı {on_kesme.kazanc[0]:.4f} &lt; 5")
+# kare kayıp: g = F - y, h = 1; min_child_weight = en az örnek sayısı
+Xr = rng.random((300, 3)).astype(F32)
+yr = 3 * Xr[:, 0] + np.sin(6 * Xr[:, 1]) + 0.3 * rng.normal(size=300)
+br = xgb.train(dict(objective="reg:squarederror", tree_method="exact", base_score=0.0, eta=1.0, max_depth=3,
+                    reg_lambda=0.0, min_child_weight=40, nthread=1), xgb.DMatrix(Xr, label=yr), 1)
+dr = dokum(br)[0]
+gr, hr = -yr, np.ones(300)
+ar = XGBAgaci(max_derinlik=3, lam=0.0, mcw=40).fit(Xr, gr, hr)
+kr = karsilastir(ar, dr)
+yapraklar = [t for t in range(len(ar.oz)) if ar.oz[t] &lt; 0 and not ar._kopuk()[t]]
+print(f"kare kayıp, lam=0, mcw=40: yapı farkı {kr['yapi']}, max |yaprak farkı| {kr['yaprak']:.1e}; "
+      f"yaprak örnek sayıları {[int(ar.H[t]) for t in yapraklar]} (hepsi &gt;= 40)")
+t = yapraklar[0]
+idx = ar.apply(Xr) == t
+print(f"  yaprak {t}: w* = -G/H = {ar.w[t]:.6f}, artık ortalaması mean(y) = {yr[idx].mean():.6f}")
+
+# ===================================================================== 5. Eksik değer
+print("\n=== 5. Seyrekliğe duyarlı bölme: öğrenilen varsayılan yön ===")
+rng = np.random.default_rng(5)
+Xm, ym = esl_10_2(2000, rng, gurultu=0.1)
+Xm_te, ym_te = esl_10_2(5000, rng, gurultu=0.1)
+for X_ in (Xm, Xm_te):
+    for j in range(5):                     # x0..x4'ün %20'si eksik; eksiklik y ile ilişkili (|x| büyükse)
+        eksik = (rng.random(len(X_)) &lt; 0.1) | ((np.abs(X_[:, j]) &gt; 1.5) &amp; (rng.random(len(X_)) &lt; 0.5))
+        X_[eksik, j] = np.nan
+print(f"eksik oranı (x0..x4): {np.isnan(Xm[:, :5]).mean():.3f}")
+benim_m = XGBoost(M=20, eta=0.3, max_derinlik=4, lam=1.0, mcw=1.0).fit(Xm, ym)
+bst_m = xgb_egit(Xm, ym, 20, max_depth=4)
+agaclar_m = dokum(bst_m)
+yapi = sum(karsilastir(a, d)["yapi"] for a, d in zip(benim_m.agaclar, agaclar_m))
+fark = np.max(np.abs(benim_m.karar(Xm_te) - bst_m.predict(xgb.DMatrix(Xm_te, missing=np.nan), output_margin=True)))
+a0 = benim_m.agaclar[0]
+ic = [t for t in range(len(a0.oz)) if a0.oz[t] &gt;= 0]
+print("ilk ağacın iç düğümleri (öznitelik, eşik, eksik nereye):",
+      [(f"f{a0.oz[t]}", round(float(a0.esik[t]), 4), "sol" if a0.vsol[t] else "sağ") for t in ic])
+print(f"20 ağaçta yapı ve yön farkı {yapi}; test marjı max farkı {fark:.2e} "
+      f"(eşik 1e-5: {'GEÇTİ' if fark &lt; 1e-5 and yapi == 0 else 'KALDI'})")
+# kökte bir öznitelik için iki yön: eksikler sağda / solda
+g0, h0 = gradyan_hessian(ym, np.zeros(len(ym)))
+x0 = Xm[:, 0]
+mis = np.isnan(x0)
+print(f"x0 eksik örneklerde y ortalaması {ym[mis].mean():.4f}, var olanlarda {ym[~mis].mean():.4f}")
+k0 = XGBAgaci(max_derinlik=1, eksik_var=np.isnan(Xm).any(axis=0))
+k0.lam, k0.mcw = 1.0, 1.0
+for j in (0, 5):
+    sonuc = k0._oznitelik_bolme(Xm[:, j], g0, h0, g0.sum(), h0.sum(), j)
+    print(f"  kök, f{j}: en iyi kazanç {sonuc[0]:.4f}, eşik {sonuc[1]:.4f}, eksikler {'sola' if sonuc[2] else 'sağa'}")
+
+# ===================================================================== 6. Yaklaşık bölme
+print("\n=== 6. Yaklaşık bölme: h ağırlıklı kuantil adayları, global ve yerel öneri ===")
+rng = np.random.default_rng(6)
+Xa, ya = esl_10_2(4000, rng, gurultu=0.05)
+Xa_te, ya_te = esl_10_2(5000, rng, gurultu=0.05)
+yontemler = {
+    "kesin açgözlü": dict(adaylar=None),
+    "global eps=0.3": dict(adaylar="global", eps=0.3),
+    "yerel eps=0.3": dict(adaylar="yerel", eps=0.3),
+    "global eps=0.05": dict(adaylar="global", eps=0.05),
+    "global eps=0.3, ağırlıksız": dict(adaylar="global", eps=0.3, agirlikli=False),
+    "yerel eps=0.3, ağırlıksız": dict(adaylar="yerel", eps=0.3, agirlikli=False),
+}
+egriler = {}
+print("yöntem                        eğitim log-kaybı  test AUC   süre (sn)")
+for ad, ayar in yontemler.items():
+    t0 = time.perf_counter()
+    m = XGBoost(M=60, eta=0.3, max_derinlik=5, lam=1.0, mcw=1.0, **ayar).fit(Xa, ya, Xa_te, ya_te)
+    egriler[ad] = np.array(m.test_auc)
+    print(f"{ad:28s}  {m.egitim_kaybi[-1]:.6f}          {m.test_auc[-1]:.6f}   {time.perf_counter() - t0:.1f}")
+# ağırlıklı ve ağırlıksız adayların kök kazancı (h'nin çok değiştiği geç bir adımda)
+m30 = XGBoost(M=30, eta=0.3, max_derinlik=5, lam=1.0, mcw=1.0).fit(Xa, ya)
+g30, h30 = gradyan_hessian(ya, m30.karar(Xa))
+print(f"30. adımdan sonra h: min {h30.min():.2e}, medyan {np.median(h30):.4f}, max {h30.max():.4f}")
+kesin = XGBAgaci(max_derinlik=1, mcw=1.0).fit(Xa, g30, h30).kazanc[0]
+print(f"kökte en iyi kazanç: kesin {kesin:.4f}")
+for eps in (0.3, 0.1):
+    kw = XGBAgaci(max_derinlik=1, mcw=1.0, adaylar="global", eps=eps).fit(Xa, g30, h30).kazanc[0]
+    ku = XGBAgaci(max_derinlik=1, mcw=1.0, adaylar="global", eps=eps, agirlikli=False).fit(Xa, g30, h30).kazanc[0]
+    print(f"  eps = {eps}: h ağırlıklı adaylar {kw:.4f} (kesinin %{100*kw/kesin:.1f}'i), "
+          f"ağırlıksız adaylar {ku:.4f} (%{100*ku/kesin:.1f})")
+print("öznitelik başına en iyi kazancın kesine oranı, 10 öznitelik ortalaması (30. adım, kök):")
+kk = XGBAgaci(max_derinlik=1, mcw=1.0)
+kk.eksik_var = np.zeros(10, dtype=bool)
+kesin_j = np.array([kk._oznitelik_bolme(Xa[:, j], g30, h30, g30.sum(), h30.sum(), j)[0] for j in range(10)])
+for eps in (0.3, 0.1, 0.05):
+    oran = {}
+    for agirlikli in (True, False):
+        kk.adaylar, kk.eps, kk.agirlikli = "global", eps, agirlikli
+        kk.global_aday = [kuantil_aday(Xa[:, j], h30, eps, agirlikli) for j in range(10)]
+        oran[agirlikli] = np.mean([kk._oznitelik_bolme(Xa[:, j], g30, h30, g30.sum(), h30.sum(), j)[0] / kesin_j[j]
+                                   for j in range(10)])
+    print(f"  eps = {eps:&lt;4}: h ağırlıklı {oran[True]:.4f}, ağırlıksız {oran[False]:.4f}")
+x_ornek = np.array([1, 2, 3, 4, 5, 6, 7, 8], dtype=F32)
+h_ornek = np.array([0.01, 0.01, 0.01, 0.01, 0.25, 0.25, 0.25, 0.25])
+print("elle aday örneği: x = 1..8, h =", h_ornek, "eps = 0.3 -&gt;",
+      kuantil_aday(x_ornek, h_ornek, 0.3), "| ağırlıksız -&gt;", kuantil_aday(x_ornek, h_ornek, 0.3, False))
+for ad, a_ in (("h ağırlıklı", kuantil_aday(x_ornek, h_ornek, 0.3)), ("ağırlıksız", kuantil_aday(x_ornek, h_ornek, 0.3, False))):
+    print(f"  {ad}: r(s) =", np.round([h_ornek[x_ornek &lt; s_].sum() / h_ornek.sum() for s_ in a_], 4))
+print("global aday sayısı (öznitelik başına, kökte):",
+      {eps: len(kuantil_aday(Xa[:, 0], h30, eps)) for eps in (0.3, 0.1, 0.05)})
+
+fig, ax = plt.subplots(figsize=(7.5, 4.2))
+stil = {"kesin açgözlü": ("k", "-"), "global eps=0.3": ("C0", "--"), "yerel eps=0.3": ("C1", "-"),
+        "global eps=0.05": ("C2", "-."), "global eps=0.3, ağırlıksız": ("C0", ":"),
+        "yerel eps=0.3, ağırlıksız": ("C1", ":")}
+for ad, auc in egriler.items():
+    ax.plot(np.arange(1, len(auc) + 1), auc, color=stil[ad][0], ls=stil[ad][1], label=ad)
+ax.set_xlabel("ağaç sayısı")
+ax.set_ylabel("test AUC")
+ax.set_title("Kesin ve yaklaşık bölme (ESL 10.2 verisi, N = 4000)")
+ax.legend(fontsize=8)
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0007_yaklasik_bolme.png", dpi=130)
+plt.close(fig)
+
+# ===================================================================== 7. Sütun bloğu, önbellek, paralellik
+print("\n=== 7. Sütun bloğu: bir kez sırala, seviye seviye doğrusal tara ===")
+
+
+def blok_agac(X, g, h, sirali, max_derinlik, lam=1.0, mcw=1.0):
+    """Yoğun veri, kesin açgözlü, seviye seviye (xgboost colmaker gibi).
+
+    sirali[j]: X[:, j]'nin argsort'u, eğitimden önce BİR KEZ hesaplanır (sütun bloğu, XGB §4.1).
+    Her seviyede her öznitelik için: blok sırasını düğüme göre kararlı grupla (int16 -&gt; taban
+    sıralaması, O(N)); grup içinde önek toplamı; bütün düğümlerin adayları tek geçişte.
+    Döndürür: her örneğin son yaprağındaki eta'sız w*.
+    """
+    N, d = X.shape
+    dugum = np.zeros(N, dtype=np.int16)    # seviyedeki düğüm numarası; -1: yaprakta durdu
+    w = np.zeros(N)
+    for derinlik in range(max_derinlik + 1):
+        n_d = int(dugum.max()) + 1
+        aktif = dugum &gt;= 0
+        Gd = np.bincount(dugum[aktif], g[aktif], n_d)
+        Hd = np.bincount(dugum[aktif], h[aktif], n_d)
+        en_iyi = np.full(n_d, -np.inf)
+        oz, esik = np.full(n_d, -1), np.zeros(n_d, dtype=F32)
+        if derinlik &lt; max_derinlik:
+            for j in range(d):
+                o = sirali[j][aktif[sirali[j]]]            # bloktaki sıra, durmuş örnekler atılır
+                nd = dugum[o]
+                o = o[np.argsort(nd, kind="stable")]       # düğüme göre grupla, x sırası korunur
+                nd, xs = dugum[o], X[o, j]
+                cg, ch = np.cumsum(g[o]), np.cumsum(h[o])
+                bas = np.searchsorted(nd, np.arange(n_d))  # her grubun başlangıcı
+                onceki_g = np.where(bas &gt; 0, cg[bas - 1], 0.0)[nd]
+                onceki_h = np.where(bas &gt; 0, ch[bas - 1], 0.0)[nd]
+                GL, HL = cg - onceki_g, ch - onceki_h       # grup içi önek toplamı (solda: o ve öncesi)
+                GR, HR = Gd[nd] - GL, Hd[nd] - HL
+                aday = np.r_[(nd[1:] == nd[:-1]) &amp; (xs[1:] != xs[:-1]), False]
+                aday &amp;= (HL &gt;= mcw) &amp; (HR &gt;= mcw)
+                kaz = np.where(aday, GL**2/(HL+lam) + GR**2/(HR+lam) - Gd[nd]**2/(Hd[nd]+lam), -np.inf)
+                for t in range(n_d):               # grup başına en iyi (eşitlikte en büyük eşik)
+                    a, b = bas[t], (bas[t + 1] if t + 1 &lt; n_d else len(nd))
+                    if b - a &lt; 2:
+                        continue
+                    k = b - 1 - int(np.argmax(kaz[a:b][::-1]))
+                    if kaz[k] &gt; en_iyi[t]:
+                        en_iyi[t], oz[t] = kaz[k], j
+                        esik[t] = (xs[k] + xs[k + 1]) * F32(0.5)
+        bol = en_iyi &gt; RT_EPS
+        dur = aktif &amp; ~bol[np.maximum(dugum, 0)]
+        w[dur] = np.where(Hd[dugum[dur]] &lt; mcw, 0.0, -Gd[dugum[dur]] / (Hd[dugum[dur]] + lam))
+        yeni = np.full(n_d, -1, dtype=np.int16)
+        yeni[bol] = 2 * np.arange(bol.sum())
+        devam = aktif &amp; ~dur
+        t_ = dugum[devam]
+        sag = ~(X[devam, oz[t_]] &lt; esik[t_])
+        dugum_yeni = np.full(N, -1, dtype=np.int16)
+        dugum_yeni[devam] = yeni[t_] + sag
+        dugum = dugum_yeni
+        if not devam.any():
+            break
+    return w
+
+
+rng = np.random.default_rng(7)
+Xb_, yb_ = esl_10_2(40000, rng, gurultu=0.1)
+gb_, hb_ = gradyan_hessian(yb_, np.zeros(len(yb_)))
+t0 = time.perf_counter()
+sirali = [np.argsort(Xb_[:, j], kind="stable") for j in range(Xb_.shape[1])]
+t_sirala = time.perf_counter() - t0
+sureler_blok, sureler_dugum = [], []
+for tekrar in range(3):
+    t0 = time.perf_counter()
+    wb = blok_agac(Xb_, gb_, hb_, sirali, max_derinlik=6)
+    sureler_blok.append(time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    ad_ = XGBAgaci(max_derinlik=6, lam=1.0, mcw=1.0).fit(Xb_, gb_, hb_)
+    sureler_dugum.append(time.perf_counter() - t0)
+wd = ad_.predict(Xb_)
+print(f"N = {len(yb_)}, 10 öznitelik, derinlik 6, {ad_.yaprak_sayisi()} yaprak")
+print(f"bir kez sıralama: {t_sirala:.3f} sn (ağaçlar arasında yeniden kullanılır)")
+print(f"düğüm başına argsort (XGBAgaci): {min(sureler_dugum):.3f} sn; blok + seviye taraması: {min(sureler_blok):.3f} sn")
+print(f"iki yolun yaprak değerleri max farkı: {np.max(np.abs(wb - wd)):.1e} (aynı ağaç)")
+# dağınık erişim: g'yi sıralı x düzeninde okumak (dolaylı indeks) ve bitişik okumak
+Nb = 4_000_000
+gbuyuk = rng.random(Nb)
+perm = rng.permutation(Nb)
+ardisik = np.arange(Nb)
+
+
+def en_hizli(f, tekrar=5):
+    s = np.inf
+    for _ in range(tekrar):
+        t0 = time.perf_counter()
+        f()
+        s = min(s, time.perf_counter() - t0)
+    return s
+
+
+t_bit = en_hizli(lambda: np.cumsum(gbuyuk[ardisik]))
+t_dag = en_hizli(lambda: np.cumsum(gbuyuk[perm]))
+print(f"N = {Nb}: g[bitişik indeks] + cumsum {1e3*t_bit:.1f} ms; g[rastgele indeks] + cumsum {1e3*t_dag:.1f} ms "
+      f"(oran {t_dag/t_bit:.1f})")
+Xp, yp = esl_10_2(50000, np.random.default_rng(8), gurultu=0.1)
+dp = xgb.DMatrix(Xp, label=yp)
+print("xgboost exact, N = 50000, 10 öznitelik, derinlik 6, 5 ağaç (3 denemenin en kısası):")
+t1 = None
+for nt in (1, 2, 4):
+    p = dict(objective="binary:logistic", tree_method="exact", base_score=0.5, max_depth=6, nthread=nt, seed=0)
+    s = np.inf
+    for _ in range(3):
+        t0 = time.perf_counter()
+        bp = xgb.train(p, dp, 5)
+        s = min(s, time.perf_counter() - t0)
+    t1 = s if t1 is None else t1
+    if nt == 1:
+        tahmin1 = bp.predict(dp, output_margin=True)
+    ayni = np.max(np.abs(bp.predict(dp, output_margin=True) - tahmin1))
+    print(f"  nthread = {nt}: {s:.2f} sn (hızlanma {t1/s:.2f}); tahmin farkı nthread=1'e göre {ayni:.1e}")
+
+# ===================================================================== 8. Satır ve sütun alt örnekleme
+print("\n=== 8. Satır ve sütun alt örnekleme (xgboost, eta = 0.1, derinlik 6, 400 ağaç) ===")
+rng = np.random.default_rng(9)
+Xs_tr, ys_tr = esl_10_2(2000, rng, gurultu=0.15)
+Xs_va, ys_va = esl_10_2(5000, rng, gurultu=0.15)
+Xg = rng.normal(size=(7000, 20)).astype(F32)                   # 20 gürültü özniteliği ekle
+Xs_tr = np.hstack([Xs_tr, Xg[:2000]])
+Xs_va = np.hstack([Xs_va, Xg[2000:]])
+dtr, dva = xgb.DMatrix(Xs_tr, label=ys_tr), xgb.DMatrix(Xs_va, label=ys_va)
+ayarlar = {"alt örnekleme yok": {}, "subsample=0.5": dict(subsample=0.5),
+           "colsample_bytree=0.5": dict(colsample_bytree=0.5), "colsample_bylevel=0.5": dict(colsample_bylevel=0.5),
+           "subsample=0.5 + colsample_bytree=0.5": dict(subsample=0.5, colsample_bytree=0.5)}
+egri_alt = {}
+print("ayar                                   en iyi aşama  en küçük doğr. log-kaybı  400. aşamada  süre (sn)")
+for ad, ek in ayarlar.items():
+    p = dict(objective="binary:logistic", tree_method="exact", base_score=0.5, eta=0.1, max_depth=6,
+             nthread=1, seed=0, eval_metric="logloss")
+    p.update(ek)
+    kayit = {}
+    t0 = time.perf_counter()
+    xgb.train(p, dtr, 400, evals=[(dva, "dogr")], evals_result=kayit, verbose_eval=False)
+    s = time.perf_counter() - t0
+    v = np.array(kayit["dogr"]["logloss"])
+    egri_alt[ad] = v
+    print(f"{ad:38s}  {int(np.argmin(v)) + 1:5d}         {v.min():.5f}                  {v[-1]:.5f}      {s:.2f}")
+try:
+    xgb.train(dict(objective="binary:logistic", tree_method="exact", colsample_bynode=0.5, nthread=1), dtr, 1)
+except xgb.core.XGBoostError as hata:
+    print("colsample_bynode + exact:", str(hata).split(": ")[-1].strip())
+fig, ax = plt.subplots(figsize=(7.5, 4.2))
+for ad, v in egri_alt.items():
+    ax.plot(np.arange(1, len(v) + 1), v, label=ad)
+ax.set_xlabel("ağaç sayısı")
+ax.set_ylabel("doğrulama log-kaybı")
+ax.set_ylim(0.5, 0.66)
+ax.set_title("Satır ve sütun alt örnekleme (10 bilgili + 20 gürültü özniteliği)")
+ax.legend(fontsize=8)
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0007_alt_ornekleme.png", dpi=130)
+plt.close(fig)
+
+# ----- Şekil: ikinci dereceden yaklaşım ve lambda (elle örneğin sağ yaprağı)
+wler = np.linspace(-1, 4, 300)
+yR = y6[3:]
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+for lam_, renk in ((0.0, "C0"), (1.0, "C1")):
+    gercek = np.array([log_kayip(yR, np.full(3, w_)).sum() - log_kayip(yR, np.zeros(3)).sum() + 0.5 * lam_ * w_**2
+                       for w_ in wler])
+    yaklasik = GR * wler + 0.5 * (HR + lam_) * wler**2
+    ax[0].plot(wler, gercek, color=renk, label=f"gerçek, λ = {lam_:g}")
+    ax[0].plot(wler, yaklasik, color=renk, ls="--", label=f"ikinci dereceden, λ = {lam_:g}")
+    ax[0].plot(-GR / (HR + lam_), -0.5 * GR**2 / (HR + lam_), "o", color=renk)
+ax[0].set_xlabel("yaprak ağırlığı w")
+ax[0].set_ylabel("amaç değişimi")
+ax[0].set_ylim(-2.2, 1.0)
+ax[0].set_title("Sağ yaprak (x = 4, 5, 6; y = 1): G = -1,5, H = 0,75")
+ax[0].legend(fontsize=7)
+ax[0].grid(alpha=0.3)
+lamlar = np.linspace(0, 10, 200)
+ax[1].plot(lamlar, -GR / (HR + lamlar), label=r"$w^*_R = -G_R/(H_R+\lambda)$")
+ax[1].plot(lamlar, -GL / (HL + lamlar), label=r"$w^*_L = -G_L/(H_L+\lambda)$")
+ax[1].plot(lamlar, GL**2/(HL+lamlar) + GR**2/(HR+lamlar) - G**2/(H+lamlar), label="kazanç (½'siz)")
+ax[1].axhline(0, color="k", lw=0.6)
+ax[1].set_xlabel("λ")
+ax[1].set_title("λ yaprak ağırlığını ve kazancı küçültür")
+ax[1].legend(fontsize=8)
+ax[1].grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0007_taylor_lambda.png", dpi=130)
+plt.close(fig)
+
+print("\nPNG:", "0007_taylor_lambda.png", "0007_yaklasik_bolme.png", "0007_alt_ornekleme.png")
+print(f"süre: {time.perf_counter() - BASLA:.1f} sn")</code></pre>
+  <p><strong>Çıktı</strong> (tek çalıştırma; süreler makineye göre değişir):</p>
+<pre class="cikti"><code>=== 1. Elle örnek: x = 1..6, y = (0, 1, 0, 1, 1, 1), log-kayıp, base_score = 0.5 ===
+g = p - y = [ 0.5 -0.5  0.5 -0.5 -0.5 -0.5]  h = p(1-p) = [0.25 0.25 0.25 0.25 0.25 0.25]
+G = -1.000000  H = 1.500000  G^2/(H+lam) = 0.400000  tek yaprak w* = 0.400000
+eşik   G_L     H_L    G_R     H_R    G_L^2/(H_L+l)  G_R^2/(H_R+l)  kazanç(1/2 yok)  XGB (7) (1/2 var)
+1.5   0.5000  0.2500  -1.5000  1.2500   0.200000       1.000000        0.800000         0.400000
+2.5   0.0000  0.5000  -1.0000  1.0000   0.000000       0.500000        0.100000         0.050000
+3.5   0.5000  0.7500  -1.5000  0.7500   0.142857       1.285714        1.028571         0.514286
+4.5   0.0000  1.0000  -1.0000  0.5000   0.000000       0.666667        0.266667         0.133333
+5.5  -0.5000  1.2500  -0.5000  0.2500   0.111111       0.200000       -0.088889        -0.044444
+en iyi eşik 3.5: w_L* = -0.285714  w_R* = 0.857143
+XGB (6) amaç: tek yaprak -0.200000, bölünmüş -0.714286, fark 0.514286 = kazanç/2
+XGBAgaci: eşik 3.5, kazanç 1.028571, yapraklar -0.285714 0.857143
+xgboost mcw=0.0  gamma=0.0: 0:[f0&lt;3.5] yes=1,no=2,missing=1,gain=1.02857149,cover=1.5 | 1:leaf=-0.0857142955,cover=0.75 | 2:leaf=0.257142872,cover=0.75
+xgboost mcw=1.0  gamma=0.0: 0:leaf=0.120000005,cover=1.5
+xgboost mcw=0.75 gamma=0.0: 0:[f0&lt;3.5] yes=1,no=2,missing=1,gain=1.02857149,cover=1.5 | 1:leaf=-0.0857142955,cover=0.75 | 2:leaf=0.257142872,cover=0.75
+xgboost mcw=0.0  gamma=0.9: 0:[f0&lt;3.5] yes=1,no=2,missing=1,gain=1.02857149,cover=1.5 | 1:leaf=-0.0857142955,cover=0.75 | 2:leaf=0.257142872,cover=0.75
+xgboost mcw=0.0  gamma=1.1: 0:leaf=0.120000005,cover=1.5
+eta * w*: sol -0.0857143  sağ 0.2571429  tek yaprak 0.1200000
+  tek yaprak: ikinci dereceden amaç değişimi -0.200000, gerçek değişim -0.200792
+  bölünmüş  : ikinci dereceden amaç değişimi -0.714286, gerçek değişim -0.722432
+
+=== 2. Log-kayıpta g = p - y, h = p(1-p); ağırlıklı kare kayıp yazımı ===
+max |g - sonlu fark| = 1.61e-10  max |h - sonlu fark| = 5.39e-08
+h aralığı [0.003353, 0.249989] (üst sınır 1/4)
+sum[g f + h f^2/2] = 3.7022672517; sum h/2 (f - (-g/h))^2 - sum g^2/(2h) = 3.7022672517
+  her F'ye f = 0.1: gerçek değişim  2.163538, ikinci dereceden  2.163573, fark -3.58e-05
+  her F'ye f = 0.5: gerçek değişim  13.644461, ikinci dereceden  13.655439, fark -1.10e-02
+  her F'ye f = 1.0: gerçek değişim  34.255722, ikinci dereceden  34.404809, fark -1.49e-01
+  her F'ye f = 2.0: gerçek değişim  95.095344, ikinci dereceden  97.185343, fark -2.09e+00
+
+=== 3. Sıfırdan XGBoost ile xgboost tree_method='exact' ===
+ayar {'max_derinlik': 4, 'lam': 1.0, 'gamma': 0.0, 'mcw': 1.0}: benim süre 0.31 sn
+  ilk ağaç: 29 düğüm, yapı farkı 0, max |eşik farkı| 4.8e-09, max göreli |kazanç farkı| 1.0e-06, max |cover farkı| 0.0e+00, max |yaprak farkı| 4.8e-10
+  kök: benim f4 &lt; 1.353157 kazanç 61.133929 cover 500.0000 | xgboost f4 &lt; 1.353157 kazanç 61.133930 cover 500.0000
+  yaprak 11: G =  140.500000 H = 367.250000 w* = -0.381534 eta*w* = -0.1144603
+  yaprak 15: G = -15.500000 H = 24.750000 w* = 0.601942 eta*w* =  0.1805825
+  20 ağaç: 526 düğüm, yapı farkı 0; test marjı max farkı 4.77e-07 (eşik 1e-5: GEÇTİ)
+ayar {'max_derinlik': 5, 'lam': 5.0, 'gamma': 2.0, 'mcw': 3.0}: benim süre 0.46 sn
+  ilk ağaç: 23 düğüm, yapı farkı 0, max |eşik farkı| 4.8e-09, max göreli |kazanç farkı| 2.2e-06, max |cover farkı| 0.0e+00, max |yaprak farkı| 4.6e-10
+  20 ağaç: 464 düğüm, yapı farkı 0; test marjı max farkı 4.77e-07 (eşik 1e-5: GEÇTİ)
+
+=== 4. Gamma: büyüt, sonra alttan buda (XOR); kare kayıpta cover = örnek sayısı ===
+gamma =   0.0: kök kazancı 4.5802, çocuk kazançları 161.0893 158.6316; yaprak sayısı 4; xgboost ile yapı farkı 0
+gamma =   5.0: kök kazancı 4.5802, çocuk kazançları 161.0893 158.6316; yaprak sayısı 4; xgboost ile yapı farkı 0
+gamma = 200.0: kök kazancı 4.5802, çocuk kazançları nan nan; yaprak sayısı 1; xgboost ile yapı farkı 0
+ön kesme (kazanç &lt; 5 ise bölme) kökte durur: kök kazancı 4.5802 &lt; 5
+kare kayıp, lam=0, mcw=40: yapı farkı 0, max |yaprak farkı| 5.3e-08; yaprak örnek sayıları [49, 42, 71, 74, 64] (hepsi &gt;= 40)
+  yaprak 3: w* = -G/H = 0.972838, artık ortalaması mean(y) = 0.972838
+
+=== 5. Seyrekliğe duyarlı bölme: öğrenilen varsayılan yön ===
+eksik oranı (x0..x4): 0.155
+ilk ağacın iç düğümleri (öznitelik, eşik, eksik nereye): [('f0', 0.8511, 'sağ'), ('f9', -1.5514, 'sol'), ('f8', -0.699, 'sol'), ('f8', -1.1264, 'sol'), ('f9', -1.62, 'sol'), ('f9', 1.6386, 'sol'), ('f8', 1.269, 'sol'), ('f0', 0.2876, 'sağ'), ('f7', 1.2866, 'sol'), ('f7', -0.3571, 'sol'), ('f6', -0.7796, 'sol'), ('f3', -0.9178, 'sol'), ('f1', 1.271, 'sağ'), ('f7', 1.5238, 'sol'), ('f0', 6.5212, 'sağ')]
+20 ağaçta yapı ve yön farkı 0; test marjı max farkı 4.77e-07 (eşik 1e-5: GEÇTİ)
+x0 eksik örneklerde y ortalaması 0.6387, var olanlarda 0.4807
+  kök, f0: en iyi kazanç 67.6726, eşik 0.8511, eksikler sağa
+  kök, f5: en iyi kazanç 28.8965, eşik -1.9245, eksikler sola
+
+=== 6. Yaklaşık bölme: h ağırlıklı kuantil adayları, global ve yerel öneri ===
+yöntem                        eğitim log-kaybı  test AUC   süre (sn)
+kesin açgözlü                 0.175713          0.913034   2.3
+global eps=0.3                0.384741          0.764429   2.0
+yerel eps=0.3                 0.236437          0.904069   2.9
+global eps=0.05               0.221926          0.890502   2.4
+global eps=0.3, ağırlıksız    0.403007          0.762096   2.1
+yerel eps=0.3, ağırlıksız     0.239629          0.899982   2.7
+30. adımdan sonra h: min 1.24e-03, medyan 0.1492, max 0.2500
+kökte en iyi kazanç: kesin 7.8897
+  eps = 0.3: h ağırlıklı adaylar 5.6176 (kesinin %71.2'i), ağırlıksız adaylar 5.1692 (%65.5)
+  eps = 0.1: h ağırlıklı adaylar 5.9344 (kesinin %75.2'i), ağırlıksız adaylar 5.8362 (%74.0)
+öznitelik başına en iyi kazancın kesine oranı, 10 öznitelik ortalaması (30. adım, kök):
+  eps = 0.3 : h ağırlıklı 0.6429, ağırlıksız 0.6415
+  eps = 0.1 : h ağırlıklı 0.7864, ağırlıksız 0.7565
+  eps = 0.05: h ağırlıklı 0.8519, ağırlıksız 0.8477
+elle aday örneği: x = 1..8, h = [0.01 0.01 0.01 0.01 0.25 0.25 0.25 0.25] eps = 0.3 -&gt; [1. 6. 7. 8.] | ağırlıksız -&gt; [1. 3. 5. 7. 8.]
+  h ağırlıklı: r(s) = [0.     0.2788 0.5192 0.7596]
+  ağırlıksız: r(s) = [0.     0.0192 0.0385 0.5192 0.7596]
+global aday sayısı (öznitelik başına, kökte): {0.3: 5, 0.1: 12, 0.05: 22}
+
+=== 7. Sütun bloğu: bir kez sırala, seviye seviye doğrusal tara ===
+N = 40000, 10 öznitelik, derinlik 6, 53 yaprak
+bir kez sıralama: 0.037 sn (ağaçlar arasında yeniden kullanılır)
+düğüm başına argsort (XGBAgaci): 0.246 sn; blok + seviye taraması: 0.089 sn
+iki yolun yaprak değerleri max farkı: 0.0e+00 (aynı ağaç)
+N = 4000000: g[bitişik indeks] + cumsum 28.1 ms; g[rastgele indeks] + cumsum 56.6 ms (oran 2.0)
+xgboost exact, N = 50000, 10 öznitelik, derinlik 6, 5 ağaç (3 denemenin en kısası):
+  nthread = 1: 0.45 sn (hızlanma 1.00); tahmin farkı nthread=1'e göre 0.0e+00
+  nthread = 2: 0.33 sn (hızlanma 1.36); tahmin farkı nthread=1'e göre 0.0e+00
+  nthread = 4: 2.04 sn (hızlanma 0.22); tahmin farkı nthread=1'e göre 0.0e+00
+
+=== 8. Satır ve sütun alt örnekleme (xgboost, eta = 0.1, derinlik 6, 400 ağaç) ===
+ayar                                   en iyi aşama  en küçük doğr. log-kaybı  400. aşamada  süre (sn)
+alt örnekleme yok                          88         0.55736                  0.62777      4.81
+subsample=0.5                              78         0.56106                  0.63935      3.11
+colsample_bytree=0.5                      134         0.55079                  0.60767      2.40
+colsample_bylevel=0.5                      80         0.55742                  0.61788      2.52
+subsample=0.5 + colsample_bytree=0.5       75         0.55530                  0.61824      1.91
+colsample_bynode + exact: column sample by node is not yet supported by the exact tree method
+
+PNG: 0007_taylor_lambda.png 0007_yaklasik_bolme.png 0007_alt_ornekleme.png
+süre: 46.4 sn</code></pre>
+  <p><strong>Okuma.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> elle tablo birebir çıkar. xgboost <code>gain=1.02857149</code> = ½'siz kazanç; <code>leaf</code> = \(\eta w^*\); <code>cover</code> = \(H\). <code>min_child_weight=1</code> bölmeyi engeller. <code>gamma</code> 0,9'da kalır, 1,1'de budar.</li>
+    <li><strong>2. bölüm:</strong> \(g\) ve \(h\) formülleri sonlu farkla tutar. Tam kare yazımı 10 basamak aynı. Taylor hatası adımla kabaca adımın 3.–4. kuvvetiyle büyür: 0,1'de \(3{,}6\times10^{-5}\), 1'de 0,149, 2'de 2,09.</li>
+    <li><strong>3. bölüm (ana doğrulama):</strong> iki ayarda 20 ağaç, 526 ve 464 düğüm; yapı farkı 0. İlk ağaçta eşik farkı \(4{,}8\times10^{-9}\), göreli kazanç farkı en çok \(2{,}2\times10^{-6}\) (float32 \(g\)), cover farkı 0, yaprak farkı \(5\times10^{-10}\). Kök: <code>f4 &lt; 1.353157</code>, kazanç 61,1339, cover 500 (2000 örnek × 0,25). Test marjı farkı \(4{,}8\times10^{-7}\) &lt; \(10^{-5}\): GEÇTİ. İkinci ayar \(\gamma\) budamasını ve <code>min_child_weight</code>'ı da sınar.</li>
+    <li><strong>4. bölüm:</strong> kök kazancı 4,58 &lt; \(\gamma = 5\) olsa da kök kalır; çünkü budama alttan başlar ve çocukların kazancı (161, 159) büyüktür. \(\gamma = 200\) hepsini budar. xgboost ile yapı farkı her durumda 0. Kare kayıpta yapraklar \(\ge 40\) örnek; \(w^*\) = artık ortalaması.</li>
+    <li><strong>5. bölüm:</strong> eksik örneklerde \(y\) ortalaması 0,639, var olanlarda 0,481. Kökte <code>f0</code> seçilir, eksikler sağa (büyük \(|x|\) tarafına, yani \(y = 1\)'e yakın tarafa) gider. 20 ağaçta yapı ve yön farkı 0; test marjı farkı \(4{,}8\times10^{-7}\): GEÇTİ.</li>
+    <li><strong>6. bölüm:</strong> global \(\epsilon = 0{,}3\) (öznitelik başına 5 aday) yetmez: test AUC 0,764. Yerel \(\epsilon = 0{,}3\) 0,904'e çıkar; global \(\epsilon = 0{,}05\) (22 aday) 0,891. Kesin 0,913. Makalenin Şekil 3 bulgusu küçük ölçekte tekrar eder: yerel öneri az adayla yeter. Ağırlıklı ve ağırlıksız adayların farkı bu veride küçüktür: kökte ortalama kazanç oranı \(\epsilon = 0{,}1\)'de 0,786'ya karşı 0,757, \(\epsilon = 0{,}05\)'te 0,852'ye karşı 0,848; \(\epsilon = 0{,}3\)'te eşit (0,643 / 0,642). 60 ağaç sonunda yerel \(\epsilon = 0{,}3\)'te ağırlıksız AUC biraz daha düşük (0,900 / 0,904). Ağırlığın asıl gerekçesi kuramsaldır: (3) ağırlıklı kare kayıptır.</li>
+    <li><strong>7. bölüm:</strong> blok taraması düğüm başına sıralamadan yaklaşık 3 kat hızlı ve aynı ağacı verir (yaprak farkı 0). Bir kez sıralama 0,04 sn sürer ve bütün ağaçlarda kullanılır. <code>nthread</code> tahmini değiştirmez (fark 0). Süre ölçümü sırasında makine başka işlerle tam yüklüydü (CPU %100). Bu ölçüm gürültülüdür ve tekrarda değişir; bir tekrarda 2 iş parçacığı da yavaşladı. Küçük veride (\(N = 50000\), 5 ağaç) iş parçacığı yükü kazancı silebilir. Paralel hızlanma boş çekirdek ister; bu ölçümden paralel bölme aramasının hızlandırdığı görülemez.</li>
+    <li><strong>8. bölüm:</strong> derin ağaç ve 20 gürültü özniteliğiyle hepsi aşırı öğrenir (400. aşamada kayıp yükselir). <code>colsample_bytree=0.5</code> en iyi doğrulama kaybını (0,5508) ve en geç dibi (134. aşama) verir. Satır alt örneklemesi tek başına bu veride yardım etmez (0,5611 / 0,5574). Etki veriye bağlıdır; erken durdurma yine gerekir (Ders 0006).</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0007_taylor_lambda.png" alt="Sol: sağ yaprakta gerçek amaç ve ikinci dereceden yaklaşım, lambda 0 ve 1; sağ: yaprak ağırlıkları ve kazancın lambda ile değişimi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Sol: elle örneğin sağ yaprağı (\(G_R = -1{,}5\), \(H_R = 0{,}75\)). Kesikli çizgiler parabol, düz çizgiler gerçek amaç; noktalar \(w^*\). \(\lambda = 0\)'da gerçek kayıp hep azalır (yaprak saf), parabol \(w = 2\)'de durur. \(\lambda = 1\)'de iki eğri \(w^* = 0{,}857\) civarında örtüşür. Sağ: \(w_L^*\), \(w_R^*\) ve ½'siz kazanç \(\lambda\) ile sıfıra iner.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0007_yaklasik_bolme.png" alt="Test AUC eğrileri: kesin açgözlü, global ve yerel öneri, ağırlıklı ve ağırlıksız adaylar" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Kesin ve yaklaşık bölme, ağaç sayısına göre test AUC. Global \(\epsilon = 0{,}3\) (mavi) erken tıkanır: kök düzeyinde önerilen 5 aday derin düğümlerde yetmez. Yerel \(\epsilon = 0{,}3\) (turuncu) her düğümde adayları yeniden önerir ve kesin açgözlüye (siyah) yaklaşır. Noktalı çizgiler ağırlıksız adaylardır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0007_alt_ornekleme.png" alt="Satır ve sütun alt örneklemesinde doğrulama log-kaybı eğrileri" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Satır ve sütun alt örnekleme, doğrulama log-kaybı. Bütün eğriler 75-134. aşamalarda dibe iner, sonra aşırı öğrenme (overfitting) yüzünden yükselir. Ağaç başına sütun alt örneklemesi (yeşil) gürültü özniteliklerini daha az seçer; en düşük dibi ve en yavaş yükselişi verir.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Dökümdeki <code>gain</code>'i makalenin (7)'si sanmak</span>Belirti: elle hesapladığın kazanç dökümün yarısı çıkar; <code>gamma</code> beklenenden az budar. Neden: döküm ½'siz kazancı yazar ve <code>gamma</code> onunla karşılaştırılır. Düzeltme: makaledeki \(\gamma\) ile düşünüyorsan xgboost'a <code>gamma</code> = \(2\gamma\) ver; dökümü \(\frac{G_L^2}{H_L+\lambda} + \frac{G_R^2}{H_R+\lambda} - \frac{G^2}{H+\lambda}\) ile karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: <code>leaf</code>'i \(w^*\) sanmak ve <code>base_score</code>'u vermemek</span>Belirti: yaprak değerleri sabit bir oranla, ilk ağacın bütün değerleri ise rastgele görünen biçimde tutmaz. Neden: <code>leaf</code> = \(\eta w^*\). xgboost 2.0 ve sonrası <code>base_score</code>'u veriden kestirir; \(F_0\) değişince bütün \(g_i, h_i\) değişir. Düzeltme: \(\eta\) ile çarp; karşılaştırmada <code>base_score</code>'u açıkça ver (bu derste 0,5).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: <code>min_child_weight</code>'i örnek sayısı sanmak</span>Belirti: log-kayıpla küçük veride ağaç hiç bölünmez; ya da dengesiz sınıfta azınlık bölgesi ayrılamaz. Neden: eşik \(\sum h_i\) üzerindedir; log-kayıpta \(h_i \le 0{,}25\) ve emin örneklerde çok daha küçüktür. Elle örnekte 6 örnekle varsayılan değer (1) bölmeyi engeller. Düzeltme: \(H\) ölçeğinde düşün: \(p\approx0{,}5\)'te bir örnek 0,25, \(p \approx 0{,}99\)'da 0,01 sayar. Kare kayıpta ise \(H\) gerçekten örnek sayısıdır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Sıfır ile eksik değeri karıştırmak</span>Belirti: seyrek matriste (SciPy CSR) sıfırların ve NaN'ların farklı davrandığı modeller; eğitimle çıkarım arasında tahmin kayması. Neden: xgboost seyrek matriste <em>saklanmayan</em> girdiyi eksik sayar; yoğun dizide yalnız <code>missing</code> değerini (varsayılan NaN). Aynı veri iki biçimde farklı ağaç verir. Düzeltme: sıfırın anlamını seç; yoğun dizide gerçek eksikleri NaN yap, seyrek matriste anlamlı sıfırları açıkça sakla ya da <code>missing</code> parametresini bilinçli ver. Çıkarımda da aynı biçimi kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Varsayılan yönü çıkarımda yok saymak</span>Belirti: eğitimde hiç eksik görmeyen bir sütunda testte NaN gelir; tahmin tuhaf olur. Neden: o sütunda yalnız azalan tarama yapılmıştır; varsayılan yön veriye bakmadan "sol" olmuştur. Düzeltme: üretimde eksik gelebilecek sütunlarda eğitim verisinde de eksik bulunsun; ya da eksikleri bilinçli doldur.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: <code>tree_method</code>'u unutmak</span>Belirti: makaledeki kesin açgözlü sonuçlarla ya da elle hesapla eşik tutmaz; <code>colsample_bynode</code> beklenmedik hata verir. Neden: xgboost'un varsayılanı <code>hist</code>'tir (kutulanmış, Ders 0008); eşikler kutu sınırlarıdır. <code>exact</code> ise <code>colsample_bynode</code>'u desteklemez. Düzeltme: doğrulamada <code>tree_method="exact"</code> ver; büyük veride <code>hist</code> kullan ve farkı bil.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Büyük \(\eta\) ile Taylor yaklaşımına güvenmek</span>Belirti: \(\eta = 1\) ile eğitim kaybı salınır ya da doğrulama kaybı hızla bozulur. Neden: \(w^*\) parabolün tepesidir; gerçek kayıpta adım büyükse hata \(O(w^3)\) ile büyür (kod, 2. bölüm). Saf yaprakta \(\lambda\) küçükse \(w^*\) çok büyür. Düzeltme: \(\eta \le 0{,}3\), \(\lambda \ge 1\); dengesiz log-kayıpta gerekirse <code>max_delta_step</code> ile adımı sınırla.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Log-kayıpta bir örnek için \(y = 0\) ve modelin olasılığı \(p = 0{,}8\). \(g\) ve \(h\) nedir?</p>
+    <button>\(g = -0{,}8\), \(h = 0{,}16\)</button>
+    <button>\(g = 0{,}2\), \(h = 0{,}25\)</button>
+    <button>\(g = 0{,}8\), \(h = 0{,}16\)</button>
+    <button>\(g = 0{,}8\), \(h = 0{,}8\)</button>
+    <p class="aciklama">Doğru: \(g = p - y = 0{,}8\), \(h = p(1-p) = 0{,}8\cdot0{,}2 = 0{,}16\) (Matematik, bölüm 7). \(-0{,}8\), sözde artıktır (\(r = -g\)). \(0{,}25\), \(h\)'nin üst sınırıdır; yalnız \(p = 0{,}5\)'te alınır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Bir yaprakta \(G = -6\), \(H = 3\); \(\lambda = 1\), \(\eta = 0{,}1\). xgboost dökümünde bu yaprağın <code>leaf</code> değeri nedir?</p>
+    <button>0,15</button>
+    <button>1,5</button>
+    <button>0,2</button>
+    <button>2</button>
+    <p class="aciklama">Doğru: \(w^* = -G/(H+\lambda) = 6/4 = 1{,}5\); döküm \(\eta w^* = 0{,}15\) yazar. 1,5 \(\eta\)'sız değerdir. 2 ve 0,2, \(\lambda\)'yı unutup \(6/3\) almaktan gelir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">3. xgboost'ta <code>gamma=2</code>. İki çocuğu yaprak olan bir düğümün dökümdeki <code>gain</code> değeri 3. Budama sonrası ne olur?</p>
+    <button>Düğüm budanır, çünkü makaledeki (7)'ye göre \(\tfrac12\cdot3 - 2 &lt; 0\).</button>
+    <button>Düğüm kalır, çünkü xgboost ½'siz kazancı (3) <code>gamma</code> (2) ile karşılaştırır.</button>
+    <button>Düğüm kalır, çünkü budama yalnız kökte yapılır.</button>
+    <button>Düğüm budanır, çünkü kazanç \(\lambda\) ile bölünür.</button>
+    <p class="aciklama">Doğru: xgboost <code>gain &lt; gamma</code> ise budar; \(3 &gt; 2\), düğüm kalır (kod, 1. bölüm: <code>gamma=0.9</code> tutar, <code>1.1</code> budar). İlk seçenek makalenin ölçeğidir; xgboost'un <code>gamma</code>'sı onun iki katıdır. Budama bütün düğümlerde alttan yapılır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Log-kayıp, <code>min_child_weight=1</code>. Bir düğümdeki bütün örneklerde modelin olasılığı \(p = 0{,}9\). Bir çocukta en az kaç örnek olmalı?</p>
+    <button>1</button>
+    <button>2</button>
+    <button>4</button>
+    <button>12</button>
+    <p class="aciklama">Doğru: her örnek \(h = 0{,}9\cdot0{,}1 = 0{,}09\) sayar. \(n\cdot0{,}09 \ge 1\) için \(n \ge 11{,}1\), yani 12. 4, \(p = 0{,}5\) (\(h = 0{,}25\)) için doğrudur. 1, kare kayıptaki (\(h = 1\)) yorumdur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">5. Ağırlıklı kuantil eskizinde neden her örnek \(h_i\) ile ağırlıklandırılır?</p>
+    <button>Çünkü (3), etiketi \(-g_i/h_i\), ağırlığı \(h_i\) olan ağırlıklı kare kayıp olarak yazılır; adaylar bu kaybın kütlesini eşit bölmelidir.</button>
+    <button>Çünkü \(h_i\) büyük olan örneklerin \(|g_i|\)'si de her zaman büyüktür.</button>
+    <button>Çünkü \(h_i\) eksik değerli örneklerde sıfırdır.</button>
+    <button>Çünkü ağırlıksız kuantiller dağıtık ortamda hesaplanamaz.</button>
+    <p class="aciklama">Doğru: tam kareye tamamlama \(g_if + \tfrac12h_if^2 = \tfrac12h_i(f + g_i/h_i)^2 - g_i^2/(2h_i)\) verir (bölüm 10). Log-kayıpta \(|g| = |p - y|\) ve \(h = p(1-p)\) birlikte büyümez: emin ama yanlış örnekte \(|g| \approx 1\), \(h \approx 0\). Eksik değerin \(h\)'si sıfır değildir. Ağırlıksız kuantil eskizi zaten vardı (GK); makalenin katkısı ağırlıklı olanıdır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kare kayıp ve \(\lambda\)'nın bölmeyi değiştirmesi.</strong> \(x = (1, 2, 3)\), \(y = (1, 2, 6)\), kare kayıp \(\ell = \tfrac12(y-F)^2\), \(F_0 = 0\). \(g_i\), \(h_i\)'yi yaz. İki eşiğin (\(x &lt; 1{,}5\) ve \(x &lt; 2{,}5\)) ½'siz kazancını \(\lambda = 0\) ve \(\lambda = 1\) için hesapla. Hangi eşik seçilir? Neden değişir?
+      <details><summary>Cevap</summary>
+      <p>\(g_i = F_0 - y_i = -y_i\): \(g = (-1, -2, -6)\); \(h_i = 1\). \(G = -9\), \(H = 3\).</p>
+      <p>\(\lambda = 0\): kök puanı \(81/3 = 27\). \(x &lt; 1{,}5\): \(1/1 + 64/2 - 27 = 1 + 32 - 27 = 6\). \(x &lt; 2{,}5\): \(9/2 + 36/1 - 27 = 4{,}5 + 36 - 27 = 13{,}5\). Seçilen \(x &lt; 2{,}5\). Bu, SSE düşüşüdür (Ders 0004): kök SSE \(41 - 27 = 14\), bölme sonrası 0,5.</p>
+      <p>\(\lambda = 1\): kök \(81/4 = 20{,}25\). \(x &lt; 1{,}5\): \(1/2 + 64/3 - 20{,}25 = 0{,}5 + 21{,}333 - 20{,}25 = 1{,}583\). \(x &lt; 2{,}5\): \(9/3 + 36/2 - 20{,}25 = 3 + 18 - 20{,}25 = 0{,}75\). Seçilen \(x &lt; 1{,}5\).</p>
+      <p>Neden: \(\lambda\) her yaprağın paydasına 1 ekler. Tek örnekli \(\{6\}\) yaprağının puanı \(36/1\)'den \(36/2\)'ye yarıya iner. Az örnekli yaprak en çok cezayı alır. Yaprak ağırlıkları (\(\lambda = 1\), \(x &lt; 1{,}5\)): \(w_L = 1/2 = 0{,}5\), \(w_R = 8/3 = 2{,}667\): artık ortalamaları (1 ve 4) sıfıra doğru büzülmüş.</p></details></li>
+    <li><strong>Poisson kaybı.</strong> Sayım verisi \(y \in \{0, 1, 2, \dots\}\), log bağlantı \(\mu = e^F\). Negatif log-olabilirlik (sabit atılmış) \(\ell = e^F - yF\). \(g\), \(h\), \(w^*\) ve <code>min_child_weight</code>'in anlamını türet.
+      <details><summary>Cevap</summary>
+      <p>Poisson olasılığı \(P(y) = \mu^y e^{-\mu}/y!\). \(-\ln P = \mu - y\ln\mu + \ln y! = e^F - yF + \ln y!\); son terim \(F\)'ye bağlı değil. \(g = \partial\ell/\partial F = e^F - y = \mu - y\). \(h = e^F = \mu &gt; 0\): kayıp kesin dışbükey. \(w^* = \sum_{i\in I_j}(y_i - \mu_i)/(\sum_{i\in I_j}\mu_i + \lambda)\). \(\lambda = 0\) ve tek yaprakta \(w^* = \sum(y - \mu)/\sum\mu = \bar y/\bar\mu - 1\): \(\ln(\bar y/\bar\mu)\)'nun birinci dereceden yaklaşımı. <code>min_child_weight</code> yaprakta en az beklenen sayım toplamı \(\sum\mu_i\) demektir: beklenen sayımı çok küçük bölgeler ayrılmaz.</p></details></li>
+    <li><strong>L1 düzenlileştirme (<code>reg_alpha</code>).</strong> \(\Omega\)'ya \(\alpha\|w\|_1\) ekle. Yaprakta \(\psi(w) = Gw + \tfrac12(H+\lambda)w^2 + \alpha|w|\)'yi en küçükle; \(w^*\)'ı ve yaprak puanını bul. Sonra <code>XGBAgaci</code>'ye <code>alfa</code> ekle ve elle örnekte (\(\alpha = 0{,}3\), \(\eta = 1\), <code>min_child_weight=0</code>) xgboost <code>reg_alpha=0.3</code> ile karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>\(|w|\) sıfırda türevlenemez; alt türev kullan. \(w &gt; 0\) ise \(\psi' = G + \alpha + (H+\lambda)w = 0\) → \(w = -(G+\alpha)/(H+\lambda)\); bu ancak \(G &lt; -\alpha\) ise pozitiftir. Simetrik olarak \(G &gt; \alpha\) ise \(w = -(G-\alpha)/(H+\lambda)\). \(|G| \le \alpha\) ise \(0 \in \partial\psi(0) = G + [-\alpha, \alpha]\): \(w^* = 0\). Tek formül: \(w^* = -T_\alpha(G)/(H+\lambda)\), \(T_\alpha(G) = \mathrm{sign}(G)\max(|G|-\alpha, 0)\) (yumuşak eşik). Geri koyunca puan \(T_\alpha(G)^2/(H+\lambda)\) olur; kazanç formülünde \(G\) yerine \(T_\alpha(G)\) yazılır.</p>
+      <p>Elle örnek: kök \(T(-1) = -0{,}7\), puan \(0{,}49/2{,}5 = 0{,}196\). Sol \(T(0{,}5) = 0{,}2\): puan \(0{,}04/1{,}75 = 0{,}022857\), \(w = -0{,}114286\). Sağ \(T(-1{,}5) = -1{,}2\): puan \(1{,}44/1{,}75 = 0{,}822857\), \(w = 0{,}685714\). Kazanç \(0{,}022857 + 0{,}822857 - 0{,}196 = 0{,}649714\). xgboost 3.4.1 dökümü: <code>gain=0.649714291</code>, <code>leaf=-0.114285707</code>, <code>leaf=0.685714304</code>. Kod değişikliği:</p>
+<pre><code>def _tesik(self, G):                        # yumuşak eşik T_alfa(G)
+    return np.sign(G) * np.maximum(np.abs(G) - self.alfa, 0.0)
+
+def _puan(self, G, H):
+    return self._tesik(G) ** 2 / (H + self.lam)
+
+def _agirlik(self, G, H):
+    return 0.0 if H &lt; self.mcw or H &lt;= 0 else -self._tesik(G) / (H + self.lam)</code></pre>
+      <p>\(\alpha\), \(|G|\)'si küçük yaprakları tam sıfıra indirir: L1'in seyreklik etkisi (Ders 0002, lasso) bu kez yaprak ağırlıklarında görülür.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "XGBoost'un içi: bir ağaç, iki toplam ve bir parabol". Üç şekil: (1) Şekil 1 gibi her yaprakta \(G, H\) ve puan; (2) Şekil 4 sol panel: parabol ile gerçek kayıp, \(\lambda\)'nın etkisi; (3) xgboost dökümünün satır satır okunması: <code>gain</code> ½'siz, <code>leaf</code> = \(\eta w^*\), <code>cover</code> = \(H\), <code>missing</code> = varsayılan yön.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1603.02754">Chen, Guestrin — XGBoost: A Scalable Tree Boosting System</a> (KDD 2016, arXiv v3). §2.1 düzenlileştirilmiş amaç, denklem (1)-(2); §2.2 ikinci dereceden açılım (3), yapraklara göre toplam (4), en iyi yaprak ağırlığı (5), yapı puanı (6), bölme kazancı (7), Şekil 2; §2.3 büzülme ve sütun alt örnekleme; §3.1 kesin açgözlü (Algoritma 1); §3.2 yaklaşık algoritma (Algoritma 2), global ve yerel öneri, Şekil 3; §3.3 ağırlıklı kuantil eskizi (8)-(9) ve ağırlıklı kare kayıp yazımı; §3.4 seyrekliğe duyarlı bölme (Algoritma 3), Şekil 4-5; §4.1 sütun blokları ve karmaşıklık analizi, Şekil 6; §4.2 önbellek farkındalığı, Şekil 7-9; §4.3 dış bellek; §6.3 sütun alt örneklemesi bulgusu; Ek A ağırlıklı kuantil özeti, (10)-(13), birleştirme ve budama işlemleri.</li>
+    <li><a href="https://hastie.su.domains/ElemStatLearn/">Hastie, Tibshirani, Friedman — The Elements of Statistical Learning</a> (2. baskı). §10.9-10.10: ileri aşamalı ağaç (10.29), yaprak sabiti (10.30), negatif gradyan (10.35), gradyana kare hatayla ağaç uydurma (10.37), Tablo 10.2 (s. 360), Algoritma 10.3 (s. 361); §10.12 büzülme (10.41) ve alt örnekleme (s. 364-365).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 07, şu adımı anlamadım". Her türetmeyi kâğıtta bir kez kendin yaz. xgboost dökümünü bir kez elle hesapla.</p>
+</section>
+
+<nav class="alt">
+  <a href="0006-gradient-boosting.html">← Gradient boosting: fonksiyon uzayında gradyan inişi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0008-lightgbm-ve-catboost.html">LightGBM ve CatBoost →</a>
+</nav>
+
+</main>
+</body>
+</html>
