@@ -8,6 +8,7 @@ Araştırma: 2026-12-01. Metinler `asama-9/kaynaklar/metin/` altında (git'e gir
 | 0002 | arXiv API kullanım kılavuzu (sorgu sözdizimi, Atom çıktısı, istek sıklığı sınırı: 3 saniyede bir) | https://info.arxiv.org/help/api/user-manual.html |
 | 0002 | Papers with Code'un kapanması (2025) ve yerine Hugging Face Papers; OpenReview | https://huggingface.co/papers, https://openreview.net |
 | 0003 | Konferans tarihleri ve hakem süreçleri: CVPR/ICCV/ECCV, NeurIPS, ICLR, ICML resmî siteleri; ICLR ve NeurIPS'in OpenReview kullanımı | resmî siteler |
+| 0005 | Hamming. You and Your Research (1986 konuşması); Schulman. An Opinionated Guide to ML Research (2020); Karpathy. A Survival Guide to a PhD (2016) | https://www.cs.virginia.edu/~robins/YouAndYourResearch.html , http://joschu.net/blog/opinionated-guide-ml-research.html , https://karpathy.github.io/2016/09/07/phd/ |
 | 0006, 0009 | Pineau ve ark. Improving Reproducibility in ML Research (NeurIPS 2019 yeniden üretilebilirlik programı ve kontrol listesi) | 2003.12206.txt |
 | 0007-0008 | Henderson ve ark. Deep RL that Matters (tohum varyansı); Bouthillier ve ark. Accounting for Variance in ML Benchmarks; Dodge ve ark. Show Your Work (beklenen doğrulama başarımı); Demšar. Statistical Comparisons of Classifiers over Multiple Data Sets (JMLR 2006) | 1709.06560, 2103.03098, 1909.03004, demsar2006 |
 | 0010 | GitHub "Contributing" rehberleri; pre-commit belgesi | https://pre-commit.com |
