@@ -1,8 +1,32 @@
 // Ortak ders betiği: MathJax ayarı, sınav bileşeni, ders tamamlama kaydı.
 window.MathJax = {
   tex: { inlineMath: [['\\(', '\\)']], displayMath: [['\\[', '\\]']] },
-  svg: { fontCache: 'global' }
+  svg: { fontCache: 'global' },
+  startup: {
+    pageReady: function () {
+      return MathJax.startup.defaultPageReady().then(kucukTasmayiGizle);
+    }
+  }
 };
+
+// Satır içi formül yalnız gerçekten uzunsa kaysın: alt piksel yuvarlamasından
+// gelen 1-4 piksellik taşmada kaydırma çubuğu çıkmasın. Pencere boyu değişince yeniden bakılır.
+function kucukTasmayiGizle() {
+  var ogeler = document.querySelectorAll('mjx-container:not([display="true"])');
+  for (var i = 0; i < ogeler.length; i++) {
+    var e = ogeler[i];
+    e.style.overflowX = '';
+    var fark = e.scrollWidth - e.clientWidth;
+    if (fark > 0 && fark <= 4) e.style.overflowX = 'hidden';
+  }
+}
+var tasmaZamanlayici;
+window.addEventListener('resize', function () {
+  clearTimeout(tasmaZamanlayici);
+  tasmaZamanlayici = setTimeout(function () {
+    if (window.MathJax && MathJax.startup && MathJax.startup.document) kucukTasmayiGizle();
+  }, 300);
+});
 
 // Kayıt anahtarı aşamaya göre: asama1, asama3, … (dosya adları aşamalar arasında çakışır).
 var KAYIT = 'asama' + ((location.pathname.match(/asama-(\d)/) || [0, '3'])[1]);

@@ -179,6 +179,10 @@ def bolum_sayfasi(a: dict, mo: dict, harita: dict) -> str:
         govde = baslik_indir(id_onekle(govde, f"k{k}"))
         # Konu sayfası lessons/ altında; modül sayfası bir üst klasörde: göreli kaynak yollarını düzelt.
         govde = re.sub(r'(src|href)="\.\./(?!\.\./)', r'\1="', govde)
+        # Başka aşamaya gönderme: lessons/'tan ../../asama-N/, modül sayfasından ../asama-N/.
+        govde = re.sub(r'(src|href)="\.\./\.\./(asama-\d)', r'\1="../\2', govde)
+        # Aynı aşamanın başka konu dersine bağlantı: lessons/ altına.
+        govde = re.sub(r'href="(\d{4}-[a-z0-9-]+\.html)', r'href="lessons/\1', govde)
         konular.append(f'<section id="k{k}">\n<h2>{k}. {html.escape(d["ad"])}</h2>\n{govde}\n</section>')
 
     onceki = next((x for x in a["moduller"] if x["no"] == mo["no"] - 1), None)
