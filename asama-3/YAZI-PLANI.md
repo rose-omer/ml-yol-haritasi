@@ -1,7 +1,9 @@
 # Yazı planı — Medium'da Türkçe derin öğrenme kaynağı
 
 Kararlar (2026-11-30, Ömer):
-- Dersin tamamı Medium'da yayımlanır; uzunluk sorun değil, ders parçalara bölünür.
+- Birim modüldür. Her modül tek ders sayfası (`asama-N/modul-M.html`) ve tek Medium yazısıdır.
+- Ders numarası aşama.modül: `3.1` … `3.6`. Müfredattaki `### NNNN-…` maddeleri modülün konularıdır; konu dersleri `lessons/` altında kalır.
+- Bir modülde ne işleniyorsa tek anlatımda olur; yazı parçalara bölünmez. Uzunluk sorun değil.
 - Okur: 2-3 yıl deneyimli, derinleşmek isteyen mühendis.
 - Taslakları ajanlar yazar; Ömer'in revizeleri sonra gelir.
 - Kapsam: yol haritasının 9 aşaması; önce Aşama 3. Hedef derinlik, hız değil.
@@ -13,28 +15,27 @@ Kaynak: `lessons/` altındaki doğrulanmış dersler. Medium metni dersten üret
 | Katman | Adet | İçerik |
 |---|---|---|
 | Harita yazısı | 1 | Yol haritası, 9 aşama, aşama dizinlerine bağlantı; profilde sabit |
-| Aşama dizini | aşama başına 1 | Amaç, ders ve parça listesi sırayla, ön koşullar, kaynaklar |
-| Ders parçası | ders başına 2-4 | Dersin tamamı, bölünmüş |
+| Aşama dizini | aşama başına 1 | Amaç, ders listesi sırayla, ön koşullar, kaynaklar |
+| Ders yazısı | modül başına 1 | Modülün bütün konuları, tek yazıda |
 
 Ek tür: bulgu yazısı (kendi ölçümü ya da şaşırtan sonuç; kısa, kanca başlıklı). `yazilar/01-03` bu türün pilotudur.
 
 ## Adlandırma
 
-- Ders parçası: `Derin Öğrenme 3.05 · 2/3 — Otomatik türev motoru: geri geçiş ve topolojik sıra`
-  - Dizi adı `Derin Öğrenme` tam yazılır (`DÖ` kısaltması yok); `3.05` aşama.ders, `2/3` parça.
+- Ders yazısı: `Derin Öğrenme 3.1 — Yapı taşları: nöron, aktivasyon, kayıp ve zincir kuralı`
+  - Dizi adı `Derin Öğrenme` tam yazılır (`DÖ` kısaltması yok); `3.1` aşama.modül.
+  - Önizleme başlığı en çok 100 karakter.
+- Konu: yazıda `Konu 1: Nöron ve doğrusal katman`; sitede `1. Nöron ve doğrusal katman`.
+- Konu derslerindeki göndermeler çevrilir: aynı modülde "Ders 4'te" → "Konu 4'te"; başka modülde "Ders 5'te" → "Ders 3.2'de" (ek, yeni sayının okunuşuna uyar). Kod blokları değişmez.
 - Aşama dizini: `Derin Öğrenme 3 — Derin öğrenme çekirdeği: dizin`
 - Harita: `Derin Öğrenme Türkçe: yol haritası`
 - Etiketler: `Derin Öğrenme`, `Yapay Zeka`, `Türkçe` + konuya özgü iki etiket.
 
-## Bir dersin parçalara bölünmesi
+## Eski parça düzeni (yalnız 3.01-3.03)
 
-| Parça | Dersin bölümleri | Hedef süre |
-|---|---|---|
-| 1 — Fikir | Neden gerekli, Sezgi | 8-12 dk |
-| 2 — Matematik | Matematik: adım adım (uzunsa iki parça) | 10-15 dk |
-| 3 — Uygulama | Elle örnek, Kod, Sık hatalar, Kendini sına, Kendin yap, Kaynaklar | 10-15 dk |
-
-Kural: bir parça 15 dakikayı geçerse doğal bir alt başlıkta ikiye bölünür. Kısa ders iki parça olur (Fikir + Matematik birleşir).
+- 3.01-3.03 eski düzende yayımlandı: konu başına bir ders, ders başına 2 parça (`--bol`).
+- Modül 1 (3.1) tek yazı olarak yayımlanınca eski 3.01-3.03 yazıları listeden kaldırılır (`yayin.json`, `taslaklar.json`, portfolyodaki `dersler-elle.ts`).
+- `donustur.py <ders> --bol` eski düzeni hâlâ üretir; yeni yazı için kullanılmaz.
 
 ## Medium'un sınırları ve karşılığı
 
@@ -47,20 +48,20 @@ Kural: bir parça 15 dakikayı geçerse doğal bir alt başlıkta ikiye bölün�
 | Tablo | Her tablo PNG görsel (açık tema, beyaz zemin, belirgin başlık satırı, hücre içi formüller MathJax, ondalık virgül). İçerik düz yazıda tekrarlanmaz |
 | SVG şekil | PNG (açık tema, 1400 px, 2× ölçek); figcaption italik alt yazı olur |
 | Kod | Medium kod bloğu, dersteki tam kod; çıktı ayrı kod bloğu |
-| Sınav (etkileşimli) | Sorular ve şıklar düz yazı; cevap anahtarı ve açıklamalar parçanın en altında |
-| "Önce hatırla" | Parça 1'in başında 3 soru; cevaplar en altta |
-| İç bağlantı | İlgili Medium parçasına; yayımlanmadıysa "yakında" |
+| Sınav (etkileşimli) | Sorular ve şıklar düz yazı; cevap anahtarı ve açıklamalar yazının sonunda, konu konu |
+| "Önce hatırla" | Her konunun başında 3 soru; cevaplar yazının sonunda, konu konu |
+| İç bağlantı | İlgili Medium ders yazısına; yayımlanmadıysa "yakında" |
 
-## Her parçanın iskeleti
+## Ders yazısının iskeleti
 
-1. Künye: dizi, ders ve parça numarası, ön koşul, okuma süresi.
-2. "Bu parçada": 3 madde; parça 1'de dersin kazanım cümlesi bunların üstünde yer alır.
-3. (Yalnız parça 1) Önce hatırla: 3 soru.
-4. Gövde: dersin ilgili bölümleri, dersin alt başlıklarıyla.
-5. Parça özeti: 3 madde.
-6. Cevaplar (varsa).
-7. Gezinme: önceki parça · sonraki parça · aşama dizini · kod (depo).
-8. (Yalnız son parça) Kaynaklar.
+1. Künye: `Derin Öğrenme Türkçe · Aşama 3 · Ders 3.1 · Okuma süresi: yaklaşık N dk`.
+2. "Bu dersin sonunda": kazanımlar (elle yazılır).
+3. "Bu derste": konular listesi.
+4. Her konu: H2 `Konu k: <ad>`; altında konu dersinin bölümleri H3 (Önce hatırla, Neden gerekli, Sezgi, Matematik, Elle örnek, Kod, Sık hatalar, Kendini sına, Kendin yap), alt başlıklar H4.
+5. Cevaplar: konu konu (H3), Önce hatırla ve Kendini sına (H4).
+6. Ders özeti (elle yazılır).
+7. Gezinme: önceki ders · sonraki ders (modül) · aşama dizini · kod (depo).
+8. Kaynaklar: konuların birincil kaynakları birleşik; aynı adres bir kez, açıklamalar "Konu k:" ile.
 
 Anlatım düz yazı ve numaralı adımlarla; tablo yalnız karşılaştırmada. Görsel, anlattığı paragraftan hemen sonra.
 
@@ -68,7 +69,7 @@ Anlatım düz yazı ve numaralı adımlarla; tablo yalnız karşılaştırmada. 
 
 | Adım | Kim | Çıktı |
 |---|---|---|
-| 1 | Dönüştürücü betik (`yazilar/donustur.py`) | Dersi parçalar; formül kartı, tablo ve şekilleri PNG yapar; satır içi TeX'i Unicode'a çevirir; çeviremediğini işaretler |
+| 1 | Dönüştürücü betik (`yazilar/donustur.py --modul 3.1`) | Modülün konularını tek yazıda birleştirir; formül kartı, tablo ve şekilleri PNG yapar; satır içi TeX'i Unicode'a çevirir; çeviremediğini işaretler |
 | 1b | Dönüştürücü betik | Her kod ve çıktı bloğunu `gist/` altına dosya yapar, `gist/gistler.json` üretir; parçada yalnız Gist adresi (ya da `GIST:<dosya>` yer tutucusu) durur |
 | 1c | Ömer | Gist'leri oluşturur, adresleri `gistler.json` içindeki `url` alanlarına yazar; betik yeniden çalışınca adresleri parçaya koyar |
 | 2 | Yazı ajanı (ders başına) | İşaretli yerleri elle düzeltir; künye, "bu parçada", özet ve gezinmeyi yazar; her PNG'yi gözle denetler |
@@ -76,19 +77,23 @@ Anlatım düz yazı ve numaralı adımlarla; tablo yalnız karşılaştırmada. 
 | 4 | Ana model | Plan, yerleşim kararları, örnekleme ile son okuma |
 | 5 | Ömer | Taslağı Medium'da okur ve yayımlar |
 
-Çıktı: `yazilar/dersler/3.05/parca-2.html` (Medium'a aktarılacak sade HTML), `parca-2.md` (okuma kopyası), `gorsel/*.png`.
+Çıktı: `yazilar/moduller/3.1/yazi.html` (Medium'a aktarılacak sade HTML), `yazi.md` (okuma kopyası), `gorsel/k1-sek-01.png` (görsel adı konu önekli), `gist/` (`ders-3-1-<konu-kisa-adi>.py`, `-cikti.txt`, `gistler.json`), `donusum-raporu.txt`.
+- Elle yazılan metin: `yazilar/moduller/3.1/elle.json` (`baslik_alt`, `onizleme_baslik`, `kazanimlar`, `ozet`, isteğe bağlı `konu_kisa_ad`, `satir_ici`). Konuların satır içi formül düzeltmeleri `yazilar/dersler/3.0X/elle.json` içinden okunur.
+- Görseller konu dersinin önbelleğinden (`yazilar/dersler/3.0X/gorsel/kaynak/`) aynı sayfa ise kopyalanır; değilse yeniden çizilir. Rapor yeniden çizilenleri listeler; her biri gözle denetlenir.
+- Denetim: `donustur.py --modul 3.1 --denetle` (konu konu bölüm, alt başlık, şekil, tablo, formül, kod, sınav, alıştırma, cevap, sayı; kaynak bağlantıları; Medium kuralları).
+- Site: `araclar/modul_sayfasi_uret.py` modül sayfalarını (`asama-N/modul-M.html`) konu derslerinden üretir.
 
 Medium'a aktarma (pilot sonucu, `yazilar/AKTARMA.md`): sade HTML tarayıcıdan kopyalanıp düzenleyiciye yapıştırılır; taslak olarak kalır, yayımlamayı Ömer yapar. Açık soru: görseller. Yerel dosyadan yapıştırmada görseller gelmez; elle yüklenir (ders başına yaklaşık 20 görsel). Denenecek kısayol: görseller depoda açık adreste dururken yapıştırmak (Medium açık adresteki görseli kendi sunucusuna alabilir); bu, deponun GitHub'a gönderilmesini gerektirir ve henüz denenmedi.
 
 ## Sıra
 
-1. Dönüştürücü + Ders 3.01 pilotu (3 parça).
-2. Pilot onayı: biçim, görsel boyutu, aktarma yöntemi.
-3. Aşama 3'ün kalan 29 dersi, modül modül.
-4. Harita yazısı ve Aşama 3 dizini (ilk 5 ders hazır olunca).
-5. Sonraki aşamalar: önce dersler yazılır ve denetlenir, sonra aynı hat.
+1. Dönüştürücü + Ders 3.01 pilotu (eski parça düzeni). Tamamlandı.
+2. Pilot onayı: biçim, görsel boyutu, aktarma yöntemi. Tamamlandı.
+3. Aşama 3'ün 6 dersi (modülü), tek yazı olarak: 3.1 ve 3.2 üretildi; 3.3-3.6 sırada.
+4. Harita yazısı ve Aşama 3 dizini.
+5. Sonraki aşamalar: önce konu dersleri yazılır ve denetlenir, sonra aynı hat.
 
-Tempo: haftada 2 ders (yaklaşık 6 parça). Aşama 3 yaklaşık 15 hafta.
+Tempo: Medium sınırı 24 saatte 5 yazı; bir modül tek yazı olduğundan sınır sorun olmaz.
 
 ## Kurallar
 
@@ -118,7 +123,8 @@ Tamamlandı (2026-11-30, `donustur.py`):
 - Kod ve çıktı blokları: 8 satır ve üstü her `<pre>` `yazilar/dersler/<ders>/gist/` altına dosya olur (`ders-3-02-<kisa-ad>.py`, `...-cikti.txt`; birden çok blok varsa `-1`, `-2`). `gist/gistler.json`: `[{"dosya", "aciklama", "url"}]`. Parçada yalnız `<p>URL</p>`; `url` boşken `<p>GIST:<dosya></p>`. Betik yeniden çalışınca dolu `url` değerlerini korur ve parçaya koyar. 8 satırdan kısa blok Gist olmaz: her satır `<p><code>…</code></p>`. `.md` kopyasında kod tam metin kalır.
 - Kaynak listesi: öğesi bağlantıyla başlayan her liste paragraflara çevrilir; "Birincil kaynak" bölümü `Kaynak N: <bağlantı> — …` olur.
 - Kapanış cümlesi: "Takıldığın yeri Claude'a sor" kutusu "Takıldığın adımı yorumlara yaz; ders numarasını ve adımı belirt." olur.
-- Gezinme: `yazilar/yayin.json` (`{"3.01": {"1": "<Medium adresi>", "2": "…"}}`) okunur. Yayımlanmış parça bağlantı olur; yayımlanmamış olan "(yakında)" kalır. Önceki ders bağlantısı o dersin son parçasına, sonraki ders bağlantısı 1. parçasına gider. Aşama dizini `https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html` adresine bağlanır.
+- Gezinme (modül kipi): `yazilar/yayin.json` anahtarı modül numarasıdır: `{"3.1": "<Medium adresi>"}` (ya da `{"3.1": {"1": "<adres>"}}`). Yayımlanmamış ders "(yakında)" kalır. Eski `"3.01"` anahtarları yalnız eski parçalar içindir.
+- Gezinme (eski parça kipi): `yazilar/yayin.json` (`{"3.01": {"1": "<Medium adresi>", "2": "…"}}`) okunur. Yayımlanmış parça bağlantı olur; yayımlanmamış olan "(yakında)" kalır. Önceki ders bağlantısı o dersin son parçasına, sonraki ders bağlantısı 1. parçasına gider. Aşama dizini `https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html` adresine bağlanır.
 - Başlık: Medium önizleme başlığı en çok 100 karakter. `elle.json` içinde parça başına `onizleme_baslik`; tam başlık 100'ü geçmiyorsa yazılmasa da olur. `donusum-raporu.txt` her ikisini listeler. Tam başlığı da 100'ün altında tut.
 - `--denetle` şunları da denetler: parçada `<pre>`, `<figcaption>`, "Claude", boş `<p>`/boş satır, bağlantıyla başlayan `<li>` yok; her `GIST:` yer tutucusu `gistler.json`'da var; önizleme başlığı <= 100; şüpheli görsel boyutu yok.
 - SVG: dersteki bozuk nokta çiftleri (boşluk eksik) PNG'de onarılır ve raporda "DERS HATASI" olarak yazılır. Kırpma, dersin kendi `viewBox`'ı ile sınırlanır.

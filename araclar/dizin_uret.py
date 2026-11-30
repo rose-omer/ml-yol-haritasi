@@ -4,7 +4,8 @@ Kullanım:
     python araclar/dizin_uret.py
 
 Okur: README.md (aşama hedefleri), asama-N/MUFREDAT.md, asama-N/lessons/.
-Yazar: index.html (ana sayfa) ve asama-N/index.html (Aşama 3 hariç: onun dizini elle yazıldı).
+Yazar: index.html (ana sayfa) ve asama-N/index.html.
+Birim modüldür: her modül tek ders sayfasıdır (asama-N/modul-M.html); müfredattaki "### NNNN-…" maddeleri modülün bölümleridir.
 Biçim: asama-3/assets/ders.css; formüller MathJax ile.
 """
 import html
@@ -15,10 +16,10 @@ KOK = pathlib.Path(__file__).resolve().parent.parent
 DEPO = "https://github.com/rose-omer/ml-yol-haritasi"
 PORTFOLYO = "https://rose-omer.github.io/#/dersler"
 MEDIUM = "https://medium.com/@omersofware"
-ELLE_DIZIN = {3}
+ELLE_DIZIN: set[int] = set()
 
 BASLIK = re.compile(r"^# Aşama (\d+) müfredatı — (.+)$")
-MODUL = re.compile(r"^## Modül \d+ — (.+)$")
+MODUL = re.compile(r"^## Modül (\d+) — (.+)$")
 DERS = re.compile(r"^### (\d{4})-([a-z0-9-]+)\.html — (.+)$")
 
 
@@ -52,7 +53,10 @@ def asama_oku(no: int) -> dict:
         if s.startswith("## Kapsam eşlemesi"):
             break
         if mm := MODUL.match(s):
-            asama["moduller"].append({"ad": mm.group(1).strip(), "dersler": []})
+            mno = int(mm.group(1))
+            sayfa = f"modul-{mno}.html"
+            asama["moduller"].append({"no": mno, "ad": mm.group(2).strip(), "dersler": [], "sayfa": sayfa,
+                                      "hazir": (KOK / f"asama-{no}" / sayfa).exists()})
             son = None
         elif md := DERS.match(s):
             dosya = f"{md.group(1)}-{md.group(2)}.html"
@@ -66,8 +70,9 @@ def asama_oku(no: int) -> dict:
             asama["moduller"][-1]["dersler"].append(son)
         elif son is not None and s.startswith("Kapsam:"):
             son["kapsam"] = s[len("Kapsam:"):].strip()
-    asama["ders"] = sum(len(mo["dersler"]) for mo in asama["moduller"])
-    asama["hazir"] = sum(d["hazir"] for mo in asama["moduller"] for d in mo["dersler"])
+    asama["ders"] = len(asama["moduller"])
+    asama["konu"] = sum(len(mo["dersler"]) for mo in asama["moduller"])
+    asama["hazir"] = sum(mo["hazir"] for mo in asama["moduller"])
     return asama
 
 
@@ -110,19 +115,20 @@ def asama_sayfasi(a: dict, onceki: dict | None, sonraki: dict | None) -> str:
     durum = (
         f"Bu aşamanın {a['ders']} dersinden {a['hazir']} tanesi yazıldı."
         if a["hazir"]
-        else "Bu aşamanın dersleri hazırlanıyor. Aşağıda her dersin adı ve derste işlenecek konuların tam listesi var."
+        else "Bu aşamanın dersleri hazırlanıyor."
     )
     parcalar = [
         nav,
         "<header>",
-        f'  <p class="modul">Aşama {a["no"]} · {a["ders"]} ders · {len(a["moduller"])} modül</p>',
+        f'  <p class="modul">Aşama {a["no"]} · {a["ders"]} ders · {a["konu"]} konu</p>',
         f"  <h1>{html.escape(a['ad'])}</h1>",
     ]
     if a["hedef"]:
         parcalar.append(f'  <p class="kazanim"><strong>Hedef:</strong> {satir_ici(a["hedef"])}</p>')
     parcalar += [
         "</header>",
-        f'<p class="kutu">{durum} Bir dersin kapsamını görmek için adına tıkla.</p>',
+        f'<p class="kutu">{durum} Her ders bir modülün bütün konularını tek anlatımda işler. '
+        "Bir konuya tıklayınca derste o konu için işlenecek maddeleri ve yazılacak kodu görürsün.</p>",
         "<p>"
         f'<a href="{DEPO}/blob/main/asama-{a["no"]}/MUFREDAT.md">Müfredat (GitHub)</a> · '
         f'<a href="{DEPO}">Yol haritası</a> · '
@@ -130,20 +136,32 @@ def asama_sayfasi(a: dict, onceki: dict | None, sonraki: dict | None) -> str:
         f'<a href="{MEDIUM}">Medium</a>'
         "</p>",
     ]
-    for i, mo in enumerate(a["moduller"], 1):
-        parcalar.append(f'<h2 id="modul-{i}">Modül {i} — {html.escape(mo["ad"])}</h2>')
-        for d in mo["dersler"]:
-            no = f'{a["no"]}.{d["sira"]:02d}'
+    ref = KOK / f"asama-{a['no']}" / "reference"
+    if ref.is_dir():
+        adlar = {"sozluk.html": "Sözlük", "formuller.html": "Formül özeti",
+                 "pytorch-kopya.html": "PyTorch kopya kâğıdı", "teshis.html": "Eğitim teşhis tablosu"}
+        bag = [f'<a href="reference/{d}">{ad}</a>' for d, ad in adlar.items() if (ref / d).exists()]
+        if bag:
+            parcalar.append("<p><strong>Başvuru sayfaları:</strong> " + " · ".join(bag) + "</p>")
+    for mo in a["moduller"]:
+        no = f'{a["no"]}.{mo["no"]}'
+        durum_etiket = "yazıldı" if mo["hazir"] else "hazırlanıyor"
+        baslik = (
+            f'<a href="{mo["sayfa"]}">{html.escape(mo["ad"])}</a>' if mo["hazir"] else html.escape(mo["ad"])
+        )
+        parcalar.append(
+            f'<h2 id="ders-{mo["no"]}"><span class="no">{no}</span> {baslik} '
+            f'<span class="soluk">· {durum_etiket}</span></h2>'
+        )
+        if mo["hazir"]:
+            parcalar.append(f'<p><a href="{mo["sayfa"]}">Dersi aç →</a></p>')
+        parcalar.append(f'<p class="soluk">{len(mo["dersler"])} konu:</p>')
+        for k, d in enumerate(mo["dersler"], 1):
             kapsam, kod = kod_ayir(d["kapsam"])
-            durum_etiket = "yazıldı" if d["hazir"] else "hazırlanıyor"
-            ad = html.escape(d["ad"])
-            baglanti = f' · <a href="lessons/{d["dosya"]}">dersi aç</a>' if d["hazir"] else ""
             parcalar.append(
-                f'<details id="d{d["sira"]:02d}"><summary><span class="no">{no}</span> {ad} '
-                f'<span class="soluk">· {durum_etiket}</span></summary>'
+                f'<details id="k{d["sira"]:02d}"><summary>{k}. {html.escape(d["ad"])}</summary>'
                 f'<p><strong>Kapsam:</strong> {satir_ici(kapsam)}</p>'
                 + (f"<p><strong>Kod:</strong> {satir_ici(kod)}</p>" if kod else "")
-                + (f"<p>{baglanti[3:]}</p>" if baglanti else "")
                 + "</details>"
             )
     parcalar.append(f'<nav class="alt">{"".join(gez)}</nav>')
@@ -153,13 +171,14 @@ def asama_sayfasi(a: dict, onceki: dict | None, sonraki: dict | None) -> str:
 def ana_sayfa(asamalar: list[dict]) -> str:
     toplam = sum(a["ders"] for a in asamalar)
     hazir = sum(a["hazir"] for a in asamalar)
-    modul = sum(len(a["moduller"]) for a in asamalar)
+    konu = sum(a["konu"] for a in asamalar)
     satirlar = [
         "<header>",
-        f'  <p class="modul">{len(asamalar)} aşama · {modul} modül · {toplam} ders</p>',
+        f'  <p class="modul">{len(asamalar)} aşama · {toplam} ders · {konu} konu</p>',
         "  <h1>Derin Öğrenme Türkçe</h1>",
         '  <p class="kazanim">Makine öğrenmesi, yapay zekâ ve görüntü işleme için ileri düzey, Türkçe, baştan anlatan ders dizisi. '
-        "Her ders formül, şekil, sıfırdan kod ve sınavla gelir; her ders Medium'da yazı olarak da yayımlanır.</p>",
+        "Her ders bir modülün bütün konularını tek anlatımda işler: formül, şekil, sıfırdan kod ve sınav. "
+        "Her ders Medium'da tek yazı olarak da yayımlanır.</p>",
         "</header>",
         f'<p class="kutu">{toplam} dersten {hazir} tanesi yazıldı. Önerilen başlangıç Aşama 3; Aşama 1 gerektikçe, Aşama 2 paralel çalışılır.</p>',
         "<p>"

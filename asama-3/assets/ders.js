@@ -13,10 +13,18 @@ function saklaYaz(anahtar, deger) {
 
 document.addEventListener('DOMContentLoaded', function () {
   // Sınav: <div class="quiz" data-dogru="2"> içinde <button> seçenekleri (0'dan sayılır).
-  var sinavlar = document.querySelectorAll('.quiz');
-  var dogruSayisi = 0, cevaplanan = 0;
-  var puan = document.getElementById('puan');
-  sinavlar.forEach(function (q) {
+  // Puan, sorunun bölümündeki (section) #puan ya da "-puan" ile biten öğeye yazılır;
+  // modül sayfasında her konunun sınavı ayrı sayılır.
+  var bolumler = [];
+  document.querySelectorAll('.quiz').forEach(function (q) {
+    var kap = q.closest('section') || document.body;
+    var s = null;
+    bolumler.forEach(function (x) { if (x.kap === kap) s = x; });
+    if (!s) {
+      s = { kap: kap, dogru: 0, cevap: 0, toplam: kap.querySelectorAll('.quiz').length,
+            puan: kap.querySelector('#puan, [id$="-puan"]') };
+      bolumler.push(s);
+    }
     var dogru = Number(q.dataset.dogru);
     var dugmeler = q.querySelectorAll('button');
     dugmeler.forEach(function (b, i) {
@@ -25,13 +33,14 @@ document.addEventListener('DOMContentLoaded', function () {
         q.classList.add('bitti');
         dugmeler.forEach(function (d) { d.disabled = true; });
         dugmeler[dogru].classList.add('dogru');
-        if (i === dogru) dogruSayisi++; else b.classList.add('yanlis');
-        cevaplanan++;
-        if (puan) puan.textContent = dogruSayisi + ' / ' + cevaplanan + ' doğru (toplam ' + sinavlar.length + ' soru)';
-        if (cevaplanan === sinavlar.length) {
+        if (i === dogru) s.dogru++; else b.classList.add('yanlis');
+        s.cevap++;
+        if (s.puan) s.puan.textContent = s.dogru + ' / ' + s.cevap + ' doğru (toplam ' + s.toplam + ' soru)';
+        if (s.cevap === s.toplam) {
           var ad = location.pathname.split('/').pop();
+          if (bolumler.length > 1 && kap.id) ad += '#' + kap.id;
           var kayit = saklaOku('asama3') || {};
-          kayit[ad] = { dogru: dogruSayisi, toplam: sinavlar.length };
+          kayit[ad] = { dogru: s.dogru, toplam: s.toplam };
           saklaYaz('asama3', kayit);
         }
       });
