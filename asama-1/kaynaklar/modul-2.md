@@ -22,7 +22,7 @@ Kitap bölümleri ve kitap sayfaları (içindekiler tablosundan):
 - PML1 §4.7 sıklıkçı istatistik (s. 154): 4.7.2 MLE'nin örnekleme dağılımının Gauss yaklaşımı ve Fisher bilgisi (s. 155), Cramér-Rao alt sınırı §4.7.6 içinde.
 - PML1 §3.2.3 çok değişkenli Gauss'un marjinal ve koşulları, denklem (3.28); §7.3.2 Schur tümleyeni (s. 250); §7.3.5 koşulların türetmesi (s. 252).
 - PML1 §10.5.1 Laplace yaklaşımı (s. 363), lojistik regresyon için.
-- MML §6.5 Gauss dağılımı (s. 197), (6.65)-(6.66) koşullu Gauss; §6.6 eşleniklik (s. 205); §8.3 parametre kestirimi MLE ve MAP (s. 265); §9.3 Bayesçi doğrusal regresyon (s. 303).
+- MML §6.5 Gauss dağılımı (s. 197), (6.65)-(6.67) koşullu, (6.68) marjinal Gauss; §6.6 eşleniklik (s. 205); §8.3 parametre kestirimi MLE ve MAP (s. 265); §9.3 Bayesçi doğrusal regresyon (s. 303).
 
 ## Doğrulanmış formüller ve dikkat noktaları
 
@@ -51,7 +51,8 @@ Kitap bölümleri ve kitap sayfaları (içindekiler tablosundan):
 ### Ders 0008 — Bayes ve yaklaşık çıkarım
 - Beta-Bernoulli: önsel Beta(\(a,b\)), \(k\) başarı / \(N\) deneme → posterior Beta(\(a+k, b+N-k\)) (PML1 §4.6.2). Posterior ortalama \(\frac{a+k}{a+b+N}\); posterior öngörü \(p(x=1|D) = \frac{a+k}{a+b+N}\).
 - Koşullu Gauss (PML1 (3.28); MML (6.64)-(6.68); koşullu (6.65)-(6.67), marjinal (6.68)): \(\mu_{1|2} = \mu_1 + \Sigma_{12}\Sigma_{22}^{-1}(x_2-\mu_2)\), \(\Sigma_{1|2} = \Sigma_{11} - \Sigma_{12}\Sigma_{22}^{-1}\Sigma_{21}\) (Schur tümleyeni \(\Sigma/\Sigma_{22}\)) \(= \Lambda_{11}^{-1}\).
-- Bayesçi doğrusal regresyon (MML §9.3): önsel \(\mathcal N(m_0, S_0)\), gürültü varyansı \(\sigma^2\): \(S_N^{-1} = S_0^{-1} + \sigma^{-2}\Phi^\top\Phi\), \(m_N = S_N(S_0^{-1}m_0 + \sigma^{-2}\Phi^\top y)\). Öngörü varyansı \(\phi_*^\top S_N\phi_* + \sigma^2\). MML'nin denklem numaraları kitap metninden alınır.
+- Bayesçi doğrusal regresyon (MML §9.3): önsel \(\mathcal N(m_0, S_0)\), gürültü varyansı \(\sigma^2\): \(S_N^{-1} = S_0^{-1} + \sigma^{-2}\Phi^\top\Phi\), \(m_N = S_N(S_0^{-1}m_0 + \sigma^{-2}\Phi^\top y)\). Öngörü varyansı \(\phi_*^\top S_N\phi_* + \sigma^2\) (MML (9.58)-(9.59); (9.40) önsel öngörüdür). Ridge kapalı biçimi MML (9.31).
+- Sonsal ortalaması da yeniden parametrelemede değişir (\(\mathbb E[g(\theta)] \ne g(\mathbb E[\theta])\)); kantiller (medyan dahil) monoton \(g\) altında değişmez.
 - Laplace yaklaşımı: \(\ln p(D) \approx \ln p(D|\theta^*) + \ln p(\theta^*) + \frac d2\ln 2\pi - \frac12\ln\det H\), \(H = -\nabla^2\ln p(D,\theta)|_{\theta^*}\) (PML1 §10.5.1). Düz minimum = küçük \(\det H\) = büyük kanıt.
 - Önem örneklemesi: \(\mathbb E_p[f] \approx \frac1S\sum f(x_s)p(x_s)/q(x_s)\), \(x_s\sim q\). Öz-normalize sürüm (yalnız normalize edilmemiş \(p\) biliniyorsa) yanlıdır ama tutarlıdır. \(q\)'nun kuyruğu \(p\)'den ince ise varyans sonsuz olabilir.
 - Metropolis-Hastings (WP-MH): kabul olasılığı \(\alpha = \min\big(1, \frac{\tilde p(x')q(x|x')}{\tilde p(x)q(x'|x)}\big)\). Ayrıntılı denge \(\pi(x)P(x'|x) = \pi(x')P(x|x')\) durağanlık için yeterli, gerekli değil; tekillik için ergodiklik (indirgenemezlik, periyotsuzluk, pozitif tekrarlılık) gerekir. Derste ayrıntılı dengenin \(\pi\)'yi durağan kıldığı ispatlanır.
