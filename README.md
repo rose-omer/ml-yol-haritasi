@@ -161,6 +161,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 
 
 ## Aşama 1 — Matematik ve teori
+
+**Müfredat:** [asama-1/MUFREDAT.md](asama-1/MUFREDAT.md) — 14 ders, 4 modül.
 **Hedef:** Lineer cebir, olasılık ve optimizasyonu öğrenme kuramına bağlamak.
 
 **Ana kaynak:** Mathematics for Machine Learning (bölüm seçerek). **Başvuru:** The Matrix Cookbook, CS229 Lecture Notes.
@@ -220,6 +222,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 - SGD Gürültüsü Neden Bir Düzenleyici Gibi Davranır
 
 ## Aşama 2 — Klasik ML derinlemesine
+
+**Müfredat:** [asama-2/MUFREDAT.md](asama-2/MUFREDAT.md) — 24 ders, 6 modül.
 **Hedef:** Tabular veride klasik modellerin kuramını, değerlendirmesini ve kalibrasyonunu uygulamaya bağlamak.
 
 **Ana kaynak:** CS229 Lecture Notes (bağlantısı Aşama 1 tablosunda). **Başvuru:** Probabilistic Machine Learning (Murphy), The Elements of Statistical Learning.
@@ -276,6 +280,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 
 
 ## Aşama 3 — Derin öğrenme çekirdeği
+
+**Müfredat:** [asama-3/MUFREDAT.md](asama-3/MUFREDAT.md) — 30 ders, 6 modül. Etkileşimli dersler: [asama-3/index.html](https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html).
 
 **Hedef:** Derin öğrenme eğitimini sıfırdan kurmak, ölçmek ve ölçekte yeniden üretilebilir hâle getirmek.
 
@@ -343,6 +349,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 
 ## Aşama 4 — Görüntü işleme ve geometrik görü
 
+**Müfredat:** [asama-4/MUFREDAT.md](asama-4/MUFREDAT.md) — 32 ders, 7 modül.
+
 **Hedef:** Kamera geometrisini, öznitelik eşlemeyi ve 3B yeniden yapılandırmayı kendi kamera verisinde uygulayabilmek.
 
 **Ana kaynak:** First Principles of Computer Vision. **Başvuru:** Computer Vision: Algorithms and Applications (Szeliski).
@@ -404,6 +412,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 ---
 
 ## Aşama 5 — Modern bilgisayarlı görü
+
+**Müfredat:** [asama-5/MUFREDAT.md](asama-5/MUFREDAT.md) — 41 ders, 9 modül.
 
 **Hedef:** Güncel omurga, tespit, bölütleme, takip ve öz-denetimli modelleri seçip kendi veri setinde karşılaştırabilmek.
 
@@ -494,6 +504,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 
 ## Aşama 6 — Üretken modeller ve 3B görü
 
+**Müfredat:** [asama-6/MUFREDAT.md](asama-6/MUFREDAT.md) — 30 ders, 7 modül.
+
 **Hedef:** Difüzyon, akış eşleştirme ve 3B gösterimleri türeterek kodlayabilmek.
 
 **Ana kaynak:** MIT 6.S184: Introduction to Flow Matching and Diffusion Models. **Başvuru:** What are Diffusion Models? (Lilian Weng), Hugging Face Diffusers.
@@ -561,6 +573,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 - 3D Gaussian Splatting: Sahneyi Gauss'lardan Kurup Rasterize Etmek
 
 ## Aşama 7 — Transformer, LLM ve görü-dil modelleri
+
+**Müfredat:** [asama-7/MUFREDAT.md](asama-7/MUFREDAT.md) — 33 ders, 9 modül.
 
 **Hedef:** LLM ve görü-dil modellerini sıfırdan kodlayıp verimli çıkarım ve değerlendirme yapabilmek.
 
@@ -631,6 +645,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 
 
 ## Aşama 8 — Üretim, hız ve ML sistemleri
+
+**Müfredat:** [asama-8/MUFREDAT.md](asama-8/MUFREDAT.md) — 31 ders, 6 modül.
 **Hedef:** Eğitilmiş bir modeli gerçek zamanlı video hattında düşük gecikme ve düşük maliyetle çalıştırmak.
 
 **Ana kaynak:** MIT 6.5940 TinyML and Efficient AI Computing. **Başvuru:** araç dokümanları (TensorRT, ONNX Runtime, Triton, DeepStream).
@@ -696,6 +712,8 @@ Bir konuyu "bildim" saymak için dördü de gerekir:
 - DVC ve MLflow ile Tekrar Üretilebilir Eğitim Hattı
 
 ## Aşama 9 — Araştırma becerisi ve teknik yazarlık
+
+**Müfredat:** [asama-9/MUFREDAT.md](asama-9/MUFREDAT.md) — 16 ders, 4 modül.
 **Hedef:** Makale okumayı, deney tasarımını ve yazılı anlatımı üretim seviyesinde yapmak.
 
 **Ana kaynak:** Keshav "How to Read a Paper" ve Schulman "An Opinionated Guide to ML Research". Bu aşama öbürleriyle birlikte, sürekli yürür.
