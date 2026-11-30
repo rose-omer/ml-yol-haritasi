@@ -17,3 +17,5 @@ Gece boyunca kullanıcıya soru sormadan verilen kararlar ve sabaha kalan işler
 - COLMAP komut satırı yerine `pycolmap 4.2.1`.
 - ORB-SLAM3 Windows'ta derlenmedi → 0024/0025'te çalıştırılmadı; projede OpenCV görsel odometrisi ile karşılaştırma. Linux'ta çalıştırma sabaha/sonraya.
 - SfM/SLAM verisi: TUM RGB-D fr1_xyz (`asama-4/veri/tum/`).
+- MVTec AD `bottle` bağlantısı (mydrive.ch) 404 verdi; Ders 0040-0041'de anomalib'in kendi indiricisi denenecek, olmazsa başka açık veri.
+- MOT17 (5,9 GB) `asama-5/veri/MOT17/` altına indi.

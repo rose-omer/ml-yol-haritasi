@@ -1,0 +1,1145 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 03 — Sensör ve ISP hattı</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0002-lens-bozulmasi-modelleri.html">← Lens bozulması modelleri</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0004-renk-uzaylari-ve-kare-bicimleri.html">Renk uzayları ve video kare biçimleri →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 1 · Ders 03 / 32</p>
+  <h1>Sensör ve ISP hattı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir pikselin fotondan 8 bitlik sRGB değerine giden yolunu adım adım yazarsın; atış gürültüsünün Poisson varyansını ve kuantalama gürültüsünün \(\Delta^2/12\) varyansını türetirsin; kayan deklanşörün eğim açısını hesaplarsın; NumPy ile kara seviye çıkarma, iki doğrusal demozaik, gri dünya beyaz dengesi, CCM ve sRGB gamasını yazıp <code>cv2.cvtColor</code> ile karşılaştırırsın; WDR birleştirme, gece IR modu ve ISP ayarlarının model girdisini nasıl değiştirdiğini sayıyla gösterirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0001): Kameradan \(Z = 10\) m uzakta, optik eksene dik yönde \(V = 13{,}89\) m/s (50 km/sa) hızla giden bir araç var. \(f_x = 1000\) piksel. Araç görüntüde saniyede kaç piksel kayar?</summary>
+  <p>İzdüşüm \(x = f_x X/Z\) (Ders 0001). \(Z\) sabitken türev al: \(\dot x = f_x \dot X / Z = 1000 \cdot 13{,}89 / 10 = 1389\) piksel/s. Bu sayıyı Bölüm 5'te kayan deklanşör eğimi için kullanacağız.</p></details>
+  <details><summary>Soru 2 (Ders 0002): Bozulma giderme haritası (<code>initUndistortRectifyMap</code>) neden her karede yeniden hesaplanmaz?</summary>
+  <p>Harita yalnız \(K\), bozulma katsayıları ve çıktı boyutuna bağlıdır. Bunlar kare kare değişmez. Harita bir kez hesaplanır; her karede yalnız <code>remap</code> çalışır. ISP hattının adımları da aynı mantıkla kurulur: sabit parametreler (kara seviye, CCM, gama tablosu) önceden hazırlanır, kareye yalnız uygulanır.</p></details>
+  <details><summary>Soru 3 (olasılık temeli): \(X_1, \dots, X_N\) bağımsız, her birinin varyansı \(\sigma^2\). Ortalamalarının varyansı nedir?</summary>
+  <p>\(\mathrm{Var}\big(\tfrac1N\sum_i X_i\big) = \tfrac{1}{N^2}\sum_i \mathrm{Var}(X_i) = \tfrac{1}{N^2} N\sigma^2 = \sigma^2/N\). Bağımsızlık kovaryans terimlerini sıfırlar. Standart sapma \(\sqrt N\) kat küçülür. Bu derste gürültü azaltmanın temeli budur.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Model sahneyi görmez. Model, kameranın görüntü sinyal işlemcisinin (image signal processor, ISP) ürettiği sayıları görür. Bu sayılar sahnenin ışığından birçok doğrusal olmayan adımla türetilir. Her adım modelin girdisini değiştirir:</p>
+  <ul>
+    <li><strong>Gürültü.</strong> Gece kadrajında piksel değerleri atış gürültüsüyle titrer. Kazanç arttıkça gürültü görünür olur. Gündüz eğitilmiş bir dedektör gece yanlış alarm verir.</li>
+    <li><strong>Renk.</strong> Beyaz dengesi yanılırsa bütün kare maviye ya da turuncuya kayar. Renk eşiğine dayanan kural bozulur.</li>
+    <li><strong>Geometri.</strong> Kayan deklanşör hızlı nesneyi eğer. Dikey direk eğik görünür; plaka okuyucu karakteri bozuk görür.</li>
+    <li><strong>Gama.</strong> JPEG ve video kareleri doğrusal değildir. İki pikselin ortalamasını almak fiziksel ışık ortalaması değildir.</li>
+    <li><strong>IP kameraya özgü.</strong> WDR birleştirmesi hareketli nesnede hayalet bırakır. Gece IR modunda renk tamamen kaybolur. Keskinleştirme ayarı kameradan kameraya değişir; aynı model iki kamerada farklı sonuç verir.</li>
+  </ul>
+  <p>Bu derste hattı baştan sona kuruyoruz. Her adımın formülünü türetiyor, NumPy ile yazıyor ve OpenCV ile karşılaştırıyoruz. Bu derste kamera karesi yerine OpenCV örnek görüntüsü (<code>fruits.jpg</code>) ve sentetik veri kullanılır. Sentetik veride gerçek değeri biliriz; her adımın hatasını ölçebiliriz.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Her pikseli yağmurda duran bir kova gibi düşün. Fotonlar damladır. Deklanşör açık kaldığı sürece (pozlama, exposure) kova dolar. Damlalar rastgele düşer: aynı yağmurda iki kova aynı sayıda damla toplamaz. Bu rastgelelik atış gürültüsüdür (shot noise). Kova dolarsa taşar: bu doygunluktur (saturation). Pozlama bitince kovadaki su ölçülür. Ölçüm aletinin kendi titremesi vardır: okuma gürültüsü (read noise). Ölçüm tam sayıya yuvarlanır: kuantalama gürültüsü (quantization noise).</p>
+  <p>Kovaların önünde renkli camlar vardır. Her kova yalnız bir rengi toplar: kırmızı, yeşil ya da mavi. Bu düzen Bayer filtre dizisidir. Her pikselde eksik iki renk komşulardan tahmin edilir: demozaikleme (demosaicing). Sonra ISP renkleri düzeltir ve değerleri ekran için sıkıştırır. Şekil 1 bütün hattı gösterir.</p>
+<figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="Sensör ve ISP hattının blok şeması">
+<defs>
+<marker id="ok03a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="10" y="22" class="soluk">Sensör (analog)</text>
+<rect class="zemin2" x="10" y="34" width="120" height="50" rx="5"/>
+<text x="70" y="55" text-anchor="middle">Foton</text>
+<text x="70" y="73" text-anchor="middle" class="kucuk soluk">ışınım E, süre t</text>
+<rect class="zemin2" x="155" y="34" width="120" height="50" rx="5"/>
+<text x="215" y="55" text-anchor="middle">Fotodiyot</text>
+<text x="215" y="73" text-anchor="middle" class="kucuk soluk">elektron, Poisson</text>
+<rect class="zemin2" x="300" y="34" width="120" height="50" rx="5"/>
+<text x="360" y="55" text-anchor="middle">Analog kazanç G</text>
+<text x="360" y="73" text-anchor="middle" class="kucuk soluk">+ okuma gürültüsü</text>
+<rect class="zemin2" x="445" y="34" width="120" height="50" rx="5"/>
+<text x="505" y="55" text-anchor="middle">ADC</text>
+<text x="505" y="73" text-anchor="middle" class="kucuk soluk">kuantalama, 12 bit</text>
+<rect class="zemin3" x="590" y="34" width="120" height="50" rx="5"/>
+<text x="650" y="55" text-anchor="middle">Ham (RAW)</text>
+<text x="650" y="73" text-anchor="middle" class="kucuk soluk">mozaik, DN</text>
+<path class="cizgi" d="M130,59 L153,59" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M275,59 L298,59" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M420,59 L443,59" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M565,59 L588,59" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M650,84 L650,104 L45,104 L45,128" marker-end="url(#ok03a)"/>
+<text x="70" y="124" class="soluk">ISP (dijital)</text>
+<rect class="zemin1" x="10" y="132" width="90" height="50" rx="5"/>
+<text x="55" y="153" text-anchor="middle" class="kucuk" style="font-size:10px">Kara seviye</text>
+<text x="55" y="170" text-anchor="middle" class="kucuk" style="font-size:10px">çıkarma</text>
+<rect class="zemin1" x="112" y="132" width="90" height="50" rx="5"/>
+<text x="157" y="153" text-anchor="middle" class="kucuk" style="font-size:10px">Demozaik</text>
+<text x="157" y="170" text-anchor="middle" class="kucuk soluk" style="font-size:10px">Bayer → RGB</text>
+<rect class="zemin1" x="214" y="132" width="90" height="50" rx="5"/>
+<text x="259" y="153" text-anchor="middle" class="kucuk" style="font-size:10px">Beyaz dengesi</text>
+<text x="259" y="170" text-anchor="middle" class="kucuk soluk" style="font-size:10px">köşegen kazanç</text>
+<rect class="zemin1" x="316" y="132" width="90" height="50" rx="5"/>
+<text x="361" y="153" text-anchor="middle" class="kucuk" style="font-size:10px">CCM</text>
+<text x="361" y="170" text-anchor="middle" class="kucuk soluk" style="font-size:10px">3×3 matris</text>
+<rect class="zemin1" x="418" y="132" width="90" height="50" rx="5"/>
+<text x="463" y="153" text-anchor="middle" class="kucuk" style="font-size:10px">Gama / sRGB</text>
+<text x="463" y="170" text-anchor="middle" class="kucuk soluk" style="font-size:10px">doğrusal değil</text>
+<rect class="zemin1" x="520" y="132" width="90" height="50" rx="5"/>
+<text x="565" y="153" text-anchor="middle" class="kucuk" style="font-size:10px">Gürültü azaltma</text>
+<text x="565" y="170" text-anchor="middle" class="kucuk" style="font-size:10px">keskinleştirme</text>
+<rect class="zemin3" x="622" y="132" width="90" height="50" rx="5"/>
+<text x="667" y="153" text-anchor="middle" class="kucuk" style="font-size:10px">Kodlayıcı</text>
+<text x="667" y="170" text-anchor="middle" class="kucuk soluk" style="font-size:10px">JPEG / H.264</text>
+<path class="cizgi" d="M100,157 L110,157" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M202,157 L212,157" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M304,157 L314,157" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M406,157 L416,157" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M508,157 L518,157" marker-end="url(#ok03a)"/>
+<path class="cizgi" d="M610,157 L620,157" marker-end="url(#ok03a)"/>
+<path class="ince" d="M10,200 L404,200"/>
+<text x="207" y="218" text-anchor="middle" class="kucuk soluk">doğrusal bölge: değer ışıkla orantılı (fizik burada geçerli)</text>
+<path class="ince" d="M418,200 L712,200"/>
+<text x="565" y="218" text-anchor="middle" class="kucuk soluk">doğrusal olmayan bölge: modelin gördüğü</text>
+<text x="360" y="242" text-anchor="middle" class="kucuk soluk">WDR ve gece IR modu hem sensörü (pozlama, filtre) hem ISP'yi (birleştirme, doygunluk) değiştirir</text>
+</svg>
+<figcaption>Şekil 1. Sensör ve ISP hattı. Üst sıra analog sensördür; ham (RAW) değeri üretir. Alt sıra dijital ISP'dir; kara seviye çıkarmadan gamaya kadar adımlar sırayla uygulanır. Gamadan önceki adımlar doğrusal ışık uzayında çalışır. SZ Şekil 2.23 aynı hattı gürültü kaynaklarıyla birlikte gösterir.</figcaption>
+</figure>
+  <p>Sıra önemlidir. Kara seviye çıkarılmadan kazanç uygulanırsa renk kayar. Gama uygulandıktan sonra ışık toplamı anlamını yitirir. Bu derste her sıra kuralını bir türetmeyle göstereceğiz.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(c \in \{R, G, B\}\) renk kanalıdır. \(N_e\) bir pikselin topladığı elektron sayısıdır. \(\mathrm{DN}\) (digital number) ADC'nin verdiği tam sayıdır. \(g\) dönüşüm kazancıdır (DN/e⁻). \(G\) analog kazanç çarpanıdır. \(b\) kara seviyedir (DN). \(\sigma_r\) okuma gürültüsünün standart sapmasıdır (e⁻). Doğrusal değerler \([0,1]\) aralığına ölçeklenir. Kod çıktısında ondalık ayırıcı noktadır; metinde virgüldür.</p>
+
+  <h3>1. Fotondan elektrona: ışınım, pozlama, kuantum verimi</h3>
+  <p>Sahne ışığı lensten geçip sensöre ulaşır. SZ (2.101), sahne parlaklığı (radiance) \(L\) ile sensördeki ışınım (irradiance) \(E\) arasındaki temel radyometrik bağıntıyı verir:</p>
+  \[ E = L\,\frac{\pi}{4}\left(\frac{d}{f}\right)^2 \cos^4\alpha . \qquad \text{(SZ 2.101)} \]
+  <p>\(d\) diyafram çapı, \(f\) odak uzaklığı, \(\alpha\) eksen dışı açıdır. \(d/f = 1/N\), \(N\) f-sayısıdır. \(\cos^4\alpha\) terimi kenarlarda kararmadır (vignetting).</p>
+  <ol class="adim">
+    <li><strong>Enerji.</strong> Piksel alanı \(A\), pozlama süresi \(t\). Piksele düşen enerji \(E\,A\,t\) jouldür. \(H = E\,t\) çarpımına pozlama (exposure) denir. Süreyi iki katına çıkarmak ile ışınımı iki katına çıkarmak aynı sonucu verir.</li>
+    <li><strong>Foton sayısı.</strong> Dalga boyu \(\lambda\) olan fotonun enerjisi \(h c/\lambda\)'dır. Ortalama foton sayısı \(\bar n_\gamma = E A t \lambda/(hc)\).</li>
+    <li><strong>Elektron sayısı.</strong> Fotodiyot (photodiode) her fotonu \(\eta\) olasılıkla elektrona çevirir. \(\eta\) kuantum verimidir (quantum efficiency, QE). Ortalama elektron sayısı \(\bar N_e = \eta\,\bar n_\gamma\).</li>
+    <li><strong>Doygunluk.</strong> Pikselin tutabileceği en çok elektron tam kuyu kapasitesidir (full well capacity, \(N_{\text{fw}}\)). \(N_e &gt; N_{\text{fw}}\) olursa fazlası kaybolur; değer kırpılır.</li>
+  </ol>
+  <p><strong>Sayısal örnek.</strong> \(\lambda = 550\) nm: \(hc/\lambda = 6{,}626\times10^{-34}\cdot 2{,}998\times10^{8}/5{,}5\times10^{-7} = 3{,}61\times10^{-19}\) J. \(E = 0{,}01\) W/m², piksel kenarı 2,9 µm (\(A = 8{,}41\times10^{-12}\) m²), \(t = 10\) ms. Enerji \(0{,}01\cdot 8{,}41\times10^{-12}\cdot 0{,}01 = 8{,}41\times10^{-16}\) J. Foton sayısı \(8{,}41\times10^{-16}/3{,}61\times10^{-19} = 2329\). \(\eta = 0{,}6\) ile \(\bar N_e = 1397\) elektron. Kod 5. bölümde aynı sayıları verir.</p>
+  <p>Küçük piksel daha az foton toplar. SZ §2.2.3, (2.101) ve ardından gelen paragraf, bu yüzden küçük sensörlü kameraların daha gürültülü olduğunu söyler. IP kameraların çoğu 2-3 µm piksellidir.</p>
+
+  <h3>2. Atış gürültüsü: Poisson dağılımı ve varyans = ortalama</h3>
+  <p><strong>Model.</strong> Pozlama süresini \(M\) küçük dilime böl. Her dilimde bir elektron oluşma olasılığı \(p = \bar N_e/M\), dilimler bağımsız. Elektron sayısı binom dağılır: \(N_e \sim \mathrm{Bin}(M, p)\).</p>
+  <ol class="adim">
+    <li><strong>Poisson limiti.</strong> \(\mu = Mp = \bar N_e\) sabit tut, \(M\to\infty\). \(P(N_e = k) = \binom{M}{k}p^k(1-p)^{M-k}\). \(\binom{M}{k}p^k = \frac{M(M-1)\cdots(M-k+1)}{M^k}\frac{\mu^k}{k!} \to \frac{\mu^k}{k!}\), çünkü kesir 1'e gider. \((1-\mu/M)^{M-k} \to e^{-\mu}\) (üstel fonksiyonun limit tanımı). Sonuç: \(P(N_e = k) = e^{-\mu}\mu^k/k!\).</li>
+    <li><strong>Ortalama.</strong> \(E[N_e] = \sum_{k\ge0} k\,e^{-\mu}\mu^k/k! = \mu e^{-\mu}\sum_{k\ge1}\mu^{k-1}/(k-1)! = \mu e^{-\mu}e^{\mu} = \mu\). \(k=0\) terimi sıfırdır; kalan toplam \(e^\mu\)'nün Taylor serisidir.</li>
+    <li><strong>İkinci çarpımsal moment.</strong> \(E[N_e(N_e-1)] = \sum_{k\ge2} k(k-1)e^{-\mu}\mu^k/k! = \mu^2 e^{-\mu}\sum_{k\ge2}\mu^{k-2}/(k-2)! = \mu^2\).</li>
+    <li><strong>Varyans.</strong> \(\mathrm{Var}(N_e) = E[N_e^2] - E[N_e]^2 = E[N_e(N_e-1)] + E[N_e] - E[N_e]^2 = \mu^2 + \mu - \mu^2 = \mu\). \(\blacksquare\)</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: atış gürültüsü</span>\(\mathrm{Var}(N_e) = E[N_e] = \bar N_e\). Atış gürültüsünün standart sapması \(\sqrt{\bar N_e}\)'dir. Yalnız atış gürültüsü varsa sinyal-gürültü oranı \(\mathrm{SNR} = \bar N_e/\sqrt{\bar N_e} = \sqrt{\bar N_e}\). Işık 4 katına çıkınca SNR 2 katına çıkar. Örnekte \(\sqrt{1397} = 37{,}4\).</div>
+  <p>Bu gürültü sensörün kusuru değildir; ışığın parçacık doğasıdır. Hiçbir elektronik onu yok edemez. SZ §2.3 düşük ışıkta Poisson modelinin Gauss modelinden daha uygun olduğunu söyler. Büyük \(\mu\)'de Poisson, ortalaması ve varyansı \(\mu\) olan Gauss'a yaklaşır; bu yüzden aydınlık bölgede gürültü sinyale bağımlı bir Gauss gibi davranır.</p>
+
+  <h3>3. Ham değer modeli, kuantalama ve foton aktarım eğrisi</h3>
+  <p>Sensör elektron sayısını gerilime çevirir, yükseltir ve ADC (analog-to-digital converter) ile tam sayıya çevirir. Basit model:</p>
+  \[ \mathrm{DN} = \text{kırp}\Big(\mathrm{round}\big(g\,(N_e + n_r)\big) + b,\; 0,\; 2^{B}-1\Big), \qquad n_r \sim \mathcal{N}(0, \sigma_r^2). \]
+  <p>\(B\) ADC bit sayısıdır (IP kamerada çoğunlukla 10 ya da 12). \(b\) kara seviyedir (black level): ışık yokken bile eklenen sabit ofset (Bölüm 6).</p>
+  <p><strong>Kuantalama gürültüsünün varyansı.</strong> Adım \(\Delta\) olsun (burada 1 DN). Yuvarlama hatası \(q = \mathrm{round}(x) - x\). Sinyal adıma göre geniş ve düzgün dağılmışsa \(q\), \([-\Delta/2, \Delta/2]\) aralığında düzgün dağılır (varsayım).</p>
+  <ol class="adim">
+    <li>Yoğunluk \(1/\Delta\). Ortalama \(E[q] = 0\) (simetri).</li>
+    <li>\(\mathrm{Var}(q) = E[q^2] = \frac{1}{\Delta}\int_{-\Delta/2}^{\Delta/2} q^2\,dq = \frac{1}{\Delta}\cdot\frac{q^3}{3}\Big|_{-\Delta/2}^{\Delta/2} = \frac{1}{\Delta}\cdot\frac{2(\Delta/2)^3}{3} = \frac{\Delta^2}{12}\). \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Toplam varyans.</strong> Atış, okuma ve kuantalama gürültüsü bağımsızdır; varyanslar toplanır. \(\mathrm{Var}(aX) = a^2\mathrm{Var}(X)\) kuralıyla:</p>
+  \[ \mathrm{Var}(\mathrm{DN}) = g^2\big(\bar N_e + \sigma_r^2\big) + \frac{1}{12}. \]
+  <p>Ortalama sinyal \(\mu = E[\mathrm{DN}] - b = g\,\bar N_e\). \(\bar N_e = \mu/g\) yerine koy:</p>
+  \[ \mathrm{Var}(\mathrm{DN}) = g\,\mu + g^2\sigma_r^2 + \frac{1}{12}. \]
+  <p>Bu doğruya foton aktarım eğrisi (photon transfer curve) denir. Eğim \(g\)'dir: sensörün dönüşüm kazancını düz alan çekimlerinden ölçeriz. Kesen, karanlık karenin varyansıdır. SZ §2.3 ve §10.1.2 gürültü düzeyi fonksiyonunu (noise level function) aynı fikirle, parlaklığa göre varyans olarak kestirir. Kodda \(g = 0{,}3839\) DN/e⁻ için ölçülen eğim 0,3835'tir; karanlık kare varyansı 1,4097, kuram \(0{,}3839^2\cdot 9 + 1/12 = 1{,}4097\).</p>
+
+  <h3>4. Analog kazanç, düşük ışık ödünleşimi ve gürültü azaltma</h3>
+  <p>Düşük ışıkta sinyal küçüktür. Kamera ya pozlamayı uzatır ya da analog kazancı (ISO, AGC) artırır. SZ §2.3 "Analog gain": kazanç kuramda düşük ışıkta yardım eder, pratikte gürültüyü de büyütür. Hangisi doğru? Gürültüyü kazançtan önce ve sonra eklenen iki parçaya ayıralım.</p>
+  <ol class="adim">
+    <li><strong>Model.</strong> Çıkış \(v = G\,(N_e + n_{\text{ön}}) + n_{\text{son}}\). \(n_{\text{ön}}\) kazançtan önceki gürültü (piksel, kaynak izleyici), varyansı \(\sigma_{\text{ön}}^2\). \(n_{\text{son}}\) kazançtan sonraki gürültü (ADC, son yükselteç), varyansı \(\sigma_{\text{son}}^2\). İkisi de e⁻ biriminde, \(G = 1\)'de ölçülür.</li>
+    <li><strong>Elektron birimine dön.</strong> \(v/G = N_e + n_{\text{ön}} + n_{\text{son}}/G\). Varyans: \(S + \sigma_{\text{ön}}^2 + \sigma_{\text{son}}^2/G^2\). Burada \(S = \bar N_e\) ve atış varyansı \(S\)'dir (Bölüm 2).</li>
+    <li><strong>SNR.</strong>
+      \[ \mathrm{SNR}(G) = \frac{S}{\sqrt{S + \sigma_{\text{ön}}^2 + \sigma_{\text{son}}^2/G^2}} . \]
+      \(G\) arttıkça yalnız son terim küçülür. Üst sınır \(S/\sqrt{S+\sigma_{\text{ön}}^2} &lt; \sqrt S\). Kazanç, atış gürültüsünü ve kazanç öncesi gürültüyü hiç azaltmaz.</li>
+    <li><strong>Doygunluk.</strong> ADC tavanı \(2^B-1-b\) DN'dir. Kazanç \(G\) iken bu tavan \(N_{\text{fw}}/G\) elektronda dolar (tavanı \(G=1\)'de tam kuyuya eşitledik). Dinamik aralık (dynamic range):
+      \[ \mathrm{DR}(G) = 20\log_{10}\frac{\min(N_{\text{fw}},\,N_{\text{fw}}/G)}{\sqrt{\sigma_{\text{ön}}^2 + \sigma_{\text{son}}^2/G^2}} \;\text{dB}. \]
+      Kazanç payı \(1/G\) oranında küçültür, paydayı daha yavaş küçültür. DR düşer: parlak bölgeler daha erken patlar.</li>
+  </ol>
+  <p><strong>Sayısal örnek</strong> (\(S = 50\), \(\sigma_{\text{ön}} = 2\), \(\sigma_{\text{son}} = 8\) e⁻, \(N_{\text{fw}} = 10\,000\)). \(G=1\): \(\mathrm{SNR} = 50/\sqrt{50+4+64} = 50/10{,}86 = 4{,}60\); DR \(= 20\log_{10}(10\,000/8{,}25) = 61{,}7\) dB. \(G=8\): \(\sigma_{\text{son}}^2/G^2 = 64/64 = 1\); \(\mathrm{SNR} = 50/\sqrt{50+4+1} = 50/7{,}42 = 6{,}74\); taban \(\sqrt{4+1} = 2{,}24\); DR \(= 20\log_{10}(1250/2{,}24) = 54{,}9\) dB. \(G=16\)'da SNR yalnız 6,79'a çıkar; DR 49,6 dB'ye iner. Sonuç: kazanç, kazanç sonrası gürültü baskınken işe yarar; ötesinde yalnız dinamik aralık kaybettirir.</p>
+  <p><strong>Pozlama mı kazanç mı?</strong> Pozlamayı \(k\) katına çıkarmak \(S\)'yi \(k\) katına çıkarır; SNR yaklaşık \(\sqrt k\) kat artar. Kazanç bunu yapamaz. Ama uzun pozlama hareket bulanıklığı getirir (SZ §2.3 "Shutter speed"): hız \(v\) piksel/s, pozlama \(t\) ise bulanıklık \(v\,t\) pikseldir. 1389 piksel/s'lik araçta 10 ms pozlama 13,9 piksel bulanıklık demektir. IP kameraların gece "yavaş deklanşör" ayarı bu ödünleşimi seçer.</p>
+  <p><strong>Gürültü azaltma (noise reduction, NR).</strong> Hatırla Soru 3: \(N\) bağımsız ölçümün ortalaması varyansı \(N\) kat azaltır.</p>
+  <ul>
+    <li><strong>Zamansal NR (3D NR).</strong> Aynı pikselin \(N\) kare ortalaması: std \(\sqrt N\) kat düşer. Kodda 8 kare için ölçülen oran 2,820, kuram \(\sqrt8 = 2{,}828\). Varsayım: sahne durağandır. Hareketli nesnede kareler farklı sahne görür; ortalama hayalet (ghosting) ve iz bırakır.</li>
+    <li><strong>Uzamsal NR (2D NR).</strong> \(3\times3\) kutu ortalaması: 9 komşu, her ağırlık \(1/9\). Varyans \(9\cdot(1/9)^2\sigma^2 = \sigma^2/9\). Varsayım: komşular aynı değeri taşır. Kenarda bu yanlıştır; kenar bulanıklaşır. Kenar korumalı filtreler (medyan, bilateral) Ders 0005'te.</li>
+  </ul>
+
+  <h3>5. Küresel ve kayan deklanşör</h3>
+  <p>Küresel deklanşörde (global shutter) bütün satırlar aynı anda pozlanır. Kayan deklanşörde (rolling shutter) satırlar sırayla pozlanır ve okunur. CMOS sensörlerin çoğu kayan deklanşörlüdür. Bir sütundaki bütün satırlar aynı sütun okuma devresini (ADC) paylaşır; satırlar sırayla okunur. Küresel deklanşör her pikselde ek bellek ister ve pahalıdır. SZ §2.3, dipnot 10: video çekiminde her satırı ayrı pozlayıp aktaran kayan deklanşör sık kullanılır.</p>
+<figure>
+<svg viewBox="0 0 720 240" role="img" aria-label="Küresel ve kayan deklanşör zamanlama şeması">
+<defs>
+<marker id="ok03b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="180" y="18" text-anchor="middle">Küresel deklanşör</text>
+<text x="540" y="18" text-anchor="middle">Kayan deklanşör</text>
+<text x="30" y="44" class="kucuk soluk">satır 0</text>
+<text x="30" y="164" class="kucuk soluk">satır H−1</text>
+<rect class="zemin1" x="90" y="32" width="120" height="14"/>
+<rect class="zemin1" x="90" y="56" width="120" height="14"/>
+<rect class="zemin1" x="90" y="80" width="120" height="14"/>
+<rect class="zemin1" x="90" y="104" width="120" height="14"/>
+<rect class="zemin1" x="90" y="128" width="120" height="14"/>
+<rect class="zemin1" x="90" y="152" width="120" height="14"/>
+<path class="s2" d="M90,28 L90,172"/>
+<text x="90" y="188" text-anchor="middle" class="kucuk">t₀</text>
+<path class="eksen" d="M80,200 L330,200" marker-end="url(#ok03b)"/>
+<text x="320" y="216" class="kucuk soluk">zaman</text>
+<text x="150" y="216" text-anchor="middle" class="kucuk soluk">bütün satırlar aynı anda</text>
+<rect class="zemin1" x="420" y="32" width="120" height="14"/>
+<rect class="zemin1" x="440" y="56" width="120" height="14"/>
+<rect class="zemin1" x="460" y="80" width="120" height="14"/>
+<rect class="zemin1" x="480" y="104" width="120" height="14"/>
+<rect class="zemin1" x="500" y="128" width="120" height="14"/>
+<rect class="zemin1" x="520" y="152" width="120" height="14"/>
+<path class="s2" d="M420,28 L520,172"/>
+<text x="400" y="44" class="kucuk soluk" text-anchor="end">0</text>
+<text x="400" y="164" class="kucuk soluk" text-anchor="end">H−1</text>
+<path class="cizgi" d="M420,50 L440,50"/>
+<text x="430" y="76" class="kucuk" text-anchor="middle">τ</text>
+<text x="555" y="188" class="kucuk">t₀ + rτ</text>
+<path class="eksen" d="M410,200 L700,200" marker-end="url(#ok03b)"/>
+<text x="690" y="216" class="kucuk soluk">zaman</text>
+<text x="540" y="232" text-anchor="middle" class="kucuk soluk">satır r, τ kadar geç başlar; toplam okuma T = Hτ</text>
+<text x="660" y="100" class="kucuk soluk">pozlama</text>
+<text x="660" y="114" class="kucuk soluk">süresi t</text>
+</svg>
+<figcaption>Şekil 2. Mavi şeritler her satırın pozlama aralığıdır. Küresel deklanşörde (solda) bütün satırlar \(t_0\) anında başlar. Kayan deklanşörde (sağda) satır \(r\), \(t_0 + r\tau\) anında başlar; turuncu çizgi başlangıç anlarını birleştirir. Hareketli nesne her satırda farklı bir anda görülür.</figcaption>
+</figure>
+  <p><strong>Yatay hareket: eğilme (skew).</strong></p>
+  <ol class="adim">
+    <li>Satır \(r\)'nin pozlaması \(t_r = t_0 + r\tau\) anında başlar. \(\tau = T/H\): satır süresi, \(T\) toplam okuma süresi, \(H\) satır sayısı.</li>
+    <li>Dikey bir çubuğun kenarı \(x(t) = x_0 + v\,t\) ile yatay hareket eder (\(v\) piksel/s).</li>
+    <li>Satır \(r\), kenarı pozlamanın ortasında görür: \(x_r = x_0 + v(t_0 + r\tau + t/2)\). Burada \(t\) pozlama süresidir.</li>
+    <li>\(x_r = \text{sabit} + (v\tau)\,r\). Kenar \(r\)'de doğrusaldır; eğim \(dx/dr = v\tau\) piksel/satır.</li>
+    <li>Dikeyle yaptığı açı \(\theta = \arctan(v\tau)\). Üstten alta toplam kayma \(v\tau(H-1) \approx vT\). Küresel deklanşörde \(\tau = 0\): eğilme yoktur, yalnız \(v\,t\) bulanıklık kalır.</li>
+  </ol>
+  <p><strong>Dikey hareket: uzama ya da kısalma.</strong> Nesnenin üst kenarı \(y(t) = y_0 + v_y t\) ile aşağı insin. Satır \(r\) üst kenarı \(r = y_0 + v_y(t_0 + r\tau)\) olduğunda görür. Çöz: \(r(1 - v_y\tau) = y_0 + v_y t_0\). Aynı işlem alt kenar için yapılır. Görünen yükseklik \(h' = h/(1 - v_y\tau)\). Nesne tarama yönünde hareket ederse uzar (\(v_y &gt; 0\)), karşı yönde kısalır.</p>
+  <p><strong>IP kamera örneği.</strong> 1080 satır, \(T = 30\) ms: \(\tau = 27{,}8\) µs. Soru 1'deki araç \(v = 1389\) piksel/s. Eğim \(1389\cdot 27{,}8\times10^{-6} = 0{,}0386\) piksel/satır; açı \(2{,}21°\). Kare boyunca kayma \(0{,}0386\cdot1080 = 41{,}7\) piksel. Araç 40 piksel boyundaysa üst ve alt kenarı \(0{,}0386\cdot40 = 1{,}5\) piksel kayar: fark edilmez. Ama kadrajı boydan boya kesen direk 42 piksel eğilir. Kodda 240 satır, \(T = 20\) ms, \(v = 1000\) piksel/s: kuram eğimi 0,08333, ölçülen 0,08336 (açı 4,765°).</p>
+  <p>Kayan deklanşör geometrik görüyü bozar. Satırlar farklı kamera pozlarına aittir; Ders 0001'in tek \([R\,|\,t]\) modeli artık tam doğru değildir. Hareketli kamerada (araç kamerası, dron) bu etki SLAM'de ayrıca modellenir.</p>
+
+  <h3>6. Kara seviye çıkarma</h3>
+  <p>Işık yokken sensör sıfır vermez. Karanlık akım (dark current) ve elektronik ofset her piksele sabit bir değer ekler. Üreticiler ayrıca bilerek bir ofset koyar: okuma gürültüsü sıfırın altına da salınır; ofset olmasaydı negatif değerler ADC'de 0'a kırpılırdı. Bu ofset kara seviyedir \(b\). 12 bit sensörde tipik değer 64-256 DN'dir. Değer sensörün maskelenmiş (ışık almayan) piksellerinden ya da RAW üst verisinden okunur.</p>
+  <p><strong>Önerme.</strong> Her çarpımsal adımdan (beyaz dengesi, CCM, pozlama ölçeği) önce kara seviye çıkarılmalıdır.</p>
+  <ol class="adim">
+    <li>Ölçülen değer \(z_c = x_c + b\). \(x_c\) ışıkla orantılı kısımdır.</li>
+    <li>Beyaz dengesi kanal başına çarpımdır (Bölüm 8): doğru sonuç \(k_c x_c\).</li>
+    <li>Kara seviye çıkarılmadan çarparsak: \(k_c z_c = k_c x_c + k_c b\). Hata \(k_c b\)'dir ve kanaldan kanala değişir, çünkü \(k_c\) değişir. Karanlık bölgeler renkli bir sis alır.</li>
+    <li>Oran kestirimleri de bozulur: \(\frac{\bar x_G + b}{\bar x_c + b}\), \(b &gt; 0\) iken her zaman gerçek oran \(\bar x_G/\bar x_c\) ile 1 arasındadır. Kazançlar 1'e doğru çekilir. \(\blacksquare\)</li>
+  </ol>
+  <p>Kodda kara seviye çıkarılmadan hesaplanan gri dünya kazançları \((0{,}72;\,1;\,1{,}59)\), doğrusu \((0{,}57;\,1;\,3{,}26)\): ikisi de 1'e doğru çekilmiş. Çıktının PSNR'ı 18,42 dB'den 12,41 dB'ye düşer.</p>
+  <p><strong>Negatif değerleri hemen kırpma.</strong> \(z - b\) karanlıkta gürültü yüzünden negatif olabilir. \(\max(z-b, 0)\) almak ortalamayı yukarı iter: sıfır ortalamalı gürültünün pozitif yarısı kalır, negatif yarısı sıfır olur. Ortalama bu yüzden \(\sigma/\sqrt{2\pi} \approx 0{,}4\sigma\) kadar artar (Gauss için \(E[\max(n,0)] = \sigma/\sqrt{2\pi}\)). Hesap işaretli sayıyla (float) yapılır; kırpma en sonda, gamadan hemen önce yapılır.</p>
+
+  <h3>7. Bayer filtre dizisi ve iki doğrusal demozaikleme</h3>
+  <p>Her fotodiyot yalnız ışık miktarını ölçer, rengi ayırt etmez. Renk için her pikselin önüne bir filtre konur. En yaygın düzen Bayer desenidir (SZ §2.3.2, Şekil 2.30): yeşil filtreler satranç tahtası gibi piksellerin yarısını kaplar; kırmızı ve mavi dörtte birer paylaşır. Yeşilin iki katı olmasının nedeni: parlaklık sinyali en çok yeşilden gelir ve görme sistemi parlaklıktaki ince ayrıntıya renk ayrıntısından çok daha duyarlıdır (SZ §2.3.2). Bu derste deseni sol üst \(2\times2\) bloğuyla adlandırıyoruz: RGGB.</p>
+<figure>
+<svg viewBox="0 0 720 220" role="img" aria-label="RGGB Bayer deseni ve iki doğrusal demozaik çekirdekleri">
+<g font-size="13">
+<rect x="20" y="30" width="36" height="36" class="zemin2"/><text x="38" y="53" text-anchor="middle">R</text>
+<rect x="56" y="30" width="36" height="36" class="zemin3"/><text x="74" y="53" text-anchor="middle">G</text>
+<rect x="92" y="30" width="36" height="36" class="zemin2"/><text x="110" y="53" text-anchor="middle">R</text>
+<rect x="128" y="30" width="36" height="36" class="zemin3"/><text x="146" y="53" text-anchor="middle">G</text>
+<rect x="20" y="66" width="36" height="36" class="zemin3"/><text x="38" y="89" text-anchor="middle">G</text>
+<rect x="56" y="66" width="36" height="36" class="zemin1"/><text x="74" y="89" text-anchor="middle">B</text>
+<rect x="92" y="66" width="36" height="36" class="zemin3"/><text x="110" y="89" text-anchor="middle">G</text>
+<rect x="128" y="66" width="36" height="36" class="zemin1"/><text x="146" y="89" text-anchor="middle">B</text>
+<rect x="20" y="102" width="36" height="36" class="zemin2"/><text x="38" y="125" text-anchor="middle">R</text>
+<rect x="56" y="102" width="36" height="36" class="zemin3"/><text x="74" y="125" text-anchor="middle">G</text>
+<rect x="92" y="102" width="36" height="36" class="zemin2"/><text x="110" y="125" text-anchor="middle">R</text>
+<rect x="128" y="102" width="36" height="36" class="zemin3"/><text x="146" y="125" text-anchor="middle">G</text>
+<rect x="20" y="138" width="36" height="36" class="zemin3"/><text x="38" y="161" text-anchor="middle">G</text>
+<rect x="56" y="138" width="36" height="36" class="zemin1"/><text x="74" y="161" text-anchor="middle">B</text>
+<rect x="92" y="138" width="36" height="36" class="zemin3"/><text x="110" y="161" text-anchor="middle">G</text>
+<rect x="128" y="138" width="36" height="36" class="zemin1"/><text x="146" y="161" text-anchor="middle">B</text>
+</g>
+<text x="92" y="20" text-anchor="middle" class="kucuk soluk">RGGB, (0,0) kırmızı</text>
+<text x="92" y="196" text-anchor="middle" class="kucuk soluk">G: %50, R: %25, B: %25</text>
+<text x="300" y="20" text-anchor="middle">Yeşil çekirdeği K_G (×1/4)</text>
+<g class="kucuk">
+<rect class="kutu" x="246" y="40" width="36" height="36"/><text x="264" y="63" text-anchor="middle">0</text>
+<rect class="kutu" x="282" y="40" width="36" height="36"/><text x="300" y="63" text-anchor="middle">1</text>
+<rect class="kutu" x="318" y="40" width="36" height="36"/><text x="336" y="63" text-anchor="middle">0</text>
+<rect class="kutu" x="246" y="76" width="36" height="36"/><text x="264" y="99" text-anchor="middle">1</text>
+<rect class="kutu" x="282" y="76" width="36" height="36"/><text x="300" y="99" text-anchor="middle">4</text>
+<rect class="kutu" x="318" y="76" width="36" height="36"/><text x="336" y="99" text-anchor="middle">1</text>
+<rect class="kutu" x="246" y="112" width="36" height="36"/><text x="264" y="135" text-anchor="middle">0</text>
+<rect class="kutu" x="282" y="112" width="36" height="36"/><text x="300" y="135" text-anchor="middle">1</text>
+<rect class="kutu" x="318" y="112" width="36" height="36"/><text x="336" y="135" text-anchor="middle">0</text>
+</g>
+<text x="300" y="172" text-anchor="middle" class="kucuk soluk">G yerinde: merkez 4/4 = 1, kendisi kalır</text>
+<text x="300" y="188" text-anchor="middle" class="kucuk soluk">R/B yerinde: 4 yeşil komşunun ortalaması</text>
+<text x="560" y="20" text-anchor="middle">Kırmızı/mavi çekirdeği K_RB (×1/4)</text>
+<g class="kucuk">
+<rect class="kutu" x="506" y="40" width="36" height="36"/><text x="524" y="63" text-anchor="middle">1</text>
+<rect class="kutu" x="542" y="40" width="36" height="36"/><text x="560" y="63" text-anchor="middle">2</text>
+<rect class="kutu" x="578" y="40" width="36" height="36"/><text x="596" y="63" text-anchor="middle">1</text>
+<rect class="kutu" x="506" y="76" width="36" height="36"/><text x="524" y="99" text-anchor="middle">2</text>
+<rect class="kutu" x="542" y="76" width="36" height="36"/><text x="560" y="99" text-anchor="middle">4</text>
+<rect class="kutu" x="578" y="76" width="36" height="36"/><text x="596" y="99" text-anchor="middle">2</text>
+<rect class="kutu" x="506" y="112" width="36" height="36"/><text x="524" y="135" text-anchor="middle">1</text>
+<rect class="kutu" x="542" y="112" width="36" height="36"/><text x="560" y="135" text-anchor="middle">2</text>
+<rect class="kutu" x="578" y="112" width="36" height="36"/><text x="596" y="135" text-anchor="middle">1</text>
+</g>
+<text x="560" y="172" text-anchor="middle" class="kucuk soluk">= ¼ [1 2 1]ᵀ[1 2 1]: ayrılabilir çadır</text>
+<text x="560" y="188" text-anchor="middle" class="kucuk soluk">komşu sayısı 1, 2 ya da 4: hep ortalama</text>
+</svg>
+<figcaption>Şekil 3. Solda RGGB Bayer deseni. Ortada ve sağda iki doğrusal demozaik çekirdekleri. Her kanal önce kendi maskesiyle çarpılır (başka renkteki pikseller 0 olur), sonra çekirdekle süzülür. Aynı çekirdek her piksel türünde doğru ortalamayı verir; tablo Bölüm 7'de.</figcaption>
+</figure>
+  <p><strong>Tanım.</strong> Ham düzlem \(z(i,j)\). Kanal maskesi \(m_c(i,j) \in \{0,1\}\): piksel \(c\) filtresi taşıyorsa 1. RGGB için \(m_R = [i\text{ çift}][j\text{ çift}]\), \(m_B = [i\text{ tek}][j\text{ tek}]\), \(m_G = 1 - m_R - m_B\). İki doğrusal demozaik:</p>
+  \[ \hat I_G = K_G * (m_G \odot z), \qquad \hat I_R = K_{RB} * (m_R \odot z), \qquad \hat I_B = K_{RB} * (m_B \odot z). \]
+  <p>\(\odot\) eleman eleman çarpımdır, \(*\) konvolüsyondur (çekirdekler simetrik; korelasyonla aynı sonuç, ayrıntı Ders 0005).</p>
+  <p><strong>Önerme.</strong> Bu iki çekirdek her piksel türünde bilinen değeri korur ve eksik değeri en yakın aynı renkli komşuların ortalamasıyla doldurur. İspat, her durumu tek tek denetlemektir. \(K_{RB}\)'nin ağırlıkları: merkez \(4/4\), yatay ve dikey komşu \(2/4\), çapraz komşu \(1/4\).</p>
+  <table>
+    <tr><th>Piksel türü</th><th>\(m_R\odot z\)'de sıfır olmayan komşular</th><th>\(\hat I_R\)</th></tr>
+    <tr><td>R yeri</td><td>yalnız merkez (yatay/dikey komşular G, çaprazlar B)</td><td>\(\tfrac44 z_0 = z_0\): korunur</td></tr>
+    <tr><td>R satırındaki G</td><td>sol ve sağ (ağırlık \(2/4\))</td><td>\((z_{\text{sol}} + z_{\text{sağ}})/2\)</td></tr>
+    <tr><td>B satırındaki G</td><td>üst ve alt (ağırlık \(2/4\))</td><td>\((z_{\text{üst}} + z_{\text{alt}})/2\)</td></tr>
+    <tr><td>B yeri</td><td>dört çapraz (ağırlık \(1/4\))</td><td>dört çaprazın ortalaması</td></tr>
+  </table>
+  <p>Mavi kanal simetriktir (R ile B yer değiştirir). \(K_G\) için: G yerinde merkez ağırlığı \(4/4\), dört yatay-dikey komşu R ya da B olduğundan maskede sıfırdır; çapraz ağırlıklar zaten 0'dır. Değer korunur. R ya da B yerinde dört yatay-dikey komşunun hepsi G'dir; her biri \(1/4\) ağırlıkla toplanır: ortalama. \(\blacksquare\)</p>
+  <p><strong>Neden "iki doğrusal".</strong> Tek boyutta iki örnek arasındaki orta noktanın doğrusal ara değerlemesi \((a+b)/2\)'dir. Çekirdek \([1\;2\;1]/2\) bunu yapar: bilinen noktada 1, komşuda \(1/2\). \(K_{RB} = \tfrac14[1\,2\,1]^\top[1\,2\,1]\), yani iki yönde ayrı ayrı doğrusal ara değerlemedir: iki doğrusal (bilinear). Yeşil noktalar satranç tahtası (quincunx) kafesindedir; \(K_G\) bu kafeste ayrılabilir değildir.</p>
+  <p><strong>Örtüşme ve yanlış renk.</strong> R ve B her yönde iki pikselde bir örneklenir. Örnekleme hızı yarıya iner; Nyquist sınırı da yarıya iner (SZ §2.3.1). İnce desende (çit, gömlek çizgisi) R ve B kanalları farklı örtüşür. Sonuç sahnede olmayan renkli saçaklar (false color) ve fermuar deseni (zippering) olur (SZ §10.3.1). Kenar duyarlı yöntemler ara değerlemeyi kenar boyunca yapar. OpenCV'de <code>_EA</code> (kenar duyarlı) ve <code>_VNG</code> (değişken sayıda gradyan) sürümleri vardır. Kodda gürültüsüz mozaikte PSNR: iki doğrusal 38,30 dB, <code>_VNG</code> 41,19 dB. <code>_EA</code> bu görüntüde 38,18 dB verdi; kazancı görüntüye bağlıdır.</p>
+  <p><strong>OpenCV adlandırması.</strong> OpenCV'nin iki harfli adları (<code>COLOR_BayerBG2BGR</code> gibi) sol üst bloğu değil, ikinci satırın ikinci ve üçüncü pikselini anlatır. RGGB desende ikinci satır "G B G B"'dir; ikinci ve üçüncü piksel "B G"'dir. Bu yüzden RGGB için doğru sabit <code>COLOR_BayerBG2BGR</code>'dir. OpenCV 5.1.0'da dört harfli eş ad <code>COLOR_BayerRGGB2BGR</code> de vardır ve aynı sayıdır (46). Kodun 2. bölümü bunu sentetik desenle gösterir: RGGB desene <code>COLOR_BayerRG2BGR</code> uygulamak kırmızı ile maviyi yer değiştirir.</p>
+
+  <h3>8. Beyaz dengesi: gri dünya varsayımı ve kanal kazançları</h3>
+  <p>Aynı beyaz kâğıt akkor lambada turuncu, gölgede mavi ölçülür. İnsan görmesi bunu kendiliğinden düzeltir; kamera düzeltmelidir. SZ §2.3.2 "Color balance": en basit düzeltme her kanalı ayrı bir çarpanla çarpmaktır, yani köşegen bir matris uygulamaktır.</p>
+  <ol class="adim">
+    <li><strong>Model (köşegen, von Kries).</strong> Kamera değeri \(x_c(p) = L_c\,\rho_c(p)\). \(L_c\) ışığın \(c\) kanalındaki gücü, \(\rho_c(p)\) yüzeyin \(p\) pikselindeki yansıtması. Varsayım: ışığın etkisi kanal başına tek bir çarpandır.</li>
+    <li><strong>Gri dünya varsayımı (gray world).</strong> Sahnenin ortalama yansıtması griddir: \(\bar\rho_R = \bar\rho_G = \bar\rho_B = m\). Burada \(\bar\rho_c\), \(\rho_c\)'nin bütün pikseller üzerindeki ortalamasıdır.</li>
+    <li><strong>Ortalamayı al.</strong> \(\bar x_c = L_c\,\bar\rho_c = L_c\,m\). \(L_c\) sabit olduğu için ortalamanın dışına çıkar.</li>
+    <li><strong>Kazançları seç.</strong> \(k_c = \bar x_G/\bar x_c = L_G m/(L_c m) = L_G/L_c\). Yeşil kazancı 1'dir.</li>
+    <li><strong>Uygula.</strong> \(k_c x_c(p) = (L_G/L_c)\,L_c\,\rho_c(p) = L_G\,\rho_c(p)\). Işığın rengi gitti; yalnız ortak bir parlaklık çarpanı \(L_G\) kaldı. \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Varsayım yanlışsa.</strong> 3. adımda \(\bar\rho_c\) eşit değilse \(k_c = (L_G/L_c)\cdot(\bar\rho_G/\bar\rho_c)\) çıkar. İkinci çarpan sahnenin kendi renginden gelen yanılmadır. Kodda <code>fruits.jpg</code> sahnesi turuncu ağırlıklıdır: \(\bar\rho_G/\bar\rho_c = (0{,}746;\,1;\,1{,}793)\). Gerçek kazançlar \((0{,}769;\,1;\,1{,}818)\); gri dünya \((0{,}769\cdot0{,}746;\,1;\,1{,}818\cdot1{,}793) = (0{,}574;\,1;\,3{,}26)\) verir. Kod tam bunu ölçer. Sonuç: turuncu meyveler maviye kayar (Şekil 5, panel 3a); PSNR 18,42 dB, gerçek kazançla 30,31 dB.</p>
+  <p>Pratikte ISP'ler gri dünyayı sağlamlaştırır: doygun ve çok karanlık pikselleri dışlar, yalnız griye yakın pikselleri kullanır ya da en parlak yüzeyi beyaz sayar. Sabit IP kamerada beyaz dengesi sahnedeki büyük renkli bir nesne (kırmızı kamyon) girince kayabilir; bu da modelin girdisini kare kare değiştirir.</p>
+
+  <h3>9. Renk düzeltme matrisi (CCM)</h3>
+  <p>Sensörün kırmızı, yeşil, mavi filtrelerinin spektral duyarlılığı standart renk uzayının (sRGB) ana renkleriyle aynı değildir. Filtreler örtüşür: kırmızı filtre biraz yeşil de geçirir. Kamera RGB'si \(x\), doğrusal sRGB \(s\) ise yaklaşık \(x = M_{cam}\,s\) yazılır (\(3\times3\)). Düzeltme \(s = C\,x\), \(C = M_{cam}^{-1}\). Bu matrise renk düzeltme matrisi (color correction matrix, CCM) denir. SZ §2.3.2 bunu "color twist", yani genel \(3\times3\) renk dönüşümü olarak anar.</p>
+  <ol class="adim">
+    <li><strong>Sıra.</strong> Önce beyaz dengesi (köşegen), sonra CCM. CCM bir referans ışık altında (çoğunlukla D65) kalibre edilir. Beyaz dengesi önce ışığı bu referansa getirir.</li>
+    <li><strong>Beyaz korunur ⇔ satır toplamları 1.</strong> Beyaz dengeli beyaz yüzey \(x = (1,1,1)^\top = \mathbf 1\) verir. Çıkışta da beyaz istiyoruz: \(C\mathbf 1 = \mathbf 1\). \(C\mathbf 1\)'in \(i\). elemanı \(C\)'nin \(i\). satırının toplamıdır. O hâlde koşul "her satırın toplamı 1"dir. Aynı koşul \(M_{cam}\) için de geçerlidir: \(C\mathbf 1 = \mathbf 1 \Rightarrow \mathbf 1 = C^{-1}\mathbf 1 = M_{cam}\mathbf 1\). \(\blacksquare\)</li>
+    <li><strong>Kestirim.</strong> 24 yamalı bir renk kartı çekilir. Bilinen \(s_i\) ve ölçülen \(x_i\) satır satır \(X, S \in \mathbb{R}^{24\times3}\) matrislerine yazılır. \(\min_C \sum_i \|C x_i - s_i\|^2 = \min_C \|X C^\top - S\|_F^2\). Bu üç ayrı en küçük kareler problemidir (her sütun için bir tane). Çözüm \(C^\top = (X^\top X)^{-1}X^\top S\) (normal denklemler; SVD ve sözde ters için <a href="../../asama-1/lessons/0002-ozayrisim-svd-dusuk-rutbe.html">Aşama 1, Ders 0002</a>). Kodda 24 yamalı sentetik kartla en büyük eleman hatası 0,0079; satır toplamları 0,9995-1,001.</li>
+    <li><strong>Gürültü büyütmesi.</strong> Kanal gürültüleri bağımsız ve her biri \(\sigma\) ise, çıkışın \(i\). kanalı \(\sum_j C_{ij}x_j\)'dir; varyansı \(\sigma^2\sum_j C_{ij}^2\). Satır toplamı 1 iken Cauchy-Schwarz \(\big(\sum_j C_{ij}\big)^2 \le 3\sum_j C_{ij}^2\) verir: \(\sum_j C_{ij}^2 \ge 1/3\). Birim matriste toplam 1'dir. Köşegen eleman 1'i aşar ve negatif elemanlarla dengelenirse \(\sum_j C_{ij}^2 \ge C_{ii}^2 &gt; 1\) olur; gerçek CCM'ler bu türdendir. Bu derste kullandığımız CCM'in ilk satırı \((1{,}6;\,-0{,}4;\,-0{,}2)\): \(\sqrt{2{,}56+0{,}16+0{,}04} = 1{,}661\). CCM kırmızı kanaldaki gürültüyü 1,66 kat büyütür. Düşük ışıkta ISP'ler bu yüzden CCM'i zayıflatır (doygunluğu azaltır).</li>
+  </ol>
+
+  <h3>10. Gama ve sRGB aktarım eğrisi</h3>
+  <p>SZ §2.3.2 "Gamma": eski CRT ekranların parlaklığı gerilime doğrusal bağlı değildi, \(B = V^\gamma\), \(\gamma \approx 2{,}2\) (SZ 2.110). Kamera bunu dengelemek için ölçtüğü parlaklığı ters gamadan geçirirdi: \(Y' = Y^{1/\gamma}\) (SZ 2.111). Bugün CRT yok; ama gama kalır, çünkü 8 bitlik kodları göze göre dağıtır: karanlık bölgede daha çok kod, aydınlıkta daha az. Görme sistemi göreli farklara duyarlıdır.</p>
+  <p><strong>sRGB eğrisi</strong> (kaynak notunda doğrulandı). Doğrusal \(c \in [0,1]\)'den kodlu \(c'\)'ye:</p>
+  \[ c' = \begin{cases} 12{,}92\,c, &amp; c \le 0{,}0031308 \\ 1{,}055\,c^{1/2{,}4} - 0{,}055, &amp; c &gt; 0{,}0031308 \end{cases} \qquad c = \begin{cases} c'/12{,}92, &amp; c' \le 0{,}04045 \\ \left(\dfrac{c' + 0{,}055}{1{,}055}\right)^{2{,}4}, &amp; c' &gt; 0{,}04045 \end{cases} \]
+  <ol class="adim">
+    <li><strong>Neden doğrusal parça.</strong> Saf kuvvet \(c^{1/2{,}4}\)'ün türevi \(\tfrac{1}{2{,}4}c^{-1{,}4/2{,}4}\)'tür; \(c \to 0\)'da sonsuza gider. Sıfır yakınında gürültü sonsuz büyütülür ve ters dönüşüm kararsızlaşır. Doğrusal parça eğimi 12,92 ile sınırlar.</li>
+    <li><strong>Süreklilik.</strong> Eşikte iki parça: \(12{,}92\cdot0{,}0031308 = 0{,}040450\) ve \(1{,}055\cdot0{,}0031308^{1/2{,}4} - 0{,}055 = 0{,}040450\). Eşittir (kod 4. bölüm).</li>
+    <li><strong>Türev.</strong> Eşikte sol türev 12,92, sağ türev \(\tfrac{1{,}055}{2{,}4}\,0{,}0031308^{1/2{,}4-1} = 12{,}70\). Eğri süreklidir ama türevi tam sürekli değildir; fark %1,7'dir.</li>
+    <li><strong>Ters.</strong> İkinci parçayı çöz: \(c' + 0{,}055 = 1{,}055\,c^{1/2{,}4}\) ⇒ \(c = ((c'+0{,}055)/1{,}055)^{2{,}4}\). Eşik \(c'\) tarafında 0,04045'tir. Kodda gidiş-dönüş hatası \(4{,}4\times10^{-16}\).</li>
+    <li><strong>Ortalama üs.</strong> Eğri bütün aralıkta \(\gamma \approx 2{,}2\) olan saf kuvvete çok yakındır; üs 2,4 olsa da doğrusal parça ve ofset etkin üssü 2,2'ye indirir.</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="sRGB aktarım eğrisi ve doğrusal ile kodlu ortalama farkı">
+<path class="eksen" d="M60,230 L270,230 M60,230 L60,20"/>
+<path class="ince" d="M60,30 L260,30 L260,230"/>
+<path class="ince" d="M60,230 L260,30"/>
+<path class="s1" d="M60.0,230.0 L60.4,224.8 L60.8,219.9 L61.2,216.0 L61.6,212.8 L62.0,210.0 L64.0,199.7 L68.0,185.8 L72.0,175.7 L76.0,167.3 L80.0,160.2 L84.0,153.8 L88.0,148.0 L92.0,142.7 L96.0,137.7 L100.0,133.1 L104.0,128.7 L108.0,124.6 L112.0,120.6 L116.0,116.9 L120.0,113.2 L124.0,109.8 L128.0,106.4 L132.0,103.1 L136.0,100.0 L140.0,97.0 L144.0,94.0 L148.0,91.1 L152.0,88.3 L156.0,85.6 L160.0,82.9 L164.0,80.3 L168.0,77.8 L172.0,75.3 L176.0,72.8 L180.0,70.5 L184.0,68.1 L188.0,65.8 L192.0,63.5 L196.0,61.3 L200.0,59.1 L204.0,57.0 L208.0,54.9 L212.0,52.8 L216.0,50.8 L220.0,48.7 L224.0,46.7 L228.0,44.8 L232.0,42.9 L236.0,40.9 L240.0,39.1 L244.0,37.2 L248.0,35.4 L252.0,33.6 L256.0,31.8 L260.0,30.0"/>
+<path class="s2" d="M160,230 L160,82.9 L60,82.9" stroke-dasharray="4 3"/>
+<circle class="d2" cx="160" cy="82.9" r="4"/>
+<path class="s3" d="M60,130 L102.8,130 L102.8,230" stroke-dasharray="4 3"/>
+<circle class="d3" cx="102.8" cy="130" r="4"/>
+<text x="160" y="246" text-anchor="middle" class="kucuk">0,5</text>
+<text x="103" y="246" text-anchor="middle" class="kucuk">0,214</text>
+<text x="54" y="86" text-anchor="end" class="kucuk">0,735</text>
+<text x="54" y="134" text-anchor="end" class="kucuk">0,5</text>
+<text x="160" y="264" text-anchor="middle" class="kucuk soluk">doğrusal değer c</text>
+<text x="20" y="130" class="kucuk soluk" transform="rotate(-90 20 130)" text-anchor="middle">kodlu c′</text>
+<text x="200" y="120" class="kucuk soluk">c′ = c</text>
+<text x="300" y="50">Siyah (0) ve beyaz (1) piksel ortalaması</text>
+<text x="300" y="78" class="kucuk"><tspan class="d2">●</tspan> Doğrusalda: (0 + 1)/2 = 0,5 → kodlu 0,735 → 8 bit 188</text>
+<text x="300" y="100" class="kucuk"><tspan class="d3">●</tspan> Kodluda: (0 + 1)/2 = 0,5 → doğrusal yalnız 0,214</text>
+<text x="300" y="130" class="kucuk soluk">Fiziksel ışık ortalaması 0,5'tir. Kodlu ortalama ışığın</text>
+<text x="300" y="148" class="kucuk soluk">yalnız %21'ini temsil eder: kenarlar karanlık görünür.</text>
+<text x="300" y="182" class="kucuk soluk">Doğrusal [0; 0,01] aralığına düşen 8 bit kod:</text>
+<text x="300" y="200" class="kucuk soluk">doğrusal kodlamada 3, sRGB kodlamada 26.</text>
+</svg>
+<figcaption>Şekil 4. Mavi: sRGB aktarım eğrisi; ince çapraz: doğrusal kodlama. Turuncu: doğrusal ortalama 0,5, kodlu 0,735 olur. Yeşil: kodlu 0,5 aslında doğrusal 0,214 ışıktır. Sayılar kodun 4. bölümünden.</figcaption>
+</figure>
+  <p><strong>Doğrusal ve gama kodlu değer farkı.</strong> Işık toplanır: iki ışık kaynağının toplamı fiziksel olarak doğrusal uzayda toplanır. Bulanıklaştırma, yeniden boyutlandırma, pozlama birleştirme ve beyaz dengesi doğrusal uzayda doğrudur. SZ §2.3.2: fotometrik stereo ve bulanıklık giderme gibi nicel işlerde önce gama geri alınmalıdır; öznitelik eşleme gibi işlerde çoğunlukla gerekmez. JPEG, PNG ve video kareleri kodludur. Modeller de kodlu değerle eğitilir. Bu yüzden: (1) eğitimde ve kullanımda aynı uzayı kullan; (2) fizik taklit eden artırmaları (pozlama değişimi, gölge) doğrusal uzayda yap, sonra yeniden kodla.</p>
+
+  <h3>11. IP kamerada WDR/HDR birleştirme</h3>
+  <p>Gerçek sahnenin parlaklık aralığı tek bir pozlamanın sığdırabileceğinden çok geniştir (SZ §10.2, Şekil 10.11: karanlık odadan güneşe \(1:2\,000\,000\)). Kapı girişini izleyen kamerada içerisi karanlık, kapı aralığı güneşlidir. Geniş dinamik aralık (wide dynamic range, WDR) ya da yüksek dinamik aralık (high dynamic range, HDR) birleştirme bunu çözer. SZ §10.2 üç adım verir: tepki eğrisini kestir, ışınım haritasını birleştir, ton eşle.</p>
+  <ol class="adim">
+    <li><strong>Tepki eğrisi.</strong> SZ (10.3): \(z_{ij} = f(E_i t_j)\). Piksel değeri, ışınım ile pozlama süresinin çarpımının bir fonksiyonudur. SZ (10.4)-(10.5): \(h(z_{ij}) = \ln f^{-1}(z_{ij}) = \ln E_i + \ln t_j\). SZ bu fonksiyonu \(g\) ile gösterir; burada \(g\) dönüşüm kazancı olduğu için \(h\) yazıyoruz. Bizim ham sensörümüz doğrusaldır: kara seviye çıkarılınca \(f^{-1}(z) = (z-b)/g\). Bu yüzden tepki eğrisi bilinir; kestirim adımı gerekmez. JPEG çıktısından HDR kuran yazılımda ise \(h\) Debevec-Malik yöntemiyle kestirilir (SZ §10.2).</li>
+    <li><strong>Her pozlamadan kestirim.</strong> \(\hat E_j = (z_j - b)/(g\,k\,t_j)\). \(k\): birim ışınım ve birim sürede oluşan elektron. Elektron sayısı \(e_j = k E t_j\) ortalamalı Poisson ve okuma gürültüsü içerir: \(\mathrm{Var}(e_j) = kEt_j + \sigma_r^2\). O hâlde \(\mathrm{Var}(\hat E_j) = (kEt_j + \sigma_r^2)/(k t_j)^2\).</li>
+    <li><strong>En iyi ağırlık (ters varyans).</strong> İki bağımsız, yansız kestirimi birleştir: \(\hat E = w\hat E_1 + (1-w)\hat E_2\). Varyans \(w^2v_1 + (1-w)^2v_2\). \(w\)'ye göre türev: \(2wv_1 - 2(1-w)v_2 = 0\) ⇒ \(w = v_2/(v_1+v_2) = \frac{1/v_1}{1/v_1 + 1/v_2}\). Her kestirim varyansının tersiyle ağırlıklanır. Bilinmeyen \(kEt_j\) yerine ölçülen \(e_j\) konur; ortak \(k^2\) sadeleşir: \(w_j \propto t_j^2/(e_j + \sigma_r^2)\). Doygun piksel (ADC tavanına yakın) ağırlık 0 alır, çünkü yansız değildir.</li>
+    <li><strong>Atış gürültüsü baskınsa.</strong> \(e_j \gg \sigma_r^2\) iken \(w_j \propto t_j^2/(kEt_j) \propto t_j\). Uzun pozlama, süresiyle orantılı daha çok ağırlık alır.</li>
+    <li><strong>Dinamik aralık kazancı.</strong> Kısa pozlama, uzun pozlamanın doyduğu ışınımın \(t_{\text{uzun}}/t_{\text{kısa}}\) katına kadar ölçer. Kazanç \(\log_2(t_{\text{uzun}}/t_{\text{kısa}})\) duraktır (stop). Kodda oran 32: 5 durak, yani DR \(20\log_{10}32 = 30{,}1\) dB artar.</li>
+  </ol>
+  <p>Kodda ışınım 1'den 10 000'e uzanır. Uzun pozlama 500'ün üstünde doyar; [1000, 10 000) onluğunda göreli RMS hata 0,81'dir. Kısa pozlama karanlıkta okuma gürültüsünde boğulur (göreli hata 2,29). Birleşik kestirim her onlukta ikisinin en iyisine eşit ya da daha iyidir: [100, 1000) aralığında 0,0315 (uzun 0,1727, kısa 0,0784).</p>
+  <p><strong>IP kamerada uygulama.</strong> Üç yaygın yol: (1) çok pozlamalı WDR: kısa ve uzun pozlama ardışık ya da satır satır iç içe (line-interleaved) okunur; (2) çift dönüşüm kazancı: aynı pozlama iki kazançla okunur; (3) "dijital WDR": tek pozlamada yerel ton eşleme. Birinci yolda iki pozlama farklı anlardadır: hareketli nesnede iki kopya, renk saçağı ya da hayalet çıkar. Birleşik ışınım 8 bitlik H.264 akışına sığmaz; ISP ton eşleme (tone mapping, SZ §10.2.1) yapar. Ton eşleme yerel kontrastı değiştirir; gece ve gündüz modelin gördüğü kontrast farklılaşır.</p>
+
+  <h3>12. Gece IR modu ve tek kanallı görüntü</h3>
+  <p>Silikon yaklaşık 1100 nm'ye kadar kızılötesi (infrared, IR) ışığa duyarlıdır. Gündüz bir IR-kesme filtresi (IR-cut filter) bu ışığı keser; yoksa renkler bozulur. Gece kamera filtreyi mekanik olarak çeker (ICR, IR-cut removable) ve 850 nm IR LED'lerini yakar.</p>
+  <ol class="adim">
+    <li><strong>Neden renk kaybolur.</strong> Bayer filtrelerinin boyaları 850 nm'de üç kanalda da benzer geçirgendir. Işık neredeyse tek dalga boyudur. Her kanal aynı şeyi ölçer: \(x_R \approx x_G \approx x_B\). Ayrıca renk bilgisi için gereken farklı dalga boyları yoktur. ISP doygunluğu sıfırlar ve tek kanallı (gri) görüntü üretir; akış yine üç kanallı olabilir (\(R = G = B\)).</li>
+    <li><strong>IR parlaklığı görünür parlaklık değildir.</strong> Yansıtma dalga boyuna bağlıdır. Bitki örtüsü IR'de çok parlaktır; bazı kumaşlar ve boyalar görünür ışıktakinden farklı yansıtır. Bu yüzden IR görüntü, renkli görüntünün gri sürümü bile değildir. Kodda yaklaşım olarak gri sürümü kullanıyoruz; gerçek fark daha büyüktür.</li>
+    <li><strong>Modele etkisi.</strong> (a) Renk ipucuna dayanan her şey çöker: kodda HSV kırmızı eşiği renkli karede 7076 piksel, IR karede 0 piksel bulur. (b) Kanal başına normalizasyon (ImageNet ortalaması ve std'si) gri girdide farklı dağılım üretir: normalleştirilmiş kanal ortalamaları renkli karede \((-0{,}22;\,-0{,}54;\,-1{,}00)\), IR karede \((-0{,}60;\,-0{,}48;\,-0{,}26)\). İlk katmanın gördüğü girdi dağılımı kayar. (c) IR LED aydınlatması merkezde parlak, kenarda karanlıktır; atış gürültüsü yüksektir.</li>
+    <li><strong>Çözümler.</strong> Eğitimde rastgele gri dönüştürme artırması; gece verisiyle ince ayar ya da ayrı gece modeli; mod tespiti: kanal farkı \(R-G\)'nin std'si neredeyse sıfırsa (kodda normalleştirilmiş değerlerde 0,455'e karşı 0,018) kare IR modundadır.</li>
+  </ol>
+
+  <h3>13. ISP ayarları model girdisini değiştirir</h3>
+  <p>IP kamera menüsünde keskinlik, gürültü azaltma, kontrast, doygunluk ayarları vardır. Kurulumcu bunları göze göre ayarlar. Model ise bu ayarlarla eğitilmemiş olabilir.</p>
+  <p><strong>Keskinleştirme (bulanık maske, unsharp mask).</strong> \(y = x + a\,(x - \mathrm{bulanık}(x)) = (1+a)\,x - a\,\mathrm{bulanık}(x)\). \(a\) keskinleştirme miktarıdır. Bulanık olarak \(3\times3\) kutu ortalaması al. Gürültü bağımsız ve varyansı \(\sigma^2\) olsun (beyaz gürültü varsayımı).</p>
+  <ol class="adim">
+    <li>Bir çıkış pikseli dokuz giriş pikselinin doğrusal birleşimidir. Merkez katsayısı \((1+a) - a/9\); sekiz komşunun her biri \(-a/9\).</li>
+    <li>Bağımsız terimlerde \(\mathrm{Var}(\sum_i c_i x_i) = \sigma^2\sum_i c_i^2\).</li>
+    <li>\(\sum c_i^2 = \big((1+a) - a/9\big)^2 + 8\,(a/9)^2\). \(a = 1\): \((17/9)^2 + 8/81 = 289/81 + 8/81 = 297/81 = 3{,}667\).</li>
+    <li>Keskinleştirme gürültü varyansını 3,67 kat, std'sini \(\sqrt{3{,}667} = 1{,}91\) kat büyütür. Kodda ölçülen 3,668.</li>
+  </ol>
+  <p><strong>Gürültü azaltma</strong> varyansı küçültür ama ayrıntıyı da siler (Bölüm 4). İkisi birlikte, sırasıyla, girdiyi belirgin biçimde değiştirir. Kodda <code>fruits.jpg</code> gri sürümünde \(\sigma = 6\) gürültüyle dört ayar denendi. FAST köşe dedektörü (ayrıntı Ders 0006) aynı eşikle: temiz 1363 nokta; gürültülü 2166; gürültü azaltmalı 361; keskinleştirmeli 7442. Laplace varyansı (keskinlik ölçüsü) 20'den 3547'ye kadar değişir. Aynı sahne, aynı model; yalnız ISP ayarı farklı. Dedektörün eşiği bir ayarda doğru, ötekinde yanlıştır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: ISP ayarları</span>Kamera ayarlarını model girdisinin parçası say. Kurulumda ayarları sabitle ve kaydet. Eğitim verisini aynı ayarla topla ya da eğitimde keskinleştirme, bulanıklık ve gürültü artırması kullan. Ayar değişince doğrulama setini yeniden ölç.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>10 bitlik bir sensör (tavan 1023), kara seviye \(b = 64\), RGGB deseni. \(4\times4\) ham kare:</p>
+  \[ z = \begin{pmatrix} 264 &amp; 464 &amp; 280 &amp; 480 \\ 444 &amp; 164 &amp; 460 &amp; 172 \\ 272 &amp; 476 &amp; 288 &amp; 488 \\ 452 &amp; 168 &amp; 468 &amp; 176 \end{pmatrix}, \quad \text{desen} \begin{pmatrix} R &amp; G &amp; R &amp; G \\ G &amp; B &amp; G &amp; B \\ R &amp; G &amp; R &amp; G \\ G &amp; B &amp; G &amp; B \end{pmatrix}. \]
+  <p>Satır ve sütunları 0'dan sayıyoruz. Kenar pikselleri tam komşuluğa sahip değil; ortadaki \(2\times2\) bloğu (satır 1-2, sütun 1-2) hesaplıyoruz.</p>
+
+  <h3>Adım 1: kara seviye çıkarma</h3>
+  <p>Her elemandan 64 çıkar:</p>
+  \[ x = z - 64 = \begin{pmatrix} 200 &amp; 400 &amp; 216 &amp; 416 \\ 380 &amp; 100 &amp; 396 &amp; 108 \\ 208 &amp; 412 &amp; 224 &amp; 424 \\ 388 &amp; 104 &amp; 404 &amp; 112 \end{pmatrix}. \]
+
+  <h3>Adım 2: iki doğrusal demozaik</h3>
+  <ul>
+    <li><strong>(1,1), B yeri.</strong> B = 100 (kendisi). G = dört yatay-dikey komşu: \((400 + 380 + 396 + 412)/4 = 1588/4 = 397\). R = dört çapraz: \((200 + 216 + 208 + 224)/4 = 848/4 = 212\).</li>
+    <li><strong>(1,2), B satırındaki G.</strong> G = 396. R = üst ve alt: \((216 + 224)/2 = 220\). B = sol ve sağ: \((100 + 108)/2 = 104\).</li>
+    <li><strong>(2,1), R satırındaki G.</strong> G = 412. R = sol ve sağ: \((208 + 224)/2 = 216\). B = üst ve alt: \((100 + 104)/2 = 102\).</li>
+    <li><strong>(2,2), R yeri.</strong> R = 224. G = \((396 + 404 + 412 + 424)/4 = 1636/4 = 409\). B = dört çapraz: \((100 + 108 + 104 + 112)/4 = 424/4 = 106\).</li>
+  </ul>
+
+  <h3>Adım 3: gri dünya kazançları (dört piksel üzerinden)</h3>
+  <p>Ortalamalar: \(\bar R = (212+220+216+224)/4 = 218\); \(\bar G = (397+396+412+409)/4 = 1614/4 = 403{,}5\); \(\bar B = (100+104+102+106)/4 = 103\). Kazançlar: \(k_R = 403{,}5/218 = 1{,}8509\); \(k_G = 1\); \(k_B = 403{,}5/103 = 3{,}9175\).</p>
+  <p>(1,1) pikseli: \(R = 212\cdot1{,}8509 = 392{,}39\); \(G = 397\); \(B = 100\cdot3{,}9175 = 391{,}75\). Piksel artık neredeyse gridir: gri dünya varsayımı bu dört pikseli gri saydı.</p>
+
+  <h3>Adım 4: normalizasyon</h3>
+  <p>Beyaz seviyesi kara seviye çıkarılmış tavandır: \(1023 - 64 = 959\). Böl: \((392{,}39;\,397;\,391{,}75)/959 = (0{,}4092;\,0{,}4140;\,0{,}4085)\).</p>
+
+  <h3>Adım 5: CCM</h3>
+  \[ C = \begin{pmatrix} 1{,}6 &amp; -0{,}4 &amp; -0{,}2 \\ -0{,}3 &amp; 1{,}5 &amp; -0{,}2 \\ 0 &amp; -0{,}5 &amp; 1{,}5 \end{pmatrix} \quad (\text{satır toplamları } 1). \]
+  <ul>
+    <li>\(R' = 1{,}6\cdot0{,}4092 - 0{,}4\cdot0{,}4140 - 0{,}2\cdot0{,}4085 = 0{,}6547 - 0{,}1656 - 0{,}0817 = 0{,}4074\).</li>
+    <li>\(G' = -0{,}3\cdot0{,}4092 + 1{,}5\cdot0{,}4140 - 0{,}2\cdot0{,}4085 = -0{,}1228 + 0{,}6210 - 0{,}0817 = 0{,}4165\).</li>
+    <li>\(B' = 0 - 0{,}5\cdot0{,}4140 + 1{,}5\cdot0{,}4085 = -0{,}2070 + 0{,}6128 = 0{,}4058\).</li>
+  </ul>
+  <p>Gri bir piksel CCM'den sonra da yaklaşık gri kalır: satır toplamı 1 koşulu (Bölüm 9).</p>
+
+  <h3>Adım 6: sRGB gaması</h3>
+  <p>Üçü de eşiğin (0,0031308) üstünde; ikinci parça kullanılır. \(R'\) için: \(\ln 0{,}4074 = -0{,}8980\); \(/2{,}4 = -0{,}3742\); \(e^{-0{,}3742} = 0{,}6879\); \(1{,}055\cdot0{,}6879 - 0{,}055 = 0{,}6707\). 8 bit: \(0{,}6707\cdot255 = 171{,}0 \to 171\). Aynı yolla \(G' \to 0{,}6774 \to 173\), \(B' \to 0{,}6695 \to 171\).</p>
+  <p>Doğrusal 0,41 değeri 8 bitte 171 olur, 105 değil (\(0{,}41\cdot255 = 104{,}6\)). Gama orta tonları yukarı taşır.</p>
+
+  <h3>Adım 7: OpenCV ile denetim</h3>
+  <p>Kara seviye çıkarılmış \(4\times4\) diziyi <code>uint16</code> olarak <code>cv2.cvtColor(..., cv2.COLOR_BayerRGGB2BGR)</code>'a ver. Orta \(2\times2\) blok RGB sırasıyla \([212, 397, 100], [220, 396, 104], [216, 412, 102], [224, 409, 106]\) çıkar: elle bulduğumuzla aynı, fark 0 (kod 1. bölüm).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-4/kod/0003_isp_hatti.py</code>. Çalıştırma: <code>asama-4\.venv\Scripts\python.exe asama-4\kod\0003_isp_hatti.py</code>. Yalnız CPU, yaklaşık 5 saniye. Tohum sabit (<code>default_rng(0)</code>); iki çalıştırmanın çıktısı birebir aynı. Ortam: Python 3.12, NumPy 2.5.5, OpenCV contrib 5.1.0, Matplotlib 3.11.2. Girdi: <code>asama-4/veri/opencv/fruits.jpg</code>; dosya yoksa kod indirme adresini yazar.</p>
+  <p><strong>Yardımcı fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>srgb_kodla(c)</code>, <code>srgb_coz(v)</code>: Bölüm 10'un iki parçalı formülü. <code>np.where</code> iki parçayı da hesaplar, koşula göre seçer.</li>
+    <li><code>bayer_maskeleri(h, w)</code>: <code>np.mgrid</code> ile satır ve sütun indisleri; çift-çift R, tek-tek B, kalanı G.</li>
+    <li><code>mozaikle(rgb)</code>: her pikselde yalnız desenin kanalını tutar. Sentetik RAW üretir.</li>
+    <li><code>korelasyon3(img, k)</code>: \(3\times3\) korelasyon. Görüntüyü 1 piksel yansıtarak genişletir (<code>np.pad(..., mode="reflect")</code>, OpenCV'nin <code>BORDER_REFLECT_101</code>'i). Dokuz kaydırılmış dilimi ağırlıklarıyla toplar: döngü 9 adımdır, piksel döngüsü yoktur.</li>
+    <li><code>demozaik_iki_dogrusal(raw)</code>: Bölüm 7'nin üç satırlık formülü: maske, çarp, çekirdekle süz.</li>
+    <li><code>gri_dunya(rgb)</code>: kanal ortalamaları ve \(k_c = \bar x_G/\bar x_c\).</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Elle örnek: \(4\times4\) ham kare; her ara sonuç basılır; orta blok <code>cv2.cvtColor</code> ile karşılaştırılır.</li>
+    <li>Bayer adları: RGGB desenli sabit renk (R=200, G=100, B=50); beş sabitin (4,4) pikseldeki sonucu.</li>
+    <li>Sentetik RAW hattı. <code>fruits.jpg</code> sRGB'den doğrusala çözülür ve sahne sayılır. Kamera uzayı \(M_{cam} = C^{-1}\), sıcak ışık \(L = (1{,}30;\,1;\,0{,}55)\). Sensör: değer 1'de 6000 e⁻, tam kuyu 10 000 e⁻, Poisson atış gürültüsü, \(\sigma_r = 3\) e⁻, 12 bit, kara seviye 256. ISP: kara seviye çıkar ve pozlamayı normalleştir (<code>(DN - BL) / (g * Q)</code>, işaretli), demozaik, gri dünya ya da gerçek kazanç, CCM, kırp, sRGB. Karşılaştırma: aynı <code>uint16</code> mozaik üzerinde NumPy ve <code>cv2.cvtColor</code>; eşik iç bölgede en çok 1 DN (yuvarlama farkı). Ayrıca demozaik yöntemleri ve 24 yamalı kartla CCM kestirimi.</li>
+    <li>sRGB: süreklilik, türev, gidiş-dönüş, ortalama örneği, karanlık bölgedeki kod sayısı.</li>
+    <li>Gürültü: foton sayısı örneği; Poisson varyansı; kuantalama \(1/12\); foton aktarım eğimi ve karanlık kare; kazanç-SNR tablosu (kuram ve 400 000 örnekli benzetim); 8 kare ortalaması.</li>
+    <li>Kayan deklanşör: \(240\times320\) kare, 20 ms okuma, 1000 piksel/s çubuk; her satırın çubuk merkezi bulunur, <code>np.polyfit</code> ile eğim ölçülür.</li>
+    <li>WDR: 4 onluk ışınım, uzun ve 1/32 kısa pozlama; ters varyans ağırlıklı birleştirme; onluk başına göreli hata.</li>
+    <li>Gece IR: gri görüntü üç kanala kopyalanır; HSV kırmızı eşiği ve ImageNet normalizasyonu.</li>
+    <li>ISP ayarları: düz alanda keskinleştirme ve kutu filtresinin varyans çarpanı; <code>fruits.jpg</code>'de dört ayarın FAST ve Laplace etkisi.</li>
+  </ol>
+<pre><code>"""Ders 0003 — Sensör ve ISP hattı.
+
+Bölümler:
+  1. Elle örnek: 4x4 RGGB ham karede kara seviye, iki doğrusal demozaik, gri dünya, CCM, sRGB
+  2. OpenCV Bayer adları: sentetik desenle hangi sabit doğru?
+  3. Sentetik RAW hattı (fruits.jpg'den): NumPy hattı ve cv2.cvtColor ile karşılaştırma
+  4. sRGB eğrisi: süreklilik, gidiş-dönüş, doğrusal ve gama kodlu ortalama
+  5. Gürültü: Poisson varyansı, kuantalama, foton aktarım eğrisi, kazanç-SNR, kare ortalaması
+  6. Kayan deklanşör: hareketli çubukta eğim
+  7. WDR/HDR: iki pozlamanın birleştirilmesi
+  8. Gece IR modu: tek kanallı görüntünün renk eşiğine ve normalizasyona etkisi
+  9. ISP ayarları: keskinleştirme ve gürültü azaltmanın model girdisine etkisi
+Bu derste kamera karesi yerine OpenCV örnek görüntüsü (fruits.jpg) ve sentetik veri kullanılır.
+Yalnız CPU, birkaç saniye. Tohum sabit.
+"""
+from pathlib import Path
+
+import cv2
+import matplotlib
+matplotlib.use("Agg")                      # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+
+KOK = Path(__file__).resolve().parent
+CIKTI = KOK / "cikti"
+CIKTI.mkdir(exist_ok=True)
+VERI = KOK.parent / "veri" / "opencv"
+rng = np.random.default_rng(0)             # tohum sabit
+np.set_printoptions(precision=4, suppress=True)
+
+
+# ---------------------------------------------------------------- temel işlevler
+def srgb_kodla(c):
+    """Doğrusal [0,1] -&gt; sRGB kodlu [0,1] (parçalı eğri)."""
+    c = np.clip(c, 0.0, 1.0)
+    return np.where(c &lt;= 0.0031308, 12.92 * c, 1.055 * np.power(c, 1 / 2.4) - 0.055)
+
+
+def srgb_coz(v):
+    """sRGB kodlu [0,1] -&gt; doğrusal [0,1] (srgb_kodla'nın tersi)."""
+    v = np.clip(v, 0.0, 1.0)
+    return np.where(v &lt;= 0.04045, v / 12.92, np.power((v + 0.055) / 1.055, 2.4))
+
+
+def bayer_maskeleri(h, w):
+    """RGGB deseni için üç mantıksal maske (R, G, B). (0,0) pikseli R."""
+    y, x = np.mgrid[0:h, 0:w]
+    R = (y % 2 == 0) &amp; (x % 2 == 0)
+    B = (y % 2 == 1) &amp; (x % 2 == 1)
+    G = ~(R | B)
+    return R, G, B
+
+
+def mozaikle(rgb):
+    """(H,W,3) doğrusal RGB -&gt; (H,W) RGGB ham düzlem: her piksel tek kanal tutar."""
+    R, G, B = bayer_maskeleri(*rgb.shape[:2])
+    return rgb[..., 0] * R + rgb[..., 1] * G + rgb[..., 2] * B
+
+
+def korelasyon3(img, k):
+    """3x3 çekirdekle korelasyon; kenar yansıtma (BORDER_REFLECT_101 ile aynı)."""
+    p = np.pad(img, 1, mode="reflect")
+    h, w = img.shape
+    out = np.zeros_like(img, dtype=np.float64)
+    for dy in range(3):
+        for dx in range(3):
+            out += k[dy, dx] * p[dy:dy + h, dx:dx + w]
+    return out
+
+
+K_G = np.array([[0, 1, 0], [1, 4, 1], [0, 1, 0]]) / 4.0     # yeşil çekirdeği
+K_RB = np.array([[1, 2, 1], [2, 4, 2], [1, 2, 1]]) / 4.0    # kırmızı/mavi çekirdeği
+
+
+def demozaik_iki_dogrusal(raw):
+    """RGGB ham düzlem -&gt; (H,W,3) RGB, iki doğrusal ara değerleme.
+    Her kanal: bilinen pikseller kalır, eksikler komşu ortalaması (çekirdek K_G ya da K_RB)."""
+    R, G, B = bayer_maskeleri(*raw.shape)
+    r = korelasyon3(raw * R, K_RB)
+    g = korelasyon3(raw * G, K_G)
+    b = korelasyon3(raw * B, K_RB)
+    return np.stack([r, g, b], axis=-1)
+
+
+def gri_dunya(rgb, maske=None):
+    """Gri dünya kazançları: g_c = ort(G) / ort(c). G kazancı 1."""
+    v = rgb.reshape(-1, 3) if maske is None else rgb[maske]
+    m = v.mean(axis=0)
+    return m[1] / m
+
+
+def psnr(a, b, tepe=1.0):
+    return 10 * np.log10(tepe ** 2 / np.mean((a - b) ** 2))
+
+
+CCM = np.array([[1.60, -0.40, -0.20],
+                [-0.30, 1.50, -0.20],
+                [0.00, -0.50, 1.50]])           # satır toplamları 1: beyaz korunur
+
+
+# ================================================================ 1. Elle örnek
+print("=== 1. Elle örnek: 4x4 RGGB, 10 bit, kara seviye 64 ===")
+BL1, WL1 = 64, 1023
+raw4 = np.array([[264, 464, 280, 480],
+                 [444, 164, 460, 172],
+                 [272, 476, 288, 488],
+                 [452, 168, 468, 176]], dtype=np.float64)
+d4 = raw4 - BL1
+print("kara seviye çıkarılmış:\n", d4)
+rgb4 = demozaik_iki_dogrusal(d4)
+print("orta 2x2 blok (satır 1-2, sütun 1-2), R G B:")
+for (i, j) in [(1, 1), (1, 2), (2, 1), (2, 2)]:
+    print(f"  ({i},{j}):", rgb4[i, j])
+blok = rgb4[1:3, 1:3]
+kaz = gri_dunya(blok)
+print("blok ortalaması R G B:", blok.reshape(-1, 3).mean(0), " gri dünya kazançları:", kaz)
+wb4 = blok * kaz
+p11 = wb4[0, 0] / (WL1 - BL1)
+print("(1,1) beyaz dengesi sonrası:", wb4[0, 0], " normalleştirilmiş:", p11)
+c11 = CCM @ p11
+print("(1,1) CCM sonrası:", c11)
+s11 = srgb_kodla(c11)
+print("(1,1) sRGB [0,1]:", s11, " 8 bit:", np.round(s11 * 255).astype(int))
+u16 = d4.astype(np.uint16)
+cv4 = cv2.cvtColor(u16, cv2.COLOR_BayerRGGB2BGR)[..., ::-1]   # BGR -&gt; RGB
+print("cv2 orta 2x2 (RGB):", cv4[1:3, 1:3].reshape(-1, 3).tolist())
+print("orta 2x2 en büyük fark (cv2 - NumPy):", np.abs(cv4[1:3, 1:3] - rgb4[1:3, 1:3]).max())
+
+# ================================================================ 2. Bayer adları
+print("\n=== 2. OpenCV Bayer sabitleri, RGGB deseni (R=200, G=100, B=50) ===")
+m = np.zeros((8, 8), np.uint8)
+m[0::2, 0::2], m[0::2, 1::2], m[1::2, 0::2], m[1::2, 1::2] = 200, 100, 100, 50
+for ad in ["COLOR_BayerRGGB2BGR", "COLOR_BayerBG2BGR", "COLOR_BayerRG2BGR",
+           "COLOR_BayerGB2BGR", "COLOR_BayerGR2BGR"]:
+    kod = getattr(cv2, ad)
+    print(f"{ad:22s} = {kod}  -&gt; (4,4) BGR: {cv2.cvtColor(m, kod)[4, 4]}")
+print("doğru sonuç BGR = [50 100 200]")
+
+# ================================================================ 3. Sentetik RAW hattı
+print("\n=== 3. Sentetik RAW: fruits.jpg -&gt; doğrusal sahne -&gt; sensör -&gt; ISP ===")
+yol = VERI / "fruits.jpg"
+if not yol.exists():
+    raise SystemExit(f"{yol} yok. İndir: https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/fruits.jpg")
+ref_srgb = cv2.imread(str(yol))[..., ::-1].astype(np.float64) / 255.0   # RGB, [0,1]
+ref_lin = srgb_coz(ref_srgb)                                            # sahne: doğrusal RGB
+H, W = ref_lin.shape[:2]
+M_cam = np.linalg.inv(CCM)                # kamera duyarlılığı: sRGB doğrusal -&gt; kamera RGB
+L_isik = np.array([1.30, 1.00, 0.55])     # sıcak ışık (akkor lamba benzeri), G = 1
+cam = (ref_lin @ M_cam.T) * L_isik        # kamera uzayında doğrusal değer
+print("M_cam satır toplamları:", M_cam.sum(1))
+FW, Q = 10000.0, 6000.0                   # tam kuyu (e-), değer 1'deki elektron
+BL, WL = 256, 4095                        # 12 bit, kara seviye
+g = (WL - BL) / FW                        # DN / e-
+SIG_R = 3.0                               # okuma gürültüsü (e-)
+ideal_mozaik = mozaikle(cam)
+elektron = np.minimum(rng.poisson(np.clip(ideal_mozaik, 0, None) * Q), FW)
+DN = np.clip(np.round(g * (elektron + rng.normal(0, SIG_R, elektron.shape))) + BL, 0, WL)
+print(f"kazanç g = {g:.4f} DN/e-, ham DN aralığı [{DN.min():.0f}, {DN.max():.0f}]")
+
+ham = (DN - BL) / (g * Q)                 # kara seviye çıkar, pozlamayı normalleştir (işaretli)
+rgb_cam = demozaik_iki_dogrusal(ham)
+kaz_gd = gri_dunya(rgb_cam)
+kaz_dogru = 1.0 / L_isik
+print("gri dünya kazançları:", kaz_gd, " gerçek kazançlar (1/L):", kaz_dogru)
+sahne_ort = (ref_lin @ M_cam.T).reshape(-1, 3).mean(0)
+print("sahnenin kamera uzayındaki ortalaması (ışıksız):", sahne_ort,
+      " -&gt; gri dünyanın yanılma çarpanı ort(G)/ort(c):", sahne_ort[1] / sahne_ort)
+def hatti_bitir(rgb, kaz):
+    lin = np.clip((rgb * kaz) @ CCM.T, 0, 1)
+    return srgb_kodla(lin)
+cikis_gd = hatti_bitir(rgb_cam, kaz_gd)
+cikis_dogru = hatti_bitir(rgb_cam, kaz_dogru)
+ic = (slice(2, -2), slice(2, -2))
+print(f"PSNR (sRGB, iç bölge): gri dünya {psnr(cikis_gd[ic], ref_srgb[ic]):.2f} dB, "
+      f"gerçek kazanç {psnr(cikis_dogru[ic], ref_srgb[ic]):.2f} dB")
+# gürültüsüz mozaikte yalnız demozaik hatası
+dem_ideal = demozaik_iki_dogrusal(ideal_mozaik)
+print(f"yalnız demozaik hatası (gürültüsüz, doğrusal kamera uzayı) PSNR: "
+      f"{psnr(dem_ideal[ic], cam[ic], tepe=cam.max()):.2f} dB")
+# kara seviye unutulursa
+ham_yanlis = DN / (g * Q)
+rgb_yanlis = demozaik_iki_dogrusal(ham_yanlis)
+print("kara seviye çıkarılmadan gri dünya kazançları:", gri_dunya(rgb_yanlis))
+print(f"kara seviye unutulunca PSNR: {psnr(hatti_bitir(rgb_yanlis, gri_dunya(rgb_yanlis))[ic], ref_srgb[ic]):.2f} dB")
+# cv2 ile karşılaştırma: aynı uint16 mozaik
+u16 = np.clip(DN - BL, 0, None).astype(np.uint16)
+ocv = cv2.cvtColor(u16, cv2.COLOR_BayerRGGB2BGR)[..., ::-1].astype(np.float64)
+biz = np.rint(demozaik_iki_dogrusal(u16.astype(np.float64)))
+fark = np.abs(ocv - biz)
+print(f"cv2.cvtColor ile fark (DN, 12 bit): iç bölge en büyük {fark[ic].max():.0f}, "
+      f"ortalama {fark[ic].mean():.4f}; tam kare en büyük {fark.max():.0f}")
+print("iç bölgede farklı piksel oranı:", f"{(fark[ic] &gt; 0).mean():.4%}")
+esik = 1
+print(f"DOĞRULAMA iç bölge en büyük fark &lt;= {esik} DN:", fark[ic].max() &lt;= esik)
+# demozaik yöntemleri: gürültüsüz 8 bit mozaikte doğruluk
+gercek8 = np.clip(np.rint(cam / cam.max() * 255), 0, 255)
+moz8 = mozaikle(gercek8).astype(np.uint8)
+print("demozaik yöntemi, PSNR (8 bit, iç bölge, gürültüsüz):")
+yontemler = {"NumPy iki doğrusal": np.rint(demozaik_iki_dogrusal(moz8.astype(np.float64))),
+             "cv2 varsayılan": cv2.cvtColor(moz8, cv2.COLOR_BayerRGGB2BGR)[..., ::-1],
+             "cv2 _EA (kenar duyarlı)": cv2.cvtColor(moz8, cv2.COLOR_BayerRGGB2BGR_EA)[..., ::-1],
+             "cv2 _VNG": cv2.cvtColor(moz8, cv2.COLOR_BayerRGGB2BGR_VNG)[..., ::-1]}
+for ad, im in yontemler.items():
+    print(f"  {ad:24s} {psnr(im[ic].astype(np.float64), gercek8[ic], tepe=255):.2f} dB")
+# CCM: renk kartından en küçük kareler kestirimi ve gürültü büyütmesi
+s_kart = rng.uniform(0.05, 0.9, (24, 3))                       # 24 yamalı kart, doğrusal sRGB
+c_kart = s_kart @ M_cam.T + rng.normal(0, 0.002, (24, 3))      # kamera ölçümü (beyaz dengeli)
+C_t, *_ = np.linalg.lstsq(c_kart, s_kart, rcond=None)          # c C^T = s  -&gt;  C^T
+C_kest = C_t.T
+print("kestirilen CCM:\n", C_kest, "\nen büyük fark (gerçek CCM ile):", f"{np.abs(C_kest - CCM).max():.4f}",
+      " satır toplamları:", C_kest.sum(1))
+n = rng.normal(0, 1.0, (200000, 3))
+print("CCM sonrası gürültü std (girdi 1):", (n @ CCM.T).std(0), " kuram:", np.sqrt((CCM ** 2).sum(1)))
+
+fig, ax = plt.subplots(1, 6, figsize=(18, 3.4))
+y0, x0 = 150, 150                          # yakın plan penceresi
+pen = (slice(y0, y0 + 120), slice(x0, x0 + 120))
+moz_gor = np.zeros((H, W, 3))
+for c, mk in enumerate(bayer_maskeleri(H, W)):
+    moz_gor[..., c] = np.clip(ham, 0, 1) * mk
+basliklar = ["1. Ham mozaik (doğrusal)", "2. Demozaik (beyaz dengesi yok)",
+             "3a. Gri dünya + CCM + sRGB", "3b. Gerçek kazanç + CCM + sRGB",
+             "4. cv2.cvtColor + 3b adımları", "Gerçek (fruits.jpg)"]
+goruntuler = [srgb_kodla(moz_gor), srgb_kodla(np.clip(rgb_cam, 0, 1)), cikis_gd, cikis_dogru,
+              hatti_bitir(ocv / (g * Q), kaz_dogru), ref_srgb]
+for a, im, bs in zip(ax, goruntuler, basliklar):
+    a.imshow(np.clip(im[pen], 0, 1), interpolation="nearest")
+    a.set_title(bs, fontsize=9)
+    a.axis("off")
+fig.tight_layout()
+fig.savefig(CIKTI / "0003_isp_adimlari.png", dpi=110)
+plt.close(fig)
+
+# ================================================================ 4. sRGB eğrisi
+print("\n=== 4. sRGB eğrisi ===")
+t = 0.0031308
+print(f"eşikte iki parça: 12.92*t = {12.92 * t:.6f}, 1.055*t^(1/2.4)-0.055 = {1.055 * t ** (1 / 2.4) - 0.055:.6f}")
+print(f"eşikte türevler: 12.92 ve {1.055 / 2.4 * t ** (1 / 2.4 - 1):.4f}")
+x = np.linspace(0, 1, 100001)
+print("gidiş-dönüş en büyük hata:", f"{np.abs(srgb_coz(srgb_kodla(x)) - x).max():.2e}")
+print("0.5 doğrusal -&gt; sRGB:", f"{float(srgb_kodla(0.5)):.4f}", "; 0.5 sRGB -&gt; doğrusal:", f"{float(srgb_coz(0.5)):.4f}")
+a_, b_ = 0.0, 1.0                           # siyah ve beyaz piksel
+ort_lin = srgb_kodla((srgb_coz(a_) + srgb_coz(b_)) / 2)
+print(f"siyah+beyaz ortalaması: doğrusalda alınırsa sRGB {float(ort_lin):.4f} (8 bit {round(float(ort_lin) * 255)}),"
+      f" kodlu değerde alınırsa 0.5000 (8 bit 128)")
+kodlar = np.arange(256) / 255
+print("doğrusal [0, 0.01] aralığına düşen 8 bit kod sayısı: doğrusal kodlama",
+      int((kodlar &lt;= 0.01).sum()), ", sRGB kodlama", int((srgb_coz(kodlar) &lt;= 0.01).sum()))
+
+# ================================================================ 5. Gürültü
+print("\n=== 5. Gürültü ===")
+h_pl, c_ik, lam_d = 6.62607015e-34, 2.99792458e8, 550e-9
+E_foton = h_pl * c_ik / lam_d                               # bir fotonun enerjisi (J)
+E_sen, A_pk, t_p, QE = 0.01, (2.9e-6) ** 2, 0.010, 0.6     # W/m^2, piksel alanı, pozlama, kuantum verimi
+n_foton = E_sen * A_pk * t_p / E_foton
+print(f"foton enerjisi {E_foton:.4e} J; foton sayısı {n_foton:.0f}; elektron {QE * n_foton:.0f};"
+      f" atış SNR = sqrt(N_e) = {np.sqrt(QE * n_foton):.1f}")
+print("Poisson: ortalama, varyans, varyans/ortalama")
+for lam in [2, 20, 200, 2000]:
+    s = rng.poisson(lam, 400000)
+    print(f"  lambda={lam:5d}: {s.mean():9.3f} {s.var():9.3f} {s.var() / s.mean():.4f}")
+sinyal = rng.uniform(0, 100, 1_000_000)
+q_hata = np.round(sinyal) - sinyal
+print(f"kuantalama hatası varyansı (adım 1): {q_hata.var():.5f}  kuram 1/12 = {1 / 12:.5f}")
+# foton aktarım eğrisi: düz alanlar
+ort, var = [], []
+for e_ort in np.geomspace(20, 8000, 12):
+    e = rng.poisson(e_ort, 200000)
+    dn = np.round(g * (e + rng.normal(0, SIG_R, e.shape))) + BL
+    ort.append(dn.mean() - BL)
+    var.append(dn.var())
+egim, kesen = np.polyfit(ort, var, 1)
+print(f"foton aktarım eğimi: {egim:.4f}  (kuram g = {g:.4f})")
+karanlik = np.round(g * rng.normal(0, SIG_R, 1_000_000)) + BL
+print(f"karanlık kare varyansı: {karanlik.var():.4f} DN^2  (kuram g^2 s_r^2 + 1/12 = {g ** 2 * SIG_R ** 2 + 1 / 12:.4f})")
+# kazanç - SNR ödünleşimi (düşük ışık)
+S, s_on, s_son = 50.0, 2.0, 8.0            # sinyal e-, kazanç öncesi ve sonrası gürültü (e-, G=1)
+print("düşük ışık, S = 50 e-: kazanç G, SNR kuram, SNR benzetim, doygunluk (e-), DR (dB)")
+for G in [1, 2, 4, 8, 16]:
+    snr_k = S / np.sqrt(S + s_on ** 2 + (s_son / G) ** 2)
+    e = rng.poisson(S, 400000) + rng.normal(0, s_on, 400000)
+    v = G * e + rng.normal(0, s_son, 400000)     # kazanç sonrası gürültü eklenir
+    snr_b = v.mean() / v.std()
+    doy = min(FW, FW / G)                          # ADC tavanı FW/G elektronda dolar
+    dr = 20 * np.log10(doy / np.sqrt(s_on ** 2 + (s_son / G) ** 2))
+    print(f"  G={G:2d}: {snr_k:6.3f} {snr_b:6.3f} {doy:8.0f} {dr:6.1f}")
+# kare ortalaması
+N = 8
+kareler = rng.poisson(50, (N, 100000)) + rng.normal(0, s_on, (N, 100000))
+print(f"tek kare std {kareler[0].std():.3f}, {N} kare ortalaması std {kareler.mean(0).std():.3f},"
+      f" oran {kareler[0].std() / kareler.mean(0).std():.3f} (kuram sqrt(8) = {np.sqrt(8):.3f})")
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+ax[0].loglog(ort, var, "o", label="benzetim")
+oo = np.geomspace(0.5, 4000, 100)
+ax[0].loglog(oo, g * oo + g ** 2 * SIG_R ** 2 + 1 / 12, "-", label="kuram: g·ort + g²σ²ᵣ + 1/12")
+ax[0].set_xlabel("ortalama sinyal (DN, kara seviye çıkarılmış)")
+ax[0].set_ylabel("varyans (DN²)")
+ax[0].set_title("Foton aktarım eğrisi (12 bit, g = 0,384 DN/e⁻)", fontsize=10)
+ax[0].legend(fontsize=8)
+Gs = np.array([1, 2, 4, 8, 16, 32])
+for Sx, stil in [(20, "o-"), (50, "s-"), (200, "^-")]:
+    ax[1].plot(Gs, Sx / np.sqrt(Sx + s_on ** 2 + (s_son / Gs) ** 2), stil, label=f"S = {Sx} e⁻")
+ax[1].set_xscale("log", base=2)
+ax[1].set_xlabel("analog kazanç G")
+ax[1].set_ylabel("SNR")
+ax[1].set_title("Kazanç SNR'yi yalnız kazanç sonrası gürültüyü\nbastırarak artırır; tavan √S'nin altında", fontsize=10)
+ax[1].legend(fontsize=8)
+fig.tight_layout()
+fig.savefig(CIKTI / "0003_gurultu.png", dpi=110)
+plt.close(fig)
+
+# ================================================================ 6. Kayan deklanşör
+print("\n=== 6. Kayan deklanşör ===")
+Hr, Wr = 240, 320
+T_ok = 0.020                               # bütün satırları okuma süresi (s)
+tau = T_ok / Hr                            # satır süresi
+v = 1000.0                                 # çubuğun hızı (piksel/s)
+x0_, gen = 100.0, 10.0
+def cubuk_kare(kayan, pozlama=0.0005, alt=20):
+    img = np.zeros((Hr, Wr))
+    xs = np.arange(Wr) + 0.5
+    for r in range(Hr):
+        t0 = r * tau if kayan else 0.0
+        for k in range(alt):               # pozlama süresi boyunca alt adım
+            xc = x0_ + v * (t0 + pozlama * (k + 0.5) / alt)
+            img[r] += ((xs &gt;= xc) &amp; (xs &lt; xc + gen)) / alt
+    return img
+kures, kayan = cubuk_kare(False), cubuk_kare(True)
+satir = np.arange(Hr)
+def merkez(img):
+    xs = np.arange(Wr) + 0.5
+    return (img * xs).sum(1) / img.sum(1)
+eg_k = np.polyfit(satir, merkez(kures), 1)[0]
+eg_r = np.polyfit(satir, merkez(kayan), 1)[0]
+print(f"satır süresi tau = {tau * 1e6:.2f} us; kuram eğim v*tau = {v * tau:.5f} piksel/satır,"
+      f" açı {np.degrees(np.arctan(v * tau)):.3f} derece")
+print(f"ölçülen eğim: küresel {eg_k:.5f}, kayan {eg_r:.5f} (açı {np.degrees(np.arctan(eg_r)):.3f} derece)")
+print(f"üst-alt kayma: {eg_r * (Hr - 1):.2f} piksel (kuram {v * tau * (Hr - 1):.2f})")
+fig, ax = plt.subplots(1, 2, figsize=(8, 3.2))
+for a, im, bs in zip(ax, [kures, kayan], ["Küresel deklanşör", "Kayan deklanşör (20 ms okuma)"]):
+    a.imshow(im, cmap="gray", vmin=0, vmax=1)
+    a.set_title(bs, fontsize=10)
+    a.set_xlabel("x (piksel)")
+ax[0].set_ylabel("satır")
+fig.tight_layout()
+fig.savefig(CIKTI / "0003_kayan_deklansor.png", dpi=110)
+plt.close(fig)
+
+# ================================================================ 7. WDR / HDR
+print("\n=== 7. WDR/HDR: iki pozlama ===")
+E = np.geomspace(1, 1e4, 4000)              # sahne ışınımı (göreli), 4 onluk
+k_e = 20.0                                  # uzun pozlamada E=1 -&gt; 20 e-
+oran = 32.0
+t_uzun, t_kisa = 1.0, 1.0 / oran
+def pozla(t):
+    e = np.minimum(rng.poisson(E * k_e * t), FW)
+    return np.clip(np.round(g * (e + rng.normal(0, SIG_R, E.shape))) + BL, 0, WL)
+z_u, z_k = pozla(t_uzun), pozla(t_kisa)
+E_u = (z_u - BL) / (g * k_e * t_uzun)       # her pozlamadan ışınım kestirimi
+E_k = (z_k - BL) / (g * k_e * t_kisa)
+def agirlik(z, t):
+    """Ters varyans ağırlığı: var(E_j) = (e_j + s_r^2) / (k t_j)^2  -&gt;  w_j = t_j^2 / (e_j + s_r^2).
+    Doygun piksel (z &gt;= 0.95 WL) ağırlık 0 alır."""
+    e = np.maximum((z - BL) / g, 0.0)
+    return np.where(z &gt;= 0.95 * WL, 0.0, t ** 2 / (e + SIG_R ** 2))
+w_u, w_k = agirlik(z_u, t_uzun), agirlik(z_k, t_kisa)
+E_b = (w_u * E_u + w_k * E_k) / (w_u + w_k)
+print("ışınım aralığı, göreli RMS hata: yalnız uzun, yalnız kısa, birleşik")
+for lo, hi in [(1, 10), (10, 100), (100, 1000), (1000, 10000)]:
+    s = (E &gt;= lo) &amp; (E &lt; hi)
+    f = lambda Eh: np.sqrt(np.mean(((Eh[s] - E[s]) / E[s]) ** 2))
+    print(f"  [{lo:5d}, {hi:5d}): {f(E_u):8.4f} {f(E_k):8.4f} {f(E_b):8.4f}")
+print(f"uzun pozlama doygunluk ışınımı ~ {FW / (k_e * t_uzun):.0f}, kısa ~ {FW / (k_e * t_kisa):.0f}")
+print(f"dinamik aralık kazancı log2({oran:.0f}) = {np.log2(oran):.1f} durak")
+fig, ax = plt.subplots(figsize=(6.5, 3.6))
+for Eh, ad in [(E_u, "yalnız uzun"), (E_k, "yalnız kısa (1/32)"), (E_b, "birleşik")]:
+    ax.loglog(E, np.abs(Eh - E) / E + 1e-5, ".", ms=2, label=ad)
+ax.set_xlabel("sahne ışınımı (göreli)")
+ax.set_ylabel("|göreli hata|")
+ax.set_title("İki pozlamalı WDR: karanlıkta uzun, parlakta kısa pozlama", fontsize=10)
+ax.legend(fontsize=8, markerscale=4)
+fig.tight_layout()
+fig.savefig(CIKTI / "0003_hdr.png", dpi=110)
+plt.close(fig)
+
+# ================================================================ 8. Gece IR modu
+print("\n=== 8. Gece IR modu (yaklaşım: parlaklık kanalı üç kanala kopyalanır) ===")
+bgr8 = cv2.imread(str(yol))
+gri = cv2.cvtColor(bgr8, cv2.COLOR_BGR2GRAY)
+ir3 = cv2.merge([gri, gri, gri])
+def kirmizi_say(bgr):
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    m1 = cv2.inRange(hsv, (0, 80, 50), (10, 255, 255))
+    m2 = cv2.inRange(hsv, (170, 80, 50), (179, 255, 255))
+    return int(((m1 &gt; 0) | (m2 &gt; 0)).sum())
+print("HSV kırmızı eşiği piksel sayısı: renkli", kirmizi_say(bgr8), ", IR (tek kanal)", kirmizi_say(ir3))
+ort_in = np.array([0.485, 0.456, 0.406]); std_in = np.array([0.229, 0.224, 0.225])   # ImageNet
+for ad, im in [("renkli", bgr8), ("IR", ir3)]:
+    x = (im[..., ::-1] / 255.0 - ort_in) / std_in
+    kn = x.reshape(-1, 3)
+    print(f"  {ad:6s} normalleştirilmiş kanal ortalamaları R,G,B: {kn.mean(0)}; "
+          f"R-G farkının std'si: {(kn[:, 0] - kn[:, 1]).std():.4f}")
+
+# ================================================================ 9. ISP ayarları
+print("\n=== 9. ISP ayarları: keskinleştirme ve gürültü azaltma ===")
+a = 1.0
+duz = 128 + rng.normal(0, 4.0, (512, 512))  # düz alan, sigma = 4
+kes = (1 + a) * duz - a * cv2.blur(duz, (3, 3), borderType=cv2.BORDER_REFLECT_101)
+nr = cv2.blur(duz, (3, 3), borderType=cv2.BORDER_REFLECT_101)
+ic2 = (slice(4, -4), slice(4, -4))
+kuram = (1 + a) ** 2 - 2 * a * (1 + a) / 9 + a ** 2 / 9
+print(f"keskinleştirme (a=1, 3x3 kutu): varyans çarpanı ölçülen {kes[ic2].var() / duz.var():.4f}, kuram {kuram:.4f}")
+print(f"3x3 kutu gürültü azaltma: varyans çarpanı ölçülen {nr[ic2].var() / duz.var():.4f}, kuram {1 / 9:.4f}")
+temiz = cv2.cvtColor(bgr8, cv2.COLOR_BGR2GRAY).astype(np.float64)
+gurultulu = temiz + rng.normal(0, 6.0, temiz.shape)
+def kesk(x):
+    return (1 + a) * x - a * cv2.blur(x, (3, 3), borderType=cv2.BORDER_REFLECT_101)
+varyantlar = {
+    "gürültülü (ISP kapalı)": gurultulu,
+    "gürültü azaltma (Gauss 5x5)": cv2.GaussianBlur(gurultulu, (5, 5), 1.2),
+    "keskinleştirme (a=1)": kesk(gurultulu),
+    "GA + keskinleştirme": kesk(cv2.GaussianBlur(gurultulu, (5, 5), 1.2)),
+}
+fast = cv2.FastFeatureDetector_create(threshold=20)
+print("varyant: temize göre RMS fark, Laplace varyansı, FAST nokta sayısı")
+t8 = np.clip(temiz, 0, 255).astype(np.uint8)
+print(f"  {'temiz':28s} {0:7.2f} {cv2.Laplacian(temiz, cv2.CV_64F).var():9.1f} {len(fast.detect(t8)):6d}")
+for ad, im in varyantlar.items():
+    u8 = np.clip(np.round(im), 0, 255).astype(np.uint8)
+    rms = np.sqrt(np.mean((im - temiz) ** 2))
+    print(f"  {ad:28s} {rms:7.2f} {cv2.Laplacian(im, cv2.CV_64F).var():9.1f} {len(fast.detect(u8)):6d}")
+
+print("\nPNG:", ", ".join(p.name for p in sorted(CIKTI.glob("0003_*.png"))))</code></pre>
+  <p>Gerçek çıktı (bu makinede çalıştırıldı):</p>
+<pre class="cikti"><code>=== 1. Elle örnek: 4x4 RGGB, 10 bit, kara seviye 64 ===
+kara seviye çıkarılmış:
+ [[200. 400. 216. 416.]
+ [380. 100. 396. 108.]
+ [208. 412. 224. 424.]
+ [388. 104. 404. 112.]]
+orta 2x2 blok (satır 1-2, sütun 1-2), R G B:
+  (1,1): [212. 397. 100.]
+  (1,2): [220. 396. 104.]
+  (2,1): [216. 412. 102.]
+  (2,2): [224. 409. 106.]
+blok ortalaması R G B: [218.  403.5 103. ]  gri dünya kazançları: [1.8509 1.     3.9175]
+(1,1) beyaz dengesi sonrası: [392.3945 397.     391.7476]  normalleştirilmiş: [0.4092 0.414  0.4085]
+(1,1) CCM sonrası: [0.4074 0.4165 0.4058]
+(1,1) sRGB [0,1]: [0.6707 0.6774 0.6695]  8 bit: [171 173 171]
+cv2 orta 2x2 (RGB): [[212, 397, 100], [220, 396, 104], [216, 412, 102], [224, 409, 106]]
+orta 2x2 en büyük fark (cv2 - NumPy): 0.0
+
+=== 2. OpenCV Bayer sabitleri, RGGB deseni (R=200, G=100, B=50) ===
+COLOR_BayerRGGB2BGR    = 46  -&gt; (4,4) BGR: [ 50 100 200]
+COLOR_BayerBG2BGR      = 46  -&gt; (4,4) BGR: [ 50 100 200]
+COLOR_BayerRG2BGR      = 48  -&gt; (4,4) BGR: [200 100  50]
+COLOR_BayerGB2BGR      = 47  -&gt; (4,4) BGR: [100 200 100]
+COLOR_BayerGR2BGR      = 49  -&gt; (4,4) BGR: [100 200 100]
+doğru sonuç BGR = [50 100 200]
+
+=== 3. Sentetik RAW: fruits.jpg -&gt; doğrusal sahne -&gt; sensör -&gt; ISP ===
+M_cam satır toplamları: [1. 1. 1.]
+kazanç g = 0.3839 DN/e-, ham DN aralığı [253, 2922]
+gri dünya kazançları: [0.5746 1.     3.2556]  gerçek kazançlar (1/L): [0.7692 1.     1.8182]
+sahnenin kamera uzayındaki ortalaması (ışıksız): [0.1718 0.1282 0.0715]  -&gt; gri dünyanın yanılma çarpanı ort(G)/ort(c): [0.7462 1.     1.7925]
+PSNR (sRGB, iç bölge): gri dünya 18.42 dB, gerçek kazanç 30.31 dB
+yalnız demozaik hatası (gürültüsüz, doğrusal kamera uzayı) PSNR: 38.36 dB
+kara seviye çıkarılmadan gri dünya kazançları: [0.7161 1.     1.5901]
+kara seviye unutulunca PSNR: 12.41 dB
+cv2.cvtColor ile fark (DN, 12 bit): iç bölge en büyük 1, ortalama 0.1249; tam kare en büyük 306
+iç bölgede farklı piksel oranı: 12.4892%
+DOĞRULAMA iç bölge en büyük fark &lt;= 1 DN: True
+demozaik yöntemi, PSNR (8 bit, iç bölge, gürültüsüz):
+  NumPy iki doğrusal       38.30 dB
+  cv2 varsayılan           38.31 dB
+  cv2 _EA (kenar duyarlı)  38.18 dB
+  cv2 _VNG                 41.19 dB
+kestirilen CCM:
+ [[ 1.6027 -0.4014 -0.2003]
+ [-0.3079  1.5061 -0.1984]
+ [ 0.0061 -0.5035  1.4969]] 
+en büyük fark (gerçek CCM ile): 0.0079  satır toplamları: [1.001  0.9998 0.9995]
+CCM sonrası gürültü std (girdi 1): [1.6612 1.5401 1.5776]  kuram: [1.6613 1.5427 1.5811]
+
+=== 4. sRGB eğrisi ===
+eşikte iki parça: 12.92*t = 0.040450, 1.055*t^(1/2.4)-0.055 = 0.040450
+eşikte türevler: 12.92 ve 12.7031
+gidiş-dönüş en büyük hata: 4.44e-16
+0.5 doğrusal -&gt; sRGB: 0.7354 ; 0.5 sRGB -&gt; doğrusal: 0.2140
+siyah+beyaz ortalaması: doğrusalda alınırsa sRGB 0.7354 (8 bit 188), kodlu değerde alınırsa 0.5000 (8 bit 128)
+doğrusal [0, 0.01] aralığına düşen 8 bit kod sayısı: doğrusal kodlama 3 , sRGB kodlama 26
+
+=== 5. Gürültü ===
+foton enerjisi 3.6117e-19 J; foton sayısı 2329; elektron 1397; atış SNR = sqrt(N_e) = 37.4
+Poisson: ortalama, varyans, varyans/ortalama
+  lambda=    2:     2.000     1.997 0.9987
+  lambda=   20:    20.011    20.017 1.0003
+  lambda=  200:   199.950   200.479 1.0026
+  lambda= 2000:  1999.968  1999.822 0.9999
+kuantalama hatası varyansı (adım 1): 0.08330  kuram 1/12 = 0.08333
+foton aktarım eğimi: 0.3835  (kuram g = 0.3839)
+karanlık kare varyansı: 1.4097 DN^2  (kuram g^2 s_r^2 + 1/12 = 1.4097)
+düşük ışık, S = 50 e-: kazanç G, SNR kuram, SNR benzetim, doygunluk (e-), DR (dB)
+  G= 1:  4.603  4.607    10000   61.7
+  G= 2:  5.976  5.987     5000   61.0
+  G= 4:  6.565  6.569     2500   58.9
+  G= 8:  6.742  6.754     1250   54.9
+  G=16:  6.788  6.808      625   49.6
+tek kare std 7.319, 8 kare ortalaması std 2.596, oran 2.820 (kuram sqrt(8) = 2.828)
+
+=== 6. Kayan deklanşör ===
+satır süresi tau = 83.33 us; kuram eğim v*tau = 0.08333 piksel/satır, açı 4.764 derece
+ölçülen eğim: küresel -0.00000, kayan 0.08336 (açı 4.765 derece)
+üst-alt kayma: 19.92 piksel (kuram 19.92)
+
+=== 7. WDR/HDR: iki pozlama ===
+ışınım aralığı, göreli RMS hata: yalnız uzun, yalnız kısa, birleşik
+  [    1,    10):   0.1544   2.2932   0.1534
+  [   10,   100):   0.0463   0.3445   0.0456
+  [  100,  1000):   0.1727   0.0784   0.0315
+  [ 1000, 10000):   0.8142   0.0256   0.0256
+uzun pozlama doygunluk ışınımı ~ 500, kısa ~ 16000
+dinamik aralık kazancı log2(32) = 5.0 durak
+
+=== 8. Gece IR modu (yaklaşım: parlaklık kanalı üç kanala kopyalanır) ===
+HSV kırmızı eşiği piksel sayısı: renkli 7076 , IR (tek kanal) 0
+  renkli normalleştirilmiş kanal ortalamaları R,G,B: [-0.2202 -0.5368 -0.9987]; R-G farkının std'si: 0.4550
+  IR     normalleştirilmiş kanal ortalamaları R,G,B: [-0.5995 -0.4834 -0.259 ]; R-G farkının std'si: 0.0175
+
+=== 9. ISP ayarları: keskinleştirme ve gürültü azaltma ===
+keskinleştirme (a=1, 3x3 kutu): varyans çarpanı ölçülen 3.6681, kuram 3.6667
+3x3 kutu gürültü azaltma: varyans çarpanı ölçülen 0.1112, kuram 0.1111
+varyant: temize göre RMS fark, Laplace varyansı, FAST nokta sayısı
+  temiz                           0.00     196.3   1363
+  gürültülü (ISP kapalı)          6.01     919.8   2166
+  gürültü azaltma (Gauss 5x5)     5.51      20.0    361
+  keskinleştirme (a=1)           12.22    3546.9   7442
+  GA + keskinleştirme             4.60      36.4    576
+
+PNG: 0003_gurultu.png, 0003_hdr.png, 0003_isp_adimlari.png, 0003_kayan_deklansor.png</code></pre>
+  <p><strong>Çıktıyı okuma.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> her ara sonuç elle hesapla aynı. <code>cv2.cvtColor</code> orta blokta 0 fark verir.</li>
+    <li><strong>2. bölüm:</strong> RGGB desende doğru sonucu (BGR = [50, 100, 200]) <code>COLOR_BayerBG2BGR</code> ve onun eş adı <code>COLOR_BayerRGGB2BGR</code> verir (ikisi de 46). <code>COLOR_BayerRG2BGR</code> kırmızı ile maviyi değiştirir. G ile başlayan iki sabit yeşil ile kırmızıyı karıştırır.</li>
+    <li><strong>3. bölüm:</strong> gri dünya kazançları gerçek kazançların sahne yanılma çarpanıyla çarpımıdır (\(0{,}7692\cdot0{,}7462 = 0{,}574\); \(1{,}8182\cdot1{,}7925 = 3{,}259\)). <code>cv2.cvtColor</code> ile iç bölgede en büyük fark 1 DN (eşik 1 DN; DOĞRULAMA True). Piksellerin %12,5'i 1 DN farklıdır: iki tarafın ortalamayı yuvarlama kuralı farklıdır. Kenarda fark 306 DN'ye çıkar: OpenCV en dış piksel halkasını kendi yöntemiyle doldurur; iç bölgeyi karşılaştır. CCM kestirimi gerçek matristen en çok 0,0079 sapar. CCM sonrası gürültü std'si kuramla aynı (1,661).</li>
+    <li><strong>4. bölüm:</strong> sRGB eşikte sürekli; gidiş-dönüş \(4{,}4\times10^{-16}\).</li>
+    <li><strong>5. bölüm:</strong> Poisson varyans/ortalama oranı dört \(\mu\) değerinde 0,999-1,003. Kuantalama varyansı 0,08330 (kuram 0,08333). Foton aktarım eğimi 0,3835 (kuram 0,3839). Kazanç-SNR benzetimi kuramla üçüncü ondalıkta uyuşur.</li>
+    <li><strong>6. bölüm:</strong> küresel deklanşörde eğim 0; kayanda 0,08336 (kuram 0,08333).</li>
+    <li><strong>7. bölüm:</strong> birleşik hata her onlukta tek pozlamaların en iyisine eşit ya da daha küçük.</li>
+    <li><strong>8-9. bölüm:</strong> IR'de renk eşiği 0 piksel bulur. Keskinleştirme varyans çarpanı 3,668 (kuram 3,667); kutu filtresi 0,1112 (kuram 0,1111).</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0003_isp_adimlari.png" alt="ISP hattının adımları: ham mozaik, demozaik, gri dünya ve gerçek kazançla sonuç, OpenCV sonucu ve gerçek görüntü" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. <code>fruits.jpg</code>'nin \(120\times120\) yakın planı. (1) Ham mozaik: her piksel tek renk. (2) Demozaik, beyaz dengesi ve CCM yok: renkler soluk ve sıcak; kamera uzayında filtreler örtüştüğü için doygunluk düşüktür. (3a) Gri dünya: sahne turuncu ağırlıklı olduğu için fazla düzeltir, kare maviye kayar. (3b) Gerçek kazanç: renkler doğru. (4) <code>cv2.cvtColor</code> demozaiği ve 3b adımları: 3b ile gözle ayırt edilemez. Son panel gerçek görüntü.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0003_gurultu.png" alt="Foton aktarım eğrisi ve analog kazanca göre SNR" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Solda foton aktarım eğrisi: düşük sinyalde kuram eğrisi okuma gürültüsü tabanına (1,41 DN²) doğru düzleşir (benzetim noktaları 7,6 DN'den başlar); yüksek sinyalde eğimi \(g\) olan doğruyu izler (log-log eksende 45°). Sağda analog kazanca göre SNR: kazanç yalnız kazanç sonrası gürültüyü bastırır; eğri \(S/\sqrt{S+\sigma_{\text{ön}}^2}\) tavanına yaklaşır ve orada durur.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0003_kayan_deklansor.png" alt="Küresel ve kayan deklanşörde hareketli dikey çubuk" style="max-width:100%;height:auto">
+<figcaption>Şekil 7. Aynı hareketli çubuk. Küresel deklanşörde dik; kayan deklanşörde üstten alta 19,9 piksel kayar (açı 4,77°).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0003_hdr.png" alt="İki pozlamalı WDR birleştirmede göreli hata" style="max-width:100%;height:auto">
+<figcaption>Şekil 8. Mavi: uzun pozlama karanlıkta iyi, 500'ün üstünde doyar (hata 1'e yaklaşır). Turuncu: kısa pozlama karanlıkta okuma gürültüsünde boğulur; düşük ışınımda yaylar ve hata = 1 çizgisi kuantalamadan gelir (kestirim kesikli değerler alır; sıfıra yuvarlanınca hata 1). Yeşil: ters varyans ağırlıklı birleşik kestirim bütün aralıkta düşük hatalıdır.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Yanlış Bayer sabiti</span>Belirti: gökyüzü turuncu, ten mavi; ya da yeşil-mor dama deseni. Neden: OpenCV'nin iki harfli adları ikinci satırın ikinci-üçüncü pikselini anlatır; RGGB sensöre <code>COLOR_BayerRG2BGR</code> uygulanır. Düzeltme: sensör belgesinden deseni oku (RGGB, BGGR, GRBG, GBRG); dört harfli eş adı (<code>COLOR_BayerRGGB2BGR</code>) kullan; kodun 2. bölümündeki gibi sabit renkli sentetik desenle bir kez dene.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Kara seviyeyi çıkarmamak ya da erken kırpmak</span>Belirti: gölgeler gri-renkli sis içinde, kontrast düşük; beyaz dengesi kazançları 1'e yakın ve yetersiz. Neden: \(k_c(x_c + b)\) her kanala farklı ofset ekler (Bölüm 6). Erken <code>max(0, z - b)</code> ise karanlık ortalamayı \(\approx 0{,}4\sigma\) yukarı iter. Düzeltme: <code>float</code> türünde \(z - b\) al; bütün doğrusal adımları işaretli değerle yap; kırpmayı gamadan hemen önce yap.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Gama kodlu değerde fiziksel işlem yapmak</span>Belirti: küçültülmüş görüntüde ince parlak çizgiler kararır; HDR birleşimde geçiş bantları; yapay pozlama artırması doğal görünmez. Neden: 8 bit JPEG değeri ışıkla orantılı değildir; kodlu 0,5 yalnız 0,214 doğrusal ışıktır (Bölüm 10). Düzeltme: önce <code>srgb_coz</code>, sonra işlem, sonra <code>srgb_kodla</code>. Model girdisinde ise eğitimdeki uzayı koru.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Gri dünyayı her sahnede doğru sanmak</span>Belirti: çimen sahası, deniz ya da turuncu bir ürün bandı izleyen kamerada renkler ters yöne kayar. Neden: gri dünya kazancı \((L_G/L_c)(\bar\rho_G/\bar\rho_c)\)'dir; sahne tek renk ağırlıklıysa ikinci çarpan büyüktür (kodda mavi kazancı 1,82 yerine 3,26). Düzeltme: sabit kamerada beyaz dengesini kurulumda gri kartla kilitle; ya da yalnız griye yakın pikselleri kullanan sağlam yöntem seç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>cvtColor</code> çıktısını RGB sanmak</span>Belirti: renkli modelde doğruluk düşer, kırmızı nesneler mavi sınıflanır. Neden: <code>COLOR_Bayer…2BGR</code> BGR sırasıyla döner; RGB ile eğitilmiş model ters kanal görür. Düzeltme: <code>[..., ::-1]</code> ile çevir ya da <code>COLOR_Bayer…2RGB</code> kullan. Ders 0004 bu hatayı ayrıca işler.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Demozaik sonucunu kenarda karşılaştırmak</span>Belirti: kendi demozaiğin OpenCV'den yüzlerce DN farklı çıkar; "kod yanlış" sanılır. Neden: iki uygulama kenar piksellerini farklı doldurur (kodda kenarda 306 DN). Düzeltme: karşılaştırmayı 2 piksellik kenar dışarıda bırakılarak yap; eşik iç bölgede 1 DN.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Gündüz modelini gece IR karesinde aynen çalıştırmak</span>Belirti: gece yanlış alarm ya da hiç tespit yok; renk kuralları sessizce sıfır döner. Neden: IR modunda \(R=G=B\), girdi dağılımı kayar, atış gürültüsü ve keskinleştirme izleri artar. Düzeltme: kanal farkı std'si ile modu tespit et; gece verisiyle ya da gri artırmayla eğit; gece için ayrı eşik kullan.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Bir piksel ortalama 400 elektron topluyor. Okuma gürültüsü ihmal edilebilir. Işığı 4 katına çıkarırsak SNR ne olur?</p>
+    <button>20'den 80'e çıkar</button>
+    <button>400'den 1600'e çıkar</button>
+    <button>20'den 40'a çıkar</button>
+    <button>Değişmez; SNR sensöre bağlıdır</button>
+    <p class="aciklama">Doğru: atış gürültüsünde \(\mathrm{Var} = \bar N_e\), \(\mathrm{SNR} = \sqrt{\bar N_e}\) (Bölüm 2). \(\sqrt{400} = 20\), \(\sqrt{1600} = 40\). Işık 4 kat, SNR 2 kat. 80 doğrusal artış varsayar; 400 ve 1600 sinyalin kendisidir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Sensörün deseni RGGB (sol üst piksel kırmızı). OpenCV 5.1.0'da hangi sabit doğru BGR görüntüyü verir?</p>
+    <button><code>COLOR_BayerBG2BGR</code> (eş adı <code>COLOR_BayerRGGB2BGR</code>)</button>
+    <button><code>COLOR_BayerRG2BGR</code></button>
+    <button><code>COLOR_BayerGR2BGR</code></button>
+    <button><code>COLOR_BayerGB2BGR</code></button>
+    <p class="aciklama">Doğru: iki harfli ad ikinci satırın ikinci-üçüncü pikselini anlatır. RGGB'de ikinci satır "G B G B"; ikinci ve üçüncü piksel "B G". Kodun 2. bölümünde <code>COLOR_BayerBG2BGR</code> = <code>COLOR_BayerRGGB2BGR</code> = 46 ve doğru sonuç [50, 100, 200]. <code>COLOR_BayerRG2BGR</code> R ile B'yi değiştirir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. 1080 satırlı kayan deklanşörlü kamera bir kareyi 30 ms'de okuyor. Nesne yatayda 2000 piksel/s hızla gidiyor. Kadrajı boydan boya kesen dikey bir direğin üst ve alt ucu arasındaki yatay kayma yaklaşık kaç pikseldir?</p>
+    <button>2 piksel</button>
+    <button>15 piksel</button>
+    <button>30 piksel</button>
+    <button>60 piksel</button>
+    <p class="aciklama">Doğru: \(\tau = 30/1080\) ms \(= 27{,}8\) µs. Eğim \(v\tau = 2000\cdot27{,}8\times10^{-6} = 0{,}0556\) piksel/satır. Toplam \(0{,}0556\cdot1079 \approx 60\) piksel, yani \(vT = 2000\cdot0{,}03\) (Bölüm 5). Tek satırdaki kayma yalnız 0,056 pikseldir; 2 ve 15 piksel \(vT\) çarpımından çok küçüktür. 30 piksel \(T\)'nin yarısını kullanır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. Gri dünya beyaz dengesi yeşil çimen sahası izleyen kamerada ne yapar?</p>
+    <button>Doğru çalışır; gri dünya ışığın rengini her zaman bulur</button>
+    <button>Yeşili fazla bastırır; kare mora (kırmızı + mavi) kayar</button>
+    <button>Yalnız parlaklığı değiştirir, rengi değiştirmez</button>
+    <button>Kazançların hepsi 1 olur</button>
+    <p class="aciklama">Doğru: kazanç \(k_c = (L_G/L_c)(\bar\rho_G/\bar\rho_c)\) (Bölüm 8). Çimende \(\bar\rho_G\) büyüktür; R ve B kazançları gereğinden büyük çıkar. Kırmızı ve mavi artar: kare macentaya kayar. Kodda turuncu sahnenin maviye kayması aynı etkidir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Bağımsız, varyansı \(\sigma^2\) olan gürültüye \(a = 1\), \(3\times3\) kutu tabanlı bulanık maske keskinleştirmesi uygulanıyor. Çıkış varyansı kaçtır?</p>
+    <button>\(\sigma^2/9\)</button>
+    <button>\(2\sigma^2\)</button>
+    <button>\(\approx 3{,}67\,\sigma^2\)</button>
+    <button>\(4\sigma^2\)</button>
+    <p class="aciklama">Doğru: katsayılar merkezde \(2 - 1/9 = 17/9\), sekiz komşuda \(-1/9\). \(\sum c_i^2 = 289/81 + 8/81 = 297/81 = 3{,}667\) (Bölüm 13). Kod 3,668 ölçer. \(4\sigma^2\), bulanık terimi yok sayar (\((1+a)^2\)); \(\sigma^2/9\) yalnız kutu filtresinin etkisidir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Foton aktarım eğrisinden sensör parametreleri.</strong> Bir sensörden düz alan çekimleri alıyorsun. Ortalama sinyal (kara seviye çıkarılmış) 100 DN iken varyans 52,5 DN²; 1000 DN iken 502,5 DN². Dönüşüm kazancı \(g\)'yi, okuma gürültüsünü (e⁻) ve 1000 DN'deki elektron sayısını bul. Kuantalama terimini \(1/12\) al.
+      <details><summary>Cevap</summary>
+      <p>Bölüm 3: \(\mathrm{Var} = g\mu + g^2\sigma_r^2 + 1/12\). İki denklemi çıkar: \(502{,}5 - 52{,}5 = g(1000 - 100)\) ⇒ \(g = 450/900 = 0{,}5\) DN/e⁻. Kesen: \(52{,}5 - 0{,}5\cdot100 = 2{,}5\) DN². \(g^2\sigma_r^2 = 2{,}5 - 0{,}0833 = 2{,}4167\) ⇒ \(\sigma_r^2 = 2{,}4167/0{,}25 = 9{,}667\) ⇒ \(\sigma_r = 3{,}11\) e⁻. Elektron sayısı \(\mu/g = 1000/0{,}5 = 2000\) e⁻. Denetim: atış varyansı \(g^2\cdot2000 = 500\) DN², artı 2,5: 502,5. Doğru. Kodla denemek için 5. bölümdeki döngüde <code>g = 0.5</code>, <code>SIG_R = 3.11</code> koy; <code>np.polyfit</code> eğimi 0,5 vermeli.</p></details></li>
+    <li><strong>Demozaik yanlış rengi.</strong> Kodun 3. bölümünü değiştir: sahne olarak dikey siyah-beyaz çizgiler kullan (1 piksel siyah, 1 piksel beyaz; doğrusal 0 ve 1; ışık beyaz, \(L = (1,1,1)\)). İki doğrusal demozaikten sonra çıkışta hangi renkler çıkar? Nedenini maske ve çekirdekle açıkla.
+      <details><summary>Cevap</summary>
+      <p>Çift sütunlar beyaz (1), tek sütunlar siyah (0). RGGB'de R yalnız çift sütunlarda, B yalnız tek sütunlarda örneklenir. O hâlde R kanalı her zaman 1 görür, B kanalı her zaman 0 görür. İki doğrusal ara değerleme yalnız aynı renkli komşuları ortalar: \(\hat I_R = 1\), \(\hat I_B = 0\) her yerde. G hem çift hem tek sütunda örneklenir; G yerinde kendisi kalır, R/B yerinde dört komşunun ortalaması \((1+1+0+0)/4 = 0{,}5\) olur. Sonuç: çift sütunlarda yaklaşık \((1;\,1\text{ ya da }0{,}5;\,0)\) sarı-turuncu, tek sütunlarda \((1;\,0\text{ ya da }0{,}5;\,0)\) kırmızı. Sahnede renk yok ama çıkış renkli: R ve B'nin Nyquist frekansındaki desen örtüşmesi (Bölüm 7, SZ §2.3.1 ve §10.3.1). Kod iskeleti: <code>sahne = np.zeros((64, 64, 3)); sahne[:, 0::2] = 1.0; out = demozaik_iki_dogrusal(mozaikle(sahne)); print(out[10, 10:14])</code>.</p></details></li>
+    <li><strong>WDR oranı seçimi.</strong> Bir IP kamerada tam kuyu 10 000 e⁻, okuma gürültüsü 3 e⁻. Uzun pozlamada sahnenin en karanlık ilgi bölgesi 20 e⁻ veriyor, en parlak bölge uzun pozlamanın doygunluğunun 200 katı. Kısa pozlama süresi oranı \(t_{\text{uzun}}/t_{\text{kısa}}\) en az ne olmalı? Bu oranda karanlık bölgenin SNR'ı ne olur? Hareketli nesne için hangi riski getirir?
+      <details><summary>Cevap</summary>
+      <p>Parlak bölge kısa pozlamada doymamalı: oran en az 200; 2'nin kuvveti seçilirse 256 (8 durak), birleştirmede bölme bit kaydırmaya döner. Karanlık bölge uzun pozlamadan okunur (kısa pozlamada \(20/256 &lt; 0{,}1\) e⁻, işe yaramaz; ters varyans ağırlığı neredeyse sıfır). SNR \(= 20/\sqrt{20 + 9} = 3{,}71\). Risk: kısa ve uzun pozlama farklı anlarda alınır; aralarındaki süre uzun pozlama kadar olabilir. Hareketli nesnenin parlak kısmı kısa pozlamadan, karanlık kısmı uzundan gelir; iki konum birleşir, hayalet ve kenar saçağı oluşur (Bölüm 11). Kodun 7. bölümünde <code>oran = 256.0</code> ile dene.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Modelin gördüğü görüntü sahne değildir: bir pikselin fotondan sRGB'ye yolculuğu". Üç şekil: (1) Şekil 1'deki hat; (2) Şekil 5'teki adım adım görüntüler, gri dünyanın yanıldığı panel vurgulanır; (3) Şekil 6'daki kazanç-SNR eğrisi ve "kazanç gürültüyü azaltmaz" sonucu.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://szeliski.org/Book/">Szeliski — Computer Vision: Algorithms and Applications</a> (1. baskı taslağı, 3 Eylül 2010). §2.2.3 optik (s. 73): temel radyometrik bağıntı (2.101) ve küçük sensörün gürültüsü; §2.3 dijital kamera (s. 73-79): Şekil 2.23 görüntü algılama hattı, deklanşör hızı, örnekleme aralığı, analog kazanç, sensör gürültüsü (atış, okuma, kuantalama; düşük ışıkta Poisson modeli), ADC çözünürlüğü, dipnot 10 (kayan deklanşör); §2.3.1 örnekleme ve örtüşme (s. 77-79); §2.3.2 renk (s. 80-89): Şekil 2.30 Bayer deseni (s. 86), renk dengesi ve \(3\times3\) "color twist", gama (2.110)-(2.111) ve doğrusallaştırma gereği; §10.1.2 gürültü düzeyi kestirimi (s. 473); §10.2 yüksek dinamik aralık (s. 479-482): (10.3)-(10.5); §10.2.1 ton eşleme (s. 487); §10.3.1 renk demozaikleme (s. 502).</li>
+    <li><a href="https://docs.opencv.org/4.x/">OpenCV 4.x belgesi</a> — imgproc, "Color conversions": Bayer → RGB dönüşümleri (<code>COLOR_Bayer*</code>, <code>_EA</code>, <code>_VNG</code>). Sabitlerin desene karşılığı belgede kafa karıştırıcıdır; bu derste OpenCV 5.1.0 ile sentetik desende denendi (kod 2. bölüm).</li>
+    <li>sRGB aktarım eğrisi: kaynak notundaki formül (eşik 0,0031308; 12,92; 1,055; 2,4). Sürekliliği ve tersi kodun 4. bölümünde doğrulandı.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 03, şu adımı anlamadım". Her türetmeyi kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0002-lens-bozulmasi-modelleri.html">← Lens bozulması modelleri</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0004-renk-uzaylari-ve-kare-bicimleri.html">Renk uzayları ve video kare biçimleri →</a>
+</nav>
+
+</main>
+</body>
+</html>
