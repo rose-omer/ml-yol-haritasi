@@ -1,0 +1,1282 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 04 — Akışlar, eşzamansız kopya ve CUDA Graphs</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0003-cuda-bellek-hiyerarsisi.html">← CUDA bellek hiyerarşisi ve birleştirilmiş erişim</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0005-cikarim-profili-nsight-systems.html">Çıkarım profili: Nsight Systems ve PyTorch profiler →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 1 · Ders 04 / 31</p>
+  <h1>Akışlar, eşzamansız kopya ve CUDA Graphs</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> CUDA akışının sıra kuralını ve varsayılan akışın eşzamanlayıcı davranışını bilirsin; kopya ile hesabın örtüşmesi için gereken üç koşulu sayarsın; parça parça kopya-hesap hattının süresini \(T_n = \sum_j t_j + (n-1)\max_j t_j\) formülüyle kâğıtta türetirsin; olaylarla zaman ölçer ve akışlar arası bağımlılık kurarsın; video hattında çift tamponu doğru olaylarla yazarsın; çekirdek başlatma yükünü ölçer, küçük bir CNN'i CUDA Graph ile yakalar ve batch 1 gecikmesini düşürürsün.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0002): <code>topla&lt;&lt;&lt;g, b&gt;&gt;&gt;(...)</code> satırından hemen sonra CPU'da saati okursan ne ölçersin?</summary>
+  <p>Çekirdek başlatma eşzamansızdır. Çağrı, iş GPU kuyruğuna girince CPU'ya döner. Hemen okunan saat yalnız başlatma süresini ölçer; çekirdeğin çalışma süresini ölçmez. Doğru ölçüm için ya <code>cudaDeviceSynchronize</code> ile beklenir ya da GPU zaman çizgisine olay (event) konur. Bu ders bu eşzamansızlığı bilerek kullanır: CPU, GPU meşgulken yeni iş hazırlar.</p></details>
+  <details><summary>Soru 2 (Ders 0001): 64 Mi elemanlı float32 dizide <code>y = sin(x)</code> bellek sınırlı mı, hesap sınırlı mı?</summary>
+  <p>Her eleman için 4 bayt okunur, 4 bayt yazılır: 8 bayt. Sinüs birkaç on FLOP tutar. Aritmetik yoğunluk \(I\) birkaç FLOP/bayttır; RTX 5070 Ti'nin kırılma noktasının çok altındadır. İşlem bellek sınırlıdır: süreyi bant genişliği belirler. Bu dersin hesap çekirdeği aynı işlemi 24 kez yineler; süresi böylece kopya süresiyle aynı mertebeye gelir.</p></details>
+  <details><summary>Soru 3 (Aşama 3, Ders 0028): Sayfa kilitli (pinned) bellek neden sayfalı (pageable) bellekten hızlı kopyalanır? <code>non_blocking=True</code> ile GPU'dan CPU'ya kopyada sonucu ne zaman okuyabilirsin?</summary>
+  <p>Sayfa kilitli bellek takasa gitmez; fiziksel adresi sabittir. GPU'nun DMA birimi doğrudan okur. Sayfalı bellekte sürücü önce geçici sabit bir tampona kopyalar. Aşama 3, Ders 0028'de bu makinede 64 MiB için 3,8 kat fark ölçüldü. <code>non_blocking</code> ile D2H kopyada değer, kopyanın akışı eşzamanlanmadan okunmaz; okunursa eski değer görülür.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Bir video çıkarım hattını düşün. Her kare üç iş geçirir: ana bellekten GPU'ya kopya (H2D), ön işleme ve model (hesap), sonucun geri kopyası (D2H). Bu işler sırayla yapılırsa GPU kopya sırasında boşta kalır. Kopya motoru da hesap sırasında boşta kalır. İki birim de yarı zamanında çalışır.</p>
+  <p>İkinci sorun küçük işlerde çıkar. Batch 1'de bir CNN onlarca küçük çekirdek başlatır. Her başlatma CPU'da birkaç mikrosaniye sürer. Çekirdek GPU'da bundan kısa sürerse GPU, CPU'yu bekler. Hızlı GPU, yavaş Python döngüsünün arkasında boşta kalır.</p>
+  <p>Bu dersin iki aracı bu iki sorunu çözer:</p>
+  <ul>
+    <li><strong>Akış (stream):</strong> bağımsız işleri ayrı kuyruklara koyar. Kopya bir kuyrukta, hesap başka kuyrukta koşar; ikisi örtüşür (overlap).</li>
+    <li><strong>CUDA Graphs:</strong> çekirdek dizisini bir kez kaydeder. Sonra bütün diziyi tek çağrıyla yeniden oynatır. CPU başlatma yükü bir kez ödenir.</li>
+  </ul>
+  <p>Gerçek sistemlerde (DeepStream, TensorRT çalışma zamanı, Triton) bu iki teknik her yerdedir. Modül 4 ve 5'teki dağıtım derslerinde aynı kavramları yeniden göreceksin.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir akışı bir sıra (kuyruk) gibi düşün. Aynı sıradaki işler sırayla yapılır. Farklı sıralardaki işler arasında sıra yoktur. GPU'da üç ayrı donanım birimi vardır: kopya motoru (copy engine, DMA), SM'ler (hesap) ve varsa ikinci kopya motoru. İşler farklı birimlerde ve farklı sıralardaysa aynı anda yürür.</p>
+  <p>Şekil 1, elle örneğin sayılarıyla (parça başına H2D 2 ms, hesap 3 ms, D2H 2 ms; 4 parça) üç çizelgeyi gösterir. Seri hatta bir anda yalnız bir birim çalışır. Hatta (pipeline) birimler aynı anda çalışır; süre en yavaş aşamaya yaklaşır.</p>
+<figure>
+<svg viewBox="0 0 640 290" role="img" aria-label="Seri, iki motorlu ve tek motorlu hat zaman çizelgesi">
+<text x="10" y="18">Seri, tek akış: 28 ms</text>
+<text class="kucuk" x="86.0" y="41.0" text-anchor="end">akış</text>
+<rect class="zemin1" x="92.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="111.0" y="41.0" text-anchor="middle">H1</text>
+<rect class="zemin2" x="130.0" y="26.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="158.5" y="41.0" text-anchor="middle">K1</text>
+<rect class="zemin3" x="187.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="206.0" y="41.0" text-anchor="middle">D1</text>
+<rect class="zemin1" x="225.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="244.0" y="41.0" text-anchor="middle">H2</text>
+<rect class="zemin2" x="263.0" y="26.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="291.5" y="41.0" text-anchor="middle">K2</text>
+<rect class="zemin3" x="320.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="339.0" y="41.0" text-anchor="middle">D2</text>
+<rect class="zemin1" x="358.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="377.0" y="41.0" text-anchor="middle">H3</text>
+<rect class="zemin2" x="396.0" y="26.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="424.5" y="41.0" text-anchor="middle">K3</text>
+<rect class="zemin3" x="453.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="472.0" y="41.0" text-anchor="middle">D3</text>
+<rect class="zemin1" x="491.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="510.0" y="41.0" text-anchor="middle">H4</text>
+<rect class="zemin2" x="529.0" y="26.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="557.5" y="41.0" text-anchor="middle">K4</text>
+<rect class="zemin3" x="586.0" y="26.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="605.0" y="41.0" text-anchor="middle">D4</text>
+<text x="10" y="72">Hat, 2 kopya motoru: 16 ms</text>
+<text class="kucuk" x="86.0" y="95.0" text-anchor="end">H2D motoru</text>
+<text class="kucuk" x="86.0" y="121.0" text-anchor="end">SM</text>
+<text class="kucuk" x="86.0" y="147.0" text-anchor="end">D2H motoru</text>
+<rect class="zemin1" x="92.0" y="80.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="111.0" y="95.0" text-anchor="middle">H1</text>
+<rect class="zemin1" x="130.0" y="80.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="149.0" y="95.0" text-anchor="middle">H2</text>
+<rect class="zemin1" x="168.0" y="80.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="187.0" y="95.0" text-anchor="middle">H3</text>
+<rect class="zemin1" x="206.0" y="80.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="225.0" y="95.0" text-anchor="middle">H4</text>
+<rect class="zemin2" x="130.0" y="106.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="158.5" y="121.0" text-anchor="middle">K1</text>
+<rect class="zemin2" x="187.0" y="106.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="215.5" y="121.0" text-anchor="middle">K2</text>
+<rect class="zemin2" x="244.0" y="106.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="272.5" y="121.0" text-anchor="middle">K3</text>
+<rect class="zemin2" x="301.0" y="106.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="329.5" y="121.0" text-anchor="middle">K4</text>
+<rect class="zemin3" x="187.0" y="132.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="206.0" y="147.0" text-anchor="middle">D1</text>
+<rect class="zemin3" x="244.0" y="132.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="263.0" y="147.0" text-anchor="middle">D2</text>
+<rect class="zemin3" x="301.0" y="132.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="320.0" y="147.0" text-anchor="middle">D3</text>
+<rect class="zemin3" x="358.0" y="132.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="377.0" y="147.0" text-anchor="middle">D4</text>
+<text x="10" y="178">Hat, 1 kopya motoru, genişlik önce sıra: 16 ms</text>
+<text class="kucuk" x="86.0" y="201.0" text-anchor="end">kopya motoru</text>
+<text class="kucuk" x="86.0" y="227.0" text-anchor="end">SM</text>
+<rect class="zemin1" x="92.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="111.0" y="201.0" text-anchor="middle">H1</text>
+<rect class="zemin3" x="244.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="263.0" y="201.0" text-anchor="middle">D1</text>
+<rect class="zemin1" x="130.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="149.0" y="201.0" text-anchor="middle">H2</text>
+<rect class="zemin3" x="282.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="301.0" y="201.0" text-anchor="middle">D2</text>
+<rect class="zemin1" x="168.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="187.0" y="201.0" text-anchor="middle">H3</text>
+<rect class="zemin3" x="320.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="339.0" y="201.0" text-anchor="middle">D3</text>
+<rect class="zemin1" x="206.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="225.0" y="201.0" text-anchor="middle">H4</text>
+<rect class="zemin3" x="358.0" y="186.0" width="38.0" height="22.0" rx="3"/><text class="kucuk" x="377.0" y="201.0" text-anchor="middle">D4</text>
+<rect class="zemin2" x="130.0" y="212.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="158.5" y="227.0" text-anchor="middle">K1</text>
+<rect class="zemin2" x="187.0" y="212.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="215.5" y="227.0" text-anchor="middle">K2</text>
+<rect class="zemin2" x="244.0" y="212.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="272.5" y="227.0" text-anchor="middle">K3</text>
+<rect class="zemin2" x="301.0" y="212.0" width="57.0" height="22.0" rx="3"/><text class="kucuk" x="329.5" y="227.0" text-anchor="middle">K4</text>
+<path class="eksen" d="M92.0,248 L624.0,248"/>
+<path class="ince" d="M92.0,248 L92.0,253"/>
+<text class="kucuk soluk" x="92.0" y="266" text-anchor="middle">0</text>
+<path class="ince" d="M168.0,248 L168.0,253"/>
+<text class="kucuk soluk" x="168.0" y="266" text-anchor="middle">4</text>
+<path class="ince" d="M244.0,248 L244.0,253"/>
+<text class="kucuk soluk" x="244.0" y="266" text-anchor="middle">8</text>
+<path class="ince" d="M320.0,248 L320.0,253"/>
+<text class="kucuk soluk" x="320.0" y="266" text-anchor="middle">12</text>
+<path class="ince" d="M396.0,248 L396.0,253"/>
+<text class="kucuk soluk" x="396.0" y="266" text-anchor="middle">16</text>
+<path class="ince" d="M472.0,248 L472.0,253"/>
+<text class="kucuk soluk" x="472.0" y="266" text-anchor="middle">20</text>
+<path class="ince" d="M548.0,248 L548.0,253"/>
+<text class="kucuk soluk" x="548.0" y="266" text-anchor="middle">24</text>
+<path class="ince" d="M624.0,248 L624.0,253"/>
+<text class="kucuk soluk" x="624.0" y="266" text-anchor="middle">28</text>
+<text class="kucuk" x="624.0" y="282" text-anchor="end">zaman (ms)</text>
+</svg>
+<figcaption>Şekil 1. Aynı iş üç biçimde. Mavi: H2D kopya, turuncu: hesap (K), yeşil: D2H kopya. Seri: 28 ms. İki kopya motorlu hat: 16 ms; SM sürekli doludur (darboğaz hesap). Tek kopya motorunda H2D ve D2H aynı birimi paylaşır; önce bütün H2D'ler, sonra bütün D2H'ler verilirse (genişlik önce sıra) süre yine 16 ms'dir. Bu makinedeki RTX 5070 Ti tek kopya motoru bildirir (kodun 1. bölümü).</figcaption>
+</figure>
+  <p>Şekil 2 ikinci sorunu gösterir. Eager çalışmada CPU her çekirdeği tek tek başlatır. Başlatma çekirdekten uzunsa GPU iki çekirdek arasında bekler. CUDA Graph'ta CPU tek bir "graf başlat" çağrısı verir; çekirdekler GPU'da arka arkaya koşar.</p>
+<figure>
+<svg viewBox="0 0 640 236" role="img" aria-label="Eager başlatma ile CUDA Graph başlatmasının karşılaştırması">
+<text x="10" y="18">Eager: CPU her çekirdeği ayrı başlatır (5 birim), GPU çekirdeği 2 birimde biter</text>
+<text class="kucuk" x="86.0" y="43.0" text-anchor="end">CPU</text>
+<text class="kucuk" x="86.0" y="71.0" text-anchor="end">GPU</text>
+<rect class="kutu" x="92.0" y="28.0" width="45.0" height="22.0" rx="3"/><text class="kucuk" x="114.5" y="43.0" text-anchor="middle">başlat</text>
+<rect class="zemin2" x="137.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<rect class="kutu" x="137.0" y="28.0" width="45.0" height="22.0" rx="3"/><text class="kucuk" x="159.5" y="43.0" text-anchor="middle">başlat</text>
+<rect class="zemin2" x="182.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<rect class="kutu" x="182.0" y="28.0" width="45.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="227.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<rect class="kutu" x="227.0" y="28.0" width="45.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="272.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<rect class="kutu" x="272.0" y="28.0" width="45.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="317.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<rect class="kutu" x="317.0" y="28.0" width="45.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="362.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<rect class="kutu" x="362.0" y="28.0" width="45.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="407.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<rect class="kutu" x="407.0" y="28.0" width="45.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="452.0" y="56.0" width="18.0" height="22.0" rx="3"/>
+<text class="kucuk soluk" x="497.0" y="71" text-anchor="start">GPU boşta bekler</text>
+<text x="10" y="118">CUDA Graph: CPU tek "graf başlat" verir, çekirdekler GPU'da ardışık koşar</text>
+<text class="kucuk" x="86.0" y="143.0" text-anchor="end">CPU</text>
+<text class="kucuk" x="86.0" y="171.0" text-anchor="end">GPU</text>
+<rect class="kutu" x="92.0" y="128.0" width="81.0" height="22.0" rx="3"/><text class="kucuk" x="132.5" y="143.0" text-anchor="middle">graf başlat</text>
+<rect class="zemin2" x="173.0" y="156.0" width="18.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="193.7" y="156.0" width="18.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="214.4" y="156.0" width="18.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="235.1" y="156.0" width="18.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="255.8" y="156.0" width="18.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="276.5" y="156.0" width="18.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="297.2" y="156.0" width="18.0" height="22.0" rx="3"/>
+<rect class="zemin2" x="317.9" y="156.0" width="18.0" height="22.0" rx="3"/>
+<text class="kucuk soluk" x="335.0" y="171" text-anchor="start">CPU serbest: sonraki işi hazırlar</text>
+<path class="eksen" d="M92.0,196 L587.0,196"/>
+<text class="kucuk soluk" x="92.0" y="212" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="182.0" y="212" text-anchor="middle">10</text>
+<text class="kucuk soluk" x="272.0" y="212" text-anchor="middle">20</text>
+<text class="kucuk soluk" x="362.0" y="212" text-anchor="middle">30</text>
+<text class="kucuk soluk" x="452.0" y="212" text-anchor="middle">40</text>
+<text class="kucuk soluk" x="542.0" y="212" text-anchor="middle">50</text>
+<text class="kucuk" x="587.0" y="228" text-anchor="end">zaman (birim)</text>
+</svg>
+<figcaption>Şekil 2. Başlatma yükü. Üstte eager: her çekirdek 5 birimlik CPU başlatmasından sonra gelir; GPU çekirdeği 2 birimde biter ve 3 birim boş bekler. Altta CUDA Graph: tek başlatma, sonra çekirdekler arada küçük bir boşlukla ardışık koşar. Sayılar örnektir; bu makinedeki ölçüm kodun 8. bölümündedir.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Akış ve sıra kuralı</h3>
+  <p><strong>Tanım.</strong> CUDA akışı (stream), ana makinenin (host) cihaza (device) verdiği işlerin sıralı kuyruğudur. CUDA Programming Guide (§2.5, Asynchronous Execution) akışı, işlerin verildiği sırayla yürütüldüğü bir dizi olarak tanımlar. PyTorch belgesi de aynı şeyi söyler: akış, belirli bir cihaza ait doğrusal bir yürütme dizisidir (CUDA semantics, "CUDA streams").</p>
+  <p>Kuralı biçimsel yazalım. \(X\) ve \(Y\) iki işlem (çekirdek, kopya, olay kaydı) olsun. \(X \prec Y\), "\(Y\), \(X\) bittikten sonra başlar" demektir.</p>
+  <ol class="adim">
+    <li><strong>Akış içi sıra.</strong> \(X\) ve \(Y\) aynı akışa bu sırayla verildiyse \(X \prec Y\). Bu bir tam sıradır: aynı akıştaki her iki işlem karşılaştırılabilir.</li>
+    <li><strong>Akışlar arası sıra yok.</strong> \(X\) akış \(A\)'da, \(Y\) akış \(B\)'de ise (\(A \ne B\)) ne \(X \prec Y\) ne \(Y \prec X\) garanti edilir. İkisi herhangi bir sırada ya da aynı anda yürüyebilir. PyTorch belgesi: farklı akışlardaki işlemler, açık eşzamanlama olmadıkça herhangi bir göreli sırada eşzamanlı yürüyebilir.</li>
+    <li><strong>Geçişlilik.</strong> \(X \prec Y\) ve \(Y \prec Z\) ise \(X \prec Z\). Akışlar arası sıra yalnız açık bir bağlantıyla (olay, Bölüm 4) kurulur ve geçişlilikle yayılır.</li>
+  </ol>
+  <p><strong>Varsayılan akış.</strong> Akış belirtmeden verilen iş varsayılan akışa (default stream, NULL stream, akış 0) gider. Programming Guide §2.5.6 iki tür akış ayırır:</p>
+  <ul>
+    <li><strong>Bloklu akış (blocking stream):</strong> <code>cudaStreamCreate()</code> ile yaratılan akış varsayılan olarak bloklu akıştır.</li>
+    <li><strong>Bloksuz akış (non-blocking stream):</strong> <code>cudaStreamCreateWithFlags(&amp;s, cudaStreamNonBlocking)</code> ile yaratılır.</li>
+  </ul>
+  <p>Eski (legacy) varsayılan akış bloklu bir akıştır ve kendisine iş verildiğinde bütün öteki bloklu akışlarla eşzamanlanır (§2.5.6.1). Sonuç (§2.5.8, Implicit Synchronization): iki farklı akıştaki işlemin arasına varsayılan akışa verilen bir işlem girerse, akışlar bloksuz değilse bu iki işlem örtüşemez. Biçimsel olarak: \(X\) bloklu \(A\)'da, sonra \(N\) varsayılan akışta, sonra \(Y\) bloklu \(B\)'de verildiyse \(X \prec N \prec Y\), yani geçişlilikle \(X \prec Y\). Kodun 2. bölümü bunu ölçer: iki 20 ms'lik çekirdek bloklu iki akışta ~20 ms sürer; araya varsayılan akışta boş bir çekirdek girince ~40 ms sürer; bloksuz akışlarda yine ~20 ms.</p>
+  <p>Üçüncü seçenek iş parçacığı başına varsayılan akıştır (per-thread default stream, §2.5.6.2). <code>nvcc --default-stream per-thread</code> ile derlenirse her ana makine iş parçacığı kendi bağımsız varsayılan akışını alır; bu akış öteki akışlarla örtük eşzamanlanmaz.</p>
+  <p><strong>PyTorch'ta.</strong> Her cihazın kendi varsayılan akışı vardır; sıradan PyTorch kodu hep onu kullanır (CUDA semantics). <code>torch.cuda.Stream()</code> yeni bir akış verir. Kodun 2. bölümündeki son satır bu akışların eski varsayılan akışla eşzamanlanıp eşzamanlanmadığını ölçer: bu makinede eşzamanlanmadılar, bloksuz akış gibi davrandılar.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: sıra kuralı</span>Aynı akış: sıralı. Farklı akış: sırasız (eşzamanlı olabilir). Eski varsayılan akış bütün bloklu akışlarla eşzamanlanır; araya girerse örtüşmeyi bozar.</div>
+
+  <h3>2. Sayfa kilitli bellek ve <code>cudaMemcpyAsync</code></h3>
+  <p>Sayfalı ve sayfa kilitli belleğin farkını Aşama 3, Ders 0028 anlattı (<a href="../../asama-3/lessons/0028-performans-torch-compile.html">Performans: GPU ölçümü ve torch.compile</a>, Bölüm 6). Burada yalnız akışla ilişkisini kuruyoruz.</p>
+  <ul>
+    <li><strong>Ayırma.</strong> Sayfa kilitli (page-locked) ana bellek <code>cudaMallocHost(&amp;p, bayt)</code> ya da <code>cudaHostAlloc</code> ile ayrılır, <code>cudaFreeHost(p)</code> ile bırakılır. PyTorch karşılığı <code>torch.empty(..., pin_memory=True)</code> ya da <code>t.pin_memory()</code>.</li>
+    <li><strong>Eşzamansız kopya.</strong> <code>cudaMemcpyAsync(hedef, kaynak, bayt, tür, akış)</code> kopyayı verilen akışa koyar ve hemen döner. <code>cudaMemcpy</code> ise kopya bitene kadar CPU'yu bekletir ve varsayılan akışı kullanır.</li>
+    <li><strong>Koşul.</strong> Programming Guide §2.5.2.3: CPU belleği içeren eşzamansız kopyalarda ana makine tamponları sayfa kilitli (pinned, page-locked) olmalıdır. Değilse kopya eşzamanlı davranışa döner ve öteki işlerle örtüşmez. Best Practices Guide §10.1.2 de eşzamansız sürümün sayfa kilitli bellek <em>gerektirdiğini</em> yazar.</li>
+    <li><strong>Bedel.</strong> Best Practices Guide §10.1.1: sayfa kilitli bellek aşırı kullanılmamalıdır; kıt bir kaynaktır ve fazlası sistemin genel başarımını düşürür.</li>
+  </ul>
+  <p>PyTorch'ta <code>x.to("cuda", non_blocking=True)</code> ve <code>y.copy_(x, non_blocking=True)</code>, <code>cudaMemcpyAsync</code>'in karşılığıdır. Kopya o anki akışa (<code>torch.cuda.current_stream()</code>) girer.</p>
+
+  <h3>3. Kopya ile hesabın örtüşmesi için üç koşul</h3>
+  <p>Kaynakları birleştirince örtüşme için üç koşul çıkar. Biri eksikse örtüşme olmaz.</p>
+  <ol class="adim">
+    <li><strong>Sayfa kilitli ana bellek.</strong> Kopyanın kaynak ya da hedefi CPU tarafındaysa o tampon sayfa kilitli olmalı (Bölüm 2). Sayfalı bellekte kopya eşzamanlı yürür; CPU sonraki işi vermeden önce kopyanın bitmesini bekler.</li>
+    <li><strong>Farklı, varsayılan olmayan akışlar.</strong> Kopya ve hesap farklı akışlarda olmalı (aynı akışta \(X \prec Y\) kuralı örtüşmeyi yasaklar). Arada eski varsayılan akışa iş verilmemeli (Bölüm 1, örtük eşzamanlama).</li>
+    <li><strong>Donanım desteği.</strong> Cihazın kopya motoru olmalı. <code>cudaDeviceProp</code> yapısındaki <code>asyncEngineCount</code> alanı bunu bildirir (Best Practices Guide §10.1.2). Değer 1 ise kopya hesapla örtüşür ama H2D ve D2H birbiriyle örtüşmez. Değer 2 ise iki yöndeki kopyalar da aynı anda yürüyebilir.</li>
+  </ol>
+  <p>Ayrıca işler gerçekten bağımsız olmalıdır. Parça \(i\)'nin hesabı parça \(i\)'nin kopyasını bekler; ama parça \(i+1\)'in kopyası parça \(i\)'nin hesabıyla aynı anda yürüyebilir. Bu yüzden veri parçalara bölünür.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: üç koşul</span>(1) sayfa kilitli ana bellek, (2) farklı ve varsayılan olmayan akışlar, araya varsayılan akış işi girmeden, (3) <code>asyncEngineCount</code> ≥ 1. Bu makinede değer: kodun 1. bölümü.</div>
+
+  <h3>4. Olaylar: zaman ölçümü ve akışlar arası bağımlılık</h3>
+  <p><strong>Olay (event)</strong>, akışa konan bir işarettir. <code>cudaEventRecord(e, A)</code> olayı akış \(A\)'ya koyar (Programming Guide §2.5.3.2). Olay, \(A\)'da kendinden önce verilen bütün işler bitince "tamamlanır".</p>
+  <ul>
+    <li><strong>Zaman ölçümü (§2.5.3.3).</strong> İki olay \(e_1, e_2\) aynı akışa bir işin önüne ve arkasına konur. Akış eşzamanlandıktan sonra <code>cudaEventElapsedTime(&amp;ms, e1, e2)</code> aradaki GPU süresini milisaniye olarak verir. Süre GPU zaman çizgisinden okunur; CPU'nun ne zaman döndüğünden etkilenmez.</li>
+    <li><strong>Bağımlılık (§2.5.7).</strong> <code>cudaStreamWaitEvent(B, e)</code> çağrısından <em>sonra</em> \(B\)'ye verilen bütün işler, \(e\) tamamlanana kadar bekler. CPU beklemez; bekleme GPU'da olur.</li>
+  </ul>
+  <p><strong>Önerme.</strong> \(X\) akış \(A\)'ya verildi, sonra \(e\) \(A\)'ya kaydedildi, sonra \(B\) \(e\)'yi bekledi, sonra \(Y\) \(B\)'ye verildi. O zaman \(X \prec Y\).</p>
+  <p><strong>İspat.</strong> (i) Akış içi sıra kuralından (Bölüm 1, adım 1) \(X \prec e\): olay, \(A\)'da kendinden önce verilen her iş bitince tamamlanır. (ii) <code>cudaStreamWaitEvent</code> tanımından (§2.5.7) \(e \prec Y\): \(Y\), bekleme çağrısından sonra \(B\)'ye verildi. (iii) Geçişlilikten \(X \prec Y\). \(\blacksquare\)</p>
+  <p>Bekleme olmazsa (ii) yoktur; \(X\) ile \(Y\) arasında sıra kalmaz. Kodun 3. bölümü bunu gösterir: üretici çekirdek 20 ms bekleyip <code>x = 42</code> yazar; tüketici <code>y = x</code> okur. Bekleme yokken tüketici eski değeri (0) okur; bekleme varken 42 okur.</p>
+  <p>PyTorch karşılıkları: <code>e = torch.cuda.Event(enable_timing=True)</code>, <code>e.record(akis)</code>, <code>e1.elapsed_time(e2)</code>, <code>akis.wait_event(e)</code>. Kısayol: <code>B.wait_stream(A)</code>, \(A\)'ya bir olay kaydeder ve \(B\)'yi onu bekletir.</p>
+
+  <h3>5. PyTorch akış API'si ve <code>record_stream</code></h3>
+  <p>Temel kalıp şöyledir:</p>
+<pre><code>yan = torch.cuda.Stream()                        # yeni akış
+yan.wait_stream(torch.cuda.current_stream())     # A'yı üreten iş bitmeden başlama
+with torch.cuda.stream(yan):                     # bu blokta verilen işler 'yan' akışına gider
+    toplam = A.sum()
+A.record_stream(yan)                             # A'nın belleği yan akışın işi bitmeden yeniden kullanılmasın
+torch.cuda.current_stream().wait_stream(yan)     # 'toplam'ı okumadan önce yan akışı bekle</code></pre>
+  <p>Her satırın gerekçesi:</p>
+  <ul>
+    <li><code>wait_stream</code>: \(A\) varsayılan akışta üretildi. Yan akış onu okumadan önce üretimin bitmesi gerekir (Bölüm 4, önerme).</li>
+    <li><code>record_stream</code>: PyTorch önbellekli bellek ayırıcı (caching allocator) kullanır. Ayırıcı bir tensörün yalnız yaratıldığı akışı bilir. <code>del A</code> sonrası bellek, yaratıldığı akışta hemen yeniden verilebilir; oysa yan akış hâlâ okuyor olabilir. <code>record_stream(yan)</code> tensörü yan akışın kullandığı diye işaretler; tensör serbest bırakıldığında, o anda yan akışta kuyrukta olan bütün işler bitene kadar bellek başka tensöre verilmez (<code>torch.Tensor.record_stream</code> belgesi). Ölçüt işaretin anı değil, serbest bırakmanın (<code>del A</code>) anıdır. Belge bunun yan akış hesabıyla yarışabileceğini ve belleğin bazen beklenenden geç geri kazanılacağını da yazar. Seçenek: tensörü serbest bırakmadan önce yan akışı yaratıldığı akışa eşzamanla.</li>
+    <li><code>non_blocking=True</code>: Bölüm 2'deki eşzamansız kopyadır; kaynak sayfa kilitli bellekte olmalı.</li>
+  </ul>
+
+  <h3>6. Parça parça kopya-hesap hattının süresi (ispat)</h3>
+  <p><strong>Kurulum.</strong> Veri \(n\) eşit parçaya bölünür. Her parça üç aşamadan geçer: \(j = 1\) (H2D), \(j = 2\) (hesap), \(j = 3\) (D2H). Parça başına aşama süreleri \(t_1 = h\), \(t_2 = k\), \(t_3 = d\). Bütün dizi için süreler \(t_H = nh\), \(t_K = nk\), \(t_D = nd\).</p>
+  <p><strong>Varsayımlar.</strong> (V1) Her aşamanın kendi donanım birimi vardır ve birim bir anda tek parça işler (iki kopya motoru: H2D motoru, SM'ler, D2H motoru). (V2) Parçalar her aşamaya \(1, 2, \dots, n\) sırasıyla girer. (V3) Bir parça bir aşamaya, önceki aşaması bitince ve birim boşalınca hemen girer (yeterli akış var, araya başka iş girmez). (V4) Süreler sabittir; başlatma yükü yoktur.</p>
+  <p>\(F(i, j)\), parça \(i\)'nin aşama \(j\)'yi bitirdiği an olsun. V1-V3'ten özyineleme:</p>
+  \[ F(i, j) = \max\big(F(i-1, j),\; F(i, j-1)\big) + t_j, \qquad F(0, j) = F(i, 0) = 0 \]
+  <p>Birinci terim: birim \(j\), parça \(i-1\)'i bitirmeden boşalmaz (V1, V2). İkinci terim: parça \(i\), aşama \(j-1\)'i bitirmeden aşama \(j\)'ye giremez.</p>
+  <p><strong>Önerme.</strong> \(S_j = \sum_{l \le j} t_l\) ve \(\mu_j = \max_{l \le j} t_l\) olsun. O zaman \(F(i, j) = S_j + (i-1)\,\mu_j\).</p>
+  <p><strong>İspat</strong> (\(i + j\) üzerinden tümevarım).</p>
+  <ol class="adim">
+    <li><strong>Taban, \(i = 1\).</strong> \(F(1, j) = \max(0, F(1, j-1)) + t_j = F(1, j-1) + t_j\). Açarsak \(F(1, j) = S_j\). Formül: \(S_j + 0 \cdot \mu_j = S_j\). Tutar.</li>
+    <li><strong>Taban, \(j = 1\).</strong> \(F(i, 1) = F(i-1, 1) + t_1\), yani \(F(i, 1) = i\,t_1\). Formül: \(S_1 + (i-1)\,\mu_1 = t_1 + (i-1)t_1 = i\,t_1\). Tutar.</li>
+    <li><strong>Adım.</strong> \(i \ge 2\), \(j \ge 2\); formül \((i-1, j)\) ve \((i, j-1)\) için doğru olsun. İki aday:
+      \[ a = F(i-1, j) + t_j = S_j + (i-2)\,\mu_j + t_j, \qquad b = F(i, j-1) + t_j = S_{j-1} + (i-1)\,\mu_{j-1} + t_j = S_j + (i-1)\,\mu_{j-1}. \]</li>
+    <li><strong>Durum A: \(t_j \ge \mu_{j-1}\).</strong> O zaman \(\mu_j = t_j\). \(a = S_j + (i-1)\,\mu_j\). \(b = S_j + (i-1)\,\mu_{j-1} \le a\). \(\max(a, b) = S_j + (i-1)\,\mu_j\).</li>
+    <li><strong>Durum B: \(t_j &lt; \mu_{j-1}\).</strong> O zaman \(\mu_j = \mu_{j-1}\). \(b = S_j + (i-1)\,\mu_j\). \(a = S_j + (i-2)\,\mu_j + t_j &lt; S_j + (i-1)\,\mu_j = b\). \(\max(a, b) = S_j + (i-1)\,\mu_j\).</li>
+    <li>İki durumda da \(F(i, j) = S_j + (i-1)\,\mu_j\). \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Sonuç.</strong> Toplam süre \(T_n = F(n, 3)\):</p>
+  \[ T_n = h + k + d + (n-1)\max(h, k, d) = \frac{t_H + t_K + t_D}{n} + \frac{n-1}{n}\max(t_H, t_K, t_D). \]
+  <p>İkinci eşitlik \(h = t_H/n\) gibi yazmaktan çıkar. Seri süre \(T_{\text{seri}} = t_H + t_K + t_D\). \(n \to \infty\) iken \(T_n \to \max(t_H, t_K, t_D)\): hat en yavaş aşamanın hızına iner. Kazancın üst sınırı:</p>
+  \[ \frac{T_{\text{seri}}}{T_\infty} = \frac{t_H + t_K + t_D}{\max(t_H, t_K, t_D)} \le 3. \]
+  <p><strong>Kaynakla karşılaştırma.</strong> Best Practices Guide §10.1.2 iki aşamalı durum (kopya \(t_T\), çalışma \(t_E\)) için kaba tahmin verir: \(t_E &gt; t_T\) ise kademeli sürüm yaklaşık \(t_E + t_T/n_{\text{akış}}\); \(t_T &gt; t_E\) ise \(t_T + t_E/n_{\text{akış}}\); seri sürüm \(t_E + t_T\). Bizim formülde iki aşama koy (\(t_1 = t_T/n\), \(t_2 = t_E/n\), \(t_E \ge t_T\)): \(T_n = (t_T + t_E)/n + (n-1)t_E/n = t_E + t_T/n\). Rehberin tahminiyle aynıdır (rehberde parça sayısı akış sayısına eşittir).</p>
+  <p><strong>Tek kopya motoru.</strong> <code>asyncEngineCount</code> = 1 ise H2D ve D2H aynı birimi paylaşır; V1 bozulur ve özyineleme geçerli olmaz. Yine de iki alt sınır kesindir:</p>
+  <ol class="adim">
+    <li><strong>Motor yükü.</strong> Kopya motoru \(n\) H2D ve \(n\) D2H yapar; bir anda tek kopya. \(T \ge n(h + d)\).</li>
+    <li><strong>Hesap yolu.</strong> İlk hesap ilk H2D'den önce başlayamaz, son D2H son hesaptan önce başlayamaz; hesaplar SM'de art arda. \(T \ge h + nk + d\).</li>
+  </ol>
+  <p>Böylece \(T \ge \max\big(n(h+d),\; h + nk + d\big)\). Gerçek süre, kopyaların motora hangi sırayla girdiğine bağlıdır.</p>
+  <p><strong>Verme sırası.</strong> Ek varsayım (V5): tek kopya motoru kopyaları, akışlardan bağımsız olarak, verildikleri sırayla yürütür (ilk giren ilk çıkar, FIFO). Programming Guide'ın §2.5 sayfası bunu açıkça yazmaz; kodun 5. bölümündeki zaman çizelgesi (Şekil 4) bu makinede bu davranışı gösterir. Hattı üç akışla kuralım: H2D akışı, hesap akışı, D2H akışı. Parça \(i\)'nin hesabı H2D'sinin bitiş olayını, D2H'si hesabının bitiş olayını bekler (Bölüm 4). Hesaplar tek akışta olduğu için SM'de sırayla yürür. İki verme sırasını karşılaştıralım.</p>
+  <p><strong>İki akış da yeter.</strong> Hattı iki akışla da kurabiliriz: kopya akışı (H2D ve D2H) ve hesap akışı. Genişlik önce sırada kopya akışının sırası \(H_1, \dots, H_n, D_1, \dots, D_n\) olur; bu, üç akıştaki motor kuyruğunun aynısıdır. Önerme B iki akışta da geçerlidir. Derinlik önce sırada kopya akışında \(D_i\), \(H_{i+1}\)'den önce gelir; Önerme A'nın sonucu V5 olmadan, yalnız akış içi sıra kuralından (Bölüm 1) çıkar. Üçüncü akış (ayrı D2H akışı) yalnız iki kopya motorlu GPU'da kazandırır: orada D2H, H2D ile aynı anda yürüyebilir; aynı akışta olsalardı akış içi sıra bunu engellerdi. Kodun 5. bölümü iki düzeni de ölçer.</p>
+  <ul>
+    <li><strong>Derinlik önce (depth-first):</strong> parça parça verilir: \(H_1, K_1, D_1, H_2, K_2, D_2, \dots\). Motorun kuyruğu \(H_1, D_1, H_2, D_2, \dots\) olur.</li>
+    <li><strong>Genişlik önce (breadth-first):</strong> aşama aşama verilir: önce \(H_1, \dots, H_n\), sonra \(K_1, \dots, K_n\), sonra \(D_1, \dots, D_n\). Motorun kuyruğu \(H_1, \dots, H_n, D_1, \dots, D_n\) olur.</li>
+  </ul>
+  <p><strong>Önerme A (derinlik önce, tek motor).</strong> V5 altında \(T = n(h + k + d)\): hiç örtüşme olmaz.</p>
+  <p><strong>İspat.</strong> Motorda \(D_i\), \(H_{i+1}\)'den önce gelir (FIFO). \(D_i\), \(K_i\)'nin bitiş olayını bekler; \(K_i\) de \(H_i\)'ninkini bekler (Bölüm 4). Yani \(H_{i+1}\), \(H_i \to K_i \to D_i\) zinciri bitmeden başlayamaz. Her parça öncekinin tamamen bitmesini bekler; süre \(n(h+k+d)\)'dir, seri süreyle aynı. \(\blacksquare\)</p>
+  <p><strong>Önerme B (genişlik önce, tek motor).</strong> V5 altında ve hesaplar tek akışta (sırayla) yürürse</p>
+  \[ T = \max\big(n(h+d),\; h + nk + d,\; h + k + nd,\; nh + k + d\big). \]
+  <p><strong>İspat.</strong></p>
+  <ol class="adim">
+    <li><strong>H2D'ler.</strong> Motor önce \(H_1..H_n\)'yi arka arkaya yapar: \(H_i\) \(ih\) anında biter.</li>
+    <li><strong>Hesaplar.</strong> \(K_i\), \(H_i\) ve \(K_{i-1}\) bitince başlar: \(E^K_i = \max(E^K_{i-1}, ih) + k\), \(E^K_0 = 0\). Bölüm 6'daki özyinelemenin aynısıdır; açarsak \(E^K_i = \max_{1 \le j \le i}\big(jh + (i-j+1)k\big)\).</li>
+    <li><strong>D2H'ler.</strong> Motor \(D_1\)'e ancak \(H_n\)'den sonra geçer (FIFO). \(D_i\), \(D_{i-1}\) ve \(K_i\) bitince başlar: \(E^D_i = \max(E^D_{i-1}, E^K_i) + d\), \(E^D_0 = nh\). Açarsak \(E^D_n = \max\big(nh + nd,\; \max_{i}(E^K_i + (n-i+1)d)\big)\).</li>
+    <li><strong>Birleştir.</strong> 2. ve 3. adımdan \(T = E^D_n = \max\big(nh+nd,\; \max_{1 \le j \le i \le n}\, [\,jh + (i-j+1)k + (n-i+1)d\,]\big)\).</li>
+    <li><strong>Köşeler.</strong> Köşeli parantezdeki ifade \(j\)'de doğrusaldır (katsayı \(h-k\)), \(i\)'de doğrusaldır (katsayı \(k-d\)). Doğrusal bir ifadenin üçgen bölge \(1 \le j \le i \le n\) üzerindeki en büyük değeri köşelerdedir: \((j,i) = (1,1)\): \(h + k + nd\); \((1,n)\): \(h + nk + d\); \((n,n)\): \(nh + k + d\). \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Sonuç.</strong> \(k \le (n-1)\min(h, d)\) ise son iki terim \(n(h+d)\)'yi geçmez: \(h + k + nd \le nh + nd \iff k \le (n-1)h\); \(nh + k + d \le nh + nd \iff k \le (n-1)d\). O zaman \(T = \max(n(h+d),\, h + nk + d)\), yani alt sınıra eşittir: genişlik önce sıra tek motorda en iyi çizelgeyi verir. Derinlik önce sıra ise hiç kazanç vermez. Aynı iş, yalnız verme sırası değişince seriden en iyiye geçer.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: hat süresi</span>İki kopya motoru: \(T_n = h + k + d + (n-1)\max(h,k,d)\) (kesin, V1-V4 altında). Tek motor: \(T \ge \max(n(h+d),\, h + nk + d)\); genişlik önce sıra bu sınıra ulaşır (\(k \le (n-1)\min(h,d)\) iken), derinlik önce sıra seri kalır. Parça sayısı arttıkça süre darboğaza iner; ama her parça başlatma yükü ekler (V4 bozulur).</div>
+
+  <h3>7. Video hattında çift tampon</h3>
+  <p>Video hattında aşamalar: kare kopyası (\(c\)), ön işleme (\(p\)), çıkarım (\(m\)). İki akış kur: <em>ön işleme akışı</em> kopya ve ön işlemeyi yapar; <em>çıkarım akışı</em> modeli koşar. Kare \(i+1\) hazırlanırken kare \(i\)'nin çıkarımı yürür. Bölüm 6'daki önerme iki aşamayla (\(t_1 = c + p\), \(t_2 = m\)) uygulanır: \(N\) kare için</p>
+  \[ T_N = (c + p) + m + (N-1)\max(c + p,\; m), \qquad T_{\text{seri}} = N(c + p + m). \]
+  <p>Not: ön işleme de SM'lerde koşar. Çıkarım SM'leri doldurursa ikisi aynı birimi paylaşır ve V1 yalnız kopya kısmı için doğrudur. Kazancın garanti olan kısmı, darboğaz GPU'dayken kopyanın gizlenmesidir. CPU işleri GPU'dan yavaş veriyorsa akış kazandırmaz; hat CPU'da tıkanır (Bölüm 8). GPU tarafında çekirdek başına gönderim yükü büyükse ölçülen süre formülün de üstüne çıkar (kodun 7. bölümü).</p>
+  <p><strong>Neden iki tampon yeter?</strong> Ön işleme akışı kare \(i\)'yi tampon \(i \bmod 2\)'ye (tampon 0 ya da tampon 1) yazar. Çıkarım akışı aynı tampondan okur. İki kural gerekir:</p>
+  <ol class="adim">
+    <li><strong>Doluyken oku (RAW).</strong> Çıkarım, tampon dolmadan okumamalı. Ön işleme akışı yazınca <code>ev_hazir[j]</code> kaydeder; çıkarım akışı okumadan önce onu bekler. Bölüm 4'teki önermeden yazma \(\prec\) okuma.</li>
+    <li><strong>Boşken yaz (WAR).</strong> Ön işleme, kare \(i+2\)'yi aynı tampona yazmadan önce çıkarımın kare \(i\)'yi okumayı bitirmesini beklemeli. Çıkarım akışı okuduktan sonra <code>ev_bos[j]</code> kaydeder; ön işleme akışı yazmadan önce onu bekler. Önermeden okuma \(\prec\) yeni yazma.</li>
+  </ol>
+  <p>İki kural birlikte her tamponu "yaz, oku, yaz, oku" sırasına sokar. Tek tamponla ön işleme kare \(i+1\)'i, çıkarım kare \(i\)'yi bitirmeden yazamazdı; örtüşme kalmazdı. İki tamponla bir tampon yazılırken öteki okunur. Şekil 3 elle örneği gösterir.</p>
+<figure>
+<svg viewBox="0 0 640 162" role="img" aria-label="Çift tampon ile ön işleme ve çıkarımın örtüşmesi">
+<defs><marker id="ok04" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="10" y="18">Çift tampon: kopya + ön işleme 2 ms, çıkarım 3 ms, 4 kare</text>
+<text class="kucuk" x="106.0" y="45.0" text-anchor="end">ön işleme akışı</text>
+<text class="kucuk" x="106.0" y="95.0" text-anchor="end">çıkarım akışı</text>
+<rect class="zemin1" x="112.0" y="30.0" width="68.0" height="22.0" rx="3"/><text class="kucuk" x="146.0" y="45.0" text-anchor="middle" style="font-size:10px">k0→tampon 0</text>
+<rect class="zemin1" x="180.0" y="30.0" width="68.0" height="22.0" rx="3"/><text class="kucuk" x="214.0" y="45.0" text-anchor="middle" style="font-size:10px">k1→tampon 1</text>
+<rect class="zemin1" x="282.0" y="30.0" width="68.0" height="22.0" rx="3"/><text class="kucuk" x="316.0" y="45.0" text-anchor="middle" style="font-size:10px">k2→tampon 0</text>
+<rect class="zemin1" x="384.0" y="30.0" width="68.0" height="22.0" rx="3"/><text class="kucuk" x="418.0" y="45.0" text-anchor="middle" style="font-size:10px">k3→tampon 1</text>
+<rect class="zemin2" x="180.0" y="80.0" width="102.0" height="22.0" rx="3"/><text class="kucuk" x="231.0" y="95.0" text-anchor="middle">model(tampon 0)</text>
+<rect class="zemin2" x="282.0" y="80.0" width="102.0" height="22.0" rx="3"/><text class="kucuk" x="333.0" y="95.0" text-anchor="middle">model(tampon 1)</text>
+<rect class="zemin2" x="384.0" y="80.0" width="102.0" height="22.0" rx="3"/><text class="kucuk" x="435.0" y="95.0" text-anchor="middle">model(tampon 0)</text>
+<rect class="zemin2" x="486.0" y="80.0" width="102.0" height="22.0" rx="3"/><text class="kucuk" x="537.0" y="95.0" text-anchor="middle">model(tampon 1)</text>
+<path class="cizgi" d="M282.0,80 L282.0,56" marker-end="url(#ok04)"/>
+<path class="cizgi" d="M384.0,80 L384.0,56" marker-end="url(#ok04)"/>
+<path class="cizgi" d="M180.0,52 L180.0,78" marker-end="url(#ok04)"/>
+<path class="cizgi" d="M248.0,52 L248.0,78" marker-end="url(#ok04)"/>
+<text class="kucuk soluk" x="388.0" y="70" text-anchor="start">ev_bos: tampon boşaldı</text>
+<text class="kucuk soluk" x="115.4" y="70" text-anchor="start">ev_hazir</text>
+<path class="eksen" d="M112.0,122 L588.0,122"/>
+<text class="kucuk soluk" x="112.0" y="138" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="180.0" y="138" text-anchor="middle">2</text>
+<text class="kucuk soluk" x="248.0" y="138" text-anchor="middle">4</text>
+<text class="kucuk soluk" x="316.0" y="138" text-anchor="middle">6</text>
+<text class="kucuk soluk" x="384.0" y="138" text-anchor="middle">8</text>
+<text class="kucuk soluk" x="452.0" y="138" text-anchor="middle">10</text>
+<text class="kucuk soluk" x="520.0" y="138" text-anchor="middle">12</text>
+<text class="kucuk soluk" x="588.0" y="138" text-anchor="middle">14</text>
+<text class="kucuk" x="588.0" y="154" text-anchor="end">zaman (ms); seri: 4·(2+3) = 20 ms, hat: 14 ms</text>
+</svg>
+<figcaption>Şekil 3. Çift tampon, \(c + p = 2\) ms, \(m = 3\) ms, 4 kare. Aşağı oklar <code>ev_hazir</code> (tampon doldu), yukarı oklar <code>ev_bos</code> (tampon boşaldı). Kare 2, tampon 0'ın boşalmasını (t = 5) bekler. Darboğaz çıkarım olduğu için ön işleme akışında boşluk vardır; toplam \(2 + 3 + 3\cdot 3 = 14\) ms. Seri 20 ms.</figcaption>
+</figure>
+
+  <h3>8. Çekirdek başlatma yükü</h3>
+  <p>\(n\) küçük çekirdek düşün. CPU'nun bir çekirdeği başlatması \(c_L\), GPU'da yürümesi \(g\) sürsün. Başlatma eşzamansızdır: CPU çekirdeği kuyruğa koyar ve devam eder.</p>
+  <ol class="adim">
+    <li><strong>Kararlı durum.</strong> Çekirdek \(i\), CPU onu başlatmadan önce yürüyemez; GPU'da da çekirdek \(i-1\) bitmeden başlamaz. Bölüm 6'daki iki aşamalı hat (aşama 1: CPU başlatma, aşama 2: GPU yürütme) ile \(T_{\text{eager}} = c_L + g + (n-1)\max(c_L, g) \approx n\max(c_L, g)\). Burada \(g\), GPU tarafının çekirdek başına harcadığı bütün süredir: çekirdeğin kendisi ve sürücü ile GPU'daki gönderim yükü. Çok küçük çekirdekte \(g\), çekirdeğin hesap süresinden çok büyük olabilir; bu etkin değere \(g_{\text{etkin}}\) diyelim.</li>
+    <li><strong>CPU sınırlı durum.</strong> \(c_L &gt; g\) ise \(T_{\text{eager}} \approx n\,c_L\). GPU her çekirdek arasında \(c_L - g\) kadar boş kalır (Şekil 2, üst). GPU'yu hızlandırmak süreyi değiştirmez.</li>
+    <li><strong>Graf.</strong> CPU tek bir graf başlatması yapar: \(c_G\). Çekirdekler GPU'da arka arkaya yürür; aralarında küçük bir boşluk \(\delta\) kalır. \(T_{\text{graf}} \approx c_G + n(g + \delta)\).</li>
+    <li><strong>Kazanç.</strong> Büyük \(n\) için \(T_{\text{eager}} / T_{\text{graf}} \approx \max(c_L, g) / (g + \delta)\). \(g\) büyükse (büyük batch, büyük çekirdek) oran 1'e yaklaşır; graf ancak küçük çekirdeklerde kazandırır.</li>
+  </ol>
+  <p>Bu, küçük batch'te CPU'nun neden darboğaz olduğunu açıklar. Python'da her PyTorch işlemi ayrıca dağıtım (dispatch) yükü ekler; \(c_L\) çıplak CUDA başlatmasından büyüktür.</p>
+
+  <h3>9. CUDA Graphs: yakalama, örnekleme, yeniden oynatma</h3>
+  <p>Programming Guide §4.2: graf, yürütülmesinden ayrı tanımlanır; kurulumun büyük kısmı önceden yapıldığı için CPU başlatma maliyeti akışa göre düşer. Graf ile iş verme üç aşamadır: tanım (definition), örnekleme (instantiation), yürütme (execution).</p>
+  <ol class="adim">
+    <li><strong>Tanım.</strong> Graf, düğümleri (çekirdek, kopya, bellek ayarı) ve kenarları (bağımlılık) olan bir yönlü çevrimsiz graftır. İki yolla kurulur: düğümleri API ile tek tek ekleyerek ya da <strong>akış yakalama</strong> (stream capture) ile. <code>cudaStreamBeginCapture(s)</code> ile <code>cudaStreamEndCapture(s, &amp;graf)</code> arasında akışa verilen işler yürütülmez; grafa kaydedilir.</li>
+    <li><strong>Örnekleme.</strong> <code>cudaGraphInstantiate(&amp;gexec, graf, ...)</code> grafı denetler ve yürütülebilir graf (<code>cudaGraphExec_t</code>) üretir. Kurulum maliyeti burada bir kez ödenir.</li>
+    <li><strong>Yürütme.</strong> <code>cudaGraphLaunch(gexec, s)</code> bütün grafı tek çağrıyla akışa koyar. İstenen kadar tekrarlanır.</li>
+  </ol>
+  <p><strong>Yakalama kuralları (§4.2).</strong> Yakalanan bir akışı eşzamanlamak ya da durumunu sorgulamak geçersizdir. Bağlamdaki bir akış yakalanırken, bloksuz yaratılmamış akışlar varken eski varsayılan akışı kullanmak geçersizdir. Akışlar arası bağımlılık <code>cudaEventRecord</code> ve <code>cudaStreamWaitEvent</code> ile yakalanabilir; çatallanan akışlar <code>cudaStreamEndCapture</code>'dan önce asıl akışa yeniden katılmalıdır.</p>
+  <p><strong>Sabit adres ve sabit şekil koşulu.</strong> Yakalama sırasında her çekirdek düğümü, parametrelerini o anki değerleriyle kaydeder: ızgara ve blok boyutu, işaretçiler (bellek adresleri), skaler argümanlar. Yeniden oynatma bu değerleri aynen kullanır. Sonuçlar:</p>
+  <ul>
+    <li>Girdi her oynatmada <em>aynı adreste</em> olmalı. Yeni veri bu adrese kopyalanır (<code>statik_giris.copy_(yeni)</code>). Python adını yeni tensöre bağlamak grafı değiştirmez (kodun 10. bölümü).</li>
+    <li>Şekil sabit olmalı. Batch boyutu değişirse ızgara boyutu ve bellek boyutu değişir; yeni şekil için ayrı graf yakalanır.</li>
+    <li>Graf içi dallanma CPU'da karar verilerek yapılamaz; yakalama sırasında alınan dal kaydedilir.</li>
+  </ul>
+  <p>Programming Guide §4.2 grafı yeniden örneklemeden güncellemeye de izin verir: <code>cudaGraphExecUpdate</code> ile düğüm parametreleri (çekirdek parametreleri, bellek adresleri) değişebilir; ama güncelleyen grafın topolojisi özgün grafla aynı olmalıdır. Güncelleme sonraki başlatmada etkili olur. PyTorch'un <code>CUDAGraph</code> sınıfı bu yolu kullanmaz; sabit adres kuralını uygular.</p>
+  <p>Aynı akışın CUDA C++ biçimi aşağıdadır. <strong>Bu makinede çalıştırılmadı</strong>: <code>nvcc</code> kurulu değil. Derleme komutu: <code>nvcc -O2 -o graf graf.cu</code>. Eşdeğeri bu makinede PyTorch ile kodun 8. ve 9. bölümünde ölçüldü.</p>
+<pre><code>// graf.cu — n küçük çekirdeği yakala, örnekle, oynat (bu makinede derlenmedi: nvcc yok)
+__global__ void artir(float* x) { x[0] += 1.0f; }
+
+int main() {
+    float* x;  cudaMalloc(&amp;x, sizeof(float));  cudaMemset(x, 0, sizeof(float));
+    cudaStream_t s;  cudaStreamCreateWithFlags(&amp;s, cudaStreamNonBlocking);   // bloksuz akış
+    cudaGraph_t graf;  cudaGraphExec_t gexec;
+
+    cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal);   // 1. tanım: yakalamayı başlat
+    for (int i = 0; i &lt; 2000; ++i) artir&lt;&lt;&lt;1, 1, 0, s&gt;&gt;&gt;(x);   //    çekirdekler çalışmaz, kaydedilir
+    cudaStreamEndCapture(s, &amp;graf);                           //    graf hazır
+
+    cudaGraphInstantiate(&amp;gexec, graf, 0);                    // 2. örnekleme (CUDA 12+ imzası)
+    cudaGraphLaunch(gexec, s);                                // 3. yürütme: 2000 çekirdek, tek çağrı
+    cudaStreamSynchronize(s);
+
+    cudaGraphExecDestroy(gexec);  cudaGraphDestroy(graf);
+    cudaStreamDestroy(s);  cudaFree(x);
+    return 0;
+}</code></pre>
+
+  <h3>10. PyTorch'ta CUDA Graphs</h3>
+  <p>PyTorch iki arayüz verir (CUDA semantics, "CUDA Graphs" bölümü):</p>
+  <ul>
+    <li><strong><code>torch.cuda.CUDAGraph</code></strong>: graf nesnesi. <code>replay()</code> grafı oynatır.</li>
+    <li><strong><code>torch.cuda.graph(g)</code></strong>: bağlam yöneticisi. İçinde verilen CUDA işini yakalar. Yakalanan akışa verilen iş GPU'da çalışmaz; kaydedilir. Çıkışta graf örneklenir.</li>
+    <li><strong><code>torch.cuda.make_graphed_callables</code></strong>: verilen her fonksiyon ya da modül için ileri ve geri geçişi ayrı graflar olarak yakalar. Modelin yalnız yakalanabilen parçasını grafa almak (kısmi yakalama) için kullanılır.</li>
+  </ul>
+  <p>Belgenin kuralları ve gerekçeleri:</p>
+  <ol class="adim">
+    <li><strong>Isınma yan akışta yapılmalı.</strong> Yakalamadan önce birkaç eager çağrı yapılır. cuDNN algoritma seçimi, bellek ayırma gibi bir kerelik işler yakalamaya girmez.</li>
+    <li><strong>Girdi ve çıktı tensörleri yaşamalı.</strong> Yakalamada kullanılan girdi ve çıktı tensörlerine uzun ömürlü başvuru tutulur. Oynatma aynı adresleri kullanır.</li>
+    <li><strong>CPU-GPU eşzamanlaması yasak.</strong> <code>.item()</code> gibi CPU'yu GPU ile eşzamanlayan işlemler yasaktır (Bölüm 9'daki yakalama kuralı).</li>
+    <li><strong>Dinamik şekil ve dinamik denetim akışı yasak.</strong> Veriye bağlı dal için belge <code>torch.cond()</code>'u gösterir.</li>
+    <li><strong>Bellek havuzu.</strong> Yakalama sırasında ayrılan bellek grafa özel bir havuzdan gelir. Havuz, <code>CUDAGraph</code> nesnesi ve yakalamada yaratılan bütün tensörler kapsam dışına çıkana kadar yaşar.</li>
+  </ol>
+  <p>Belgenin özeti: grafı oynatmak, eager çalışmanın dinamik esnekliğini çok daha düşük CPU yükü karşılığında bırakır.</p>
+
+  <h3>11. <code>torch.compile</code> "reduce-overhead" ve CUDA Graphs</h3>
+  <p><code>torch.compile</code>'ın modlarını Aşama 3, Ders 0028 anlattı (<a href="../../asama-3/lessons/0028-performans-torch-compile.html">Bölüm 8</a>). Bağlantı şudur: <code>torch.compile</code> API belgesine (sürüm 2.15) göre <code>mode="reduce-overhead"</code>, Python yükünü CUDA graflarıyla azaltır ve küçük batch'lerde işe yarar. Bedeli daha çok bellektir. Yük azaltmanın her durumda çalışması garanti edilmez: yalnız girdisini değiştirmeyen (mutate etmeyen), yalnız CUDA işinden oluşan graflarda uygulanır; uygulanmadığı yerler <code>TORCH_LOGS=perf_hints</code> ile görülür. <code>mode="max-autotune"</code> da GPU'da CUDA graflarını varsayılan olarak açar.</p>
+  <p>Yani "reduce-overhead", bu derste elle yaptığımız işi (ısınma, yakalama, sabit tampona kopya, oynatma) derleyiciye yaptırır. Aşama 3, Ders 0028'de bu makinede Inductor arka ucunun Triton olmadan çalışmadığı görüldü. Kodun 11. bölümü yalnız CUDA graf sarmalayıcısını kullanan <code>backend="cudagraphs"</code>'ı dener.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Örnek 1: dört parçalık hat</h3>
+  <p>\(n = 4\) parça. Parça başına \(h = 2\) ms, \(k = 3\) ms, \(d = 2\) ms.</p>
+  <ul>
+    <li><strong>Seri.</strong> \(T_{\text{seri}} = n(h + k + d) = 4 \cdot 7 = 28\) ms.</li>
+    <li><strong>İki kopya motoru.</strong> \(\max(h,k,d) = 3\). \(T_4 = 2 + 3 + 2 + (4-1)\cdot 3 = 7 + 9 = 16\) ms. Hızlanma \(28/16 = 1{,}75\).</li>
+    <li><strong>Özyinelemeyle denetim.</strong> \(F(i,1) = 2i\): 2, 4, 6, 8. \(F(1,2) = 2 + 3 = 5\); \(F(2,2) = \max(5, 4) + 3 = 8\); \(F(3,2) = \max(8, 6) + 3 = 11\); \(F(4,2) = \max(11, 8) + 3 = 14\). \(F(1,3) = 5 + 2 = 7\); \(F(2,3) = \max(7, 8) + 2 = 10\); \(F(3,3) = \max(10, 11) + 2 = 13\); \(F(4,3) = \max(13, 14) + 2 = 16\). Formülle aynı: 16 ms. Şekil 1'in orta satırı bu sayılardır.</li>
+    <li><strong>Tek kopya motoru, alt sınırlar.</strong> Motor yükü \(n(h+d) = 4 \cdot 4 = 16\). Hesap yolu \(h + nk + d = 2 + 12 + 2 = 16\). \(T \ge 16\) ms.</li>
+    <li><strong>Tek motor, genişlik önce (Önerme B).</strong> Motor: H1 [0, 2], H2 [2, 4], H3 [4, 6], H4 [6, 8]. SM: K1 [2, 5], K2 [\(\max(5, 4)\), 8], K3 [8, 11], K4 [11, 14]. Motor D'lere 8'de geçer: D1 [\(\max(8, 5)\), 10], D2 [\(\max(10, 8)\), 12], D3 [\(\max(12, 11)\), 14], D4 [\(\max(14, 14)\), 16]. Toplam 16 ms. Formül: \(\max(16,\; 2+12+2,\; 2+3+8,\; 8+3+2) = \max(16, 16, 13, 13) = 16\). Koşul \(k = 3 \le (n-1)\min(h,d) = 6\) sağlanır; süre alt sınıra eşit. Şekil 1'in alt satırı.</li>
+    <li><strong>Tek motor, derinlik önce (Önerme A).</strong> Motor kuyruğu H1, D1, H2, D2, … Her parça öncekini bekler: \(4 \cdot 7 = 28\) ms, seri ile aynı.</li>
+    <li><strong>Tek motor, başka bir kural.</strong> "Motor boşalınca hazır D2H varsa önce onu yap" kuralı (kodda <code>greedy_1motor</code>): H1 [0, 2], H2 [2, 4], H3 [4, 6], D1 [6, 8], D2 [8, 10], H4 [10, 12], D3 [12, 14], D4 [15, 17]. Toplam 17 ms. H4 geç başladığı için K4 [12, 15] gecikir; motor 14-15 arası boş kalır. Sezgisel kural en iyisi değildir.</li>
+  </ul>
+  <h3>Örnek 2: başlatma yükü</h3>
+  <p>\(n = 2000\) çekirdek, \(c_L = 5\) µs, \(g = 2\) µs, \(c_G = 50\) µs, \(\delta = 1\) µs (varsayım).</p>
+  <ul>
+    <li>Eager: \(T = c_L + g + (n-1)\max(c_L, g) = 5 + 2 + 1999 \cdot 5 = 10\,002\) µs \(\approx 10{,}0\) ms. GPU'nun meşgul olduğu süre \(n g = 4\) ms; GPU zamanın %40'ında çalışır.</li>
+    <li>Graf: \(T \approx 50 + 2000 \cdot (2 + 1) = 6\,050\) µs \(\approx 6{,}05\) ms.</li>
+    <li>Kazanç: \(10{,}0 / 6{,}05 \approx 1{,}65\). Formül \(\max(c_L,g)/(g+\delta) = 5/3 \approx 1{,}67\) (büyük \(n\) sınırı).</li>
+  </ul>
+  <h3>Örnek 3: çift tampon</h3>
+  <p>\(N = 4\) kare, \(c + p = 2\) ms, \(m = 3\) ms. Seri: \(4 \cdot 5 = 20\) ms. Hat: \(2 + 3 + 3 \cdot \max(2, 3) = 14\) ms. Hızlanma \(20/14 \approx 1{,}43\). Şekil 3: kare 2 tampon 0'a ancak \(t = 5\)'te yazılabilir, çünkü tampon 0'ı okuyan çıkarım \(t = 5\)'te biter. Bu bekleme süreyi uzatmaz; darboğaz zaten çıkarımdır.</p>
+  <p>Kodun 4. bölümü Örnek 1'in sayılarını aynen üretir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod</h2>
+  <p>Dosya: <code>asama-8/kod/0004_akislar_cuda_graphs.py</code>. Ortam: <code>asama-8/.venv-gpu</code> (Python 3.12, torch 2.15.0+cu132, CuPy 14.2.0). Çekirdekler CuPy <code>RawModule</code> ile NVRTC'de derlenir; <code>nvcc</code> gerekmez. Çalıştırma komutu (tek GPU süreci ve bellek kapısı için):</p>
+<pre><code>python araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe asama-8/kod/0004_akislar_cuda_graphs.py</code></pre>
+  <p>Bölümlerin ne yaptığı:</p>
+  <ul>
+    <li><strong>1.</strong> <code>cudaDeviceProp</code> alanlarını okur: <code>asyncEngineCount</code> (üçüncü koşul) ve <code>concurrentKernels</code>.</li>
+    <li><strong>2.</strong> <code>bekle</code> çekirdeği <code>clock64()</code> ile verilen sayıda saat vuruşu bekler. Önce 1 ms'nin kaç vuruş olduğunu ölçer, sonra ~20 ms'lik iki çekirdeği iki akışa verir. Üç durum: bloklu akışlar; araya eski varsayılan akışta (<code>cp.cuda.Stream.null</code>) boş çekirdek; bloksuz akışlar. Son satır aynı deneyi <code>torch.cuda.Stream</code> ile yapar (<code>cp.cuda.ExternalStream</code>, PyTorch akışının işaretçisini sarar).</li>
+    <li><strong>3.</strong> Üretici-tüketici: <code>wait_event</code> yokken ve varken <code>y</code> değeri.</li>
+    <li><strong>4.</strong> Elle örnek 1: formül, alt sınır, açgözlü çizelge.</li>
+    <li><strong>5.</strong> 256 MiB veri, 8 parça (32 MiB). Önce tüm dizi için \(t_H, t_K, t_D\), sonra tek parça için \(h, k, d\) olaylarla ölçülür. Sonra sekiz deney: 1 akış (seri); kopya akışı ve hesap akışı (2 akış), derinlik önce ve genişlik önce; parça başına bir akış (8 akış), derinlik önce ve genişlik önce; üç aşama akışı (3 akış), derinlik önce ve genişlik önce; sayfalı bellekle 3 akış genişlik önce. Her parçanın altı olayı (aşama başı ve sonu) Şekil 4'ü çizer. Doğruluk: ilk 4096 eleman CPU'ya alınıp ayrı hesapla karşılaştırılır. Eşik: 2 ve 3 akış genişlik önce süresi, Önerme B formülünün %10 içinde. Hızlanma (seri / genişlik önce) da yazılır, ama eşik ona bağlanmaz: paylaşımlı GPU'da kopya hızı oynar.</li>
+    <li><strong>6.</strong> <code>wait_stream</code> ve <code>record_stream</code> kalıbı; yan akış toplamı varsayılan akış toplamına eşit olmalı.</li>
+    <li><strong>7.</strong> 16 kare 2160×3840×3 uint8 (4K, sayfa kilitli), ön işleme (HWC→NCHW, /255, 384×640'a yeniden boyutlama, normalleştirme), daha geniş bir CNN (64-256 kanal). Önce kare başına \(c, p, m\) ölçülür ve formül hesaplanır. Sonra seri hat ile çift tampon; CPU'nun işleri verme süresi de yazılır. İki hattın çıktısı aynı olmalı.</li>
+    <li><strong>8.</strong> 2000 tane <code>x.add_(1)</code>: eager CPU ve GPU süresi; aynı dizi CUDA Graph ile. \(x = 2000\) doğruluk denetimidir.</li>
+    <li><strong>9.</strong> Aynı küçük CNN, 224×224, batch 1, 8, 32: eager ve graf gecikmesi (istek başına, <code>synchronize</code> dahil, 200 ölçüm medyanı). Graf çıktısı yeni girdide eager çıktısıyla karşılaştırılır. Eşik: batch 1 hızlanması &gt; 1,5.</li>
+    <li><strong>10.</strong> Sabit adres: adı yeniden bağlamak ile <code>copy_</code>.</li>
+    <li><strong>11.</strong> <code>torch.compile(backend="cudagraphs")</code> ve <code>mode="reduce-overhead"</code>.</li>
+    <li><strong>12.</strong> Yakalamada <code>.item()</code> hatası. En sondadır, çünkü hata CUDA bağlamını bozar; sonraki bir CUDA çağrısı denetlenir.</li>
+  </ul>
+<pre><code>"""Ders 0004 — Akışlar, eşzamansız kopya ve CUDA Graphs.
+
+Bölümler:
+  1. Cihaz bilgisi: kopya motoru sayısı (asyncEngineCount), eşzamanlı çekirdek desteği
+  2. Varsayılan akışın eşzamanlayıcı davranışı (CuPy, bekleme çekirdeği)
+  3. Olay ile akışlar arası bağımlılık: bekleme yokken yarış, varken doğru sonuç
+  4. Elle örnek: 4 parça, h = 2, k = 3, d = 2 ms için hat süresi formülü
+  5. Parça parça kopya + hesap örtüşmesi: tek akış, 2, 3 ve 8 akış, derinlik önce ve genişlik önce sırası, sayfalı bellek
+  6. PyTorch akış API'si: wait_stream ve record_stream
+  7. Video hattı (4K kare): çift tampon ile ön işleme ve çıkarımın örtüşmesi
+  8. Çekirdek başlatma yükü: 2000 küçük çekirdek, eager ve CUDA Graph
+  9. Küçük CNN'i CUDA Graph ile yakala: batch 1, 8, 32 gecikme
+ 10. Sabit adres koşulu
+ 11. torch.compile ile CUDA Graphs (backend="cudagraphs", mode="reduce-overhead")
+ 12. Yakalama sırasında yasak işlem (.item()); en sonda, çünkü bağlamı bozar
+GPU gerekir. Çalıştırma: araclar/gpu_calistir.py ile. Tohum sabit. Birkaç dakikadan kısa.
+"""
+import statistics
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")                      # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import torch                               # CUDA DLL'leri önce torch'tan gelsin
+import torch.nn as nn
+import torch.nn.functional as F
+import cupy as cp
+
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+torch.manual_seed(0)                       # tohum sabit
+cihaz = torch.device("cuda")
+
+
+def ms_olc(fn, tekrar=5):
+    """fn'i tekrar kez çalıştırır; her seferin süresini CUDA olaylarıyla (ms) ölçer, medyanı döndürür."""
+    sureler = []
+    for _ in range(tekrar):
+        bas = torch.cuda.Event(enable_timing=True)
+        bit = torch.cuda.Event(enable_timing=True)
+        torch.cuda.synchronize()
+        bas.record()
+        fn()
+        bit.record()
+        torch.cuda.synchronize()
+        sureler.append(bas.elapsed_time(bit))
+    return statistics.median(sureler)
+
+
+# ---------------------------------------------------------------- 1
+print("=== 1. Cihaz bilgisi ===")
+p = cp.cuda.runtime.getDeviceProperties(0)
+print("GPU:", torch.cuda.get_device_name(0), "| hesap yeteneği", f"{p['major']}.{p['minor']}",
+      "| SM:", p["multiProcessorCount"])
+print("asyncEngineCount (kopya motoru):", p["asyncEngineCount"], "| concurrentKernels:", p["concurrentKernels"],
+      "| L2:", p["l2CacheSize"] // 2**20, "MiB")
+print("torch", torch.__version__, "| CuPy", cp.__version__)
+
+# ---------------------------------------------------------------- 2
+print("\n=== 2. Varsayılan akış eşzamanlar (CuPy, iki 20 ms'lik bekleme çekirdeği) ===")
+kaynak = r"""
+extern "C" __global__ void bekle(long long dongu, int* bayrak, int deger) {
+    long long bas = clock64();                     // SM saat sayacı
+    while (clock64() - bas &lt; dongu) { }           // dongu kadar saat vuruşu bekle
+    if (threadIdx.x == 0 &amp;&amp; blockIdx.x == 0) bayrak[0] = deger;   // sonra bayrağa yaz
+}
+extern "C" __global__ void kopyala(const int* x, int* y) { y[0] = x[0]; }
+extern "C" __global__ void bos() { }
+"""
+modul = cp.RawModule(code=kaynak)
+k_bekle = modul.get_function("bekle")
+k_kopyala = modul.get_function("kopyala")
+k_bos = modul.get_function("bos")
+bayrak = cp.zeros(1, dtype=cp.int32)
+cop = cp.zeros(1, dtype=cp.int32)
+
+# ayar: 1 ms kaç saat vuruşu? (10^7 vuruşluk çekirdeği ölç)
+k_bekle((1,), (32,), (cp.int64(10_000_000), cop, cp.int32(0)))
+cp.cuda.Device().synchronize()
+t0 = time.perf_counter()
+k_bekle((1,), (32,), (cp.int64(10_000_000), cop, cp.int32(0)))
+cp.cuda.Device().synchronize()
+vurus_ms = 10_000_000 / ((time.perf_counter() - t0) * 1e3)
+D20 = cp.int64(int(20 * vurus_ms))                 # yaklaşık 20 ms
+print(f"ölçülen saat: {vurus_ms / 1e3:.0f} MHz")
+
+
+def iki_akis(bloklu, arada_varsayilan):
+    sA = cp.cuda.Stream(non_blocking=not bloklu)
+    sB = cp.cuda.Stream(non_blocking=not bloklu)
+    cp.cuda.Device().synchronize()
+    t = time.perf_counter()
+    k_bekle((1,), (32,), (D20, cop, cp.int32(0)), stream=sA)
+    if arada_varsayilan:
+        k_bos((1,), (1,), (), stream=cp.cuda.Stream.null)   # eski (legacy) varsayılan akış
+    k_bekle((1,), (32,), (D20, cop, cp.int32(0)), stream=sB)
+    cp.cuda.Device().synchronize()
+    return (time.perf_counter() - t) * 1e3
+
+
+iki_akis(True, False)                               # ısınma
+for bloklu, arada in [(True, False), (True, True), (False, True)]:
+    ad = "bloklu " if bloklu else "bloksuz"
+    print(f"akışlar {ad} | arada varsayılan akışta boş çekirdek: {str(arada):5s} -&gt; "
+          f"{iki_akis(bloklu, arada):5.1f} ms")
+# torch.cuda.Stream() bloklu mu? Aynı deneyi PyTorch akışlarıyla yap (CuPy ExternalStream ile sar)
+tA, tB = torch.cuda.Stream(), torch.cuda.Stream()
+sA, sB = cp.cuda.ExternalStream(tA.cuda_stream), cp.cuda.ExternalStream(tB.cuda_stream)
+cp.cuda.Device().synchronize()
+t = time.perf_counter()
+k_bekle((1,), (32,), (D20, cop, cp.int32(0)), stream=sA)
+k_bos((1,), (1,), (), stream=cp.cuda.Stream.null)
+k_bekle((1,), (32,), (D20, cop, cp.int32(0)), stream=sB)
+cp.cuda.Device().synchronize()
+print(f"torch.cuda.Stream ikilisi | arada varsayılan akışta boş çekirdek: True  -&gt; "
+      f"{(time.perf_counter() - t) * 1e3:5.1f} ms")
+
+# ---------------------------------------------------------------- 3
+print("\n=== 3. Olay ile bağımlılık (cudaStreamWaitEvent) ===")
+for bekle_olay in [False, True]:
+    sA = cp.cuda.Stream(non_blocking=True)
+    sB = cp.cuda.Stream(non_blocking=True)
+    x = cp.zeros(1, dtype=cp.int32)
+    y = cp.full(1, -1, dtype=cp.int32)
+    cp.cuda.Device().synchronize()
+    k_bekle((1,), (32,), (D20, x, cp.int32(42)), stream=sA)   # üretici: 20 ms sonra x = 42
+    olay = cp.cuda.Event()
+    olay.record(sA)
+    if bekle_olay:
+        sB.wait_event(olay)                                    # tüketici akışı olayı bekler
+    k_kopyala((1,), (1,), (x, y), stream=sB)                   # tüketici: y = x
+    cp.cuda.Device().synchronize()
+    print(f"wait_event: {str(bekle_olay):5s} -&gt; y = {int(y[0]):2d} (beklenen 42)")
+
+# ---------------------------------------------------------------- 4
+print("\n=== 4. Elle örnek: hat süresi formülü ===")
+
+
+def hat_suresi(h, k, d, n):
+    """2 kopya motoru (H2D ve D2H ayrı): n parça, parça başına h, k, d ms. Kesin formül."""
+    return h + k + d + (n - 1) * max(h, k, d)
+
+
+def alt_sinir_1motor(h, k, d, n):
+    """1 kopya motoru: H2D ve D2H aynı motoru paylaşır. Kaynak yükünden alt sınır."""
+    return max(n * (h + d), h + n * k + d)
+
+
+def greedy_1motor(h, k, d, n):
+    """1 motor için açgözlü çizelge: motor boşalınca hazır olan en eski kopyayı yapar (önce H2D)."""
+    motor = sm = 0.0
+    h_bit, k_bit = [None] * n, [None] * n
+    yapilan_h = yapilan_d = 0
+    while yapilan_d &lt; n:
+        # hesap: H2D'si bitmiş, sırası gelen parçaları SM'e ver
+        for i in range(n):
+            if h_bit[i] is not None and k_bit[i] is None and (i == 0 or k_bit[i - 1] is not None):
+                sm = max(sm, h_bit[i]) + k
+                k_bit[i] = sm
+        hazir_d = yapilan_d &lt; yapilan_h and k_bit[yapilan_d] is not None and k_bit[yapilan_d] &lt;= motor
+        if yapilan_h &lt; n and not hazir_d:
+            motor += h
+            h_bit[yapilan_h] = motor
+            yapilan_h += 1
+        else:
+            motor = max(motor, k_bit[yapilan_d]) + d
+            yapilan_d += 1
+    return motor
+
+
+def genislik_1motor(h, k, d, n):
+    """1 motor, kopyalar verildiği sırayla (FIFO): önce H1..Hn, sonra D1..Dn. Ders, Bölüm 6."""
+    return max(n * (h + d), h + n * k + d, h + k + n * d, n * h + k + d)
+
+
+h, k, d, n = 2.0, 3.0, 2.0, 4
+print("seri (tek akış):", n * (h + k + d), "ms")
+print("hat, 2 kopya motoru (formül):", hat_suresi(h, k, d, n), "ms")
+print("hat, 1 kopya motoru: alt sınır", alt_sinir_1motor(h, k, d, n), "ms | açgözlü çizelge",
+      greedy_1motor(h, k, d, n), "ms | genişlik önce", genislik_1motor(h, k, d, n), "ms")
+
+# ---------------------------------------------------------------- 5
+print("\n=== 5. Kopya + hesap örtüşmesi (64 Mi float32 = 256 MiB) ===")
+N, PARCA, TUR = 64 * 2**20, 8, 24          # TUR: hesap çekirdeğinde sin_ tekrarı
+xh_sabit = torch.randn(N).pin_memory()     # sayfa kilitli (pinned) kaynak
+yh_sabit = torch.empty(N).pin_memory()
+xh_sayfali = xh_sabit.clone()              # sayfalı (pageable) kopya
+yh_sayfali = torch.empty(N)
+xg = torch.empty(N, device=cihaz)
+yg = torch.empty(N, device=cihaz)
+
+
+def hesap(a, b):
+    """b = sin^TUR(a): bellek sınırlı, yerinde çalışan TUR çekirdek."""
+    torch.sin(a, out=b)
+    for _ in range(TUR - 1):
+        b.sin_()
+
+
+M = N // PARCA                              # parça boyu: 8 Mi eleman = 32 MiB
+tH = ms_olc(lambda: xg.copy_(xh_sabit, non_blocking=True))
+tK = ms_olc(lambda: hesap(xg, yg))
+tD = ms_olc(lambda: yh_sabit.copy_(yg, non_blocking=True))
+print(f"tüm dizi : H2D {tH:.2f} ms ({4 * N / tH / 1e6:.1f} GB/s) | hesap {tK:.2f} ms | "
+      f"D2H {tD:.2f} ms ({4 * N / tD / 1e6:.1f} GB/s)")
+# tek parçanın süreleri (h, k, d): 32 MiB'lik parça L2'ye sığar, hesap parçada daha hızlıdır
+h = ms_olc(lambda: xg[:M].copy_(xh_sabit[:M], non_blocking=True))
+k = ms_olc(lambda: hesap(xg[:M], yg[:M]))
+d = ms_olc(lambda: yh_sabit[:M].copy_(yg[:M], non_blocking=True))
+print(f"tek parça: h = {h:.3f} ms | k = {k:.3f} ms | d = {d:.3f} ms  (8k = {8 * k:.2f} ms &lt; hesap {tK:.2f} ms)")
+
+zaman = {}                                  # Şekil için olay zamanları
+
+
+def hat(xh, yh, duzen, sira="derinlik", kaydet=None):
+    """PARCA parçalık kopya-hesap-kopya hattı.
+    duzen="tek"  : her şey tek akışta (seri).
+    duzen="iki"  : iki akış: kopya akışı (H2D ve D2H), hesap akışı; olaylarla bağlı.
+    duzen="parca": her parça kendi akışında (8 akış).
+    duzen="asama": üç akış: H2D akışı, hesap akışı, D2H akışı; olaylarla bağlı.
+    sira="derinlik": parça parça verilir (H1 K1 D1 H2 ...).
+    sira="genislik": aşama aşama verilir (H1..H8, K1..K8, D1..D8)."""
+    if duzen == "tek":
+        tek = torch.cuda.Stream()
+        akis = lambda i, j: tek                                      # noqa: E731
+    elif duzen == "iki":
+        akislar = [torch.cuda.Stream() for _ in range(2)]
+        akis = lambda i, j: akislar[j % 2]                           # noqa: E731  (H2D, D2H -&gt; 0; hesap -&gt; 1)
+    elif duzen == "parca":
+        akislar = [torch.cuda.Stream() for _ in range(PARCA)]
+        akis = lambda i, j: akislar[i]                               # noqa: E731
+    else:
+        akislar = [torch.cuda.Stream() for _ in range(3)]
+        akis = lambda i, j: akislar[j]                               # noqa: E731
+    ana = torch.cuda.current_stream()
+    bas = torch.cuda.Event(enable_timing=True)
+    bit = torch.cuda.Event(enable_timing=True)
+    # e[i] = [H başı, H sonu, K başı, K sonu, D başı, D sonu]
+    e = [[torch.cuda.Event(enable_timing=True) for _ in range(6)] for _ in range(PARCA)]
+    sl = [slice(i * M, (i + 1) * M) for i in range(PARCA)]
+    kullanilan = set()
+    torch.cuda.synchronize()
+    bas.record()
+
+    def asama(i, j):                        # parça i'nin aşama j'sini verir
+        s = akis(i, j)
+        if s not in kullanilan:
+            s.wait_stream(ana)              # akış başlangıç olayından sonra başlasın
+            kullanilan.add(s)
+        with torch.cuda.stream(s):
+            if j &gt; 0:
+                s.wait_event(e[i][2 * j - 1])  # önceki aşamanın bitiş olayını bekle (aynı akışta etkisiz)
+            e[i][2 * j].record()
+            if j == 0:
+                xg[sl[i]].copy_(xh[sl[i]], non_blocking=True)    # H2D
+            elif j == 1:
+                hesap(xg[sl[i]], yg[sl[i]])                      # hesap
+            else:
+                yh[sl[i]].copy_(yg[sl[i]], non_blocking=True)    # D2H
+            e[i][2 * j + 1].record()
+
+    sirali = ([(i, j) for i in range(PARCA) for j in range(3)] if sira == "derinlik"
+              else [(i, j) for j in range(3) for i in range(PARCA)])
+    for i, j in sirali:
+        asama(i, j)
+    for s in kullanilan:
+        ana.wait_stream(s)                  # ana akış hepsini beklesin
+    bit.record()
+    torch.cuda.synchronize()
+    if kaydet is not None:
+        zaman[kaydet] = (duzen, [[bas.elapsed_time(x) for x in e[i]] for i in range(PARCA)])
+    return bas.elapsed_time(bit)
+
+
+def medyan(fn, tekrar=7):
+    fn()                                    # ısınma
+    return statistics.median(fn() for _ in range(tekrar))
+
+
+deneyler = [("1 akış (seri)", xh_sabit, yh_sabit, "tek", "derinlik"),
+            ("2 akış, derinlik önce", xh_sabit, yh_sabit, "iki", "derinlik"),
+            ("2 akış, genişlik önce", xh_sabit, yh_sabit, "iki", "genislik"),
+            ("8 akış, derinlik önce", xh_sabit, yh_sabit, "parca", "derinlik"),
+            ("8 akış, genişlik önce", xh_sabit, yh_sabit, "parca", "genislik"),
+            ("3 akış, derinlik önce", xh_sabit, yh_sabit, "asama", "derinlik"),
+            ("3 akış, genişlik önce", xh_sabit, yh_sabit, "asama", "genislik"),
+            ("3 akış, genişlik, sayfalı", xh_sayfali, yh_sayfali, "asama", "genislik")]
+sonuc = {}
+for ad, xh, yh, duzen, sira in deneyler:
+    sonuc[ad] = medyan(lambda: hat(xh, yh, duzen, sira))
+    print(f"{ad:26s}: {sonuc[ad]:6.2f} ms")
+sekil_ad = ["1 akış (seri)", "3 akış, derinlik önce", "3 akış, genişlik önce"]
+for ad, xh, yh, duzen, sira in [dn for dn in deneyler if dn[0] in sekil_ad]:
+    hat(xh, yh, duzen, sira)                # ısınma
+    hat(xh, yh, duzen, sira, kaydet=ad)
+dogru = torch.sin(xh_sabit[:4096].to(cihaz))
+for _ in range(TUR - 1):
+    dogru = dogru.sin()
+print("sonuç doğru mu (ilk 4096 eleman, en büyük fark):",
+      f"{(yh_sabit[:4096] - dogru.cpu()).abs().max().item():.1e}")
+print(f"model (h, k, d ölçülen; bu GPU'da motor = {p['asyncEngineCount']}): seri 8(h+k+d) = {PARCA * (h + k + d):.2f} ms | "
+      f"1 motor alt sınır {alt_sinir_1motor(h, k, d, PARCA):.2f} ms | 2 motor formülü {hat_suresi(h, k, d, PARCA):.2f} ms")
+print(f"1 motor, genişlik önce formülü: {genislik_1motor(h, k, d, PARCA):.2f} ms | "
+      f"1 motor, derinlik önce (FIFO): n(h+k+d) = {PARCA * (h + k + d):.2f} ms")
+print(f"hızlanma seri / 3 akış genişlik önce: {sonuc['1 akış (seri)'] / sonuc['3 akış, genişlik önce']:.2f} | "
+      f"seri / 2 akış genişlik önce: {sonuc['1 akış (seri)'] / sonuc['2 akış, genişlik önce']:.2f}")
+formul_B = genislik_1motor(h, k, d, PARCA)
+print(f"ölçülen / Önerme B formülü: 2 akış {sonuc['2 akış, genişlik önce'] / formul_B:.2f} | "
+      f"3 akış {sonuc['3 akış, genişlik önce'] / formul_B:.2f}")
+# eşik: aynı akışlarda yalnız verme sırası değişir (Önerme A ve B); oran &gt; 1.1 olmalı
+for n_akis in [2, 3]:
+    oran = sonuc[f"{n_akis} akış, derinlik önce"] / sonuc[f"{n_akis} akış, genişlik önce"]
+    print(f"{n_akis} akış, derinlik önce / genişlik önce: {oran:.2f}  (eşik &gt; 1.1: {'GEÇTİ' if oran &gt; 1.1 else 'KALDI'})")
+
+# zaman çizelgesi şekli: her satır bir donanım işi (H2D, hesap, D2H)
+fig, eksenler = plt.subplots(3, 1, figsize=(9, 5.6), sharex=True)
+renk = ["#4C72B0", "#DD8452", "#55A868"]
+asama_ad = ["H2D", "hesap", "D2H"]
+for ax, (ad, (duzen, olay)) in zip(eksenler, zaman.items()):
+    for i, t in enumerate(olay):
+        for j in range(3):
+            satir = 0 if duzen == "tek" else j
+            ax.barh(satir, t[2 * j + 1] - t[2 * j], left=t[2 * j], color=renk[j], edgecolor="white",
+                    height=0.8, label=asama_ad[j] if i == 0 else None)
+            if duzen != "tek" and t[2 * j + 1] - t[2 * j] &gt; 0.45:
+                ax.text((t[2 * j] + t[2 * j + 1]) / 2, satir, str(i + 1), ha="center", va="center", fontsize=7)
+    ax.set_yticks([0] if duzen == "tek" else [0, 1, 2])
+    ax.set_yticklabels(["akış"] if duzen == "tek" else ["H2D akışı", "hesap akışı", "D2H akışı"], fontsize=8)
+    ax.set_title(f"{ad}: toplam {max(t[5] for t in olay):.1f} ms", fontsize=10)
+    ax.invert_yaxis()
+tutamak, etiket = eksenler[0].get_legend_handles_labels()
+fig.legend(tutamak, etiket, loc="upper center", fontsize=8, ncol=3, frameon=False)   # gösterge eksen dışında
+eksenler[-1].set_xlabel("zaman (ms, başlangıç olayından); çubuk = olaylar arası süre (bekleme dahil)")
+fig.tight_layout(rect=(0, 0, 1, 0.95))
+fig.savefig(CIKTI / "0004_zaman_cizelgesi.png", dpi=120)
+plt.close(fig)
+del xh_sabit, yh_sabit, xh_sayfali, yh_sayfali, xg, yg
+torch.cuda.empty_cache()
+
+# ---------------------------------------------------------------- 6
+print("\n=== 6. PyTorch: wait_stream ve record_stream ===")
+yan = torch.cuda.Stream()
+A = torch.empty(4096, 4096, device=cihaz).normal_(generator=torch.Generator(cihaz).manual_seed(0))
+beklenen = A.sum().item()
+yan.wait_stream(torch.cuda.current_stream())   # A'nın üretimi bitmeden yan akış başlamasın
+with torch.cuda.stream(yan):
+    toplam = A.sum()
+A.record_stream(yan)                           # A serbest kalınca bellek, yan akışın işi bitene dek tutulur
+del A
+torch.cuda.current_stream().wait_stream(yan)
+print(f"yan akıştaki toplam: {toplam.item():.4f} | varsayılan akıştaki: {beklenen:.4f}")
+
+# ---------------------------------------------------------------- 7
+print("\n=== 7. Video hattı: çift tampon (16 kare, 2160x3840x3 uint8, model girişi 384x640) ===")
+
+
+def kucuk_cnn(kanallar=(32, 32, 64, 64, 128, 128)):
+    katman, c = [], 3
+    for cikis in kanallar:
+        katman += [nn.Conv2d(c, cikis, 3, stride=2 if cikis != c else 1, padding=1, bias=False),
+                   nn.BatchNorm2d(cikis), nn.ReLU(inplace=True)]
+        c = cikis
+    katman += [nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(c, 10)]
+    return nn.Sequential(*katman).to(cihaz).eval()
+
+
+model = kucuk_cnn((64, 64, 128, 128, 256, 256))       # video hattı için daha geniş CNN
+KARE, YUK, GEN = 16, 2160, 3840                       # 4K kare: 24,9 MB
+kareler = [torch.randint(0, 256, (YUK, GEN, 3), dtype=torch.uint8).pin_memory() for _ in range(KARE)]
+cpu_ms = {}                                           # CPU'nun işleri verme süresi
+ort = torch.tensor([0.485, 0.456, 0.406], device=cihaz).view(1, 3, 1, 1)
+ss = torch.tensor([0.229, 0.224, 0.225], device=cihaz).view(1, 3, 1, 1)
+
+
+def on_isle(ham_gpu):
+    x = ham_gpu.permute(2, 0, 1).unsqueeze(0).float().div_(255)            # HWC uint8 -&gt; NCHW float
+    x = F.interpolate(x, size=(384, 640), mode="bilinear", align_corners=False)
+    return (x - ort) / ss
+
+
+@torch.no_grad()
+def seri_hat():
+    t = time.perf_counter()
+    cikislar = []
+    for kare in kareler:                                  # her şey varsayılan akışta, sırayla
+        ham = kare.to(cihaz, non_blocking=True)
+        cikislar.append(model(on_isle(ham)))
+    cpu_ms["seri"] = (time.perf_counter() - t) * 1e3
+    torch.cuda.synchronize()
+    return torch.cat(cikislar)
+
+
+@torch.no_grad()
+def cift_tampon():
+    t = time.perf_counter()
+    on_akis, cik_akis = torch.cuda.Stream(), torch.cuda.Stream()
+    ham = [torch.empty(YUK, GEN, 3, dtype=torch.uint8, device=cihaz) for _ in range(2)]
+    hazir = [torch.empty(1, 3, 384, 640, device=cihaz) for _ in range(2)]
+    ev_hazir = [torch.cuda.Event() for _ in range(2)]     # tampon j dolu
+    ev_bos = [torch.cuda.Event() for _ in range(2)]       # tampon j tüketildi
+    for e in ev_bos:
+        e.record(cik_akis)
+    on_akis.wait_stream(torch.cuda.current_stream())
+    cik_akis.wait_stream(torch.cuda.current_stream())
+    cikislar = []
+    for i, kare in enumerate(kareler):
+        j = i % 2
+        with torch.cuda.stream(on_akis):
+            on_akis.wait_event(ev_bos[j])                 # tampon j boşalmadan üzerine yazma
+            ham[j].copy_(kare, non_blocking=True)
+            hazir[j].copy_(on_isle(ham[j]))
+            ev_hazir[j].record(on_akis)
+        with torch.cuda.stream(cik_akis):
+            cik_akis.wait_event(ev_hazir[j])              # tampon j dolmadan okuma
+            cikislar.append(model(hazir[j]))
+            ev_bos[j].record(cik_akis)
+    torch.cuda.current_stream().wait_stream(cik_akis)
+    cpu_ms["cift"] = (time.perf_counter() - t) * 1e3
+    torch.cuda.synchronize()
+    return torch.cat(cikislar)
+
+
+a, b = seri_hat(), cift_tampon()                         # ısınma + doğruluk
+print(f"iki hattın çıktısı arasındaki en büyük fark: {(a - b).abs().max().item():.1e}")
+t_seri = statistics.median(ms_olc(seri_hat, 1) for _ in range(5))
+t_cift = statistics.median(ms_olc(cift_tampon, 1) for _ in range(5))
+ham0 = kareler[0].to(cihaz)
+with torch.no_grad():
+    hazir0 = on_isle(ham0)
+    c_ = ms_olc(lambda: ham0.copy_(kareler[0], non_blocking=True), 9)
+    p_ = ms_olc(lambda: on_isle(ham0), 9)
+    m_ = ms_olc(lambda: model(hazir0), 9)
+print(f"kare başına GPU süresi: kopya c = {c_:.3f} ms | ön işleme p = {p_:.3f} ms | model m = {m_:.3f} ms")
+print(f"formül: seri N(c+p+m) = {KARE * (c_ + p_ + m_):.1f} ms | hat (c+p)+m+(N-1)max(c+p, m) = "
+      f"{c_ + p_ + m_ + (KARE - 1) * max(c_ + p_, m_):.1f} ms | yalnız kopya gizlenirse N(p+m)+c = {KARE * (p_ + m_) + c_:.1f} ms")
+print(f"seri: {t_seri:.1f} ms ({KARE / t_seri * 1e3:.0f} kare/s) | çift tampon: {t_cift:.1f} ms "
+      f"({KARE / t_cift * 1e3:.0f} kare/s) | hızlanma {t_seri / t_cift:.2f}")
+print(f"CPU'nun işleri verme süresi: seri {cpu_ms['seri']:.1f} ms | çift tampon {cpu_ms['cift']:.1f} ms")
+del kareler, ham0, hazir0
+torch.cuda.empty_cache()
+
+# ---------------------------------------------------------------- 8
+print("\n=== 8. Başlatma yükü: 2000 küçük çekirdek (x.add_(1), tek eleman) ===")
+x = torch.zeros(1, device=cihaz)
+ADET = 2000
+for _ in range(100):
+    x.add_(1)
+torch.cuda.synchronize()
+x.zero_()
+bas, bit = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+torch.cuda.synchronize()
+t0 = time.perf_counter()
+bas.record()
+for _ in range(ADET):
+    x.add_(1)
+t_cpu = (time.perf_counter() - t0) * 1e3
+bit.record()
+torch.cuda.synchronize()
+t_gpu = bas.elapsed_time(bit)
+print(f"eager: CPU'nun 2000 çağrıyı vermesi {t_cpu:.2f} ms ({t_cpu / ADET * 1e3:.2f} us/çekirdek) | "
+      f"GPU süresi {t_gpu:.2f} ms ({t_gpu / ADET * 1e3:.2f} us/çekirdek) | x = {x.item():.0f}")
+
+g = torch.cuda.CUDAGraph()
+yan = torch.cuda.Stream()
+yan.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(yan):                 # ısınma yan akışta (PyTorch belgesi)
+    for _ in range(3):
+        x.add_(1)
+torch.cuda.current_stream().wait_stream(yan)
+with torch.cuda.graph(g):                    # yakalama: çekirdekler çalışmaz, kaydedilir
+    for _ in range(ADET):
+        x.add_(1)
+torch.cuda.synchronize()
+x.zero_()
+g.replay()                                   # ısınma
+torch.cuda.synchronize()
+x.zero_()
+torch.cuda.synchronize()
+t0 = time.perf_counter()
+bas.record()
+g.replay()
+t_cpu_g = (time.perf_counter() - t0) * 1e3
+bit.record()
+torch.cuda.synchronize()
+t_gpu_g = bas.elapsed_time(bit)
+print(f"graf : CPU'nun replay çağrısı {t_cpu_g:.3f} ms | GPU süresi {t_gpu_g:.2f} ms "
+      f"({t_gpu_g / ADET * 1e3:.2f} us/çekirdek) | x = {x.item():.0f}")
+print(f"hızlanma (GPU süresi, eager / graf): {t_gpu / t_gpu_g:.1f}")
+del g
+
+# ---------------------------------------------------------------- 9
+print("\n=== 9. Küçük CNN, 224x224, eager ve CUDA Graph gecikmesi (200 ölçüm medyanı) ===")
+
+
+def gecikme(fn, tekrar=200):
+    for _ in range(20):
+        fn()
+    torch.cuda.synchronize()
+    s = []
+    for _ in range(tekrar):
+        t = time.perf_counter()
+        fn()
+        torch.cuda.synchronize()             # istek başına gecikme: sonuç hazır olana kadar
+        s.append((time.perf_counter() - t) * 1e3)
+    return statistics.median(s)
+
+
+def graf_yakala(model, statik_giris):
+    yan = torch.cuda.Stream()
+    yan.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(yan), torch.no_grad():
+        for _ in range(3):
+            model(statik_giris)
+    torch.cuda.current_stream().wait_stream(yan)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g), torch.no_grad():
+        statik_cikis = model(statik_giris)
+    return g, statik_cikis
+
+
+torch.backends.cudnn.benchmark = False
+model = kucuk_cnn()                          # küçük CNN (32-128 kanal)
+tablo = {}
+for B in [1, 8, 32]:
+    girdi = torch.randn(B, 3, 224, 224, device=cihaz)
+    statik_giris = girdi.clone()
+    g, statik_cikis = graf_yakala(model, statik_giris)
+    with torch.no_grad():
+        beklenen = model(girdi)
+    yeni = torch.randn(B, 3, 224, 224, device=cihaz)
+    statik_giris.copy_(yeni)                 # yeni veri sabit adrese kopyalanır
+    g.replay()
+    with torch.no_grad():
+        fark = (statik_cikis - model(yeni)).abs().max().item()
+
+    def eager():
+        with torch.no_grad():
+            model(girdi)
+
+    def graf():
+        statik_giris.copy_(girdi)
+        g.replay()
+
+    te, tg = gecikme(eager), gecikme(graf)
+    tablo[B] = (te, tg)
+    print(f"B={B:2d}: eager {te:.3f} ms | graf {tg:.3f} ms | hızlanma {te / tg:.2f} | "
+          f"graf-eager çıktı farkı {fark:.1e}")
+    del g, statik_cikis, statik_giris
+print(f"batch 1 hızlanması: {tablo[1][0] / tablo[1][1]:.2f}  (eşik &gt; 1.5: "
+      f"{'GEÇTİ' if tablo[1][0] / tablo[1][1] &gt; 1.5 else 'KALDI'})")
+
+fig, ax = plt.subplots(figsize=(6.5, 3.4))
+xs = range(len(tablo))
+ax.bar([i - 0.2 for i in xs], [v[0] for v in tablo.values()], 0.4, label="eager", color="#4C72B0")
+ax.bar([i + 0.2 for i in xs], [v[1] for v in tablo.values()], 0.4, label="CUDA Graph", color="#DD8452")
+for i, (te, tg) in enumerate(tablo.values()):
+    ax.text(i + 0.2, tg, f"{te / tg:.2f}x", ha="center", va="bottom", fontsize=9)
+ax.set_xticks(list(xs))
+ax.set_xticklabels([f"batch {B}" for B in tablo])
+ax.set_ylabel("gecikme (ms, medyan)")
+ax.set_title("Küçük CNN, 224x224, RTX 5070 Ti", fontsize=10)
+ax.legend()
+fig.tight_layout()
+fig.savefig(CIKTI / "0004_cuda_graph_gecikme.png", dpi=120)
+plt.close(fig)
+
+# ---------------------------------------------------------------- 10
+print("\n=== 10. Sabit adres koşulu ===")
+statik_giris = torch.randn(1, 3, 224, 224, device=cihaz)
+g, statik_cikis = graf_yakala(model, statik_giris)
+yeni = torch.randn(1, 3, 224, 224, device=cihaz)
+with torch.no_grad():
+    hedef = model(yeni)
+statik_giris = yeni                          # YANLIŞ: ad yeni tensöre bağlanır, grafın adresi değişmez
+g.replay()
+print("ad yeniden bağlanınca doğru mu:", torch.allclose(statik_cikis, hedef, atol=1e-5))
+g2_giris = torch.randn(1, 3, 224, 224, device=cihaz)
+g2, g2_cikis = graf_yakala(model, g2_giris)
+g2_giris.copy_(yeni)                         # DOĞRU: veri sabit adrese kopyalanır
+g2.replay()
+print("copy_ ile doğru mu:              ", torch.allclose(g2_cikis, hedef, atol=1e-5))
+del g, g2
+
+# ---------------------------------------------------------------- 11
+print("\n=== 11. torch.compile ve CUDA Graphs ===")
+girdi = torch.randn(1, 3, 224, 224, device=cihaz)
+try:
+    derli = torch.compile(model, backend="cudagraphs")
+    with torch.no_grad():
+        t = time.perf_counter()
+        derli(girdi)
+        torch.cuda.synchronize()
+        print(f"backend='cudagraphs' ilk çağrı {(time.perf_counter() - t) * 1e3:.0f} ms")
+
+        def derlenmis():
+            derli(girdi)
+        print(f"backend='cudagraphs' batch 1 gecikme {gecikme(derlenmis):.3f} ms "
+              f"(eager {tablo[1][0]:.3f}, elle graf {tablo[1][1]:.3f})")
+except Exception as e:                       # noqa: BLE001 — iletiyi göstermek için
+    print("backend='cudagraphs' hata:", type(e).__name__, str(e).splitlines()[0][:90])
+try:
+    torch._dynamo.reset()
+    derli = torch.compile(model, mode="reduce-overhead")
+    with torch.no_grad():
+        derli(girdi)
+    print("mode='reduce-overhead' çalıştı")
+except Exception as e:                       # noqa: BLE001
+    print("mode='reduce-overhead' hata:", type(e).__name__)
+print("\nPNG:", "0004_zaman_cizelgesi.png", "0004_cuda_graph_gecikme.png")
+print("tepe GPU belleği:", f"{torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+
+# ---------------------------------------------------------------- 12
+# En sona konur: yakalamadaki hata CUDA bağlamını bozar, sonraki CUDA çağrıları da hata verir.
+print("\n=== 12. Yakalama sırasında yasak işlem (.item()) ===")
+g3 = torch.cuda.CUDAGraph()
+z = torch.ones(1, device=cihaz)
+try:
+    with torch.cuda.graph(g3):
+        z.add_(1)
+        if z.item() &gt; 0:                     # CPU-GPU eşzamanlaması: yakalamada yasak
+            z.mul_(2)
+except Exception as e:                       # noqa: BLE001
+    print("yakalamada .item():", type(e).__name__, "-", str(e).splitlines()[0][:90])
+try:
+    print("sonraki CUDA çağrısı:", torch.ones(2, device=cihaz).sum().item())
+except Exception as e:                       # noqa: BLE001
+    print("sonraki CUDA çağrısı da hata verdi:", type(e).__name__, "-", str(e).splitlines()[0][:70])</code></pre>
+  <p>Gerçek çıktı (bu makinede çalıştırıldı; GPU aynı anda canlı bir video uygulamasıyla paylaşımlıydı, süreler bu yüzden birkaç yüzde oynar):</p>
+<pre class="cikti"><code>W1201 03:16:22.477000 47440 Lib\site-packages\torch\utils\flop_counter.py:113] triton not found; flop counting will not work for triton kernels
+=== 1. Cihaz bilgisi ===
+GPU: NVIDIA GeForce RTX 5070 Ti | hesap yeteneği 12.0 | SM: 70
+asyncEngineCount (kopya motoru): 1 | concurrentKernels: 1 | L2: 48 MiB
+torch 2.15.0+cu132 | CuPy 14.2.0
+
+=== 2. Varsayılan akış eşzamanlar (CuPy, iki 20 ms'lik bekleme çekirdeği) ===
+ölçülen saat: 2698 MHz
+akışlar bloklu  | arada varsayılan akışta boş çekirdek: False -&gt;  19.1 ms
+akışlar bloklu  | arada varsayılan akışta boş çekirdek: True  -&gt;  38.5 ms
+akışlar bloksuz | arada varsayılan akışta boş çekirdek: True  -&gt;  22.0 ms
+torch.cuda.Stream ikilisi | arada varsayılan akışta boş çekirdek: True  -&gt;  19.0 ms
+
+=== 3. Olay ile bağımlılık (cudaStreamWaitEvent) ===
+wait_event: False -&gt; y =  0 (beklenen 42)
+wait_event: True  -&gt; y = 42 (beklenen 42)
+
+=== 4. Elle örnek: hat süresi formülü ===
+seri (tek akış): 28.0 ms
+hat, 2 kopya motoru (formül): 16.0 ms
+hat, 1 kopya motoru: alt sınır 16.0 ms | açgözlü çizelge 17.0 ms | genişlik önce 16.0 ms
+
+=== 5. Kopya + hesap örtüşmesi (64 Mi float32 = 256 MiB) ===
+tüm dizi : H2D 6.57 ms (40.9 GB/s) | hesap 21.74 ms | D2H 6.05 ms (44.4 GB/s)
+tek parça: h = 0.994 ms | k = 0.664 ms | d = 0.847 ms  (8k = 5.31 ms &lt; hesap 21.74 ms)
+1 akış (seri)             :  25.53 ms
+2 akış, derinlik önce     :  22.84 ms
+2 akış, genişlik önce     :  17.65 ms
+8 akış, derinlik önce     :  22.88 ms
+8 akış, genişlik önce     :  32.30 ms
+3 akış, derinlik önce     :  23.95 ms
+3 akış, genişlik önce     :  18.18 ms
+3 akış, genişlik, sayfalı :  93.84 ms
+sonuç doğru mu (ilk 4096 eleman, en büyük fark): 0.0e+00
+model (h, k, d ölçülen; bu GPU'da motor = 1): seri 8(h+k+d) = 20.03 ms | 1 motor alt sınır 14.72 ms | 2 motor formülü 9.46 ms
+1 motor, genişlik önce formülü: 14.72 ms | 1 motor, derinlik önce (FIFO): n(h+k+d) = 20.03 ms
+hızlanma seri / 3 akış genişlik önce: 1.40 | seri / 2 akış genişlik önce: 1.45
+ölçülen / Önerme B formülü: 2 akış 1.20 | 3 akış 1.23
+2 akış, derinlik önce / genişlik önce: 1.29  (eşik &gt; 1.1: GEÇTİ)
+3 akış, derinlik önce / genişlik önce: 1.32  (eşik &gt; 1.1: GEÇTİ)
+
+=== 6. PyTorch: wait_stream ve record_stream ===
+yan akıştaki toplam: 406.7576 | varsayılan akıştaki: 406.7576
+
+=== 7. Video hattı: çift tampon (16 kare, 2160x3840x3 uint8, model girişi 384x640) ===
+iki hattın çıktısı arasındaki en büyük fark: 0.0e+00
+kare başına GPU süresi: kopya c = 0.699 ms | ön işleme p = 0.487 ms | model m = 0.776 ms
+formül: seri N(c+p+m) = 31.4 ms | hat (c+p)+m+(N-1)max(c+p, m) = 19.8 ms | yalnız kopya gizlenirse N(p+m)+c = 20.9 ms
+seri: 40.1 ms (399 kare/s) | çift tampon: 33.4 ms (479 kare/s) | hızlanma 1.20
+CPU'nun işleri verme süresi: seri 23.2 ms | çift tampon 24.9 ms
+
+=== 8. Başlatma yükü: 2000 küçük çekirdek (x.add_(1), tek eleman) ===
+eager: CPU'nun 2000 çağrıyı vermesi 26.90 ms (13.45 us/çekirdek) | GPU süresi 38.82 ms (19.41 us/çekirdek) | x = 2000
+graf : CPU'nun replay çağrısı 0.134 ms | GPU süresi 1.56 ms (0.78 us/çekirdek) | x = 2000
+hızlanma (GPU süresi, eager / graf): 24.9
+
+=== 9. Küçük CNN, 224x224, eager ve CUDA Graph gecikmesi (200 ölçüm medyanı) ===
+B= 1: eager 0.946 ms | graf 0.189 ms | hızlanma 5.00 | graf-eager çıktı farkı 0.0e+00
+B= 8: eager 0.912 ms | graf 0.520 ms | hızlanma 1.75 | graf-eager çıktı farkı 0.0e+00
+B=32: eager 2.423 ms | graf 2.361 ms | hızlanma 1.03 | graf-eager çıktı farkı 0.0e+00
+batch 1 hızlanması: 5.00  (eşik &gt; 1.5: GEÇTİ)
+
+=== 10. Sabit adres koşulu ===
+ad yeniden bağlanınca doğru mu: False
+copy_ ile doğru mu:               True
+
+=== 11. torch.compile ve CUDA Graphs ===
+backend='cudagraphs' ilk çağrı 2843 ms
+backend='cudagraphs' batch 1 gecikme 0.458 ms (eager 0.946, elle graf 0.189)
+mode='reduce-overhead' hata: TritonMissing
+
+PNG: 0004_zaman_cizelgesi.png 0004_cuda_graph_gecikme.png
+tepe GPU belleği: 0.50 GiB
+
+=== 12. Yakalama sırasında yasak işlem (.item()) ===
+yakalamada .item(): AcceleratorError - CUDA error: operation failed due to a previous error during capture
+sonraki CUDA çağrısı da hata verdi: AcceleratorError - CUDA error: operation failed due to a previous error during capture</code></pre>
+  <p>Çıktının okunuşu:</p>
+  <ul>
+    <li><strong>1. bölüm:</strong> <code>asyncEngineCount</code> = 1. Bu GPU bu sürücüyle tek kopya motoru bildirir: kopya hesapla örtüşür, H2D ile D2H birbiriyle örtüşmez. Bölüm 6'daki tek motor modeli bu makine için geçerli modeldir. L2 48 MiB'tır.</li>
+    <li><strong>2. bölüm:</strong> iki ~19 ms'lik çekirdek bloklu iki akışta 19,1 ms sürdü: örtüştüler. Araya eski varsayılan akışta boş bir çekirdek girince 38,5 ms sürdü: iki çekirdek sıraya girdi (§2.5.8). Bloksuz akışlarda aynı araya girme 22,0 ms sürdü: örtüşme korundu. <code>torch.cuda.Stream</code> ikilisi 19,0 ms verdi; yani bu PyTorch sürümünde <code>torch.cuda.Stream()</code> akışları eski varsayılan akışla örtük eşzamanlanmadı, bloksuz akış gibi davrandı.</li>
+    <li><strong>3. bölüm:</strong> bekleme yokken tüketici 0 okudu (yarış); <code>wait_event</code> ile 42 okudu. Bölüm 4'teki önerme ölçümle doğrulandı.</li>
+    <li><strong>4. bölüm:</strong> elle örnek 1'in bütün sayıları: seri 28, iki motor 16, tek motor alt sınır 16, "önce D2H" kuralı 17, genişlik önce 16 ms.</li>
+    <li><strong>5. bölüm:</strong> tüm dizide hesap 21,74 ms; tek parçada \(k = 0{,}664\) ms, sekiz parça 5,31 ms. Fark L2'den gelir: 32 MiB'lik parça 48 MiB'lık L2'ye sığar, 24 tekrar L2'den okunur; 256 MiB'lık dizi sığmaz, her tekrar DRAM'e gider (Ders 0003). Bu yüzden model, tüm dizinin süreleriyle değil, tek parçanın \(h, k, d\) değerleriyle kurulur. Sonuçlar:
+      <ul>
+        <li>1 akış (seri) 25,53 ms; model \(8(h+k+d) = 20{,}03\) ms.</li>
+        <li>2 akış (kopya akışı ve hesap akışı), derinlik önce 22,84 ms; 3 akış, derinlik önce 23,95 ms: ikisi de seri düzeyinde. Önerme A'nın öngörüsü (örtüşme yok) tuttu.</li>
+        <li>2 akış, genişlik önce 17,65 ms; 3 akış, genişlik önce 18,18 ms. İki düzen aynı düzeydedir: tek kopya motorunda ayrı D2H akışı kazanç vermez (Bölüm 6, "İki akış da yeter"). Akışlar ve işler aynı; yalnız verme sırası değişti. Derinlik önce / genişlik önce oranı 1,29 (2 akış) ve 1,32 (3 akış); eşik 1,1 geçildi.</li>
+        <li>Önerme B formülü 14,72 ms verir. Şekil 4'teki tek çalıştırmada 3 akış genişlik önce 14,6 ms ölçüldü; formülle tutar. Ama 7 tekrarın medyanı 17,65 ve 18,18 ms; formülün %20-23 üstünde. \(h, k, d\) tek başına ölçülür; hatta H2D'nin DMA yazması ile hesap aynı DRAM'i paylaşır. GPU da canlı bir uygulamayla paylaşımlıdır. Bu yüzden eşik formüle ya da hızlanmaya değil, verme sırasının etkisine bağlıdır. Hızlanma (seri / 3 akış genişlik önce) bu çalıştırmada 1,40; öteki çalıştırmalarda 1,16, 1,18 ve 1,35 ölçüldü. Tek sayıya değil, sıranın etkisine güven.</li>
+        <li>8 akış (parça başına bir akış), genişlik önce 32,30 ms: seriden yavaş. Bu düzende 8 parçanın hesap zincirleri (her biri 24 çekirdek) farklı akışlarda olduğu için SM'de iç içe geçer. İç içe geçen parçalar L2'yi paylaşır: çalışma kümesi \(8 \times 32 = 256\) MiB olur ve 48 MiB'lık L2'ye sığmaz. Parça başına \(k\), tüm dizideki \(k\)'ye (\(21{,}74/8 \approx 2{,}7\) ms) döner; hesap toplamı tüm dizi düzeyine (~22 ms) çıkar. Hiçbir parçanın hesabı erken bitmez; D2H'ler (~6 ms) sona yığılır. Kaba toplam 28 ms'nin üstü; ölçülen 32,30 ms. Önerme B'nin "hesaplar sırayla" varsayımı bozulur. Dört çalıştırmada bu deney 31-33 ms verdi. Ders: akış sayısını artırmak tek başına hız vermez; bağımlılık yapısını tasarla.</li>
+        <li>Sayfalı bellekle 3 akış genişlik önce 93,84 ms: birinci koşul bozulunca örtüşme kalmaz; sayfalı kopya ayrıca yavaştır.</li>
+        <li>İki motorlu bir GPU'da formül 9,46 ms verirdi; bu makinede ölçülemez.</li>
+      </ul></li>
+    <li><strong>6. bölüm:</strong> yan akıştaki toplam varsayılan akıştakine eşit (406,7576).</li>
+    <li><strong>7. bölüm:</strong> çift tampon ile seri hat aynı çıktıyı verdi (fark 0). Kare başına GPU süreleri \(c = 0{,}699\), \(p = 0{,}487\), \(m = 0{,}776\) ms. Bölüm 7'deki formül hattı 19,8 ms öngörür; ölçülen 33,4 ms, seri 40,1 ms, hızlanma 1,20. CPU'nun 16 karelik işi vermesi seri hatta 23,2 ms, çift tamponda 24,9 ms sürdü. Bu, sürenin alt sınırıdır; ama ölçülen GPU süresi (33,4 ms) bunun da üstündedir. Yani GPU, CPU'yu beklemez; darboğaz GPU tarafındadır. Ölçülen süre formülün de üstündedir. Farkın olası kaynakları: GPU tarafındaki çekirdek başına gönderim yükü (8. bölümde çekirdek başına 19,4 µs), canlı uygulamayla paylaşım ve ön işleme ile çıkarımın aynı SM'leri paylaşması. Bu çalıştırma bu kaynakları birbirinden ayırmaz. Hızlanma çalıştırmadan çalıştırmaya oynar: bu çalıştırmada 1,20; öteki çalıştırmalarda 1,03, 1,11 ve 1,22 ölçüldü. Çare: çekirdek sayısını düşürmek, model kısmını CUDA Graph ile yakalamak (Bölüm 9).</li>
+    <li><strong>8. bölüm:</strong> eager çalışmada CPU 2000 çekirdeği 26,90 ms'de verdi (\(c_L = 13{,}45\) µs/çekirdek). GPU süresi 38,82 ms (19,41 µs/çekirdek). GPU, CPU'dan sonra bitirdi; yani GPU CPU'yu beklemez, kendi tarafında çekirdek başına 19,41 µs harcar. Bu süre tek elemanlı çekirdeğin hesabı değildir; GPU ve sürücü tarafındaki gönderim yüküdür (Windows WDDM gönderim yolu olabilir; bu makinede doğrulanmadı). Bölüm 8'deki gösterimle \(g_{\text{etkin}} = 19{,}41\) µs \(&gt; c_L\). Grafta CPU'nun <code>replay</code> çağrısı 0,134 ms; GPU 2000 çekirdeği 1,56 ms'de bitirdi (0,78 µs/çekirdek). Hızlanma 24,9. Kazanç formülü: \(\max(c_L, g_{\text{etkin}})/(g+\delta) = 19{,}41 / 0{,}78 \approx 24{,}9\); ölçülenle tutar. İki değer aynı iki ölçümden geldiği için tutması beklenir. \(c_L\) ile hesap \(13{,}45/0{,}78 \approx 17\) verirdi: darboğaz CPU değil, GPU tarafıdır.</li>
+    <li><strong>9. bölüm:</strong> batch 1'de eager 0,946 ms, graf 0,189 ms: hızlanma 5,00 (eşik 1,5 geçildi). Batch 8'de 1,75, batch 32'de 1,03. Batch büyüdükçe çekirdekler uzar (\(g\) büyür) ve CPU yükü gizlenir; Bölüm 8'deki kazanç formülü 1'e iner. Graf çıktısı yeni girdide eager çıktısıyla bit düzeyinde aynı (fark 0). Not: öteki çalıştırmalarda batch 1 hızlanması 3,83, 4,59 ve 4,73 ölçüldü; GPU paylaşımlı olduğu için tek sayıya değil, mertebeye güven.</li>
+    <li><strong>10. bölüm:</strong> adı yeniden bağlamak yanlış sonuç verdi (<code>False</code>); <code>copy_</code> doğru sonuç verdi (<code>True</code>). Sabit adres koşulu.</li>
+    <li><strong>11. bölüm:</strong> <code>backend="cudagraphs"</code> çalıştı: ilk çağrı 2843 ms (izleme ve yakalama), sonra batch 1 gecikmesi 0,458 ms. Eager'dan hızlı, elle yakalanan graftan yavaştır; derleyicinin koruma denetimleri ve girdi kopyası ek yük getirir. <code>mode="reduce-overhead"</code> bu makinede <code>TritonMissing</code> hatası verdi; Aşama 3, Ders 0028'deki bulguyla aynı (Windows tekerleğinde Triton yok). Çıktının ilk satırındaki uyarı (<code>triton not found</code>) da aynı nedenden gelir; standart hata akışı tamponsuz olduğu için dosyada en üste düşer.</li>
+    <li><strong>12. bölüm:</strong> yakalama içinde <code>.item()</code> hata verdi ve yakalama geçersiz oldu. Sonraki sıradan bir CUDA çağrısı da aynı hatayı verdi. Bu yüzden bu deney en sondadır. Pratik kural: yakalanacak kodu önce eager çalıştırıp CPU eşzamanlaması içermediğinden emin ol; yakalama hatasından sonra süreci yeniden başlat.</li>
+    <li>Tepe GPU belleği 0,50 GiB; sınır (6 GB) içinde.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0004_zaman_cizelgesi.png" alt="Üç hattın olaylarla ölçülmüş zaman çizelgesi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Kodun 5. bölümünün olay zaman çizelgesi (tek çalıştırma; toplamlar 7 tekrarın medyanından farklı olabilir). Üstte seri hat: H2D, hesap, D2H art arda. Ortada 3 akış, derinlik önce: akışlar ayrı ama H2D \(i+1\), D2H \(i\) bitmeden başlamaz; kopya motorunun kuyruğu H1, D1, H2, D2, … sırasıdır (Önerme A). Altta 3 akış, genişlik önce: H2D'ler art arda, hesaplar onların arkasından, D2H'ler motor boşalınca art arda (Önerme B, Şekil 1'in alt satırı). Çubuk, aşamanın başlangıç ve bitiş olayı arasındaki süredir; bekleme de içindedir.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0004_cuda_graph_gecikme.png" alt="Küçük CNN için eager ve CUDA Graph gecikmesi, batch 1, 8, 32" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Küçük CNN (224×224), istek başına gecikme medyanı. Batch 1'de çekirdekler kısa, CPU başlatması baskın: graf 5,00 kat hızlı. Batch 32'de çekirdekler uzun, GPU baskın: kazanç kalmaz (1,03).</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Sayfalı bellekle <code>non_blocking=True</code> kullanıp örtüşme beklemek</span>Belirti: iki akış tek akıştan hızlı değil. Neden: kaynak sayfa kilitli değilse eşzamansız kopya eşzamanlı davranışa döner (Programming Guide §2.5.2.3). Düzeltme: tamponu bir kez <code>pin_memory()</code> ile ayır ve yeniden kullan; her karede yeni sayfa kilitli tensör ayırma, ayırma pahalıdır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Akışlar arasında bağımlılığı unutmak</span>Belirti: sonuç bazen doğru, bazen eski ya da sıfır; hata nadiren tekrarlanır. Neden: farklı akışlar arasında sıra yoktur (Bölüm 1). Kodun 3. bölümünde bekleme olmadan tüketici 42 yerine 0 okudu. Düzeltme: üreten akışta olay kaydet, tüketen akışta <code>wait_event</code> ya da <code>wait_stream</code> çağır. Çift tamponda iki olay da gerekir: doluyken oku ve boşken yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Yan akışta kullanılan tensörü <code>record_stream</code> olmadan serbest bırakmak</span>Belirti: seyrek, veriye bağlı yanlış sonuçlar. Neden: önbellekli ayırıcı belleği yaratıldığı akışta hemen yeniden verir; yan akış o bellekten hâlâ okuyabilir. Düzeltme: <code>t.record_stream(yan)</code> ya da serbest bırakmadan önce yan akışı yaratıldığı akışa eşzamanla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Grafın girdisini yeniden atamak</span>Belirti: graf hep aynı çıktıyı verir. Neden: graf yakalamadaki adresi kullanır; <code>statik_giris = yeni</code> yalnız Python adını değiştirir. Düzeltme: <code>statik_giris.copy_(yeni)</code>. Çıktı da her oynatmada aynı tensöre yazılır; saklamak istersen <code>clone()</code> al, yoksa sonraki oynatma üzerine yazar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Isınmadan ya da varsayılan akışta yakalamak</span>Belirti: yakalama hatası ya da ilk oynatmada yanlış sonuç. Neden: cuDNN algoritma seçimi ve ilk bellek ayırmaları yakalamaya girmemeli; PyTorch belgesi ısınmanın yan akışta yapılmasını ister. Düzeltme: yan akışta 2-3 eager çağrı, sonra <code>torch.cuda.graph</code>. Değişken batch boyutları için her boyuta ayrı graf yakala.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Süreyi CPU saatiyle, eşzamanlamadan ölçmek</span>Belirti: graf ya da akışlı sürüm "1000 kat hızlı" görünür. Neden: çağrılar eşzamansız döner; saat yalnız kuyruğa koymayı ölçer. Düzeltme: CUDA olayları ya da ölçümün iki ucunda <code>synchronize</code>.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Parça başına H2D 1 ms, hesap 4 ms, D2H 1 ms; 5 parça; iki kopya motoru. Hat süresi kaçtır?</p>
+    <button>30 ms (seri toplam)</button>
+    <button>22 ms</button>
+    <button>20 ms (5 · 4)</button>
+    <button>10 ms</button>
+    <p class="aciklama">Doğru: \(T_5 = 1 + 4 + 1 + (5-1)\cdot\max(1,4,1) = 6 + 16 = 22\) ms. Seri 30 ms. 20 ms yalnız hesap toplamıdır; ilk H2D ve son D2H gizlenemez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. Akış A ve B <code>cudaStreamCreate</code> ile yaratıldı. A'ya \(X\), sonra varsayılan akışa \(N\), sonra B'ye \(Y\) verildi. \(X\) ile \(Y\) örtüşür mü?</p>
+    <button>Evet; farklı akışlardaki işler hep örtüşür</button>
+    <button>Evet; ama yalnız \(N\) bir kopyaysa</button>
+    <button>Hayır; çünkü \(Y\) hep \(X\)'ten önce başlar</button>
+    <button>Hayır; eski varsayılan akış bloklu akışlarla eşzamanlanır, \(X \prec N \prec Y\)</button>
+    <p class="aciklama">Doğru: <code>cudaStreamCreate</code> bloklu akış yaratır. Eski varsayılan akış bütün bloklu akışlarla eşzamanlanır (§2.5.6.1, §2.5.8). Geçişlilikle \(X \prec Y\). Akışlar <code>cudaStreamNonBlocking</code> ile yaratılsaydı örtüşürlerdi.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Çift tamponlu video hattında <code>ev_bos</code> olayı (çıkarım okumayı bitirdi) kaldırılırsa ne olur?</p>
+    <button>Ön işleme, çıkarım henüz okurken aynı tamponun üzerine sonraki kareyi yazabilir</button>
+    <button>Çıkarım dolmamış tampondan okur</button>
+    <button>Hiçbir şey; tek olay yeter</button>
+    <button>Hat kilitlenir (deadlock)</button>
+    <p class="aciklama">Doğru: <code>ev_bos</code>, "okuma \(\prec\) yeni yazma" sırasını kurar (WAR). Kalkarsa kare \(i+2\) tampona yazılırken kare \(i\) hâlâ okunuyor olabilir. Dolmamış tampondan okumayı <code>ev_hazir</code> engeller. Kilitlenme olmaz; yalnız yarış olur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. Bir modeli batch 1 için CUDA Graph ile yakaladın. Sonra batch 4 ile çağırmak istiyorsun. Ne yapmalısın?</p>
+    <button><code>statik_giris</code>'i batch 4'lük tensörle değiştirip <code>replay()</code> çağırmak</button>
+    <button><code>statik_giris.copy_()</code> ile batch 4'lük veriyi kopyalamak</button>
+    <button>Batch 4 için ayrı bir statik girdiyle ayrı graf yakalamak</button>
+    <button><code>replay()</code>'i dört kez çağırmak; sonuçlar birleşir</button>
+    <p class="aciklama">Doğru: graf ızgara boyutlarını ve adresleri sabit kaydeder; şekil değişemez. Her şekle ayrı graf gerekir. Yeniden bağlamak grafın adresini değiştirmez; farklı şekilde <code>copy_</code> hata verir. Dört kez oynatmak, aynı tampona dört kez yazar; batch 4 vermez (girdiler her seferinde kopyalanmadıkça ve çıktı her seferinde saklanmadıkça).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Çekirdek başına CPU başlatması 6 µs, GPU yürütmesi 30 µs. CUDA Graph'tan büyük kazanç bekler misin?</p>
+    <button>Evet; graf her durumda yaklaşık 6 kat hızlandırır</button>
+    <button>Hayır; \(g &gt; c_L\), GPU zaten sürekli doludur, kazanç küçüktür</button>
+    <button>Evet; çünkü GPU yürütmesi de grafta kısalır</button>
+    <button>Hayır; graf çekirdekleri yavaşlatır</button>
+    <p class="aciklama">Doğru: \(\max(c_L, g)/(g + \delta) = 30/(30 + \delta) \approx 1\). GPU sınırlı durumda CPU kuyruğu önden götürür; başlatma süresi gizlenir. Graf yürütmeyi değil, başlatmayı kısaltır. Kodun 9. bölümünde batch büyüdükçe kazancın düşmesi bu yüzdendir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Parça sayısını tara.</strong> Kodun 5. bölümünü \(n = 1, 2, 4, 8, 16, 32, 64\) parça ve 3 akış genişlik önce sırayla çalıştır. Süreyi \(n\)'ye karşı çiz; tek motor alt sınırını aynı grafiğe koy. Neden çok büyük \(n\)'de süre yeniden artar?
+      <details><summary>Cevap</summary>
+      <p>Küçük \(n\)'de ilk H2D ve son D2H gizlenemez; süre \(\approx (t_H + t_K + t_D)/n + \dots\) terimiyle büyüktür. \(n\) arttıkça süre darboğaza yaklaşır. Çok büyük \(n\)'de her parça 24 çekirdek, 2 kopya, 6 olay kaydı ve 2 bekleme verir; parça başına sabit yük (V4'ün bozulması) toplamı büyütür, küçük kopyalar da PCIe veriminden düşer. En iyi \(n\) bu iki etkinin dengesidir; ölçerek seçilir.</p></details></li>
+    <li><strong>Graf ve sabit çıktı tamponu.</strong> 9. bölümdeki graf ile 10 farklı girdiyi sırayla işle ve çıktıları bir listeye ekle. Önce <code>liste.append(statik_cikis)</code>, sonra <code>liste.append(statik_cikis.clone())</code> yaz. Listedeki çıktıları eager sonuçlarla karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>İlk biçimde listedeki 10 öğe aynı tensörü gösterir; hepsi son girdinin çıktısıdır, ilk 9'u yanlıştır. Neden: graf her oynatmada aynı adrese yazar. <code>clone()</code> her çıktıyı yeni belleğe kopyalar; 10 sonuç da eager ile \(10^{-5}\) içinde eşleşir. Kopya küçük bir bedel ekler; ölçmek için 8. bölümdeki yöntemi kullan.</p></details></li>
+    <li><strong>Üç aşamalı video hattı.</strong> 7. bölümü üç akışa çıkar: kopya akışı (yalnız H2D), ön işleme akışı, çıkarım akışı. Kaç tampon ve kaç olay gerekir? Seri, iki akış ve üç akış sürelerini ölç.
+      <details><summary>Cevap</summary>
+      <p>İki ara tampon türü vardır: ham kare tamponları (kopya → ön işleme) ve hazır tensör tamponları (ön işleme → çıkarım). Her tür için en az 2 tampon ve tampon başına iki olay (dolu, boş) gerekir: 4 tampon, 8 olay. Kazanç sınırlıdır: bu makinede kopya motoru tektir ve ön işleme ile çıkarım aynı SM'leri paylaşır. Bölüm 6'daki formül yalnız aşamalar ayrı birimdeyse kesindir; burada iki hesap aşaması aynı birimdedir. Ölçümde üç akışın iki akıştan anlamlı hızlı çıkmaması beklenen bir sonuçtur; çıkarsa nedeni ön işlemenin SM'leri doldurmamasıdır.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "GPU'm neden boşta? Akışlar, çift tampon ve CUDA Graphs ile video hattını hızlandırmak". Üç şekil: (1) Şekil 1 gibi seri ve hatlı zaman çizelgesi; (2) Şekil 4 gibi ölçülmüş olay zaman çizelgesi; (3) Şekil 5 gibi batch'e göre eager ve graf gecikmesi.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html">CUDA Programming Guide (v13.5), §2.5 Asynchronous Execution</a> — §2.5.2.3 akışta bellek kopyası ve sayfa kilitli bellek koşulu; §2.5.3.2 akışa olay koyma; §2.5.3.3 olayla zaman ölçümü; §2.5.6 bloklu ve bloksuz akışlar, §2.5.6.1 eski varsayılan akış, §2.5.6.2 iş parçacığı başına varsayılan akış; §2.5.7 açık eşzamanlama (<code>cudaStreamWaitEvent</code>); §2.5.8 örtük eşzamanlama; §2.5.9.2 akış yakalamayla CUDA Graphs'a giriş.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html">CUDA Programming Guide (v13.5), §4.2 CUDA Graphs</a> — tanım, örnekleme, yürütme; akış yakalama ve yasak işlemler; olaylarla akışlar arası bağımlılık; <code>cudaGraphExecUpdate</code> ve topoloji koşulu.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html">CUDA C++ Best Practices Guide</a> — §10.1.1 sayfa kilitli bellek ve aşırı kullanım uyarısı; §10.1.2 eşzamansız ve örtüşen kopya-hesap, <code>asyncEngineCount</code>, kademeli eşzamanlı kopya ve yürütme, süre tahmini \(t_E + t_T/n_{\text{akış}}\).</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/notes/cuda.html">PyTorch 2.15, CUDA semantics</a> — "Asynchronous execution / CUDA streams", "Stream semantics of backward passes", "CUDA Graphs" (Why CUDA Graphs?, PyTorch API, Constraints, Whole-network ve Partial-network capture, Graph memory management).</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/generated/torch.Tensor.record_stream.html">PyTorch 2.15, <code>torch.Tensor.record_stream</code></a> — önbellekli ayırıcıyla etkileşim ve seçenekler.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/generated/torch.compile.html">PyTorch 2.15, <code>torch.compile</code></a> — <code>mode="reduce-overhead"</code> ve <code>"max-autotune"</code> açıklaması.</li>
+    <li><a href="https://docs.cupy.dev/en/stable/reference/generated/cupy.cuda.Stream.html">CuPy 14.2, <code>cupy.cuda.Stream</code></a> — <code>non_blocking</code>, <code>Stream.null</code>, <code>wait_event</code>, <code>begin_capture</code>/<code>end_capture</code>.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 04, şu adımı anlamadım". Hat süresi ispatını kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0003-cuda-bellek-hiyerarsisi.html">← CUDA bellek hiyerarşisi ve birleştirilmiş erişim</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0005-cikarim-profili-nsight-systems.html">Çıkarım profili: Nsight Systems ve PyTorch profiler →</a>
+</nav>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,979 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 02 — CUDA iş parçacığı hiyerarşisi</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0001-gpu-mimarisi-roofline.html">← GPU mimarisi ve roofline modeli</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0003-cuda-bellek-hiyerarsisi.html">CUDA bellek hiyerarşisi ve birleştirilmiş erişim →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 1 · Ders 02 / 31</p>
+  <h1>CUDA iş parçacığı hiyerarşisi</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir çekirdeği ızgara, blok ve iş parçacığı olarak kurarsın; 1B ve 2B küresel indisi, tavan bölmeyle blok sayısını ve sınır denetimini ispatıyla yazarsın; <code>__syncthreads()</code>, warp ayrışması, eşzamansız başlatma ve doluluğu hesapla ve ölçümle açıklarsın; CuPy <code>RawKernel</code> ile vektör toplama ve 2B parlaklık çekirdeğini yazıp NumPy ile doğrularsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 01): float32 vektör toplama \(c_i = a_i + b_i\) için aritmetik yoğunluk kaçtır? İşlem bellek sınırlı mı, hesap sınırlı mı?</summary>
+  <p>Her eleman için 1 FLOP yapılır. Bellek trafiği: \(a_i\) ve \(b_i\) okunur (8 bayt), \(c_i\) yazılır (4 bayt); toplam 12 bayt. \(I = 1/12 \approx 0{,}083\) FLOP/bayt. Bu değer roofline kırılma noktasının çok altındadır. İşlem bellek sınırlıdır. Bu derste vektör toplamanın hızını bu yüzden GB/s ile raporlayacağız.</p></details>
+  <details><summary>Soru 2 (Ders 01): Warp nedir? Doluluk (occupancy) neyin oranıdır?</summary>
+  <p>Warp, SM'in tek komutla birlikte yürüttüğü 32 iş parçacığıdır (SIMT: single instruction, multiple threads; tek komut, çok iş parçacığı). Doluluk, bir SM'de etkin warp sayısının SM'in destekleyebildiği en çok etkin warp sayısına oranıdır. Yazmaç ve paylaşımlı bellek (shared memory) kullanımı bu oranı sınırlar. Bu derste oranı elle hesaplayacağız.</p></details>
+  <details><summary>Soru 3 (Aşama 3, Ders 0028): GPU'da süre ölçerken neden <code>torch.cuda.synchronize()</code> çağrılır?</summary>
+  <p>GPU işlemleri ana makineye göre eşzamansızdır. Çağrı, iş kuyruğa girer girmez döner. Eşzamanlama olmadan saat yalnız kuyruğa koyma süresini ölçer. Bu derste bunun kökünü, çekirdek başlatmanın eşzamansızlığını, CUDA düzeyinde göreceğiz (<a href="../../asama-3/lessons/0028-performans-torch-compile.html">Aşama 3, Ders 0028</a>).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>PyTorch'ta <code>a + b</code> yazarsın; arkada bir CUDA çekirdeği çalışır. Hazır işlemler çoğu işi görür. Ama üretimde üç durumda kendi çekirdeğine ya da en az onun mantığına ihtiyaç duyarsın:</p>
+  <ul>
+    <li><strong>Ön ve son işleme.</strong> Video hattında kare başına renk dönüşümü, parlaklık, normalizasyon ve kırpma yapılır. Bunları tek çekirdekte birleştirmek bellek trafiğini azaltır.</li>
+    <li><strong>Profil okumak.</strong> Nsight çıktısı "grid 8160 × 1 × 1, block 256 × 1 × 1, achieved occupancy 0,83" der. Bu dersin terimleri olmadan bu satır okunmaz (Ders 03 ve 05).</li>
+    <li><strong>Hata ayıklamak.</strong> "Sonuç son 3 elemanda bozuk", "çekirdek hiç hata vermedi ama çıktı sıfır", "süre ölçümü 0,01 ms" gibi belirtilerin çoğu indis, sınır denetimi ya da eşzamansızlık hatasıdır.</li>
+  </ul>
+  <p>Bu ders CUDA'nın programlama modelini kurar: kim nerede çalışır, iş parçacıkları nasıl numaralanır, nasıl eşzamanlanır, bloklar donanıma nasıl yerleşir. Bellek türleri ve birleştirilmiş erişim Ders 03'ün, akışlar Ders 04'ün konusudur.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>CUDA programı iki işlemcide çalışır. <strong>Ana makine (host)</strong>, CPU ve ona bağlı bellektir. <strong>Cihaz (device)</strong>, GPU ve ona bağlı bellektir. Ana makine işi düzenler: bellek ayırır, veri kopyalar, çekirdek başlatır. Cihaz ağır hesabı yapar.</p>
+  <p><strong>Çekirdek (kernel)</strong>, GPU'da çok sayıda iş parçacığı tarafından aynı anda çalıştırılan bir fonksiyondur. Her iş parçacığı aynı kodu çalıştırır. Farkları yalnız kimlikleridir: her biri kendi numarasından hangi veriye bakacağını hesaplar.</p>
+  <p>İş parçacıkları üç katmanlı düzenlenir. Bir <strong>ızgara (grid)</strong>, çekirdeğin bir başlatmasıdır. Izgara <strong>bloklara (thread block)</strong> bölünür. Her blok <strong>iş parçacıklarından (thread)</strong> oluşur. Donanımda blok bir SM'e yerleşir ve 32'lik <strong>warp</strong>lara bölünerek yürütülür.</p>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="Izgara, blok, warp ve iş parçacığı hiyerarşisi ve SM'e atama">
+<defs><marker id="ok02a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="20" y="22">Izgara (grid): gridDim.x = 4</text>
+<rect class="kutu" x="20" y="34" width="330" height="96" rx="8"/>
+<rect class="zemin1" x="32" y="46" width="70" height="72" rx="5"/><text x="67" y="76" text-anchor="middle">blok 0</text><text class="kucuk soluk" x="67" y="96" text-anchor="middle">blockIdx.x=0</text>
+<rect class="zemin1" x="111" y="46" width="70" height="72" rx="5"/><text x="146" y="76" text-anchor="middle">blok 1</text><text class="kucuk soluk" x="146" y="96" text-anchor="middle">blockIdx.x=1</text>
+<rect class="zemin1" x="190" y="46" width="70" height="72" rx="5"/><text x="225" y="76" text-anchor="middle">blok 2</text><text class="kucuk soluk" x="225" y="96" text-anchor="middle">blockIdx.x=2</text>
+<rect class="zemin1" x="269" y="46" width="70" height="72" rx="5"/><text x="304" y="76" text-anchor="middle">blok 3</text><text class="kucuk soluk" x="304" y="96" text-anchor="middle">blockIdx.x=3</text>
+<path class="cizgi" d="M146,118 L146,160" marker-end="url(#ok02a)"/>
+<text x="20" y="178">Blok 1 (blockDim.x = 128) = 4 warp</text>
+<rect class="kutu" x="20" y="188" width="330" height="62" rx="8"/>
+<rect class="zemin3" x="30" y="198" width="72" height="42" rx="4"/><text class="kucuk" x="66" y="215" text-anchor="middle">warp 0</text><text class="kucuk soluk" x="66" y="231" text-anchor="middle">t 0–31</text>
+<rect class="zemin3" x="109" y="198" width="72" height="42" rx="4"/><text class="kucuk" x="145" y="215" text-anchor="middle">warp 1</text><text class="kucuk soluk" x="145" y="231" text-anchor="middle">t 32–63</text>
+<rect class="zemin3" x="188" y="198" width="72" height="42" rx="4"/><text class="kucuk" x="224" y="215" text-anchor="middle">warp 2</text><text class="kucuk soluk" x="224" y="231" text-anchor="middle">t 64–95</text>
+<rect class="zemin3" x="267" y="198" width="72" height="42" rx="4"/><text class="kucuk" x="303" y="215" text-anchor="middle">warp 3</text><text class="kucuk soluk" x="303" y="231" text-anchor="middle">t 96–127</text>
+<text class="kucuk" x="20" y="275">iş parçacığı (threadIdx.x = 37, blok 1):</text>
+<text class="kucuk" x="20" y="293">i = blockIdx.x · blockDim.x + threadIdx.x = 1 · 128 + 37 = 165</text>
+<text x="400" y="22">GPU (SM'ler)</text>
+<rect class="kutu" x="400" y="34" width="220" height="80" rx="8"/><text x="510" y="56" text-anchor="middle">SM 0</text>
+<rect class="zemin1" x="414" y="68" width="60" height="32" rx="4"/><text class="kucuk" x="444" y="88" text-anchor="middle">blok 0</text>
+<rect class="zemin1" x="484" y="68" width="60" height="32" rx="4"/><text class="kucuk" x="514" y="88" text-anchor="middle">blok 2</text>
+<rect class="kutu" x="400" y="130" width="220" height="80" rx="8"/><text x="510" y="152" text-anchor="middle">SM 1</text>
+<rect class="zemin1" x="414" y="164" width="60" height="32" rx="4"/><text class="kucuk" x="444" y="184" text-anchor="middle">blok 1</text>
+<rect class="zemin1" x="484" y="164" width="60" height="32" rx="4"/><text class="kucuk" x="514" y="184" text-anchor="middle">blok 3</text>
+<path class="cizgi" d="M350,82 L398,82" marker-end="url(#ok02a)"/>
+<text class="kucuk soluk" x="400" y="236">Blok tek SM'e yerleşir, bölünmez.</text>
+<text class="kucuk soluk" x="400" y="254">Hangi SM'e ve hangi sırayla:</text>
+<text class="kucuk soluk" x="400" y="272">zamanlayıcı seçer; program bilemez.</text>
+<text class="kucuk soluk" x="400" y="290">Bir SM'de birden çok blok olur.</text>
+</svg>
+<figcaption>Şekil 1. Üç katman: ızgara → blok → iş parçacığı. Donanımda blok bir SM'e yerleşir ve 32'lik warplara bölünür. Bloklar birbirinden bağımsız ve herhangi bir sırada çalışır; bu yüzden aynı çekirdek 10 SM'li de 70 SM'li de bir GPU'da değişmeden çalışır.</figcaption>
+</figure>
+  <p>Neden iki katman (blok ve iş parçacığı), tek düz liste değil? Çünkü iki ayrı ihtiyaç var. <strong>Ölçeklenme:</strong> bloklar bağımsızdır, istenen sırada çalışabilir; GPU ne kadar SM'e sahipse o kadar blok aynı anda koşar. <strong>İşbirliği:</strong> aynı bloktaki iş parçacıkları aynı SM'dedir; paylaşımlı belleği ortak kullanır ve <code>__syncthreads()</code> ile birbirini bekleyebilir. Farklı bloklar arasında böyle bir bekleme yoktur.</p>
+  <p>Bu makinenin GPU'su (RTX 5070 Ti, hesap yeteneği 12.0) 70 SM'e sahiptir; her SM aynı anda en çok 1536 iş parçacığı (48 warp) ve 24 blok barındırır (Bölüm 1 çıktısı; CUDA Programming Guide, Tablo 33 ile aynı). Yani GPU'da aynı anda yaklaşık 107 bin iş parçacığı yerleşik olabilir. Milyonlarca elemanlı bir dizi için daha fazla blok başlatılır; zamanlayıcı biten bloğun yerine yenisini koyar.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Ana makine, cihaz ve çekirdek belirteçleri</h3>
+  <p>CUDA Programming Guide (v13.5, §1.2.1) tanımı: CPU ve ona bağlı bellek ana makine ve ana makine belleğidir; GPU ve ona bağlı bellek cihaz ve cihaz belleğidir. İki bellek ayrı adres alanıdır (birleşik bellek bu dersin konusu değil). Ana makinedeki bir işaretçiyi çekirdeğe verirsen çekirdek yanlış adrese bakar.</p>
+  <p>Fonksiyon belirteçleri (§2.1.2.1 ve §2.1.8):</p>
+  <table>
+    <tr><th>Belirteç</th><th>Nerede çalışır</th><th>Kim çağırır</th><th>Not</th></tr>
+    <tr><td><code>__global__</code></td><td>cihaz</td><td>ana makine (çekirdek başlatma)</td><td>Dönüş tipi <code>void</code>; çekirdektir.</td></tr>
+    <tr><td><code>__device__</code></td><td>cihaz</td><td>başka <code>__device__</code> ya da <code>__global__</code> fonksiyon</td><td>Sıradan yardımcı fonksiyon; başlatılamaz.</td></tr>
+    <tr><td><code>__host__</code> (ya da belirteçsiz)</td><td>ana makine</td><td>ana makine</td><td><code>__host__ __device__</code> ikisi için de derlenir.</td></tr>
+  </table>
+  <p>Kodumuzda <code>kuresel_indis_1b()</code> bir <code>__device__</code> fonksiyondur; bütün 1B çekirdekler onu çağırır. CuPy kaynakta <code>extern "C"</code> ister: C++ ad bozma (name mangling) kapanır, <code>get_function("vektor_topla")</code> fonksiyonu adıyla bulur.</p>
+
+  <h3>2. Yerleşik değişkenler</h3>
+  <p>Her iş parçacığı dört yerleşik değişkeni okur. Hepsi üç bileşenlidir (<code>.x</code>, <code>.y</code>, <code>.z</code>):</p>
+  <ul>
+    <li><code>threadIdx</code>: iş parçacığının blok içindeki numarası. \(0 \le \texttt{threadIdx.x} &lt; \texttt{blockDim.x}\).</li>
+    <li><code>blockIdx</code>: bloğun ızgara içindeki numarası. \(0 \le \texttt{blockIdx.x} &lt; \texttt{gridDim.x}\).</li>
+    <li><code>blockDim</code>: bir bloktaki iş parçacığı sayısı (her boyutta). Bütün bloklarda aynıdır.</li>
+    <li><code>gridDim</code>: ızgaradaki blok sayısı (her boyutta).</li>
+  </ul>
+  <p>Sınırlar (Tablo 33 ve Bölüm 1 çıktısı): blok başına en çok 1024 iş parçacığı (\(\texttt{blockDim.x}\cdot\texttt{blockDim.y}\cdot\texttt{blockDim.z} \le 1024\)), <code>blockDim.z</code> en çok 64, <code>gridDim.x</code> en çok \(2^{31}-1\), <code>gridDim.y</code> ve <code>gridDim.z</code> en çok 65535.</p>
+
+  <h3>3. 1B küresel indis ve tekliği (ispat)</h3>
+  <p>Izgara \(G\) blok, her blok \(B\) iş parçacığı olsun. Bu derste \(B\) blok boyutudur, batch boyutu değil. Blok \(b\), iş parçacığı \(t\) için (§2.1.2.3):</p>
+  \[ i = b\,B + t, \qquad 0 \le b &lt; G,\; 0 \le t &lt; B \]
+  <p><strong>Önerme.</strong> \((b, t) \mapsto bB + t\) eşlemesi \(\{0,\dots,G-1\}\times\{0,\dots,B-1\}\) kümesinden \(\{0,\dots,GB-1\}\) kümesine birebir ve örtendir. Yani her iş parçacığı farklı bir indis alır ve hiçbir indis boşta kalmaz.</p>
+  <ol class="adim">
+    <li><strong>Aralık.</strong> En küçük değer \(b=0, t=0\) için 0'dır. En büyük değer \(b=G-1, t=B-1\) için \((G-1)B + B - 1 = GB - 1\)'dir. Değerler aralıktadır.</li>
+    <li><strong>Birebirlik.</strong> \(bB + t = b'B + t'\) olsun. Bölme algoritmasına göre (her tamsayı \(i \ge 0\) tek biçimde \(i = qB + r\), \(0 \le r &lt; B\) yazılır) \(q\) ve \(r\) tektir. \(0 \le t, t' &lt; B\) olduğundan \(b = b'\) ve \(t = t'\).</li>
+    <li><strong>Örtenlik.</strong> İki kümenin eleman sayısı \(GB\)'dir. Sonlu eşit büyüklükte kümeler arasında birebir eşleme örtendir. Tersi açıkça: \(b = \lfloor i/B \rfloor\), \(t = i \bmod B\). \(\blacksquare\)</li>
+  </ol>
+  <p>Sonuç: iki iş parçacığı aynı \(c_i\)'ye yazmaz. Yarış (race) olmaz. Bu, eleman bazlı çekirdeklerin eşzamanlama gerektirmemesinin nedenidir.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: 1B indis</span>\(i = \texttt{blockIdx.x}\cdot\texttt{blockDim.x} + \texttt{threadIdx.x}\). Eşleme birebirdir; ters dönüşüm \(b = \lfloor i/B\rfloor\), \(t = i \bmod B\).</div>
+
+  <h3>4. Blok sayısı: tavan bölme (ispat)</h3>
+  <p>\(n\) eleman için en az \(n\) iş parçacığı gerekir. Blok boyutu \(B\) sabitse en küçük blok sayısı \(G = \lceil n/B \rceil\)'dir. Tamsayı aritmetiğinde (§2.1.2.3.1) şöyle yazılır:</p>
+  \[ G = \left\lfloor \frac{n + B - 1}{B} \right\rfloor \]
+  <p><strong>Önerme.</strong> \(n \ge 1\), \(B \ge 1\) tamsayıları için \(\lfloor (n+B-1)/B \rfloor = \lceil n/B \rceil\).</p>
+  <ol class="adim">
+    <li><strong>Böl.</strong> \(n = qB + r\), \(0 \le r &lt; B\) (bölme algoritması).</li>
+    <li><strong>Durum \(r = 0\).</strong> \(\lceil n/B \rceil = q\). Sol taraf: \((qB + B - 1)/B = q + (B-1)/B\). \(0 \le (B-1)/B &lt; 1\) olduğundan taban \(q\)'dur. Eşit.</li>
+    <li><strong>Durum \(r \ge 1\).</strong> \(n/B = q + r/B\), \(0 &lt; r/B &lt; 1\); tavan \(q+1\)'dir. Sol taraf: \((qB + r + B - 1)/B = q + 1 + (r-1)/B\). \(0 \le r - 1 &lt; B - 1\) olduğundan \(0 \le (r-1)/B &lt; 1\); taban \(q+1\)'dir. Eşit. \(\blacksquare\)</li>
+  </ol>
+  <p>Neden kayan nokta <code>ceil(n / B)</code> değil? Tamsayı yolu yuvarlama hatası taşımaz ve C'de tamsayı bölme zaten tabana yuvarlar (pozitif sayılar için). Python'da aynı formül <code>(n + B - 1) // B</code>'dir; kodda <code>tavan_bol</code> fonksiyonudur.</p>
+
+  <h3>5. Sınır denetimi neden gerekir</h3>
+  <p>Başlatılan iş parçacığı sayısı \(GB\)'dir. Fazla iş parçacığı sayısı:</p>
+  \[ GB - n = \begin{cases} 0 &amp; r = 0 \\ B - r &amp; r \ge 1 \end{cases} \;\le\; B - 1 \]
+  <p>(Yukarıdaki iki durumdan: \(r \ge 1\) ise \(GB = (q+1)B = n - r + B\).) Yani \(n\) blok boyutunun katı değilse son blokta \(B - r\) iş parçacığı fazladır. Bu iş parçacıklarının indisi \(n \le i &lt; GB\) aralığındadır. Denetim yoksa <code>c[i]</code>'ye yazarlar: dizinin sonundan sonraki belleğe. Sonuç üç türlü olabilir: başka bir tamponun verisi bozulur, erişim hatası oluşur ya da hiçbir belirti görülmez. Üçüncüsü en tehlikelisidir. Çözüm (§2.1.2.3.1): <code>if (i &lt; n)</code>. Fazla iş parçacığı hiçbir şey yapmadan biter. Kodun 4. bölümü taşan yazmayı nöbetçi değerli bir dolgu bölgesinde sayar.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: tavan bölme ve sınır</span>\(G = \lfloor (n+B-1)/B \rfloor = \lceil n/B\rceil\). Fazla iş parçacığı en çok \(B-1\)'dir ve hepsi son bloktadır. <code>if (i &lt; n)</code> onları susturur.</div>
+
+  <h3>6. Çekirdek başlatma sözdizimi</h3>
+  <p>CUDA C++'ta yürütme yapılandırması (execution configuration) üçlü açılı ayraçla verilir (§2.1.2.2.1):</p>
+<pre><code>int B = 256;
+int G = (n + B - 1) / B;
+vektor_topla&lt;&lt;&lt;G, B&gt;&gt;&gt;(d_a, d_b, d_c, n);          // 1B: tamsayılar dim3(G,1,1), dim3(B,1,1) olur
+dim3 blok(16, 16);
+dim3 izgara((W + 15) / 16, (H + 15) / 16);
+parlaklik&lt;&lt;&lt;izgara, blok&gt;&gt;&gt;(d_in, d_out, W, H, 1.3f, -20.0f);   // 2B</code></pre>
+  <p>Ayraç içinde iki isteğe bağlı parametre daha vardır: dinamik paylaşımlı bellek baytı ve akış: <code>&lt;&lt;&lt;G, B, smem, akis&gt;&gt;&gt;</code>. CuPy'de aynı başlatma <code>cekirdek((G,), (B,), (args...), shared_mem=smem, stream=...)</code> biçimindedir. İlk demet <code>gridDim</code>, ikinci demet <code>blockDim</code>'dir. Tamsayı argümanlar <code>np.int32</code>, kayan noktalı argümanlar <code>np.float32</code> olarak verilmelidir; C imzasıyla tipleri aynı olmalıdır.</p>
+
+  <h3>7. 2B küresel indis</h3>
+  <p>\(H\) satır, \(W\) sütunlu bir görüntü satır öncelikli (row-major) saklanır: piksel \((x, y)\) (sütun \(x\), satır \(y\)) düz bellekte \(i = yW + x\) adresindedir. 2B blok \((B_x, B_y)\) ve 2B ızgara \((G_x, G_y)\) ile:</p>
+  \[ x = \texttt{blockIdx.x}\,B_x + \texttt{threadIdx.x}, \qquad y = \texttt{blockIdx.y}\,B_y + \texttt{threadIdx.y}, \qquad i = yW + x \]
+  <p>Gerekçe: her eksende 3. maddedeki birebir eşleme ayrı ayrı uygulanır. \(x\) ekseni \([0, G_xB_x)\), \(y\) ekseni \([0, G_yB_y)\) aralığını tek tek kaplar. Sınır denetimi iki koşuldur: <code>x &lt; W &amp;&amp; y &lt; H</code>. \(0 \le x &lt; W\) ve \(0 \le y &lt; H\) iken \(i = yW + x\) yine bölme algoritmasıyla birebirdir (\(x\) kalan, \(y\) bölüm). Izgara boyutu: \(G_x = \lceil W/B_x \rceil\), \(G_y = \lceil H/B_y \rceil\).</p>
+  <p><strong>Neden \(x\) sütun?</strong> Blok içinde iş parçacıklarının doğrusal numarası \(t_{lin} = \texttt{threadIdx.y}\,B_x + \texttt{threadIdx.x}\)'tir; warp bu numaranın ardışık 32'lisidir. \(16\times16\) blokta warp 0, \(\texttt{threadIdx.y} \in \{0,1\}\) satırlarının 16'şar pikselidir. <code>threadIdx.x</code> sütuna bağlanırsa warp içindeki komşu iş parçacıkları bellekte komşu baytlara bakar. Ters bağlarsan komşu iş parçacıkları \(W\) bayt arayla okur. Bunun bant genişliğine etkisi Ders 03'ün konusudur (birleştirilmiş erişim).</p>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="1920 x 1080 görüntü için 16 x 16 bloklu 2B ızgara ve son satırdaki fazla iş parçacıkları">
+<defs><marker id="ok02b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="20" y="20">Görüntü W = 1920, H = 1080; blok 16 × 16</text>
+<rect class="kutu" x="40" y="40" width="360" height="200"/>
+<path class="ince" d="M70,40 L70,240 M100,40 L100,240 M130,40 L130,240 M160,40 L160,240 M370,40 L370,240"/>
+<path class="ince" d="M40,70 L400,70 M40,100 L400,100 M40,210 L400,210"/>
+<rect class="zemin1" x="70" y="40" width="30" height="30"/>
+<text class="kucuk" x="85" y="59" text-anchor="middle">(1,0)</text>
+<text class="kucuk" x="55" y="59" text-anchor="middle">(0,0)</text>
+<text class="kucuk soluk" x="265" y="150" text-anchor="middle">… 120 × 68 blok …</text>
+<rect class="zemin2" x="40" y="225" width="360" height="15"/>
+<rect class="kutu" x="40" y="240" width="360" height="15" style="stroke-dasharray:4 3"/>
+<text class="kucuk" x="220" y="252" text-anchor="middle">satır 1080–1087: sınır dışı (y ≥ H)</text>
+<text class="kucuk" x="398" y="234" text-anchor="end">(119,67)</text>
+<path class="cizgi" d="M100,55 L455,55" marker-end="url(#ok02b)"/>
+<text class="kucuk" x="460" y="50">piksel (17, 1):</text>
+<text class="kucuk" x="460" y="66">blockIdx = (1, 0)</text>
+<text class="kucuk" x="460" y="82">threadIdx = (1, 1)</text>
+<text class="kucuk" x="460" y="98">i = 1·1920 + 17 = 1937</text>
+<text class="kucuk" x="460" y="140">G_x = ⌈1920/16⌉ = 120</text>
+<text class="kucuk" x="460" y="158">G_y = ⌈1080/16⌉ = 68</text>
+<text class="kucuk" x="460" y="176">iş parçacığı = 2 088 960</text>
+<text class="kucuk" x="460" y="194">piksel = 2 073 600</text>
+<text class="kucuk" x="460" y="212">fazla = 15 360 = 8 · 1920</text>
+<text class="kucuk soluk" x="40" y="280">Son blok satırı (blockIdx.y = 67) y = 1072–1087 aralığını kaplar; 1080–1087 boştadır.</text>
+</svg>
+<figcaption>Şekil 2. 2B ızgara. Yatayda 1920 = 120 · 16 tam bölünür; dikeyde 1080/16 = 67,5 olduğundan 68 blok satırı gerekir ve son blok satırının alt 8 satırı sınır dışıdır. <code>if (x &lt; W &amp;&amp; y &lt; H)</code> bu 15 360 iş parçacığını susturur.</figcaption>
+</figure>
+
+  <h3>8. Izgara adımlı döngü (grid-stride loop)</h3>
+  <p>Şimdiye kadar "eleman başına bir iş parçacığı" kurduk; \(G\) veriye bağlıydı. Alternatif: ızgarayı sabit tut (ör. SM başına birkaç blok), her iş parçacığı birden çok elemanı işlesin. Toplam iş parçacığı \(T = \texttt{blockDim.x}\cdot\texttt{gridDim.x}\) olsun. İş parçacığı \(i\), \(i, i+T, i+2T, \dots\) elemanlarını işler (Programming Guide §2.3.3.8'deki histogram çekirdeği bu deseni kullanır):</p>
+<pre><code>for (int i = blockIdx.x * blockDim.x + threadIdx.x; i &lt; n; i += blockDim.x * gridDim.x)
+    c[i] = a[i] + b[i];</code></pre>
+  <p><strong>Önerme.</strong> Her \(j \in \{0,\dots,n-1\}\) tam bir kez işlenir.</p>
+  <ol class="adim">
+    <li><strong>Varlık.</strong> \(j = kT + i\) yaz, \(i = j \bmod T\), \(k = \lfloor j/T \rfloor\) (bölme algoritması). \(0 \le i &lt; T\) olduğundan \(i\) numaralı iş parçacığı vardır. Döngüsü \(i, i+T, \dots\) değerlerinden geçer; \(k\). adımda \(j\)'ye ulaşır. \(j &lt; n\) olduğundan döngü koşulu o adımda doğrudur.</li>
+    <li><strong>Teklik.</strong> İki iş parçacığı \(i \ne i'\) aynı \(j\)'yi işleseydi \(j \bmod T\) iki farklı değer alırdı. Bölme algoritması bunu dışlar. Aynı iş parçacığı \(j\)'ye iki kez uğramaz, çünkü döngü değişkeni kesin artandır. \(\blacksquare\)</li>
+    <li><strong>İş dağılımı.</strong> İş parçacığı \(i\) (\(i &lt; n\)) tam \(\lceil (n - i)/T \rceil\) eleman işler. Bu sayı iş parçacıkları arasında en çok 1 farklıdır.</li>
+  </ol>
+  <p>Kazançlar: (1) aynı çekirdek her \(n\) için çalışır; \(n\) ızgara sınırını aşsa bile. (2) Tek blokla (<code>&lt;&lt;&lt;1, 32&gt;&gt;&gt;</code>) çalıştırıp sıralı hata ayıklama yapılabilir; sonuç aynıdır (kodun 5. bölümü). (3) İş parçacığı başına sabit maliyet (indis hesabı, ilklendirme) birden çok elemana bölünür. Sınır denetimi döngü koşulunun içindedir; ayrı <code>if</code> gerekmez.</p>
+
+  <h3>9. Blok tek SM'e atanır; <code>__syncthreads()</code></h3>
+  <p>Programming Guide §1.2.2.1: bir bloğun bütün iş parçacıkları tek SM'de yürür; ızgaradaki bloklar SM'lere dağıtılır ve herhangi bir sırada çalışabilir. İki sonucu var:</p>
+  <ul>
+    <li><strong>Blok içi işbirliği mümkündür.</strong> Aynı bloğun iş parçacıkları SM'in paylaşımlı belleğini görür. <code>__syncthreads()</code> (§2.1.5, §2.3.3.2) bloktaki bütün iş parçacıkları çağrıya ulaşana kadar her birini bekletir. Çağrıdan önce yapılan paylaşımlı bellek yazmaları çağrıdan sonra bütün blok tarafından görülür.</li>
+    <li><strong>Bloklar arası bekleme yoktur.</strong> Blok 5, blok 3'ün sonucunu bekleyemez; blok 3 belki henüz başlamamıştır, belki aynı anda yerleşecek yer yoktur. Bloklar arası bağımlılık ya ikinci bir çekirdek başlatmasıyla (çekirdek sınırı tam bir eşzamanlama noktasıdır) ya da atomik işlemle çözülür.</li>
+  </ul>
+  <p><strong>Örnek: blok toplamı.</strong> \(B\) iş parçacığı, paylaşımlı dizi \(s[0..B-1]\). Ağaç indirgeme: adım \(d = B/2, B/4, \dots, 1\) için \(t &lt; d\) olan iş parçacığı \(s[t] \mathrel{+}= s[t+d]\) yapar. Doğruluk için iki bekleme noktası gerekir:</p>
+  <ol class="adim">
+    <li><strong>Yükleme sonrası.</strong> \(s[t+d]\)'yi başka iş parçacığı yükler. O yükleme bitmeden okunursa eski çöp değer toplanır. Bu yüzden yüklemeden sonra <code>__syncthreads()</code>.</li>
+    <li><strong>Her tur sonrası.</strong> \(d\) turunda \(s[t]\)'ye yazılan değer \(d/2\) turunda başka iş parçacığınca okunur. Tur arası <code>__syncthreads()</code> olmazsa okuma yazmadan önce olabilir.</li>
+    <li><strong>Tur sayısı.</strong> \(B = 2^m\) ise \(m = \log_2 B\) tur vardır; \(B = 256\) için 8 tur. Her tur aktif iş parçacığını yarıya indirir.</li>
+  </ol>
+  <div class="kutu uyari"><span class="etiket">Uyarı: koşullu <code>__syncthreads()</code></span>Çağrı bloktaki bütün iş parçacıklarının ulaşmasını bekler. <code>if (t &lt; d) { ...; __syncthreads(); }</code> yazarsan \(t \ge d\) olanlar oraya hiç ulaşmaz. Davranış tanımsızdır: çekirdek kilitlenebilir ya da yanlış sonuç verebilir. Bekleme noktasını koşulun dışına koy (kodda olduğu gibi).</div>
+
+  <h3>10. Warp ayrışması ve dallanmanın bedeli</h3>
+  <p>Warp 32 iş parçacığıdır ve SIMT ile yürür: bir komut warpın bütün etkin iş parçacıklarına aynı anda uygulanır (§1.2.2.2). Warp içindeki iş parçacıkları bir <code>if</code>'te farklı yöne giderse buna warp ayrışması (warp divergence) denir. Best Practices Guide §13.1'e göre ayrışan yollar ayrı ayrı yürütülür ve warpın komut sayısı artar.</p>
+  <p><strong>Maliyet modeli.</strong> Warpın iki yolu olsun: A yolunun süresi \(t_A\), B'ninki \(t_B\). Varsayım: iki yol sıralı yürütülür; bir yol yürürken diğer yolun iş parçacıkları maskelenir (boşta bekler).</p>
+  <ul>
+    <li>Warpın bütün iş parçacıkları aynı yolda: süre \(t_A\) ya da \(t_B\).</li>
+    <li>Warp içinde iki yol da var: süre \(t_A + t_B\).</li>
+    <li>\(t_A = t_B = t\) ve yarı yarıya bölünme: süre \(2t\). Her yol yürürken 32 şeridin 16'sı çalışır; SIMT verimi \(16/32 = 0{,}5\).</li>
+  </ul>
+  <p>Önemli ayrıntı: ayrışma <em>warp içinde</em> sayılır. Dal koşulu warp numarasına bağlıysa (<code>(threadIdx.x / 32) % 2</code>) her warp tek yol izler; ayrışma yoktur. Dal koşulu iş parçacığı numarasına bağlıysa (<code>threadIdx.x % 2</code>) her warp ikiye bölünür. Kodun 8. bölümü üç deseni aynı iş miktarıyla ölçer.</p>
+  <p>Sınır denetimi de bir dallanmadır, ama ucuzdur: yalnız son bloğun bir warpı ayrışır ve kısa yol "hiçbir şey yapma"dır.</p>
+<figure>
+<svg viewBox="0 0 640 250" role="img" aria-label="Warp ayrışmasında iki yolun sıralı yürütülmesi">
+<text x="20" y="22">Bir warp, 32 şerit; yatay eksen zaman</text>
+<text class="kucuk" x="20" y="58">dal yok</text>
+<rect class="zemin3" x="150" y="44" width="200" height="22" rx="3"/><text class="kucuk" x="250" y="59" text-anchor="middle">32 şerit: yol A</text>
+<text class="kucuk" x="20" y="108">warp başına dal</text>
+<text class="kucuk soluk" x="20" y="124">(warp tek yol izler)</text>
+<rect class="zemin1" x="150" y="94" width="200" height="22" rx="3"/><text class="kucuk" x="250" y="109" text-anchor="middle">32 şerit: yol B</text>
+<text class="kucuk" x="20" y="168">warp içi ayrışma</text>
+<text class="kucuk soluk" x="20" y="184">(t % 2)</text>
+<rect class="zemin3" x="150" y="154" width="200" height="22" rx="3"/><text class="kucuk" x="250" y="169" text-anchor="middle">16 çift şerit: yol A</text>
+<rect class="kutu" x="350" y="154" width="200" height="22" rx="3" style="stroke-dasharray:4 3"/><text class="kucuk soluk" x="450" y="169" text-anchor="middle">çiftler maskeli</text>
+<rect class="kutu" x="150" y="180" width="200" height="22" rx="3" style="stroke-dasharray:4 3"/><text class="kucuk soluk" x="250" y="195" text-anchor="middle">tekler maskeli</text>
+<rect class="zemin1" x="350" y="180" width="200" height="22" rx="3"/><text class="kucuk" x="450" y="195" text-anchor="middle">16 tek şerit: yol B</text>
+<path class="eksen" d="M150,222 L600,222"/>
+<text class="kucuk soluk" x="150" y="238">0</text><text class="kucuk soluk" x="350" y="238" text-anchor="middle">t</text><text class="kucuk soluk" x="550" y="238" text-anchor="middle">2t</text>
+</svg>
+<figcaption>Şekil 3. Ayrışmanın bedeli. Warp içinde iki yol varsa ikisi sırayla yürür; her biri sırasında şeritlerin yarısı maskelidir. Aynı iş için süre t'den 2t'ye çıkar. Dal koşulu warp sınırına hizalıysa bedel yoktur.</figcaption>
+</figure>
+
+  <h3>11. Bellek akışı ve hata denetimi</h3>
+  <p>CUDA C++'ta açık bellek yönetimiyle (§2.1.3.2) tipik akış beş adımdır:</p>
+  <ol class="adim">
+    <li><code>cudaMalloc(&amp;d_a, n * sizeof(float))</code>: cihazda bellek ayır. İşaretçi cihaz adresidir; ana makinede onu dereferans etme.</li>
+    <li><code>cudaMemcpy(d_a, h_a, bayt, cudaMemcpyHostToDevice)</code>: ana makineden cihaza kopyala.</li>
+    <li><code>cekirdek&lt;&lt;&lt;G, B&gt;&gt;&gt;(...)</code>: başlat.</li>
+    <li><code>cudaMemcpy(h_c, d_c, bayt, cudaMemcpyDeviceToHost)</code>: sonucu geri al. Bu kopya varsayılan akışta önceki çekirdeğin bitmesini bekler.</li>
+    <li><code>cudaFree(d_a)</code>: belleği bırak.</li>
+  </ol>
+  <p>CuPy bu adımları sarar: <code>cp.asarray(h)</code> = ayır + kopyala; <code>cp.empty_like</code> = ayır; <code>.get()</code> = geri kopyala; nesne silinince bellek CuPy'nin bellek havuzuna döner (havuz <code>cudaFree</code>'yi geciktirir).</p>
+  <p><strong>Hata denetimi.</strong> CUDA API çağrıları <code>cudaError_t</code> döndürür. Çekirdek başlatması değer döndürmez. Bu yüzden iki tür hata ayrı yakalanır (§2.1.7):</p>
+  <ul>
+    <li><strong>Başlatma hatası</strong> (ör. blok başına 2048 iş parçacığı, sınır 1024): başlatma anında saptanır. <code>cudaGetLastError()</code> hemen sonra çağrılırsa döndürür; çağrı hata durumunu <code>cudaSuccess</code>'e sıfırlar.</li>
+    <li><strong>Yürütme hatası</strong> (ör. geçersiz adrese yazma): çekirdek çalışırken oluşur. Başlatma çoktan dönmüştür. Hata ancak sonraki eşzamanlayıcı çağrıda (<code>cudaDeviceSynchronize</code>, <code>cudaMemcpy</code>) görünür.</li>
+  </ul>
+  <p>Kılavuzun kalıbı: başlatmadan hemen sonra <code>CUDA_CHECK(cudaGetLastError())</code>, sonra <code>CUDA_CHECK(cudaDeviceSynchronize())</code>. Hata ayıklarken ikisini her çekirdekten sonra koy; üretimde ikinciyi kaldır, çünkü eşzamanlama boru hattını durdurur. CuPy sürücü API'sini (<code>cuLaunchKernel</code>) kullanır ve başlatma hatasını Python istisnası olarak fırlatır (kodun 9. bölümü).</p>
+
+  <h3>12. Çekirdek başlatma eşzamansızdır</h3>
+  <p>Programming Guide §2.1.2.2.1: "Kernel launches are asynchronous with respect to the host thread." Başlatma, işi GPU'nun komut kuyruğuna koyar ve döner. Çekirdek arka planda çalışır. Üç sonucu:</p>
+  <ul>
+    <li><strong>Zaman ölçümü.</strong> CPU saatiyle ölçerken önce ve sonra <code>cudaDeviceSynchronize()</code> gerekir (Best Practices Guide §9.1.1). Ya da CUDA olayları kullanılır; kodumuz <code>cp.cuda.Event</code> ile ölçer.</li>
+    <li><strong>Örtüşme.</strong> CPU, GPU çalışırken sonraki karenin ön işlemesini hazırlayabilir. Akışlar ve kopya örtüşmesi Ders 04'te.</li>
+    <li><strong>Hata konumu.</strong> Yürütme hatası, hatayı yapan satırda değil, sonraki eşzamanlama noktasında raporlanır. Hata ayıklarken <code>CUDA_LAUNCH_BLOCKING=1</code> ortam değişkeni başlatmaları eşzamanlı yapar.</li>
+  </ul>
+
+  <h3>13. Doluluk hesabı ve blok boyutu seçimi</h3>
+  <p>Doluluk (Best Practices §11.1): SM başına etkin warp sayısının en çok etkin warp sayısına oranı. Bir SM'e kaç blok sığar? Dört kaynak ayrı ayrı sınır koyar; en küçüğü geçerlidir. \(B\) blok boyutu, \(w = \lceil B/32 \rceil\) blok başına warp, \(r\) iş parçacığı başına yazmaç, \(s\) blok başına paylaşımlı bellek (bayt) olsun. Hesap yeteneği 12.0 sınırları (Tablo 33, 34): SM başına 1536 iş parçacığı (48 warp), 24 blok, 65 536 yazmaç, 102 400 bayt paylaşımlı bellek; ayrıca blok başına 1024 bayt sistem payı (<code>reservedSharedMemPerBlock</code>, Bölüm 1 çıktısı).</p>
+  \[ b_{SM} = \min\left( \left\lfloor \frac{1536}{32w} \right\rfloor,\; 24,\; \left\lfloor \frac{65536}{r \cdot 32w} \right\rfloor,\; \left\lfloor \frac{102400}{s + 1024} \right\rfloor \right), \qquad \text{doluluk} = \frac{b_{SM}\, w}{48} \]
+  <p>Varsayım: yazmaç ve paylaşımlı bellek ayırma tanecikleri (allocation granularity) yok sayıldı. Gerçek donanım yazmaçları warp başına belirli bir birim katına yuvarlar; bu formül o yüzden üst sınırdır. Kesin değeri sürücünün doluluk API'si (<code>cudaOccupancyMaxActiveBlocksPerMultiprocessor</code>) ya da Nsight Compute'taki doluluk hesaplayıcısı verir (Best Practices §11.1.1). Kodun 10. bölümü elle hesabı API ile karşılaştırır. Paylaşımlı bellek kullanmayan çekirdekte dördüncü terim yoktur.</p>
+  <p><strong>Elle tablo</strong> (vektör toplama, yazmaç sınırı bağlamıyor, \(s = 0\)):</p>
+  <table>
+    <tr><th>\(B\)</th><th>\(w\)</th><th>iş parçacığı sınırı</th><th>blok sınırı</th><th>\(b_{SM}\)</th><th>etkin warp</th><th>doluluk</th></tr>
+    <tr><td>32</td><td>1</td><td>\(\lfloor 1536/32\rfloor = 48\)</td><td>24</td><td>24</td><td>24</td><td>0,50</td></tr>
+    <tr><td>64</td><td>2</td><td>24</td><td>24</td><td>24</td><td>48</td><td>1,00</td></tr>
+    <tr><td>128</td><td>4</td><td>12</td><td>24</td><td>12</td><td>48</td><td>1,00</td></tr>
+    <tr><td>256</td><td>8</td><td>6</td><td>24</td><td>6</td><td>48</td><td>1,00</td></tr>
+    <tr><td>512</td><td>16</td><td>3</td><td>24</td><td>3</td><td>48</td><td>1,00</td></tr>
+    <tr><td>1024</td><td>32</td><td>\(\lfloor 1536/1024\rfloor = 1\)</td><td>24</td><td>1</td><td>32</td><td>0,67</td></tr>
+  </table>
+  <p>İki uç ders verir. \(B = 32\): blok sınırı (24) devreye girer, SM yarı boş kalır. \(B = 1024\): 1536, 1024'ün katı değildir; ikinci blok sığmaz, 16 warplık yer boşa gider. <strong>Yazmaç sınırı örneği:</strong> \(r = 64\), \(B = 256\) ise \(\lfloor 65536/(64\cdot256)\rfloor = 4\) blok, 32 warp, doluluk \(0{,}67\). <strong>Paylaşımlı bellek sınırı örneği:</strong> \(s = 40\,960\) bayt, \(B = 256\) ise \(\lfloor 102400/41984 \rfloor = 2\) blok, 16 warp, doluluk \(0{,}33\).</p>
+  <p><strong>Blok boyutu kuralı</strong> (Best Practices §11.3): blok boyutu 32'nin katı olmalı; 128 ile 256 arası deneme için iyi bir başlangıç aralığıdır; en az 64, o da yalnız SM başına birden çok eşzamanlı blok varsa. 32'nin katı olmayan blok son warpı yarım bırakır: \(B = 100\) için \(w = 4\) warp ayrılır, 128 şeritten 28'i hiç çalışmaz. 128-256 aralığının gerekçesi tablodadır: tam doluluk verir, SM başına birden çok blok bırakır (biri <code>__syncthreads()</code>'te beklerken diğeri çalışır) ve yazmaç ya da paylaşımlı bellek arttığında doluluk birden düşmez.</p>
+  <p>Doluluk tek başına hız değildir. Bellek sınırlı bir çekirdekte bellek isteklerini havada tutacak kadar warp gerekir; ondan sonrası kazanç getirmez. Kodun 10. bölümündeki tarama bunu gösterir.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: doluluk</span>\(b_{SM} = \min(\text{iş parçacığı}, \text{blok}, \text{yazmaç}, \text{paylaşımlı bellek sınırı})\); doluluk \(= b_{SM}\,w/48\) (CC 12.0). Başlangıç: \(B \in \{128, 256\}\), 32'nin katı.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>A. 1B: \(n = 10\), \(B = 4\)</h3>
+  <ol class="adim">
+    <li>Blok sayısı: \(G = \lfloor (10 + 4 - 1)/4 \rfloor = \lfloor 13/4 \rfloor = 3\). Kontrol: \(10 = 2\cdot4 + 2\), \(r = 2 \ge 1\), tavan \(q + 1 = 3\).</li>
+    <li>Başlatılan iş parçacığı: \(3 \cdot 4 = 12\). Fazla: \(12 - 10 = 2 = B - r\).</li>
+    <li>İndisler \(i = 4b + t\):
+      <table>
+        <tr><th>blockIdx.x</th><td>0</td><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td><td>1</td><td>1</td><td>2</td><td>2</td><td>2</td><td>2</td></tr>
+        <tr><th>threadIdx.x</th><td>0</td><td>1</td><td>2</td><td>3</td><td>0</td><td>1</td><td>2</td><td>3</td><td>0</td><td>1</td><td>2</td><td>3</td></tr>
+        <tr><th>i</th><td>0</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td><td>7</td><td>8</td><td>9</td><td>10</td><td>11</td></tr>
+        <tr><th>i &lt; 10?</th><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td><td>✗</td><td>✗</td></tr>
+      </table></li>
+    <li>Blok 2'nin \(t = 2, 3\) iş parçacıkları (\(i = 10, 11\)) sınır denetiminde durur. Kodun 2. bölümü ilk 10 sütunu basar.</li>
+  </ol>
+  <h3>B. 1B: \(n = 1\,000\,003\), \(B = 256\)</h3>
+  <ol class="adim">
+    <li>\(1\,000\,003 = 3906 \cdot 256 + 67\) (\(3906\cdot256 = 999\,936\); kalan 67).</li>
+    <li>\(G = 3906 + 1 = 3907\). İş parçacığı: \(3907\cdot256 = 1\,000\,192\). Fazla: \(256 - 67 = 189\).</li>
+    <li>Izgara adımlı sürüm: \(G = 4\cdot70 = 280\) blok, \(T = 280\cdot256 = 71\,680\) iş parçacığı. Eleman/iş parçacığı \(= 1\,000\,003/71\,680 \approx 13{,}95\): iş parçacığı \(i\) ya 13 ya 14 eleman işler. \(1\,000\,003 = 13\cdot 71\,680 + 68\,163\); yani \(i &lt; 68\,163\) olanlar 14, diğerleri 13 eleman işler.</li>
+  </ol>
+  <h3>C. 2B: 1920 × 1080 parlaklık</h3>
+  <ol class="adim">
+    <li>Blok \((16, 16)\) = 256 iş parçacığı = 8 warp.</li>
+    <li>\(G_x = \lfloor (1920 + 15)/16 \rfloor = \lfloor 1935/16 \rfloor = 120\). \(G_y = \lfloor (1080 + 15)/16 \rfloor = \lfloor 1095/16 \rfloor = 68\).</li>
+    <li>İş parçacığı: \(120\cdot68\cdot256 = 2\,088\,960\). Piksel: \(1920\cdot1080 = 2\,073\,600\). Fazla: \(15\,360 = 1920 \cdot 8\) (son blok satırında \(68\cdot16 - 1080 = 8\) boş satır).</li>
+    <li>Piksel \((x, y) = (17, 1)\): \(\texttt{blockIdx} = (\lfloor 17/16\rfloor, \lfloor 1/16\rfloor) = (1, 0)\); \(\texttt{threadIdx} = (17 \bmod 16, 1 \bmod 16) = (1, 1)\); \(i = 1\cdot1920 + 17 = 1937\).</li>
+    <li>Piksel \((1919, 1079)\): \(\texttt{blockIdx} = (119, 67)\), \(\texttt{threadIdx} = (15, 7)\), \(i = 1079\cdot1920 + 1919 = 2\,071\,680 + 1919 = 2\,073\,599\) (son piksel, \(HW - 1\)).</li>
+    <li>Dönüşüm \(y = \mathrm{clip}(\mathrm{rint}(1{,}3\,x - 20), 0, 255)\):
+      <table>
+        <tr><th>girdi \(x\)</th><th>\(1{,}3x - 20\)</th><th>rint</th><th>çıktı</th></tr>
+        <tr><td>10</td><td>\(-7{,}0\)</td><td>\(-7\)</td><td>0 (alt kırpma)</td></tr>
+        <tr><td>25</td><td>\(12{,}5\)</td><td>12 (yarımda çifte yuvarla)</td><td>12</td></tr>
+        <tr><td>35</td><td>\(25{,}5\)</td><td>26 (yarımda çifte yuvarla)</td><td>26</td></tr>
+        <tr><td>100</td><td>\(110{,}0\)</td><td>110</td><td>110</td></tr>
+        <tr><td>200</td><td>\(240{,}0\)</td><td>240</td><td>240</td></tr>
+        <tr><td>250</td><td>\(305{,}0\)</td><td>305</td><td>255 (üst kırpma)</td></tr>
+      </table>
+      <code>rintf</code> (CUDA) ve <code>np.rint</code> (NumPy) yarımı çifte yuvarlar: 12,5 → 12, 25,5 → 26.</li>
+    <li><strong>Float32 ve FMA uyarısı.</strong> 1,3 float32'de tam gösterilemez: \(\mathrm{fl}(1{,}3) = 1{,}29999995\ldots\). Girdi 35 için tam çarpım \(45{,}4999983\ldots\)'tür. İki yol vardır:
+      <ul>
+        <li>Önce çarp, float32'ye yuvarla (NumPy): 45,5 çıkar (45 civarında float32 aralığı \(2^{-18} \approx 3{,}8\times10^{-6}\); fark \(1{,}7\times10^{-6}\) yarım aralıktan küçük). \(45{,}5 - 20 = 25{,}5 \to 26\).</li>
+        <li>FMA (çarpıp yuvarlamadan topla, tek yuvarlama): \(25{,}4999983\ldots \to 25\).</li>
+      </ul>
+      Sonuç 1 gri düzeyi farklıdır. Derleyici <code>a * x + b</code> ifadesini varsayılan olarak FMA'ya birleştirir. Kodun 6. bölümü bunu ölçer: farkın çıktığı girdiler 35 ve 55'tir (55 için \(71{,}5 - 20 = 51{,}5\): NumPy 52, FMA 51). Tablonun öteki satırları iki yolda aynıdır.</li>
+  </ol>
+  <h3>D. Doluluk</h3>
+  <p>Tablodaki \(B = 1024\) satırı: \(w = 32\); iş parçacığı sınırı \(\lfloor1536/1024\rfloor = 1\); \(b_{SM} = 1\); etkin warp 32; doluluk \(32/48 = 0{,}667\). Paylaşımlı bellekli blok toplamı (\(s = 40\,960\), \(B = 256\)): \(\lfloor 102\,400/(40\,960 + 1024)\rfloor = \lfloor 2{,}439 \rfloor = 2\) blok; \(2\cdot8 = 16\) warp; doluluk \(16/48 = 0{,}333\). Kodun 10. bölümü iki sayıyı sürücü API'siyle karşılaştırır.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: CuPy RawKernel ile</h2>
+  <p>Dosya: <code>asama-8/kod/0002_cuda_hiyerarsi.py</code>. Çekirdekler CUDA C++ kaynağıdır; CuPy <code>RawModule</code> onları NVRTC ile çalışma anında derler. Bu yol <code>nvcc</code> ve MSVC istemez. Ortam: CuPy 14.2.0, NumPy 2.4.6, RTX 5070 Ti, sürücü 621.14. Betik <code>araclar/gpu_calistir.py</code> ile çalıştırıldı (tek GPU süreci, bellek kapısı):</p>
+<pre><code>py -3.12 araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe asama-8/kod/0002_cuda_hiyerarsi.py</code></pre>
+  <p>Satır satır anahtar noktalar:</p>
+  <ul>
+    <li><code>KAYNAK</code>: bütün çekirdekler tek C++ dizgesindedir. <code>extern "C"</code> adları korur. <code>kuresel_indis_1b</code> bir <code>__device__</code> yardımcıdır.</li>
+    <li><code>cp.RawModule(code=KAYNAK)</code>: NVRTC ile derler; <code>get_function</code> bir <code>RawKernel</code> döndürür. İkinci modül <code>--fmad=false</code> ile derlenir (Bölüm 6).</li>
+    <li><code>k((G,), (B,), (args))</code>: <code>&lt;&lt;&lt;G, B&gt;&gt;&gt;</code> karşılığıdır. Skaler argümanlar <code>np.int32</code>/<code>np.float32</code> ile tiplenir.</li>
+    <li><code>sure_ms</code>: ısınma, sonra CUDA olaylarıyla 20 ölçüm; ortanca döner. Olay GPU zaman çizelgesine yazılır; eşzamansızlıktan etkilenmez.</li>
+    <li>Bölüm 4: sınır denetimsiz çekirdek yalnız dolgulu tamponda çalıştırılır. Taşan iş parçacıkları kendi ayrılmış belleğimize yazar; başka tampon bozulmaz.</li>
+    <li>Bölüm 7: <code>shared_mem=B * 4</code>, <code>extern __shared__</code> dizisinin bayt sayısıdır (ayracın üçüncü parametresi).</li>
+    <li>Bölüm 10: <code>k.num_regs</code> derleyicinin iş parçacığı başına ayırdığı yazmaç sayısıdır (<code>nvcc --resource-usage</code> karşılığı). <code>driver.occupancyMaxActiveBlocksPerMultiprocessor</code> sürücünün doluluk hesabıdır.</li>
+  </ul>
+<pre><code>"""Ders 0002 — CUDA iş parçacığı hiyerarşisi.
+
+Bölümler:
+  1. Cihaz özellikleri (cudaGetDeviceProperties karşılığı)
+  2. Elle örnek: n = 10, blok = 4 -&gt; 3 blok; her iş parçacığının indisi
+  3. Vektör toplama: RawKernel, tavan bölme, sınır denetimi, NumPy ile karşılaştırma
+  4. Sınır denetimi olmadan: dolgu bölgesine taşan yazma sayısı
+  5. Izgara adımlı döngü: sabit, küçük ızgara ile aynı sonuç
+  6. 2B parlaklık/kontrast çekirdeği: dim3 blok (16, 16), NumPy ile birebir karşılaştırma
+  7. Blok içi __syncthreads(): paylaşımlı bellekte blok toplamı
+  8. Warp ayrışması: aynı iş, üç dallanma deseni, süre oranı
+  9. Eşzamansız başlatma ve hata denetimi
+ 10. Blok boyutu taraması ve doluluk: elle hesap ile sürücü API'si
+Çalıştırma: araclar/gpu_calistir.py ile (tek GPU süreci). Tohum sabit. Birkaç saniye sürer.
+"""
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")                      # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+import cupy as cp
+from cupy_backends.cuda.api import driver
+
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+rng = np.random.default_rng(0)             # tohum sabit
+
+
+def tavan_bol(a, b):
+    """ceil(a / b), yalnız tamsayı işlemiyle: (a + b - 1) // b."""
+    return (a + b - 1) // b
+
+
+def sure_ms(fn, tekrar=20, isinma=3):
+    """GPU süresini CUDA olaylarıyla ölçer; ortanca değeri (ms) döndürür."""
+    for _ in range(isinma):
+        fn()
+    cp.cuda.Device().synchronize()
+    sureler = []
+    for _ in range(tekrar):
+        bas, son = cp.cuda.Event(), cp.cuda.Event()
+        bas.record()
+        fn()
+        son.record()
+        son.synchronize()
+        sureler.append(cp.cuda.get_elapsed_time(bas, son))
+    return float(np.median(sureler))
+
+
+# ---------------------------------------------------------------- çekirdekler
+KAYNAK = r'''
+extern "C" {
+
+// __device__: yalnız GPU'dan çağrılır; ana makine onu başlatamaz.
+__device__ int kuresel_indis_1b() {
+    return blockIdx.x * blockDim.x + threadIdx.x;
+}
+
+// Her iş parçacığı kendi kimliğini yazar (elle örneği doğrulamak için).
+__global__ void kimlik_yaz(int* blok, int* is, int* kuresel, int n) {
+    int i = kuresel_indis_1b();
+    if (i &lt; n) {                       // sınır denetimi
+        blok[i] = blockIdx.x;
+        is[i] = threadIdx.x;
+        kuresel[i] = i;
+    }
+}
+
+// Vektör toplama: c = a + b. Sınır denetimli.
+__global__ void vektor_topla(const float* a, const float* b, float* c, int n) {
+    int i = kuresel_indis_1b();
+    if (i &lt; n) c[i] = a[i] + b[i];
+}
+
+// Aynı çekirdek, sınır denetimi YOK (yalnız Bölüm 4'te, dolgulu tamponda).
+__global__ void vektor_topla_denetimsiz(const float* a, const float* b, float* c, int n) {
+    int i = kuresel_indis_1b();
+    c[i] = a[i] + b[i];
+}
+
+// Izgara adımlı döngü: her iş parçacığı i, i + T, i + 2T, ... elemanlarını işler.
+__global__ void vektor_topla_adimli(const float* a, const float* b, float* c, int n) {
+    int T = blockDim.x * gridDim.x;    // ızgaradaki toplam iş parçacığı
+    for (int i = kuresel_indis_1b(); i &lt; n; i += T) c[i] = a[i] + b[i];
+}
+
+// 2B parlaklık/kontrast: y = clamp(rint(alfa * x + beta), 0, 255). x: sütun, y: satır.
+__global__ void parlaklik(const unsigned char* girdi, unsigned char* cikti,
+                          int genislik, int yukseklik, float alfa, float beta) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x &lt; genislik &amp;&amp; y &lt; yukseklik) {
+        int i = y * genislik + x;      // satır öncelikli düz indis
+        float v = alfa * (float)girdi[i] + beta;
+        v = fminf(fmaxf(rintf(v), 0.0f), 255.0f);
+        cikti[i] = (unsigned char)v;
+    }
+}
+
+// Blok toplamı: paylaşımlı bellekte ağaç indirgeme; her adım arasında __syncthreads().
+__global__ void blok_toplam(const float* a, float* blok_sonuc, int n) {
+    extern __shared__ float s[];       // boyutu başlatmada verilir (blockDim.x * 4 bayt)
+    int t = threadIdx.x;
+    int i = blockIdx.x * blockDim.x + t;
+    s[t] = (i &lt; n) ? a[i] : 0.0f;      // sınır dışı iş parçacığı 0 katar
+    __syncthreads();                   // bütün s[] dolmadan kimse okumasın
+    for (int adim = blockDim.x / 2; adim &gt; 0; adim &gt;&gt;= 1) {
+        if (t &lt; adim) s[t] += s[t + adim];
+        __syncthreads();               // bu turun yazmaları bitmeden sonraki tur başlamasın
+    }
+    if (t == 0) blok_sonuc[blockIdx.x] = s[0];
+}
+
+// Warp ayrışması: desen 0 -&gt; dal yok; 1 -&gt; çift/tek iş parçacığı (warp içi ayrışma);
+// 2 -&gt; çift/tek warp (warp içinde herkes aynı dal).
+__global__ void dallan(float* out, int n, int desen, int tur) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &gt;= n) return;
+    float x = (float)(i &amp; 1023) * 1e-3f;
+    int yol = 0;
+    if (desen == 1) yol = threadIdx.x &amp; 1;
+    if (desen == 2) yol = (threadIdx.x &gt;&gt; 5) &amp; 1;
+    if (yol == 0) { for (int k = 0; k &lt; tur; ++k) x = x * 0.9999f + 0.5f; }
+    else          { for (int k = 0; k &lt; tur; ++k) x = x * 1.0001f - 0.5f; }
+    out[i] = x;
+}
+
+}
+'''
+mod = cp.RawModule(code=KAYNAK)            # NVRTC ile derlenir; nvcc ve MSVC gerekmez
+k_kimlik = mod.get_function("kimlik_yaz")
+k_topla = mod.get_function("vektor_topla")
+k_topla_d = mod.get_function("vektor_topla_denetimsiz")
+k_adimli = mod.get_function("vektor_topla_adimli")
+k_parlak = mod.get_function("parlaklik")
+k_toplam = mod.get_function("blok_toplam")
+k_dallan = mod.get_function("dallan")
+# FMA birleştirmesi kapalı sürüm (Bölüm 6 için)
+mod_nofma = cp.RawModule(code=KAYNAK, options=("--fmad=false",))
+k_parlak_nofma = mod_nofma.get_function("parlaklik")
+
+# ---------------------------------------------------------------- 1
+print("=== 1. Cihaz özellikleri ===")
+p = cp.cuda.runtime.getDeviceProperties(0)
+print("ad:", p["name"].decode(), "| hesap yeteneği:", f"{p['major']}.{p['minor']}",
+      "| SM sayısı:", p["multiProcessorCount"])
+for ad in ["warpSize", "maxThreadsPerBlock", "maxThreadsDim", "maxGridSize",
+           "maxThreadsPerMultiProcessor", "maxBlocksPerMultiProcessor",
+           "regsPerMultiprocessor", "sharedMemPerMultiprocessor", "sharedMemPerBlock",
+           "sharedMemPerBlockOptin", "reservedSharedMemPerBlock"]:
+    print(f"  {ad}: {p[ad]}")
+SM = p["multiProcessorCount"]
+print("SM başına en çok warp:", p["maxThreadsPerMultiProcessor"] // p["warpSize"],
+      "| GPU'da aynı anda yerleşik en çok iş parçacığı:", SM * p["maxThreadsPerMultiProcessor"])
+
+# ---------------------------------------------------------------- 2
+print("\n=== 2. Elle örnek: n = 10, blockDim = 4 ===")
+n, B = 10, 4
+G = tavan_bol(n, B)
+print("blok sayısı = ceil(10/4) =", G, "| başlatılan iş parçacığı =", G * B,
+      "| boşta kalan =", G * B - n)
+blok = cp.full(n, -1, cp.int32); isp = cp.full(n, -1, cp.int32); kur = cp.full(n, -1, cp.int32)
+k_kimlik((G,), (B,), (blok, isp, kur, np.int32(n)))
+print("blockIdx.x :", blok.get())
+print("threadIdx.x:", isp.get())
+print("i          :", kur.get())
+
+# ---------------------------------------------------------------- 3
+print("\n=== 3. Vektör toplama (sınır denetimli) ===")
+n = 1_000_003                               # 256'nın katı değil
+a_h = rng.standard_normal(n).astype(np.float32)
+b_h = rng.standard_normal(n).astype(np.float32)
+a = cp.asarray(a_h); b = cp.asarray(b_h)    # cudaMalloc + cudaMemcpy(HostToDevice)
+c = cp.empty_like(a)                         # cudaMalloc
+B = 256
+G = tavan_bol(n, B)
+print("n =", n, "| blok =", B, "| ızgara =", G, "| fazla iş parçacığı =", G * B - n)
+k_topla((G,), (B,), (a, b, c, np.int32(n)))
+c_h = c.get()                                # cudaMemcpy(DeviceToHost); örtük eşzamanlama
+print("NumPy ile en büyük mutlak fark:", np.abs(c_h - (a_h + b_h)).max())
+print("birebir eşit mi:", np.array_equal(c_h, a_h + b_h))
+
+# ---------------------------------------------------------------- 4
+print("\n=== 4. Sınır denetimi olmadan ===")
+DOLGU = G * B - n                            # taşacak iş parçacığı sayısı
+NOBET = np.float32(-12345.0)                 # nöbetçi değer
+a_d = cp.zeros(n + DOLGU, cp.float32); a_d[:n] = a
+b_d = cp.zeros(n + DOLGU, cp.float32); b_d[:n] = b
+c_d = cp.full(n + DOLGU, NOBET, cp.float32)  # dolgu bölgesi nöbetçiyle dolu
+k_topla_d((G,), (B,), (a_d, b_d, c_d, np.int32(n)))
+degisen = int((c_d[n:] != NOBET).sum())
+print(f"dolgu bölgesi {DOLGU} eleman; çekirdeğin yazdığı: {degisen}")
+c_d2 = cp.full(n + DOLGU, NOBET, cp.float32)
+k_topla((G,), (B,), (a_d, b_d, c_d2, np.int32(n)))
+print("sınır denetimli sürümde dolguya yazılan:", int((c_d2[n:] != NOBET).sum()))
+del a_d, b_d, c_d, c_d2
+
+# ---------------------------------------------------------------- 5
+print("\n=== 5. Izgara adımlı döngü ===")
+G_kucuk = 4 * SM                             # SM başına 4 blok
+c2 = cp.empty_like(a)
+k_adimli((G_kucuk,), (B,), (a, b, c2, np.int32(n)))
+toplam_is = G_kucuk * B
+print("ızgara =", G_kucuk, "blok x", B, "=", toplam_is, "iş parçacığı;",
+      "iş parçacığı başına eleman ~", round(n / toplam_is, 2))
+print("tek geçişli sürümle birebir eşit mi:", bool(cp.array_equal(c, c2)))
+c3 = cp.empty_like(a)
+k_adimli((1,), (32,), (a, b, c3, np.int32(n)))   # uç durum: tek warp
+print("1 blok x 32 iş parçacığı ile de eşit mi:", bool(cp.array_equal(c, c3)))
+
+# ---------------------------------------------------------------- 6
+print("\n=== 6. 2B parlaklık çekirdeği ===")
+H, W = 1080, 1920
+img_h = rng.integers(0, 256, size=(H, W), dtype=np.uint8)
+alfa, beta = np.float32(1.3), np.float32(-20.0)
+img = cp.asarray(img_h)
+out = cp.empty_like(img)
+blok2 = (16, 16)                             # (x, y): 256 iş parçacığı
+izgara2 = (tavan_bol(W, 16), tavan_bol(H, 16))
+print("blok =", blok2, "| ızgara =", izgara2, "| toplam iş parçacığı =",
+      izgara2[0] * izgara2[1] * 256, "| piksel =", H * W)
+ref = np.clip(np.rint(alfa * img_h.astype(np.float32) + beta), 0, 255).astype(np.uint8)
+k_parlak(izgara2, blok2, (img, out, np.int32(W), np.int32(H), alfa, beta))
+fark = out.get() != ref
+print("FMA açık (varsayılan): farklı piksel =", int(fark.sum()))
+print("  farkın çıktığı girdi değerleri:", np.unique(img_h[fark]).tolist())
+# elle örnekteki girdiler: 256 değerin hepsi tek satırlık bir "görüntü"
+tum = cp.arange(256, dtype=cp.uint8)
+o_fma = cp.empty_like(tum); o_nofma = cp.empty_like(tum)
+k_parlak((1, 1), (256, 1), (tum, o_fma, np.int32(256), np.int32(1), alfa, beta))
+k_parlak_nofma((1, 1), (256, 1), (tum, o_nofma, np.int32(256), np.int32(1), alfa, beta))
+ref256 = np.clip(np.rint(alfa * np.arange(256, dtype=np.float32) + beta), 0, 255).astype(np.uint8)
+for xv in [10, 25, 35, 100, 200, 250]:
+    print(f"  girdi {xv:3d}: float32 alfa*x = {float(alfa * np.float32(xv)):.7f}  NumPy={ref256[xv]}"
+          f"  FMA açık={int(o_fma[xv])}  FMA kapalı={int(o_nofma[xv])}")
+k_parlak_nofma(izgara2, blok2, (img, out, np.int32(W), np.int32(H), alfa, beta))
+print("FMA kapalı (--fmad=false): farklı piksel =", int((out.get() != ref).sum()))
+# elle örnekteki üç piksel
+for xp, yp in [(0, 0), (17, 1), (1919, 1079)]:
+    i = yp * W + xp
+    print(f"  piksel (x={xp}, y={yp}): blockIdx=({xp // 16},{yp // 16}) threadIdx=({xp % 16},{yp % 16})"
+          f" i={i}  girdi={img_h[yp, xp]} çıktı={int(out[yp, xp])}")
+
+# ---------------------------------------------------------------- 7
+print("\n=== 7. __syncthreads() ile blok toplamı ===")
+B = 256
+G = tavan_bol(n, B)
+bs = cp.empty(G, cp.float32)
+k_toplam((G,), (B,), (a, bs, np.int32(n)), shared_mem=B * 4)
+pad = np.zeros(G * B, np.float64); pad[:n] = a_h
+ref_bs = pad.reshape(G, B).sum(axis=1)
+print("blok sayısı:", G, "| float64 referansa en büyük mutlak fark:",
+      f"{np.abs(bs.get() - ref_bs).max():.3e}")
+print("blok toplamlarının toplamı:", f"{float(bs.sum()):.4f}", "| float64:", f"{a_h.astype(np.float64).sum():.4f}")
+
+# ---------------------------------------------------------------- 8
+print("\n=== 8. Warp ayrışması ===")
+nd, tur = 1 &lt;&lt; 22, 4096
+od = cp.empty(nd, cp.float32)
+Gd = tavan_bol(nd, 256)
+sureler = {}
+for desen, ad in [(0, "dal yok"), (2, "warp başına dal"), (1, "warp içi ayrışma")]:
+    sureler[desen] = sure_ms(lambda: k_dallan((Gd,), (256,), (od, np.int32(nd), np.int32(desen), np.int32(tur))), tekrar=10)
+    print(f"desen {desen} ({ad}): {sureler[desen]:.3f} ms")
+print("warp içi ayrışma / dal yok oranı:", round(sureler[1] / sureler[0], 2))
+print("warp başına dal / dal yok oranı:", round(sureler[2] / sureler[0], 2))
+
+# ---------------------------------------------------------------- 9
+print("\n=== 9. Eşzamansız başlatma ve hata denetimi ===")
+cp.cuda.Device().synchronize()
+t0 = time.perf_counter()
+k_dallan((Gd,), (256,), (od, np.int32(nd), np.int32(1), np.int32(4 * tur)))
+t1 = time.perf_counter()
+cp.cuda.Device().synchronize()               # cudaDeviceSynchronize
+t2 = time.perf_counter()
+print(f"başlatma çağrısının dönüş süresi: {(t1 - t0) * 1e3:.3f} ms")
+print(f"eşzamanlamaya kadar geçen süre : {(t2 - t0) * 1e3:.3f} ms")
+try:
+    k_topla((1,), (2048,), (a, b, c, np.int32(n)))   # blok sınırı 1024
+    cp.cuda.Device().synchronize()
+    print("hata yok (beklenmiyordu)")
+except Exception as e:
+    print("blok = 2048 ile başlatma:", type(e).__name__, "-", str(e).splitlines()[0])
+k_topla((G,), (256,), (a, b, c, np.int32(n)))
+cp.cuda.Device().synchronize()
+print("sonraki doğru başlatma çalıştı mı:", bool(cp.array_equal(c, cp.asarray(a_h + b_h))))
+
+# ---------------------------------------------------------------- 10
+print("\n=== 10. Blok boyutu ve doluluk ===")
+print("vektor_topla yazmaç/iş parçacığı:", k_topla.num_regs,
+      "| blok_toplam yazmaç:", k_toplam.num_regs, "| dallan yazmaç:", k_dallan.num_regs)
+
+
+def doluluk_elle(B, yazmac, smem_blok):
+    """Basitleştirilmiş doluluk: yazmaç ve paylaşımlı bellek ayırma tanecikleri yok sayılır."""
+    warp_blok = tavan_bol(B, 32)
+    s_is = p["maxThreadsPerMultiProcessor"] // (warp_blok * 32)
+    s_blok = p["maxBlocksPerMultiProcessor"]
+    s_reg = p["regsPerMultiprocessor"] // (yazmac * warp_blok * 32) if yazmac else 10**9
+    s_smem = (p["sharedMemPerMultiprocessor"] // (smem_blok + p["reservedSharedMemPerBlock"])
+              if smem_blok else 10**9)
+    blok_sm = min(s_is, s_blok, s_reg, s_smem)
+    return blok_sm, blok_sm * warp_blok / (p["maxThreadsPerMultiProcessor"] // 32)
+
+
+n_t = 1 &lt;&lt; 24
+at = cp.asarray(rng.standard_normal(n_t).astype(np.float32))
+bt = cp.asarray(rng.standard_normal(n_t).astype(np.float32))
+ct = cp.empty_like(at)
+boyutlar = [32, 64, 128, 256, 512, 1024]
+ms_list = []
+print(" blok | blok/SM elle | blok/SM API | doluluk | süre (ms) | GB/s")
+for B in boyutlar:
+    Gt = tavan_bol(n_t, B)
+    ms = sure_ms(lambda: k_topla((Gt,), (B,), (at, bt, ct, np.int32(n_t))))
+    ms_list.append(ms)
+    bsm, dol = doluluk_elle(B, k_topla.num_regs, 0)
+    api = driver.occupancyMaxActiveBlocksPerMultiprocessor(k_topla.kernel.ptr, B, 0)
+    gbs = 3 * 4 * n_t / (ms * 1e-3) / 1e9
+    print(f" {B:4d} | {bsm:12d} | {api:11d} | {dol:7.2f} | {ms:9.4f} | {gbs:6.1f}")
+print("paylaşımlı bellek sınırlı durum: blok_toplam, B = 256, dinamik paylaşımlı bellek 40960 bayt")
+bsm, dol = doluluk_elle(256, k_toplam.num_regs, 40960)
+api = driver.occupancyMaxActiveBlocksPerMultiprocessor(k_toplam.kernel.ptr, 256, 40960)
+print(f"  elle: {bsm} blok/SM, doluluk {dol:.3f} | API: {api} blok/SM")
+onerilen = driver.occupancyMaxPotentialBlockSize(k_topla.kernel.ptr, 0, 0)
+print("occupancyMaxPotentialBlockSize (vektor_topla):", onerilen)
+
+# PNG 1: blok boyutu taraması
+fig, ax = plt.subplots(figsize=(6.4, 3.6), dpi=120)
+gbs_list = [3 * 4 * n_t / (m * 1e-3) / 1e9 for m in ms_list]
+ax.plot(boyutlar, gbs_list, "o-")
+ax.set_xscale("log", base=2)
+ax.set_xticks(boyutlar, [str(x) for x in boyutlar])
+ax.set_xlabel("blok boyutu (iş parçacığı)")
+ax.set_ylabel("etkin bant genişliği (GB/s)")
+ax.set_ylim(0, max(gbs_list) * 1.1)               # eksen sıfırdan başlar
+ax.set_title(f"vektör toplama, n = 2^24, {p['name'].decode()}")
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0002_blok_boyutu.png")
+
+# PNG 2: 2B ızgarada blockIdx haritası (küçük görüntü: 40 x 24, blok 16 x 16)
+Wk, Hk = 40, 24
+gx, gy = tavan_bol(Wk, 16), tavan_bol(Hk, 16)
+harita = np.full((gy * 16, gx * 16), np.nan)
+for by in range(gy):
+    for bx in range(gx):
+        harita[by * 16:(by + 1) * 16, bx * 16:(bx + 1) * 16] = by * gx + bx
+maske = np.zeros_like(harita, dtype=bool); maske[:Hk, :Wk] = True
+fig, ax = plt.subplots(figsize=(6.4, 3.4), dpi=120)
+ax.imshow(np.where(maske, harita, np.nan), cmap="tab10", vmin=0, vmax=9, interpolation="nearest")
+ax.imshow(np.where(~maske, 1.0, np.nan), cmap="Greys", vmin=0, vmax=2, alpha=0.6, interpolation="nearest")
+for by in range(gy):
+    for bx in range(gx):
+        cx = (bx * 16 + min((bx + 1) * 16, Wk)) / 2 - 0.5   # bloğun görüntü içindeki kısmının ortası
+        cy = (by * 16 + min((by + 1) * 16, Hk)) / 2 - 0.5
+        ax.text(cx, cy, f"({bx},{by})", ha="center", va="center", fontsize=9)
+ax.axvline(Wk - 0.5, color="k", lw=1.5); ax.axhline(Hk - 0.5, color="k", lw=1.5)
+ax.set_title(f"40 x 24 görüntü, blok 16 x 16, ızgara {gx} x {gy}; gri: sınır dışı iş parçacığı")
+ax.set_xlabel("x (sütun)"); ax.set_ylabel("y (satır)")
+fig.tight_layout()
+fig.savefig(CIKTI / "0002_izgara_haritasi.png")
+dis = gx * gy * 256 - Wk * Hk
+print(f"\nharita: ızgara {gx} x {gy}, iş parçacığı {gx * gy * 256}, piksel {Wk * Hk}, sınır dışı {dis}")
+print("PNG yazıldı:", "0002_blok_boyutu.png, 0002_izgara_haritasi.png")
+print("tepe GPU belleği (CuPy havuzu, MB):", round(cp.get_default_memory_pool().total_bytes() / 2**20, 1))</code></pre>
+  <p>Gerçek çıktı:</p>
+<pre class="cikti"><code>=== 1. Cihaz özellikleri ===
+ad: NVIDIA GeForce RTX 5070 Ti | hesap yeteneği: 12.0 | SM sayısı: 70
+  warpSize: 32
+  maxThreadsPerBlock: 1024
+  maxThreadsDim: (1024, 1024, 64)
+  maxGridSize: (2147483647, 65535, 65535)
+  maxThreadsPerMultiProcessor: 1536
+  maxBlocksPerMultiProcessor: 24
+  regsPerMultiprocessor: 65536
+  sharedMemPerMultiprocessor: 102400
+  sharedMemPerBlock: 49152
+  sharedMemPerBlockOptin: 101376
+  reservedSharedMemPerBlock: 1024
+SM başına en çok warp: 48 | GPU'da aynı anda yerleşik en çok iş parçacığı: 107520
+
+=== 2. Elle örnek: n = 10, blockDim = 4 ===
+blok sayısı = ceil(10/4) = 3 | başlatılan iş parçacığı = 12 | boşta kalan = 2
+blockIdx.x : [0 0 0 0 1 1 1 1 2 2]
+threadIdx.x: [0 1 2 3 0 1 2 3 0 1]
+i          : [0 1 2 3 4 5 6 7 8 9]
+
+=== 3. Vektör toplama (sınır denetimli) ===
+n = 1000003 | blok = 256 | ızgara = 3907 | fazla iş parçacığı = 189
+NumPy ile en büyük mutlak fark: 0.0
+birebir eşit mi: True
+
+=== 4. Sınır denetimi olmadan ===
+dolgu bölgesi 189 eleman; çekirdeğin yazdığı: 189
+sınır denetimli sürümde dolguya yazılan: 0
+
+=== 5. Izgara adımlı döngü ===
+ızgara = 280 blok x 256 = 71680 iş parçacığı; iş parçacığı başına eleman ~ 13.95
+tek geçişli sürümle birebir eşit mi: True
+1 blok x 32 iş parçacığı ile de eşit mi: True
+
+=== 6. 2B parlaklık çekirdeği ===
+blok = (16, 16) | ızgara = (120, 68) | toplam iş parçacığı = 2088960 | piksel = 2073600
+FMA açık (varsayılan): farklı piksel = 16264
+  farkın çıktığı girdi değerleri: [35, 55]
+  girdi  10: float32 alfa*x = 13.0000000  NumPy=0  FMA açık=0  FMA kapalı=0
+  girdi  25: float32 alfa*x = 32.5000000  NumPy=12  FMA açık=12  FMA kapalı=12
+  girdi  35: float32 alfa*x = 45.5000000  NumPy=26  FMA açık=25  FMA kapalı=26
+  girdi 100: float32 alfa*x = 130.0000000  NumPy=110  FMA açık=110  FMA kapalı=110
+  girdi 200: float32 alfa*x = 260.0000000  NumPy=240  FMA açık=240  FMA kapalı=240
+  girdi 250: float32 alfa*x = 325.0000000  NumPy=255  FMA açık=255  FMA kapalı=255
+FMA kapalı (--fmad=false): farklı piksel = 0
+  piksel (x=0, y=0): blockIdx=(0,0) threadIdx=(0,0) i=0  girdi=212 çıktı=255
+  piksel (x=17, y=1): blockIdx=(1,0) threadIdx=(1,1) i=1937  girdi=77 çıktı=80
+  piksel (x=1919, y=1079): blockIdx=(119,67) threadIdx=(15,7) i=2073599  girdi=154 çıktı=180
+
+=== 7. __syncthreads() ile blok toplamı ===
+blok sayısı: 3907 | float64 referansa en büyük mutlak fark: 4.809e-06
+blok toplamlarının toplamı: 1000.5239 | float64: 1000.5239
+
+=== 8. Warp ayrışması ===
+desen 0 (dal yok): 2.334 ms
+desen 2 (warp başına dal): 2.377 ms
+desen 1 (warp içi ayrışma): 5.219 ms
+warp içi ayrışma / dal yok oranı: 2.24
+warp başına dal / dal yok oranı: 1.02
+
+=== 9. Eşzamansız başlatma ve hata denetimi ===
+başlatma çağrısının dönüş süresi: 0.077 ms
+eşzamanlamaya kadar geçen süre : 26.790 ms
+blok = 2048 ile başlatma: CUDADriverError - CUDA_ERROR_INVALID_VALUE: invalid argument
+sonraki doğru başlatma çalıştı mı: True
+
+=== 10. Blok boyutu ve doluluk ===
+vektor_topla yazmaç/iş parçacığı: 12 | blok_toplam yazmaç: 11 | dallan yazmaç: 10
+ blok | blok/SM elle | blok/SM API | doluluk | süre (ms) | GB/s
+   32 |           24 |          24 |    0.50 |    0.2818 |  714.4
+   64 |           24 |          24 |    1.00 |    0.2502 |  804.8
+  128 |           12 |          12 |    1.00 |    0.2489 |  808.8
+  256 |            6 |           6 |    1.00 |    0.2560 |  786.3
+  512 |            3 |           3 |    1.00 |    0.2460 |  818.3
+ 1024 |            1 |           1 |    0.67 |    0.2685 |  749.7
+paylaşımlı bellek sınırlı durum: blok_toplam, B = 256, dinamik paylaşımlı bellek 40960 bayt
+  elle: 2 blok/SM, doluluk 0.333 | API: 2 blok/SM
+occupancyMaxPotentialBlockSize (vektor_topla): (140, 768)
+
+harita: ızgara 3 x 2, iş parçacığı 1536, piksel 960, sınır dışı 576
+PNG yazıldı: 0002_blok_boyutu.png, 0002_izgara_haritasi.png
+tepe GPU belleği (CuPy havuzu, MB): 238.5</code></pre>
+  <p>Çıktının okunuşu. Her bölümün doğrulama ölçütü (eşik) ayraç içindedir.</p>
+  <ul>
+    <li><strong>1. bölüm:</strong> sürücünün bildirdiği sınırlar CUDA Programming Guide Tablo 33 ve 34'ün 12.x sütunuyla aynıdır: SM başına 1536 iş parçacığı, 48 warp, 24 blok, 65 536 yazmaç, 102 400 bayt (100 KB) paylaşımlı bellek. 70 SM × 1536 = 107 520 yerleşik iş parçacığı.</li>
+    <li><strong>2. bölüm:</strong> elle örnek A'nın tablosunun ilk 10 sütunu birebir çıktı. \(i = 10, 11\) sınır denetiminde durdu; diziye yazılmadı (eşik: birebir eşitlik).</li>
+    <li><strong>3. bölüm:</strong> 3907 blok, 189 fazla iş parçacığı (elle örnek B). NumPy ile en büyük fark 0,0 (eşik: birebir eşitlik). Tek float32 toplama IEEE 754'te iki tarafta aynı yuvarlanır; bu yüzden tolerans gerekmez.</li>
+    <li><strong>4. bölüm:</strong> denetimsiz çekirdek dolgu bölgesine tam 189 = \(B - r = 256 - 67\) kez yazdı. Denetimli sürüm 0 kez yazdı. Gerçek programda bu 189 yazma başka bir tensörün belleğine düşer.</li>
+    <li><strong>5. bölüm:</strong> 280 bloklu ızgara adımlı sürüm ve 1 blok × 32 iş parçacıklı sürüm, tek geçişli sürümle birebir aynıdır (eşik: <code>array_equal</code>). 8. maddedeki ispatın sayısal karşılığıdır.</li>
+    <li><strong>6. bölüm:</strong> ızgara (120, 68), elle örnek C ile aynı. Üç pikselin indisleri elle hesapla aynı; çıktılar: \(\mathrm{rint}(1{,}3\cdot77 - 20) = \mathrm{rint}(80{,}1) = 80\), \(\mathrm{rint}(1{,}3\cdot154 - 20) = \mathrm{rint}(180{,}2) = 180\), \(1{,}3\cdot212 - 20 = 255{,}6 \to 256 \to 255\) (kırpma). <strong>Beklenmeyen sonuç:</strong> varsayılan derlemede 16 264 piksel NumPy'den farklı çıktı; yalnız girdi 35 ve 55'te. Neden: NVRTC <code>alfa * x + beta</code> ifadesini tek FMA (fused multiply-add) komutuna birleştirir. FMA çarpımı yuvarlamadan toplar; NumPy önce çarpımı float32'ye yuvarlar. Girdi 35'te: float32 \(1{,}3 = 1{,}29999995\ldots\); tam çarpım \(45{,}4999983\ldots\). NumPy bunu 45,5'e yuvarlar, \(45{,}5 - 20 = 25{,}5\), yarımda çifte yuvarlama 26 verir. FMA \(25{,}4999983\ldots\) görür ve 25 verir. Fark 1 gri düzeyidir. <code>--fmad=false</code> ile fark 0'dır (eşik: birebir eşitlik). Kontrol: 256 değerden 2'si farklıysa beklenen piksel sayısı \(2073600\cdot 2/256 = 16\,200\); ölçülen 16 264. Ders: GPU sonucu CPU referansıyla "birebir" karşılaştırılırken FMA hesaba katılır; ya FMA kapatılır ya da 1 birimlik tolerans tanınır.</li>
+    <li><strong>7. bölüm:</strong> 3907 blok toplamının float64 referansa en büyük farkı \(4{,}8\times10^{-6}\). Blok toplamları onlarca birim büyüklüğündedir (256 standart normalin toplamının standart sapması \(\sqrt{256} = 16\)); float32'nin göreli duyarlığı yaklaşık \(6\times10^{-8}\)'dir; \(50 \cdot 6\times10^{-8} = 3\times10^{-6}\) mertebesinde hata beklenir (eşik: \(10^{-4}\) altında). İki <code>__syncthreads()</code> noktasından biri silinirse sonuç yarışa bağlı olur.</li>
+    <li><strong>8. bölüm:</strong> warp içi ayrışma süresi dal yok durumunun 2,24 katı; warp başına dal 1,02 katı. Model öngörüsü: \(2t\) ve \(t\). Toplam iş üç desende aynıdır; fark yalnız iş parçacıklarının warplara dağılışındadır. Gürültü: bu çıktı GPU başka bir işle %92-95 meşgulken alındı. Altı koşuda oranlar 2,15-4,39 ve 1,02-1,74 arasında oynadı; boş GPU'daki önceki koşu 2,0 ve 0,99 verdi. Sıralama her koşuda aynı kaldı: warp içi ayrışma en yavaştır.</li>
+    <li><strong>9. bölüm:</strong> başlatma çağrısı 0,077 ms'de döndü; çekirdeğin bitmesi 26,8 ms sürdü (GPU meşgul; altı koşuda 23,7-50,8 ms). Saat başlatmadan hemen sonra durdurulsaydı süre yaklaşık 350 kat küçük ölçülürdü. Blok = 2048 başlatması <code>CUDA_ERROR_INVALID_VALUE</code> verdi; bu bir başlatma hatasıdır, hemen saptandı. Sonraki doğru başlatma çalıştı: başlatma hatası bağlamı bozmaz. (Yürütme hatasını, ör. geçersiz adrese yazmayı, betikte bilerek üretmedik; o hata ancak eşzamanlamada görünür.)</li>
+    <li><strong>10. bölüm:</strong> vektör toplama 12 yazmaç kullanır; \(r\cdot 32w\) terimi hiçbir blok boyutunda bağlamaz. Elle hesaplanan blok/SM değerleri altı satırda da sürücü API'siyle aynıdır; paylaşımlı bellek sınırlı durumda da (2 blok, doluluk 0,333). Hız (bu çıktı): \(B = 32\)'de 714 GB/s (doluluk 0,50); 64-512 arası 786-818 GB/s; 1024'te 750 GB/s (doluluk 0,67). Tarama altı kez koşturuldu; ortancalar sırayla 715 / 805 / 803 / 795 / 809 / 754 GB/s. Bellek sınırlı bu çekirdekte doluluk 0,5'ten 1'e çıkınca yaklaşık %13 kazanç var; tam doluluk bloklar (64-512) arasındaki fark ölçüm gürültüsü düzeyindedir. 1024'teki düşüş koşudan koşuya oynar: 512'ye göre beş koşuda %3-9, bir koşuda %60 (306,5 GB/s); boş GPU'daki önceki koşuda %2. Ortancada düşüş yaklaşık %7'dir. Tek koşudan 1024 için kesin sonuç çıkarılmaz. Not: makinede başka GPU işleri de çalışıyor; tek koşuya değil, birkaç koşunun ortancasına bak. Ölçülen değerin veri sayfası tepe bant genişliğine oranı Ders 03'ün konusudur.</li>
+    <li><strong><code>occupancyMaxPotentialBlockSize</code></strong> (140, 768) döndürdü: en yüksek doluluğu veren en büyük blok 768'dir (\(2\cdot768 = 1536\)); en küçük ızgara \(140 = 2\cdot70\) bloktur. API doluluğu en büyükler, hızı değil. Bizim tarama 64-512 arası farkın gürültü düzeyinde olduğunu gösterdi.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0002_blok_boyutu.png" alt="Vektör toplamada blok boyutuna göre etkin bant genişliği: 32'de 714 GB/s, 64 ile 512 arasında 786-818 GB/s, 1024'te 750 GB/s" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Blok boyutu taraması (kodun 10. bölümü, eksen sıfırdan başlar). 32'lik blokta SM başına 24 blok sınırı doluluğu 0,5'e indirir ve bant genişliği düşer. 1024'te ikinci blok SM'e sığmaz (doluluk 0,67).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0002_izgara_haritasi.png" alt="40 x 24 görüntü üzerinde 16 x 16 bloklu 3 x 2 ızgara; her blok ayrı renkte, sağdaki 8 sütun ve alttaki 8 satır gri sınır dışı bölge" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Küçük bir 2B ızgara: 40 × 24 görüntü, blok 16 × 16, ızgara 3 × 2. Her renk bir bloğun kapladığı piksellerdir. Gri bölge sınır dışıdır: 1536 iş parçacığından 576'sı <code>if (x &lt; W &amp;&amp; y &lt; H)</code> koşulunda durur. Sağ sütundaki bloklar (2, ·) yalnız 8 sütun kaplar.</figcaption>
+</figure>
+</section>
+
+<section id="nvcc">
+  <h2>Ek: aynı çekirdek CUDA C++ ve <code>nvcc</code> ile</h2>
+  <p><strong>Bu makinede çalıştırılmadı:</strong> CUDA araç seti (<code>nvcc</code>) ve Nsight Compute (<code>ncu</code>) kurulu değil. Aşağıdaki dosya ve komutlar tam yazıldı; araç setli bir makinede çalışır. Bu makinedeki eşdeğeri yukarıdaki CuPy betiğidir (aynı çekirdek kaynağı, NVRTC derleyicisi).</p>
+<pre><code>// vektor_topla.cu — derle: nvcc -O3 -arch=sm_120 vektor_topla.cu -o vektor_topla
+#include &lt;cstdio&gt;
+#include &lt;cstdlib&gt;
+#include &lt;vector&gt;
+#include &lt;cuda_runtime.h&gt;
+
+// Her CUDA API çağrısının dönüş kodunu denetle; hata varsa dosya/satır ile çık.
+#define CUDA_CHECK(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
+    std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); \
+    std::exit(1); } } while (0)
+
+__device__ int kuresel_indis_1b() { return blockIdx.x * blockDim.x + threadIdx.x; }
+
+__global__ void vektor_topla(const float* a, const float* b, float* c, int n) {
+    int i = kuresel_indis_1b();
+    if (i &lt; n) c[i] = a[i] + b[i];               // sınır denetimi
+}
+
+int main() {
+    const int n = 1000003;
+    const size_t bayt = n * sizeof(float);
+    std::vector&lt;float&gt; h_a(n), h_b(n), h_c(n);
+    for (int i = 0; i &lt; n; ++i) { h_a[i] = 0.5f * i; h_b[i] = 2.0f; }
+
+    float *d_a, *d_b, *d_c;                       // cihaz işaretçileri
+    CUDA_CHECK(cudaMalloc(&amp;d_a, bayt));
+    CUDA_CHECK(cudaMalloc(&amp;d_b, bayt));
+    CUDA_CHECK(cudaMalloc(&amp;d_c, bayt));
+    CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), bayt, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), bayt, cudaMemcpyHostToDevice));
+
+    const int B = 256;
+    const int G = (n + B - 1) / B;                // tavan bölme: 3907
+    vektor_topla&lt;&lt;&lt;G, B&gt;&gt;&gt;(d_a, d_b, d_c, n);    // eşzamansız: hemen döner
+    CUDA_CHECK(cudaGetLastError());               // başlatma hatası (ör. B &gt; 1024)
+    CUDA_CHECK(cudaDeviceSynchronize());          // yürütme hatası burada görünür
+
+    CUDA_CHECK(cudaMemcpy(h_c.data(), d_c, bayt, cudaMemcpyDeviceToHost));
+    int hata = 0;
+    for (int i = 0; i &lt; n; ++i) hata += (h_c[i] != h_a[i] + h_b[i]);
+    std::printf("G=%d B=%d hatali eleman=%d\n", G, B, hata);
+
+    CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(d_c));
+    return 0;
+}</code></pre>
+  <p>Komutlar (bu makinede çalıştırılmadı):</p>
+<pre><code>nvcc -O3 -arch=sm_120 vektor_topla.cu -o vektor_topla      # sm_120: hesap yeteneği 12.0
+nvcc -O3 -arch=sm_120 --resource-usage -c vektor_topla.cu  # yazmaç ve paylaşımlı bellek kullanımı
+./vektor_topla
+ncu --section Occupancy --section LaunchStats ./vektor_topla   # kuramsal ve ulaşılan doluluk</code></pre>
+  <p>Satır satır: <code>CUDA_CHECK</code> makrosu her API dönüşünü denetler. <code>-arch=sm_120</code> kodu bu GPU'nun mimarisi için derler. <code>--resource-usage</code>, CuPy'deki <code>num_regs</code> ve <code>shared_size_bytes</code> değerlerini derleme anında basar. <code>ncu</code>'nun "Occupancy" bölümü kuramsal doluluğu (bizim formülümüz, taneciklerle) ve ölçülen ulaşılan doluluğu (achieved occupancy) verir. Bu makinede yerine sürücünün doluluk API'si kullanıldı (kodun 10. bölümü).</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Sınır denetimini unutmak</span>Belirti: \(n\) 256'nın katıyken her şey doğru; \(n = 1\,000\,003\) olunca başka bir tensörün son elemanları bozulur ya da erişim hatası çıkar. Neden: son blokta \(B - r\) fazla iş parçacığı dizinin dışına yazar (kodun 4. bölümünde 189 yazma). Düzeltme: her çekirdekte <code>if (i &lt; n)</code>; 2B'de iki koşul.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Blok sayısını taban bölmeyle hesaplamak</span>Belirti: dizinin son birkaç yüz elemanı hiç işlenmez, hata da vermez. Neden: <code>n / B</code> = 3906 blok, \(3906\cdot256 = 999\,936\) eleman kaplar; son 67 eleman eski değerinde kalır. Düzeltme: <code>(n + B - 1) / B</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Eşzamanlamadan süre ölçmek</span>Belirti: çekirdek "0,02 ms" çıkar; giriş boyutu 10 katına çıksa da süre değişmez. Neden: başlatma eşzamansızdır; saat yalnız kuyruğa koymayı ölçer (kodun 9. bölümü). Düzeltme: CUDA olayları ya da ölçüm öncesi ve sonrası <code>cudaDeviceSynchronize()</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Koşul içinde <code>__syncthreads()</code></span>Belirti: çekirdek bazen kilitlenir, bazen yanlış sonuç verir; hata ayıklayıcıda kaybolur. Neden: bloktaki bütün iş parçacıkları çağrıya ulaşmalıdır. Düzeltme: bekleme noktasını <code>if</code>'in dışına al; koşulu yalnız işe uygula.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: 2B'de <code>threadIdx.x</code>'i satıra bağlamak</span>Belirti: sonuç doğru ama çekirdek beklenenden birkaç kat yavaş. Neden: warp içindeki komşu iş parçacıkları bellekte \(W\) bayt arayla okur; erişim birleşmez (Ders 03). Düzeltme: \(x\) (sütun) = <code>threadIdx.x</code> eksenidir; \(i = yW + x\).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Bloklar arası sıra varsaymak</span>Belirti: "blok 0 bitti, blok 1 onun sonucunu okur" mantığı küçük girdide çalışır, büyük girdide bozulur. Neden: bloklar herhangi bir sırada ve aynı anda çalışabilir (§1.2.2.1). Düzeltme: bloklar arası bağımlılığı ikinci çekirdek başlatmasıyla ya da atomik işlemle kur.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. \(n = 5000\), \(B = 128\). Kaç blok başlatılır ve kaç iş parçacığı sınır denetiminde durur?</p>
+    <button>39 blok; 0 iş parçacığı durur</button>
+    <button>40 blok; 8 iş parçacığı durur</button>
+    <button>40 blok; 120 iş parçacığı durur</button>
+    <button>41 blok; 248 iş parçacığı durur</button>
+    <p class="aciklama">Doğru: \(5000 = 39\cdot128 + 8\); \(r = 8\), \(G = 40\). İş parçacığı \(40\cdot128 = 5120\); fazla \(5120 - 5000 = 120 = B - r\). 39 blok son 8 elemanı kaçırır. Fazla sayısı \(r\) değil, \(B - r\)'dir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. 2B çekirdek, blok \((32, 8)\), görüntü \(W = 640\). Piksel \((x, y) = (100, 20)\) hangi blokta ve hangi iş parçacığındadır?</p>
+    <button>blockIdx = (2, 3), threadIdx = (4, 4)</button>
+    <button>blockIdx = (3, 2), threadIdx = (4, 4)</button>
+    <button>blockIdx = (3, 2), threadIdx = (4, 20)</button>
+    <button>blockIdx = (12, 0), threadIdx = (4, 20)</button>
+    <p class="aciklama">Doğru: \(\texttt{blockIdx.x} = \lfloor 100/32 \rfloor = 3\), \(\texttt{threadIdx.x} = 100 \bmod 32 = 4\); \(\texttt{blockIdx.y} = \lfloor 20/8\rfloor = 2\), \(\texttt{threadIdx.y} = 20 \bmod 8 = 4\). Düz indis \(i = 20\cdot640 + 100 = 12\,900\). Eksenleri karıştırmak ilk seçeneği verir; \(\texttt{threadIdx.y}\) en çok 7 olabilir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Hesap yeteneği 12.0, paylaşımlı bellek yok, yazmaç sınırı bağlamıyor. \(B = 768\) için doluluk kaçtır?</p>
+    <button>0,50 (bir blok sığar)</button>
+    <button>0,67 (1024'teki gibi)</button>
+    <button>0,75 (blok sınırı)</button>
+    <button>1,00 (iki blok tam sığar)</button>
+    <p class="aciklama">Doğru: \(w = 24\) warp; iş parçacığı sınırı \(\lfloor 1536/768 \rfloor = 2\) blok; \(2\cdot24 = 48\) warp; doluluk \(48/48 = 1\). 1024'te yalnız bir blok sığıyordu (0,67). Blok boyutunun SM sınırını tam bölmesi önemlidir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Bir çekirdekte <code>if (threadIdx.x % 2 == 0) A(); else B();</code> var; A ve B aynı süreyi alır. Koşul <code>(threadIdx.x / 32) % 2 == 0</code> yapılırsa ne beklenir?</p>
+    <button>Süre yaklaşık yarıya iner, çünkü her warp tek yol izler</button>
+    <button>Süre değişmez, çünkü toplam iş aynıdır</button>
+    <button>Süre iki katına çıkar, çünkü bloklar ayrışır</button>
+    <button>Sonuç yanlış olur, çünkü warp bölünemez</button>
+    <p class="aciklama">Doğru: ilk koşulda her warp ikiye bölünür; A ve B sırayla yürür, süre \(t_A + t_B\). İkinci koşul warp sınırına hizalıdır; her warp yalnız bir yolu yürütür. Kodun 8. bölümü bu farkı ölçer. Sonuç ikisinde de doğrudur; yalnız süre değişir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Bir çekirdek geçersiz adrese yazıyor. Hata ilk nerede görünür?</p>
+    <button>Çekirdek başlatma satırında, Python istisnası olarak</button>
+    <button>Hiçbir yerde; CUDA yürütme hatası raporlamaz</button>
+    <button>Sonraki eşzamanlayıcı çağrıda (<code>cudaDeviceSynchronize</code>, <code>cudaMemcpy</code>)</button>
+    <button>Yalnız <code>cudaFree</code> çağrıldığında</button>
+    <p class="aciklama">Doğru: başlatma eşzamansızdır ve çoktan dönmüştür. Yürütme hatası çekirdek çalışırken oluşur ve sonraki eşzamanlama noktasında raporlanır. Başlatma anında yalnız yapılandırma hataları (ör. blok 2048) görünür. Hata ayıklarken <code>CUDA_LAUNCH_BLOCKING=1</code> kullan.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>RGB'ye genişlet.</strong> Parlaklık çekirdeğini \(H\times W\times 3\) uint8 görüntüye uyarla: her iş parçacığı bir pikselin üç kanalını işlesin. İndis formülünü yaz ve NumPy ile birebir karşılaştır.
+      <details><summary>Cevap</summary><p>HWC düzeninde piksel \((x, y)\), kanal \(k\) adresi \(i = (yW + x)\cdot 3 + k\)'dir. Çekirdek gövdesi: <code>int p = (y * W + x) * 3; for (int k = 0; k &lt; 3; ++k) { float v = alfa * girdi[p + k] + beta; cikti[p + k] = (unsigned char)fminf(fmaxf(rintf(v), 0.f), 255.f); }</code>. Izgara aynı kalır: \((\lceil W/16\rceil, \lceil H/16 \rceil)\). Sınır denetimi aynı iki koşul. NumPy referansı: <code>np.clip(np.rint(alfa * img.astype(np.float32) + beta), 0, 255).astype(np.uint8)</code>. FMA farkını önlemek için <code>--fmad=false</code> ile derle.</p></details></li>
+    <li><strong>Doluluğu elle hesapla.</strong> Bir çekirdek iş parçacığı başına 40 yazmaç ve blok başına 12 KB (12 288 bayt) statik paylaşımlı bellek kullanıyor. CC 12.0'da \(B = 128\) ve \(B = 256\) için \(b_{SM}\) ve doluluğu bul (ayırma taneciklerini yok say). Hangi kaynak bağlıyor?
+      <details><summary>Cevap</summary><p>\(B = 128\), \(w = 4\): iş parçacığı \(\lfloor1536/128\rfloor = 12\); blok 24; yazmaç \(\lfloor 65536/(40\cdot128)\rfloor = \lfloor 12{,}8\rfloor = 12\); paylaşımlı bellek \(\lfloor 102400/(12288+1024)\rfloor = \lfloor 7{,}69\rfloor = 7\). \(b_{SM} = 7\), warp \(28\), doluluk \(28/48 \approx 0{,}58\); paylaşımlı bellek bağlıyor. \(B = 256\), \(w = 8\): iş parçacığı 6; yazmaç \(\lfloor 65536/10240\rfloor = 6\); paylaşımlı bellek 7. \(b_{SM} = 6\), warp 48, doluluk 1,00. Blok başına paylaşımlı bellek sabitse büyük blok onu daha çok iş parçacığına böler. Kodun <code>doluluk_elle</code> fonksiyonu ve <code>occupancyMaxActiveBlocksPerMultiprocessor</code> ile kontrol et.</p></details></li>
+    <li><strong>Izgara adımlı blok toplamı.</strong> Bölüm 7'deki <code>blok_toplam</code> çekirdeğini ızgara adımlı yap: ızgara \(4\cdot70\) blokla sabit kalsın, her iş parçacığı önce kendi elemanlarını yazmaçta toplasın, sonra paylaşımlı bellekte indirgesin. Sonucu float64 toplamla karşılaştır. Medium yazısı fikri: "Bir CUDA çekirdeğinde iş parçacığı nasıl kendini bulur? Üç formül, üç hata". Şekil fikirleri: Şekil 1 gibi hiyerarşi, Şekil 2 gibi 2B ızgara, ayrışma zaman çizelgesi.
+      <details><summary>Cevap</summary><p>Gövde: <code>float yerel = 0.f; for (int i = blockIdx.x*blockDim.x + threadIdx.x; i &lt; n; i += blockDim.x*gridDim.x) yerel += a[i]; s[threadIdx.x] = yerel; __syncthreads();</code> ve sonra aynı ağaç döngüsü. Çıktı 280 blok toplamıdır; ana makinede (ya da ikinci bir çekirdekle) toplanır. Doğruluk ölçütü: float32 toplamanın yuvarlama hatası \(n\) ile büyür; göreli hatayı \(10^{-6}\) mertebesinde bekle, birebir eşitlik bekleme. Toplama sırası değiştiği için sonuç Bölüm 7'dekinden son basamaklarda farklı olabilir.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html">CUDA Programming Guide v13.5, §1.2 Programming Model</a> — §1.2.1 ana makine ve cihaz, çekirdek tanımı; §1.2.2.1 blok ve ızgara, bloğun tek SM'de yürümesi, blokların herhangi bir sırada çalışması; §1.2.2.2 warp (32 iş parçacığı) ve warp ayrışması.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/intro-to-cuda-cpp.html">CUDA Programming Guide v13.5, §2.1 Intro to CUDA C++</a> — §2.1.2.1 <code>__global__</code>; §2.1.2.2.1 üçlü açılı ayraç, blok başına 1024 iş parçacığı, başlatmanın eşzamansızlığı, <code>dim3</code>; §2.1.2.3 indis değişkenleri; §2.1.2.3.1 sınır denetimi ve tavan bölme; §2.1.3.2 <code>cudaMalloc</code>/<code>cudaMemcpy</code>/<code>cudaFree</code>; §2.1.5 <code>__syncthreads()</code>; §2.1.7 hata denetimi (<code>cudaGetLastError</code>); §2.1.8 <code>__device__</code>.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html">CUDA Programming Guide v13.5, §2.3 Writing SIMT Kernels</a> — §2.3.1 ayrışmayı azaltma; §2.3.3.2 <code>__syncthreads()</code> anlamı; §2.3.3.8 ızgara adımlı döngülü histogram; §2.3.7 doluluk tanımı ve blokların SM'e atanması.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html">CUDA Programming Guide v13.5, §5.1 Compute Capabilities</a> — Tablo 33 (SM başına iş parçacığı, warp, blok) ve Tablo 34 (yazmaç ve paylaşımlı bellek), hesap yeteneği 12.x sütunu.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html">CUDA C++ Best Practices Guide</a> — §9.1.1 eşzamansız başlatma ve CPU saatiyle ölçüm; §11.1 ve §11.1.1 doluluk ve doluluk hesaplayıcısı; §11.3 blok boyutu sezgileri (32'nin katı, 128-256); §13.1 dallanma ve ayrışma.</li>
+    <li><a href="https://docs.cupy.dev">CuPy belgesi</a> — <code>RawKernel</code>, <code>RawModule</code> (NVRTC derlemesi, <code>options</code>), <code>cupy.cuda.Event</code>.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 02, şu adımı anlamadım". İndis formüllerini kâğıtta bir kez kendin türet.</p>
+</section>
+
+<nav class="alt">
+  <a href="0001-gpu-mimarisi-roofline.html">← GPU mimarisi ve roofline modeli</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0003-cuda-bellek-hiyerarsisi.html">CUDA bellek hiyerarşisi ve birleştirilmiş erişim →</a>
+</nav>
+
+</main>
+</body>
+</html>

@@ -36,3 +36,8 @@ Web belgesinden alınan her iddia için sayfa adresi derste verilir; sürüm num
 - E4M3: üs yanlılığı 7, en büyük 448; E5M2: yanlılık 15, en büyük 57344 (2209.05433 Tablo 1) — metinden doğrula.
 - Damıtma kaybı \(T^2\) çarpanı (1503.02531 §2).
 - Roofline: \(P = \min(P_{tepe}, I \cdot B)\), \(I\) = FLOP/bayt.
+
+## Ders 0001'den öğrenilenler
+- CuPy NVRTC derlemesi CUDA başlıklarını bulmak için `CUDA_PATH` ister: betiğin başında `os.environ.setdefault("CUDA_PATH", <.venv-gpu>/Lib/site-packages/nvidia/cu13)` (Ders 0001 kodundaki biçim).
+- CUDA Programming Guide v13.5 yeni adresi `docs.nvidia.com/cuda/cuda-programming-guide/`; eski `cuda-c-programming-guide` alt sayfaları 404 verir.
+- RTX 5070 Ti değerleri: Blackwell whitepaper Tablo 5 (896 GB/s vb.) ve sürücü sorgusu.

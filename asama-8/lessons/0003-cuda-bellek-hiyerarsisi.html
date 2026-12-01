@@ -1,0 +1,1757 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 03 — CUDA bellek hiyerarşisi ve birleştirilmiş erişim</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0002-cuda-is-parcacigi-hiyerarsisi.html">← CUDA iş parçacığı hiyerarşisi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0004-cuda-akislar-cuda-graphs.html">Akışlar, eşzamansız kopya ve CUDA Graphs →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 1 · Ders 03 / 31</p>
+  <h1>CUDA bellek hiyerarşisi ve birleştirilmiş erişim</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> yazmaçtan DRAM'e her bellek alanının kapsamını, ömrünü, gecikmesini ve bant genişliğini sıralarsın; bir warp isteğinin kaç 32 baytlık sektöre dokunduğunu kâğıtta hesaplarsın; adımlı erişimin etkin bant genişliğini \(1/\min(s,8)\) ile öngörürsün; transpozu paylaşımlı bellekle ve +1 dolguyla yazar, banka çatışmasının derecesini \(\gcd(d,32)\) ile bulursun; karo matris çarpımında küresel okuma sayısının \(2n^3/T\) olduğunu ispatlarsın; Nsight Compute raporunda bakılacak sayıları bilir, ölçtüğün bant genişliğini tepe değere oranlarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki iki dersten üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 01): float32 eleman bazlı toplama \(c_i = a_i + b_i\) işleminin aritmetik yoğunluğu kaçtır? Roofline'da nereye düşer?</summary>
+  <p>Her eleman için 1 FLOP yapılır. Okunan bayt 8 (iki float32), yazılan bayt 4: toplam 12 bayt. \(I = 1/12 \approx 0{,}083\) FLOP/bayt. Kırılma noktası onlarca FLOP/bayttır; \(I\) çok küçüktür. İşlem bellek sınırlıdır: hızı yalnız bant genişliği belirler. Bu dersin sorusu: aynı bayt sayısı, erişim desenine göre neden farklı sürede taşınır?</p></details>
+  <details><summary>Soru 2 (Ders 02): 2B ızgarada <code>x = blockIdx.x*blockDim.x + threadIdx.x</code>, <code>y = blockIdx.y*blockDim.y + threadIdx.y</code>. Satır öncelikli (row-major) \(H\times W\) dizide \((y, x)\) elemanının doğrusal indisi nedir? Ardışık <code>threadIdx.x</code> değerleri bellekte nasıl yerleşir?</summary>
+  <p>İndis \(y\cdot W + x\)'tir. Aynı warp'taki iş parçacıklarının <code>threadIdx.x</code> değerleri ardışıktır (Ders 02: warp, ardışık iş parçacığı kimliklerinden oluşur). \(x\) bir artınca adres 4 bayt artar. Yani warp ardışık 128 bayta dokunur. Bu derste bu dizilişin adı "birleştirilmiş erişim" olacak.</p></details>
+  <details><summary>Soru 3 (Ders 02): <code>__syncthreads()</code> ne yapar? Yalnız bazı iş parçacıklarının girdiği bir <code>if</code> dalında çağrılırsa ne olur?</summary>
+  <p>Bloktaki bütün iş parçacıkları o noktaya gelene kadar her birini bekletir. Ayrıca önceki paylaşımlı bellek yazmalarının bloktaki herkese görünmesini sağlar. Koşullu dalda çağrılırsa bazı iş parçacıkları hiç gelmez: davranış tanımsızdır, çekirdek kilitlenebilir. Karo çekirdeklerinde iki <code>__syncthreads()</code> kullanacağız; ikisi de bütün iş parçacıklarının geçtiği yerdedir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 01'deki roofline şunu gösterdi: ön işleme, normalizasyon, aktivasyon, transpoz ve kopya gibi işlemlerin çoğu bellek sınırlıdır. Bu işlemlerde FLOP sayısı önemsizdir. Süreyi taşınan bayt ve taşıma biçimi belirler.</p>
+  <p>Aynı veriyi taşıyan iki çekirdek çok farklı sürede bitebilir. Bu makinede \(8192\times8192\) float32 matrisin transpozu, saf sürümde 1,271 ms, paylaşımlı bellekli karo sürümde 0,738 ms sürdü. İki çekirdek aynı 512 MiB'yi okuyup yazar. Fark yalnız adreslerin warp içindeki dizilişidir. Adımlı okumada fark daha büyüktür: her 8. elemanı okumak, ardışık okumanın 4,5 katı yavaştır.</p>
+  <p>Görüntü işleme mühendisi bunu her gün yaşar: NHWC ile NCHW arasında dönüşüm bir transpozdur. Kanal ortalamasını çıkarmak adımlı okumaya dönebilir. Özel bir CUDA işlemi yazınca hız farkı çoğunlukla bellek deseninden gelir. Bu ders, deseni kâğıtta hesaplamayı ve ölçümle doğrulamayı öğretir.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>GPU belleği katmanlıdır. Üstte küçük ve hızlı alanlar, altta büyük ve yavaş alanlar vardır. Her iş parçacığının kendi yazmaçları (register) vardır. Her SM'in (Ders 01) içinde paylaşımlı bellek (shared memory) ve L1 önbellek vardır; ikisi aynı fiziksel yapıyı paylaşır. Bütün SM'ler tek bir L2 önbelleği paylaşır. En altta DRAM (cihaz belleği) vardır; küresel (global), yerel (local) ve sabit (constant) bellek fiziksel olarak oradadır.</p>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="GPU bellek hiyerarşisi">
+<defs><marker id="ok03a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="20" y="20" width="290" height="152" rx="6"/>
+<text x="32" y="40">SM 0 (70 SM'den biri)</text>
+<rect class="zemin3" x="35" y="50" width="260" height="44" rx="5"/>
+<text x="165" y="69" text-anchor="middle">Yazmaçlar: 256 KiB</text>
+<text class="kucuk soluk" x="165" y="86" text-anchor="middle">iş parçacığına özel · ≈4,44 döngü (FMA)</text>
+<rect class="zemin1" x="35" y="104" width="260" height="56" rx="5"/>
+<text x="165" y="124" text-anchor="middle">L1 + paylaşımlı bellek</text>
+<text class="kucuk soluk" x="165" y="140" text-anchor="middle">aynı yapı · paylaşımlı en çok 100 KiB</text>
+<text class="kucuk soluk" x="165" y="154" text-anchor="middle">paylaşımlı 34,0 · L1 44,1 döngü</text>
+<path class="cizgi" d="M165,172 L165,198" marker-end="url(#ok03a)"/>
+<rect class="kutu" x="330" y="20" width="290" height="152" rx="6"/>
+<text x="342" y="40">SM 1 (70 SM'den biri)</text>
+<rect class="zemin3" x="345" y="50" width="260" height="44" rx="5"/>
+<text x="475" y="69" text-anchor="middle">Yazmaçlar: 256 KiB</text>
+<text class="kucuk soluk" x="475" y="86" text-anchor="middle">iş parçacığına özel · ≈4,44 döngü (FMA)</text>
+<rect class="zemin1" x="345" y="104" width="260" height="56" rx="5"/>
+<text x="475" y="124" text-anchor="middle">L1 + paylaşımlı bellek</text>
+<text class="kucuk soluk" x="475" y="140" text-anchor="middle">aynı yapı · paylaşımlı en çok 100 KiB</text>
+<text class="kucuk soluk" x="475" y="154" text-anchor="middle">paylaşımlı 34,0 · L1 44,1 döngü</text>
+<path class="cizgi" d="M475,172 L475,198" marker-end="url(#ok03a)"/>
+<rect class="zemin2" x="20" y="200" width="600" height="44" rx="6"/>
+<text x="320" y="219" text-anchor="middle">L2 önbellek: 48 MiB, bütün SM'ler ortak</text>
+<text class="kucuk soluk" x="320" y="236" text-anchor="middle">≈365,0 döngü · L2'ye sığan kopya 2082,1 GB/s</text>
+<path class="cizgi" d="M320,244 L320,262" marker-end="url(#ok03a)"/>
+<rect class="kutu" x="20" y="264" width="600" height="52" rx="6"/>
+<text x="320" y="284" text-anchor="middle">DRAM (GDDR7, 16 GB): küresel, yerel ve sabit bellek</text>
+<text class="kucuk soluk" x="320" y="303" text-anchor="middle">≈854,4 döngü · kopya 672,2 GB/s · kuramsal 896,06 GB/s</text>
+</svg>
+<figcaption>Şekil 1. RTX 5070 Ti'nin bellek katmanları ve bu makinede ölçülen bağımlı okuma gecikmeleri (SM saat döngüsü). Kapasiteler cihaz özelliklerinden okundu. Sabit bellek DRAM'dedir; SM içinde ayrı bir sabit önbellek üzerinden okunur.</figcaption>
+</figure>
+  <p>İkinci fikir: DRAM'den tek tek bayt gelmez. Bellek, 32 baytlık hizalı parçalar hâlinde taşınır; bunlara sektör (sector) denir. Bir warp'ın 32 iş parçacığı aynı anda bir okuma komutu verir. Donanım bu 32 adresi toplar ve dokunulan farklı sektörleri getirir. Adresler ardışıksa 32 × 4 bayt = 128 bayt, tam 4 sektördür: hiç bayt boşa gitmez. Buna birleştirilmiş erişim (coalesced access) denir. Adresler aralıklıysa her sektörden yalnız birkaç bayt kullanılır; kalan baytlar boşuna taşınır.</p>
+<figure>
+<svg viewBox="0 0 640 250" role="img" aria-label="Adıma göre warp başına sektör">
+<text x="100" y="30">adım 1: 4 sektör, verim 1</text>
+<text class="kucuk soluk" x="20" y="55">s = 1</text>
+<rect class="zemin1" x="100" y="40" width="14" height="22" rx="2"/>
+<rect class="zemin1" x="116" y="40" width="14" height="22" rx="2"/>
+<rect class="zemin1" x="132" y="40" width="14" height="22" rx="2"/>
+<rect class="zemin1" x="148" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="164" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="180" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="196" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="212" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="228" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="244" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="260" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="276" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="292" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="308" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="324" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="340" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="356" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="372" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="388" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="404" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="420" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="436" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="452" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="468" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="484" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="500" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="516" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="532" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="548" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="564" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="580" y="40" width="14" height="22" rx="2"/>
+<rect class="kutu" x="596" y="40" width="14" height="22" rx="2"/>
+<text x="100" y="100">adım 2: 8 sektör, verim 0,5</text>
+<text class="kucuk soluk" x="20" y="125">s = 2</text>
+<rect class="zemin2" x="100" y="110" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="116" y="110" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="132" y="110" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="148" y="110" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="164" y="110" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="180" y="110" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="196" y="110" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="212" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="228" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="244" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="260" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="276" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="292" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="308" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="324" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="340" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="356" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="372" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="388" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="404" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="420" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="436" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="452" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="468" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="484" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="500" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="516" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="532" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="548" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="564" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="580" y="110" width="14" height="22" rx="2"/>
+<rect class="kutu" x="596" y="110" width="14" height="22" rx="2"/>
+<text x="100" y="170">adım 8: 32 sektör, verim 0,125</text>
+<text class="kucuk soluk" x="20" y="195">s = 8</text>
+<rect class="zemin2" x="100" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="116" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="132" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="148" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="164" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="180" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="196" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="212" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="228" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="244" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="260" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="276" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="292" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="308" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="324" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="340" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="356" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="372" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="388" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="404" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="420" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="436" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="452" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="468" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="484" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="500" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="516" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="532" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="548" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="564" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="580" y="180" width="14" height="22" rx="2"/>
+<rect class="zemin2" x="596" y="180" width="14" height="22" rx="2"/>
+<text class="kucuk soluk" x="20" y="236">kutu = 32 B sektör · mavi: tamamı kullanılır · turuncu: kısmen kullanılır · beyaz: taşınmaz</text>
+</svg>
+<figcaption>Şekil 2. Bir warp'ın float32 okuması, adım \(s\) için. Her kutu 32 baytlık bir sektördür; ilk 32 sektör gösterildi. Mavi: sektörün tamamı kullanılır. Turuncu: sektör taşınır ama kısmen kullanılır (adım 2'de 32 baytın 16'sı, adım 8'de 4'ü). Adım 8'de warp 32 sektör getirir, verim 1/8'e düşer.</figcaption>
+</figure>
+  <p>Üçüncü fikir: paylaşımlı bellek hızlıdır ama 32 bankaya (bank) bölünmüştür. Bir warp'ın iki iş parçacığı aynı bankadaki iki farklı kelimeye erişirse istekler sıraya girer. Buna banka çatışması (bank conflict) denir. Bir sütunu okumak, satır uzunluğu 32 kelime olan bir dizide bütün iş parçacıklarını aynı bankaya gönderir. Diziye bir sütun dolgu (padding) eklemek bu çakışmayı kaldırır.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Bellek alanları: kapsam, ömür, konum</h3>
+  <p>CUDA Programming Guide (v13.5) §2.3.3, Tablo 1 bellek alanlarını şöyle verir. Son iki sütun bu makinede ölçüldü (kodun 1. ve 3. bölümü).</p>
+  <table>
+    <tr><th>Alan</th><th>Kapsam</th><th>Ömür</th><th>Konum</th><th>Kapasite (bu GPU)</th><th>Bağımlı okuma gecikmesi</th></tr>
+    <tr><td>Yazmaç (register)</td><td>iş parçacığı</td><td>çekirdek</td><td>SM</td><td>SM başına 65 536 × 4 B = 256 KiB</td><td>\(\approx\)4,44 döngü (bağımlı FMA)</td></tr>
+    <tr><td>Paylaşımlı bellek</td><td>blok</td><td>çekirdek</td><td>SM</td><td>SM başına 100 KiB; blok başına 48 KiB (izinle 99 KiB)</td><td>34,0 döngü</td></tr>
+    <tr><td>L1 önbellek</td><td>SM (donanım yönetir)</td><td>—</td><td>SM</td><td>paylaşımlı bellekle aynı yapı</td><td>44,1 döngü</td></tr>
+    <tr><td>L2 önbellek</td><td>bütün SM'ler</td><td>—</td><td>yonga</td><td>48 MiB</td><td>365,0 döngü</td></tr>
+    <tr><td>Küresel (global)</td><td>ızgara</td><td>uygulama</td><td>cihaz (DRAM)</td><td>16 GB</td><td>854,4 döngü (L2 dışı)</td></tr>
+    <tr><td>Yerel (local)</td><td>iş parçacığı</td><td>çekirdek</td><td>cihaz (DRAM)</td><td>—</td><td>küresel ile aynı sınıf</td></tr>
+    <tr><td>Sabit (constant)</td><td>ızgara</td><td>uygulama</td><td>cihaz (DRAM)</td><td>64 KiB</td><td>sabit önbellekte yayınla hızlı</td></tr>
+  </table>
+  <p>Tablodaki üç noktayı ayrıca açalım.</p>
+  <ul>
+    <li><strong>L1 ve paylaşımlı bellek aynı yapıdır.</strong> Programming Guide §3.2.6: SM üzerindeki L1 ve paylaşımlı bellek "birleşik veri önbelleği" (unified data cache) denen aynı fiziksel kaynağı kullanır. Paylaşımlı belleğe ayrılan pay çekirdek başına ayarlanır (<code>cudaFuncAttributePreferredSharedMemoryCarveout</code>; sürücü bunu öneri olarak alır). 48 KiB'nin üstünde paylaşımlı bellek isteyen çekirdek dinamik paylaşımlı bellek kullanmalı ve <code>cudaFuncAttributeMaxDynamicSharedMemorySize</code> ile izin almalıdır. Bu yüzden cihaz özelliği 48 KiB (varsayılan) ve 99 KiB (izinle) diye iki sayı verir.</li>
+    <li><strong>Yerel bellek "yerel" değildir.</strong> §2.3.3.4: yerel belleğin fiziksel yeri küresel bellek alanıdır. Derleyici bir değişkeni iki durumda oraya koyar: indisi derleme anında bilinmeyen diziler ve yazmaç taşması (register spilling). Best Practices Guide §10.2.4 de aynı şeyi söyler: yerel bellek yonga dışıdır; erişim bedeli küresel bellekle aynı sınıftadır. Ad, hızı değil kapsamı anlatır.</li>
+    <li><strong>Sabit bellek küçüktür.</strong> §2.3.3.5: genellikle cihaz başına 64 KiB. Bu makinede <code>totalConstMem</code> da 64 KiB verdi. <code>__constant__</code> ile her fonksiyonun dışında bildirilir; ana makineden <code>cudaMemcpyToSymbol</code> ile doldurulur.</li>
+  </ul>
+  <p><strong>Gecikme sırası.</strong> Ölçüm: yazmaç 4,44 &lt; paylaşımlı 34,0 &lt; L1 44,1 &lt; L2 365,0 &lt; DRAM 854,4 döngü. Best Practices Guide §10.2 aynı sırayı verir: küresel, yerel ve doku belleği en yüksek gecikmeye sahiptir; ardından sabit bellek, paylaşımlı bellek ve yazmaç dosyası gelir. DRAM okuması bir FMA'nın yaklaşık 192 katı sürer. GPU bu gecikmeyi çok sayıda warp arasında geçiş yaparak gizler (doluluk, Ders 01).</p>
+  <p><strong>Bant genişliği sırası.</strong> Paylaşımlı bellek için kuramsal üst sınır: Programming Guide §2.3.4.2'ye göre 32 banka vardır ve her banka saat başına 32 bit (4 bayt) verir. SM başına saat başına \(32 \cdot 4 = 128\) bayt. 70 SM ve 2,482 GHz en yüksek saatle:</p>
+  \[ B_{\text{paylaşımlı}} \le 128\ \text{B} \cdot 70 \cdot 2{,}482\times10^{9}\ \text{s}^{-1} \approx 22{,}2\ \text{TB/s} \]
+  <p>Bu, gerçek saat hızı daha düşükse daha küçüktür; ölçülmüş değil, hesaplanmış üst sınırdır. L2'ye sığan kopyada ölçülen hız 2082,1 GB/s oldu (toplam 32 MiB). DRAM'e giden ölçümler bu çalıştırmada şunu verdi: 256 MiB kopya 771,3 GB/s, 1 GiB kopya 672,2 GB/s, 5. bölümün 128 MiB'lik adım 1 okuması 818,2 GB/s, 6. bölümün 512 MiB'lik kopyası 774,0 GB/s. Fark canlı yükün gürültüsüdür ve aynı boyut çalıştırmadan çalıştırmaya oynar (1 GiB kopya başka bir çalıştırmada 608,3 GB/s verdi). DRAM'e giden kopya hızı bu makinede yaklaşık 610-820 GB/s arasındadır. L1 ayrı bir sayı almaz: L1 ve paylaşımlı bellek aynı fiziksel yapıdır (yukarıdaki ilk madde), bu yüzden bant genişlikleri de aynı sınıftadır. Sıra: yazmaç &gt; paylaşımlı = L1 &gt; L2 &gt; DRAM.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: hiyerarşi</span>Yukarı çıktıkça kapasite küçülür, hız artar. Yazmaç ve paylaşımlı bellek SM içindedir ve programcı yönetir. L1 ve L2'yi donanım yönetir. Küresel, yerel ve sabit bellek DRAM'dedir.</div>
+
+  <h3>2. Kuramsal ve etkin bant genişliği</h3>
+  <p>Best Practices Guide §9.2.1 kuramsal bant genişliğini veri sayfası değerlerinden hesaplar: bellek saati (Hz) × arayüz genişliği (bayt) × 2 (çift veri hızı) / \(10^9\). Bu GPU'nun sürücüsü <code>memoryClockRate</code> = 14 001 000 kHz ve <code>memoryBusWidth</code> = 256 bit bildirir. NVIDIA ürün sayfası da 256 bit GDDR7 arayüz verir.</p>
+  <ol class="adim">
+    <li><strong>Birimleri çevir.</strong> \(14\,001\,000\) kHz \(= 14{,}001\times10^{9}\) Hz. \(256\) bit \(= 32\) bayt.</li>
+    <li><strong>Çarp.</strong> \(14{,}001\times10^{9} \cdot 32 \cdot 2 = 896{,}06\times10^{9}\) B/s.</li>
+    <li><strong>Böl.</strong> \(B_{\text{tepe}} = 896{,}06\) GB/s.</li>
+  </ol>
+  <p>Not: ürün sayfası bant genişliğini ayrıca yazmıyor. 896,06 GB/s burada sürücünün bildirdiği bellek saatinden §9.2.1 formülüyle hesaplanmış sayıdır; veri sayfası değeri olarak değil, hesap olarak okunmalıdır.</p>
+  <p>§9.2.2 etkin bant genişliğini tanımlar:</p>
+  \[ B_{\text{etkin}} = \frac{(B_r + B_w)/10^{9}}{t} \]
+  <p>\(B_r\) okunan, \(B_w\) yazılan bayt, \(t\) saniye. Kural: \(B_r\) ve \(B_w\) programın <em>gerekli</em> baytlarıdır, donanımın taşıdığı bayt değil. Böylece boşa taşınan bayt etkin hızı düşürür ve görünür olur. Kılavuz, iki hesapta aynı böleni (\(10^9\) ya da \(1024^3\)) kullanmayı da ister.</p>
+  <p><strong>Oran.</strong> \(\rho = B_{\text{etkin}}/B_{\text{tepe}}\). Bu makinede 1 GiB kopya: \(\rho = 672{,}2/896{,}06 = 0{,}750\). Saf kopya bile tepeye ulaşmaz; DRAM yenileme, okuma-yazma yön değişimi ve denetleyici yükü payı alır. Kopya hızı da çalıştırmaya göre oynar (§1). Bu yüzden bir çekirdeği, aynı çalıştırmada aynı boyutla ölçülen kopyayla karşılaştır, 896 ile değil. 6. bölümde transpozların başvurusu, aynı \(n = 8192\) matrisle ölçülen kopyadır (774,0 GB/s).</p>
+  <div class="kutu uyari"><span class="etiket">Dikkat: L2'ye sığan ölçüm</span>Kodun 4. bölümünde toplam 32 MiB'lik kopya 2082,1 GB/s verdi: tepe değerin 2,32 katı. Bu bir hata değildir. 16 MiB okuma ve 16 MiB yazma 48 MiB L2'ye sığar; tekrarlanan çağrılar DRAM'e gitmez. DRAM bant genişliğini ölçerken çalışma kümesini L2'nin birkaç katı seç.</div>
+
+  <h3>3. Birleştirilmiş erişim: sektör sayısının türetmesi</h3>
+  <p>Best Practices Guide §10.2.1: bir warp'ın küresel bellek okuma ve yazmaları mümkün olan en az işleme birleştirilir. Hesaplama yeteneği 6.0 ve üstünde işlem sayısı, warp'ın bütün iş parçacıklarına hizmet etmek için gereken 32 baytlık işlem sayısıdır. Programming Guide §2.3.4.1 aynı şeyi söyler: küresel bellek 32 baytlık işlemlerle okunur. Nsight Compute kılavuzu bu 32 baytlık hizalı parçaya <em>sektör</em> der; bir önbellek satırı 4 sektördür (128 B).</p>
+  <p><strong>Kurulum.</strong> Warp'ta \(t = 0, 1, \dots, 31\). İş parçacığı \(t\), \(e\) baytlık elemanı okur. Adres \(a_t = a_0 + e\,s\,t\); \(s\) adım (eleman cinsinden). Sektör numarası \(\lfloor a_t/32 \rfloor\). İstek başına sektör sayısı \(k(s)\) = farklı sektör numaralarının sayısı.</p>
+  <p><strong>Önerme.</strong> \(e = 4\) (float32) ve \(a_0\) 32'ye hizalı ise \(k(s) = 4\min(s, 8)\).</p>
+  <ol class="adim">
+    <li><strong>\(a_0 = 0\) al.</strong> Hizalı bir başlangıç, bütün sektör numaralarını aynı sayı kadar kaydırır; sayıları değişmez.</li>
+    <li><strong>Durum \(s \ge 8\).</strong> Ardışık iki adres arasındaki fark \(4s \ge 32\) bayttır. \(a_{t+1} \ge a_t + 32\) olduğundan \(\lfloor a_{t+1}/32\rfloor \ge \lfloor a_t/32\rfloor + 1\). Her iş parçacığı ayrı sektördedir: \(k = 32\).</li>
+    <li><strong>Durum \(s \le 8\): boşluk yok.</strong> Fark \(4s \le 32\). Sektör numarası her adımda en çok 1 artar. Yani ilk sektör (0) ile son sektör arasındaki <em>her</em> sektöre dokunulur. \(k = \lfloor a_{31}/32\rfloor + 1 = \lfloor 124s/32 \rfloor + 1 = \lfloor 3{,}875\,s\rfloor + 1\).</li>
+    <li><strong>Tabanı hesapla.</strong> \(3{,}875\,s = 4s - 0{,}125\,s\). \(1 \le s \le 8\) için \(0 < 0{,}125\,s \le 1\). Öyleyse \(4s - 1 \le 3{,}875\,s < 4s\) ve \(\lfloor 3{,}875\,s\rfloor = 4s - 1\). Sonuç \(k = 4s\).</li>
+    <li><strong>Birleştir.</strong> \(k(s) = 4s\) (\(s\le 8\)) ve \(k(s) = 32\) (\(s \ge 8\)); \(s = 8\)'de ikisi de 32'dir. Yani \(k(s) = 4\min(s,8)\). \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Verim.</strong> Warp 128 yararlı bayt ister; donanım \(32\,k(s)\) bayt taşır. Verim:</p>
+  \[ \eta(s) = \frac{128}{32 \cdot 4\min(s,8)} = \frac{1}{\min(s,8)} \]
+  <p>Best Practices Guide §10.2.1.4 adım 2 için %50 yükleme/saklama verimi verir; formül \(\eta(2) = 1/2\) ile uyuşur.</p>
+  <p><strong>Hizasız başlangıç.</strong> \(a_0 = 4\) (bir eleman kayma) ve \(s = 1\): adresler 4 ile 131 arasıdır. Sektörler 0, 1, 2, 3, 4: \(k = 5\), \(\eta = 128/160 = 0{,}8\). Ama komşu warp, sınırdaki sektörün kalanını ister. O sektör L2'de zaten vardır; DRAM'e ikinci kez gidilmez. Bu yüzden kayma ölçümde neredeyse hiç fark yaratmaz (kodun 5. bölümü: kayma 0, 1, 8 için 821,1, 818,4, 814,5 GB/s).</p>
+  <p><strong>Süre modeli.</strong> Çekirdek \(\text{cikti}[i] = \text{girdi}[i\,s]\) olsun; \(n\) eleman. Varsayım: süre DRAM'den taşınan baytla orantılıdır ve okunan sektörler L2'de tekrar kullanılmaz (\(s \ge 1\) için warp'lar farklı bölgelere dokunur). Eleman başına taşınan bayt: okuma \(32\,k(s)/32 = 4\min(s,8)\), yazma 4. Gerekli bayt 8. Öyleyse</p>
+  \[ \frac{B_{\text{etkin}}(s)}{B_{\text{etkin}}(1)} = \frac{8}{4\min(s,8)+4} \cdot \frac{4+4}{8} = \frac{2}{\min(s,8)+1} \]
+  <p>\(s=2\): \(2/3 \approx 0{,}667\). \(s=4\): \(0{,}4\). \(s \ge 8\): \(2/9 \approx 0{,}222\). Ölçüm (kodun 5. bölümü, Şekil 6) bu eğriyi 0,96 ile 1,02 oranları arasında izler. \(s \ge 8\) için hız sabitlenir: her eleman bir sektör ister ve artık daha kötüsü yoktur.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: birleştirme</span>float32 ve hizalı başlangıçta istek başına sektör \(k(s) = 4\min(s,8)\), verim \(1/\min(s,8)\). Warp'ın ardışık iş parçacıkları ardışık adreslere erişmelidir.</div>
+
+  <h3>4. Matris transpozu ve banka çatışması</h3>
+  <p><strong>Saf sürüm.</strong> \(B = A^\top\), \(n\times n\), satır öncelikli. İş parçacığı \((x, y)\) şunu yapar: <code>b[x*n + y] = a[y*n + x]</code>. Warp içinde \(x\) ardışık, \(y\) sabittir (blok \(32\times8\); bir warp bir satırdır). Okuma adresi \(4(yn + x)\): adım 1, \(k = 4\). Yazma adresi \(4(xn + y)\): adım \(n\). \(n = 8192\) için \(n \ge 8\); 3. bölüme göre \(k = 32\). Programming Guide §2.3.4.1.1 aynısını söyler: \(a\)'nın okuması tam birleştirilmiştir, \(c\)'nin yazması değildir.</p>
+  <p><strong>Karo sürüm.</strong> Blok \(32\times32\)'lik bir karoyu paylaşımlı belleğe <em>satır satır</em> okur (birleştirilmiş). <code>__syncthreads()</code> ile bekler. Sonra karonun <em>sütununu</em> okuyup hedefe satır satır yazar (birleştirilmiş). Küresel bellekte iki yön de ardışık olur. Transpoz paylaşımlı bellekte yapılır.</p>
+<figure>
+<svg viewBox="0 0 640 316" role="img" aria-label="Paylaşımlı bellekte sütun okuma ve dolgu">
+<text x="80" y="24">karo[32][32]: sütun okuma, 32 yollu çatışma</text>
+<text class="kucuk soluk" x="72" y="44" text-anchor="end">t0</text>
+<rect class="zemin2" x="80" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="34" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="34" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="58" text-anchor="end">t1</text>
+<rect class="zemin2" x="80" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="48" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="48" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="72" text-anchor="end">t2</text>
+<rect class="zemin2" x="80" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="62" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="62" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="86" text-anchor="end">t3</text>
+<rect class="zemin2" x="80" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="76" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="76" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="100" text-anchor="end">t4</text>
+<rect class="zemin2" x="80" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="90" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="90" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="114" text-anchor="end">t5</text>
+<rect class="zemin2" x="80" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="104" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="104" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="128" text-anchor="end">t6</text>
+<rect class="zemin2" x="80" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="118" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="118" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="142" text-anchor="end">t7</text>
+<rect class="zemin2" x="80" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="132" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="132" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="80" y="158">banka 0 … 31 (soldan sağa); satır: iş parçacığı</text>
+<text x="80" y="178">karo[32][33]: sütun okuma, çatışma yok</text>
+<text class="kucuk soluk" x="72" y="198" text-anchor="end">t0</text>
+<rect class="zemin3" x="80" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="188" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="188" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="212" text-anchor="end">t1</text>
+<rect class="kutu" x="80" y="202" width="14" height="12" rx="1"/>
+<rect class="zemin3" x="96" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="202" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="202" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="226" text-anchor="end">t2</text>
+<rect class="kutu" x="80" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="216" width="14" height="12" rx="1"/>
+<rect class="zemin3" x="112" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="216" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="216" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="240" text-anchor="end">t3</text>
+<rect class="kutu" x="80" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="230" width="14" height="12" rx="1"/>
+<rect class="zemin3" x="128" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="230" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="230" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="254" text-anchor="end">t4</text>
+<rect class="kutu" x="80" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="244" width="14" height="12" rx="1"/>
+<rect class="zemin3" x="144" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="244" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="244" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="268" text-anchor="end">t5</text>
+<rect class="kutu" x="80" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="258" width="14" height="12" rx="1"/>
+<rect class="zemin3" x="160" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="258" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="258" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="282" text-anchor="end">t6</text>
+<rect class="kutu" x="80" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="272" width="14" height="12" rx="1"/>
+<rect class="zemin3" x="176" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="192" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="272" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="272" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="72" y="296" text-anchor="end">t7</text>
+<rect class="kutu" x="80" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="96" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="112" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="128" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="144" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="160" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="176" y="286" width="14" height="12" rx="1"/>
+<rect class="zemin3" x="192" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="208" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="224" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="240" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="256" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="272" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="288" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="304" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="320" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="336" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="352" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="368" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="384" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="400" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="416" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="432" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="448" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="464" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="480" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="496" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="512" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="528" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="544" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="560" y="286" width="14" height="12" rx="1"/>
+<rect class="kutu" x="576" y="286" width="14" height="12" rx="1"/>
+<text class="kucuk soluk" x="80" y="312">banka 0 … 31 (soldan sağa); satır: iş parçacığı</text>
+</svg>
+<figcaption>Şekil 3. Paylaşımlı bellekte sütun okuma. Yatay eksen 32 banka, satırlar warp'ın ilk 8 iş parçacığı. Üstte <code>karo[32][32]</code>: iş parçacığı \(t\), \(32t\) kelimesini okur; hepsi banka 0'dadır ve sıraya girer. Altta <code>karo[32][33]</code>: \(33t\) kelimesi \(t\) bankasındadır; her iş parçacığı ayrı bankaya gider.</figcaption>
+</figure>
+  <p><strong>Banka eşlemesi.</strong> Programming Guide §2.3.4.2: paylaşımlı bellek 32 bankadır; ardışık 32 bitlik kelimeler ardışık bankalara düşer. Yani \(w\) numaralı kelimenin bankası \(w \bmod 32\)'dir. Aynı bankadaki farklı kelimelere erişim sıraya girer (§2.3.4.2.2; Best Practices §10.2.3.1). Aynı kelimeye erişim ise yayındır (broadcast) ve çatışma sayılmaz.</p>
+  <p><strong>Önerme.</strong> <code>float karo[32][d]</code> dizisinin bir sütununu (sabit \(c\)) 32 iş parçacığı okursa çatışma derecesi (en kalabalık bankadaki farklı kelime sayısı) \(g = \gcd(d, 32)\)'dir.</p>
+  <ol class="adim">
+    <li><strong>Adres.</strong> İş parçacığı \(t\), <code>karo[t][c]</code> okur; kelime \(w_t = d\,t + c\). Banka \(b_t = (d\,t + c) \bmod 32\).</li>
+    <li><strong>İki iş parçacığı ne zaman aynı bankada?</strong> \(b_t = b_u \iff d(t-u) \equiv 0 \pmod{32}\). \(g = \gcd(d,32)\), \(d = g d'\), \(32 = g m\) yaz; \(\gcd(d', m) = 1\). Koşul \(g d'(t-u) \equiv 0 \pmod{g m}\), yani \(d'(t-u) \equiv 0 \pmod m\). \(d'\) ile \(m\) aralarında asal olduğundan bu \(t \equiv u \pmod m\) demektir.</li>
+    <li><strong>Say.</strong> \(t \in \{0,\dots,31\}\) aralığında \(m\)'ye göre her kalan sınıfında \(32/m = g\) eleman vardır. Her sınıf bir bankaya düşer ve sınıftaki kelimeler farklıdır (\(t\) farklıysa \(w_t\) farklı). Derece \(g\)'dir. \(\blacksquare\)</li>
+    <li><strong>Uygula.</strong> \(d = 32\): \(g = 32\), 32 yollu çatışma; istek 32 kez sıraya girer. \(d = 33\): \(\gcd(33,32) = 1\), çatışma yok. Bedel: blok başına \(32\cdot33\cdot4 = 4224\) bayt, \(4096\) yerine (%3 fazla).</li>
+  </ol>
+  <p>Karo sürümün ilk yarısı <code>karo[ty+j][tx]</code> yazar: warp içinde \(tx\) değişir, kelime \(w = d(ty+j) + tx\), bankalar ardışıktır, çatışma yok. Çatışma yalnız ikinci yarıdaki sütun okumasındadır. Best Practices §10.2.3 (\(C = AA^\top\) örneği) aynı çareyi verir: diziye bir sütun eklemek çatışmayı tamamen kaldırır.</p>
+  <p><strong>Ölçüm (kodun 6. bölümü, \(n = 8192\)).</strong> Kopya üst sınırı 774,0 GB/s. Saf transpoz 422,5 GB/s. Karo dolgusuz 712,1 GB/s. Karo +1 dolgu 727,4 GB/s (\(\rho = 0{,}812\)). Dolgunun kazancı küçüktür (%2,1). Neden: çekirdek DRAM sınırlıdır; 32 yollu çatışma paylaşımlı bellek isteğini 32 kat uzatır ama paylaşımlı bellek DRAM'den çok hızlı olduğundan bu gecikme büyük ölçüde gizlenir. Çatışma, paylaşımlı belleğin darboğaz olduğu çekirdeklerde (karo matris çarpımı gibi) çok daha pahalıdır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: transpoz</span>Saf transpozun yazması istek başına 32 sektördür. Karo sürüm iki yönü de 4 sektöre indirir. Sütun okumasında dolgu \(d = 33\) çatışma derecesini \(\gcd(d,32)\) formülüyle 32'den 1'e düşürür.</div>
+
+  <h3>5. Karo matris çarpımı: küresel okuma sayısı</h3>
+  <p>\(C = AB\), üçü de \(n\times n\). Saf çekirdekte iş parçacığı \((i, j)\) şunu hesaplar: \(C_{ij} = \sum_{k=0}^{n-1} A_{ik}B_{kj}\).</p>
+  <p><strong>Saf sürümün okuma sayısı.</strong> Her iş parçacığı \(n\) eleman \(A\)'dan, \(n\) eleman \(B\)'den okur: \(2n\). İş parçacığı sayısı \(n^2\). Toplam \(R_{\text{saf}} = 2n^3\). Her \(A_{ik}\) elemanı \(n\) kez (satırdaki her \(j\) için) okunur; her \(B_{kj}\) de \(n\) kez.</p>
+<figure>
+<svg viewBox="0 0 640 250" role="img" aria-label="Karo matris çarpımında şeritler ve karolar">
+<text x="100" y="26" text-anchor="middle">A</text>
+<text x="310" y="26" text-anchor="middle">B</text>
+<text x="520" y="26" text-anchor="middle">C</text>
+<rect class="zemin1" x="20" y="80" width="160" height="40"/>
+<rect class="zemin2" x="60" y="80" width="40" height="40"/>
+<rect class="zemin1" x="310" y="40" width="40" height="160"/>
+<rect class="zemin2" x="310" y="80" width="40" height="40"/>
+<rect class="zemin3" x="520" y="80" width="40" height="40"/>
+<path class="ince" d="M60,40 L60,200"/>
+<path class="ince" d="M20,80 L180,80"/>
+<path class="ince" d="M100,40 L100,200"/>
+<path class="ince" d="M20,120 L180,120"/>
+<path class="ince" d="M140,40 L140,200"/>
+<path class="ince" d="M20,160 L180,160"/>
+<rect class="cizgi" x="20" y="40" width="160" height="160"/>
+<path class="ince" d="M270,40 L270,200"/>
+<path class="ince" d="M230,80 L390,80"/>
+<path class="ince" d="M310,40 L310,200"/>
+<path class="ince" d="M230,120 L390,120"/>
+<path class="ince" d="M350,40 L350,200"/>
+<path class="ince" d="M230,160 L390,160"/>
+<rect class="cizgi" x="230" y="40" width="160" height="160"/>
+<path class="ince" d="M480,40 L480,200"/>
+<path class="ince" d="M440,80 L600,80"/>
+<path class="ince" d="M520,40 L520,200"/>
+<path class="ince" d="M440,120 L600,120"/>
+<path class="ince" d="M560,40 L560,200"/>
+<path class="ince" d="M440,160 L600,160"/>
+<rect class="cizgi" x="440" y="40" width="160" height="160"/>
+<text x="205" y="125" text-anchor="middle">×</text>
+<text x="415" y="125" text-anchor="middle">=</text>
+<text class="kucuk soluk" x="100" y="222" text-anchor="middle">satır şeridi; p = 1 karosu</text>
+<text class="kucuk soluk" x="310" y="222" text-anchor="middle">sütun şeridi; p = 1 karosu</text>
+<text class="kucuk soluk" x="520" y="222" text-anchor="middle">blok (y = 1, x = 2)</text>
+<text class="kucuk soluk" x="320" y="242" text-anchor="middle">her aşama: 2 karo oku → senkron → T çarp-topla → senkron</text>
+</svg>
+<figcaption>Şekil 4. Karo matris çarpımı, \(n/T = 4\). Yeşil blok \(C\)'nin \(T\times T\)'lik parçasıdır ve tek bir CUDA bloğu tarafından hesaplanır. Blok, \(A\)'nın mavi satır şeridini ve \(B\)'nin mavi sütun şeridini \(n/T\) aşamada gezer. Turuncu karolar \(p = 1\) aşamasında paylaşımlı belleğe yüklenen iki karodur.</figcaption>
+</figure>
+  <p><strong>Karo sürüm.</strong> Blok \(T\times T\) iş parçacığıdır ve \(C\)'nin bir \(T\times T\) parçasını hesaplar. \(k\) toplamı \(n/T\) aşamaya bölünür (varsayım: \(T\) \(n\)'yi böler). Aşama \(p\)'de:</p>
+  <ol class="adim">
+    <li>Her iş parçacığı \(A\)'nın karosundan bir eleman (<code>As[ty][tx] = A[sat][pT + tx]</code>) ve \(B\)'nin karosundan bir eleman (<code>Bs[ty][tx] = B[pT + ty][sut]</code>) okur. Warp içinde \(tx\) ardışık: iki okuma da birleştirilmiştir.</li>
+    <li><strong>Birinci <code>__syncthreads()</code>.</strong> Karo tam dolmadan hiçbir iş parçacığı onu okumamalıdır. Yoksa başka iş parçacığının henüz yazmadığı eski bir değeri okur.</li>
+    <li>Her iş parçacığı \(T\) çarp-topla yapar: \(t \mathrel{+}= \sum_{k} \text{As}[ty][k]\,\text{Bs}[k][tx]\). Bu okumalar paylaşımlı bellektendir.</li>
+    <li><strong>İkinci <code>__syncthreads()</code>.</strong> Bloktaki herkes karoyu okumayı bitirmeden kimse bir sonraki aşamanın karosunu yazmamalıdır. Yoksa hızlı bir warp, yavaş bir warp'ın hâlâ okuduğu karoyu ezer.</li>
+  </ol>
+  <p><strong>Önerme.</strong> Karo sürümün küresel okuma sayısı \(R_{\text{karo}} = 2n^3/T\)'dir.</p>
+  <ol class="adim">
+    <li><strong>Blok sayısı.</strong> \(C\), \(T\times T\)'lik \((n/T)^2\) parçaya bölünür; her parçaya bir blok.</li>
+    <li><strong>Aşama sayısı.</strong> Her blok \(n/T\) aşama yapar.</li>
+    <li><strong>Aşama başına okuma.</strong> \(T^2\) iş parçacığının her biri 2 okuma yapar: \(2T^2\).</li>
+    <li><strong>Çarp.</strong> \(R_{\text{karo}} = (n/T)^2 \cdot (n/T) \cdot 2T^2 = 2n^3/T\). Oran \(R_{\text{saf}}/R_{\text{karo}} = T\). \(\blacksquare\)</li>
+  </ol>
+  <p>Best Practices Guide §10.2.3'ün matris çarpımı örneği aynı fikri anlatır: paylaşımlı bellek, karodaki her elemanı küresel bellekten yalnız bir kez ve birleştirilmiş biçimde okumayı sağlar. Kodun 7. bölümü \(n = 64\) için her küresel okumayı atomik sayaçla saydı: saf 524 288 \(= 2\cdot64^3\), \(T=16\) için 32 768, \(T=32\) için 16 384. Üçü de formüle birebir eşit.</p>
+  <p><strong>Karo boyutunun sınırları.</strong></p>
+  <ul>
+    <li>İş parçacığı sayısı: \(T^2 \le 1024\) (blok başına en çok 1024 iş parçacığı). \(T \le 32\).</li>
+    <li>Paylaşımlı bellek: blok başına \(2T^2 \cdot 4\) bayt. \(T = 16\): 2 KiB. \(T = 32\): 8 KiB. İkisi de 48 KiB sınırının çok altındadır.</li>
+    <li>Doluluk: SM başına en çok 1536 iş parçacığı. \(T = 32\)'de blok 1024 iş parçacığıdır; SM'e yalnız 1 blok sığar: doluluk \(1024/1536 = 0{,}667\). \(T = 16\)'da blok 256 iş parçacığıdır; 6 blok sığar: doluluk 1. Sürücü API'si (<code>occupancyMaxActiveBlocksPerMultiprocessor</code>) de 1 ve 6 blok verdi.</li>
+  </ul>
+  <p><strong>Aritmetik yoğunlukla bağ (Ders 01).</strong> FLOP sayısı \(2n^3\). Küresel bellekten <em>istenen</em> bayt \(4\cdot 2n^3/T\). İstenen bayta göre yoğunluk \(I = 2n^3 / (8n^3/T) = T/4\) FLOP/bayt. \(T=16\): \(I = 4\); \(T = 32\): \(I = 8\). Bütün istekler DRAM'e gitseydi tavan \(I\cdot B_{\text{tepe}}\) olurdu: \(T=16\) için \(4 \cdot 896 = 3584\) GFLOP/s. Ölçülen 4134 GFLOP/s bu tavanı aşar. Açıklama: \(n = 2048\)'de \(A\) ve \(B\) 16'şar MiB'dir ve 48 MiB L2'ye sığar; isteklerin çoğu L2'den döner. Saf sürümde istenen trafik 12336 GB/s'dir (DRAM'in 15 katından fazla). Saf çekirdek \(16\times16\) blokla başlatılır; bu yüzden bir warp iki satırı (\(ty = 0, 1\)) ve 16 sütunu kapsar. Her \(k\) adımında warp \(A\)'dan yalnız 2 farklı adres okur (her satırın 16 iş parçacığı aynı \(A_{ik}\)'yı alır: yayın). \(B\)'den 16 ardışık float okur: 64 bayt, 2 sektör. L1 tekrar eden okumaların çoğunu karşılar. Bu yüzden saf ile karo arasındaki fark burada yalnız 1,34 kattır. cuBLAS (<code>cupy.matmul</code>) 30944 GFLOP/s verir. Bu derste yazılan karo çekirdekte her iş parçacığı tek bir \(C\) elemanı hesaplar ve her çarp-topla için iki paylaşımlı bellek okuması yapar. Daha hızlı çekirdekler her iş parçacığına birden çok çıktı verir (yazmaç karolama); böylece okunan her değer yazmaçta birden çok kez kullanılır. Bu teknik bu dersin kapsamı dışındadır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: karo çarpım</span>Küresel okuma \(2n^3 \to 2n^3/T\). İki <code>__syncthreads()</code> zorunludur: biri karo dolunca, biri karo ezilmeden önce. Büyük \(T\) okumayı azaltır ama doluluğu düşürebilir: bu makinede \(T=16\) (4,156 ms), \(T=32\)'den (5,083 ms) hızlı çıktı. Fark çalıştırmaya göre oynar (başka bir çalıştırmada 4,185 ve 4,427 ms: 1,06 kat).</div>
+
+  <h3>6. Sabit bellek ve salt okunur önbellek</h3>
+  <p>Best Practices Guide §10.2.6: bir warp'ın bütün iş parçacıkları aynı sabit bellek adresini okursa erişim yazmaç kadar hızlı olabilir. Farklı adresler sıraya girer; bedel, warp'taki farklı adres sayısıyla doğrusal artar. Model: \(u\) farklı adres için süre \(\approx u \cdot t_1\).</p>
+  <ul>
+    <li><strong>Doğru kullanım.</strong> Evrişim katsayıları: aşama \(j\)'de bütün iş parçacıkları aynı \(k_j\)'yi okur (yayın). Kodun 8. bölümünde 65 katsayılı 1B evrişim, \(n = 2^{24}\): sabit bellek 0,371 ms, küresel işaretçi 0,694 ms (1,87 kat fark).</li>
+    <li><strong>Yanlış kullanım.</strong> Her iş parçacığı farklı indisle okursa (\(u = 32\)): sabit bellek 52,784 ms, aynı iş küresel bellekle 1,358 ms. Oran 38,9. Model \(u = 32\) kat öngörür: tek adresli sabit okuma 1,358 ms sürdü ve iki yol orada eşittir. Ölçülen oran aynı büyüklük sınıfındadır; çalıştırmadan çalıştırmaya değişir (bu dersin denemelerinde 32 ile 39 arası). 32'nin üstündeki pay, sıraya giren isteklerin ek gecikmesinden ve canlı yükten gelir; bu ölçüm ikisini ayıramaz.</li>
+    <li><strong>Salt okunur önbellek.</strong> Programming Guide §5.4.1.4: <code>const</code> ve <code>__restrict__</code> ile işaretlenmiş çekirdek işaretçisi erişimleri salt okunur önbellek yüklemesi olarak derlenebilir; bu, PTX <code>ld.global.nc</code> ya da <code>__ldg()</code> ile aynı yoldur. <code>__restrict__</code> derleyiciye "bu işaretçiler örtüşmez" sözünü verir; söz yanlışsa sonuç tanımsızdır. Bu ölçümde <code>__ldg</code> (0,694 ms) düz işaretçiden (0,694 ms) hızlı çıkmadı: bu GPU'da küresel okumalar zaten L1'de önbelleklenir (cihaz özelliği <code>globalL1CacheSupported = 1</code>). Kazanç, derleyicinin örtüşme yüzünden okumaları yeniden sıralayamadığı çekirdeklerde ortaya çıkar.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç: sabit bellek</span>Warp'ın hep aynı adresi okuduğu küçük, değişmeyen veri (katsayı, parametre) için <code>__constant__</code>. İş parçacığına göre değişen tablo için küresel bellek ya da paylaşımlı bellek.</div>
+
+  <h3>7. Nsight Compute ile tek çekirdeği ölçmek</h3>
+  <p>Nsight Compute (<code>ncu</code>) çekirdeği donanım sayaçlarıyla ölçer. Bu makinede <code>ncu</code> kurulu değil (kodun 9. bölümü: <code>shutil.which("ncu")</code> → <code>None</code>). Aşağıdaki komutlar <strong>bu makinede çalıştırılmadı</strong>. Seçenekler Nsight Compute CLI belgesinden alındı: <code>--kernel-name</code> (<code>-k</code>) çekirdek adını eşler, <code>--launch-count</code> (<code>-c</code>) ölçülen başlatma sayısını sınırlar, <code>--section</code> bölüm ekler, <code>--metrics</code> metrik listesi alır, <code>-o</code> rapor dosyası yazar, <code>--set full</code> bütün bölümleri toplar.</p>
+<pre><code># 1) Üç bölüm: Speed Of Light, bellek tabloları, doluluk (bu makinede çalıştırılmadı)
+ncu --kernel-name transpoz_saf --launch-count 1 ^
+    --section SpeedOfLight --section MemoryWorkloadAnalysis_Tables --section Occupancy ^
+    -o transpoz_saf asama-8\.venv-gpu\Scripts\python.exe asama-8\kod\0003_bellek_hiyerarsisi.py
+
+# 2) Sektör ve istek sayaçları (bu makinede çalıştırılmadı; metrik adlarını
+#    kendi sürümünde "ncu --query-metrics" ile denetle)
+ncu -k transpoz_saf -c 1 --metrics ^
+l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum,^
+l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum,l1tex__t_requests_pipe_lsu_mem_global_op_st.sum,^
+l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum ^
+    -o transpoz_sektor asama-8\.venv-gpu\Scripts\python.exe asama-8\kod\0003_bellek_hiyerarsisi.py
+
+# 3) Rapor dosyasını aç, ham metrikleri CSV olarak yaz (bu makinede çalıştırılmadı)
+ncu --import transpoz_sektor.ncu-rep --page raw --csv --print-units base &gt; transpoz_sektor.csv</code></pre>
+  <p>NVRTC ile derlenen <code>extern "C"</code> çekirdekler kaynaktaki adlarıyla görünür; <code>-k</code> bu adla eşleşir.</p>
+  <p><strong>Rapordan sektör sayısını okumak.</strong> <code>-o</code> raporu <code>transpoz_sektor.ncu-rep</code> dosyasına yazar. <code>--import</code> bu dosyayı yeniden açar; GPU gerekmez. <code>--page raw</code> toplanan bütün metrikleri verir; <code>--csv</code> bunları virgülle ayrılmış tablo yapar. <code>--print-units base</code> sayıları birim öneki olmadan (ör. "8,39 M" yerine 8388608) basar. Tabloda her satır bir çekirdek başlatmasıdır; her metrik bir sütundur. Adımlar:</p>
+  <ol class="adim">
+    <li><strong>Satırı seç.</strong> "Kernel Name" sütunu <code>transpoz_saf</code> olan satırı bul (<code>-c 1</code> ile tek satır vardır).</li>
+    <li><strong>İki sütunu oku.</strong> Yazma için <code>l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum</code> (sektör) ve <code>l1tex__t_requests_pipe_lsu_mem_global_op_st.sum</code> (istek).</li>
+    <li><strong>Böl.</strong> Sektör / istek = istek başına sektör. Beklenen: saf transpoz yazmasında \(67\,108\,864 / 2\,097\,152 = 32\); okumada \(8\,388\,608 / 2\,097\,152 = 4\) (aşağıdaki tablo).</li>
+    <li><strong>Karşılaştır.</strong> 2. komutu <code>-k transpoz_karo -c 1</code> ile yeniden çalıştır (rapor adını değiştir). Kod her transpoz çekirdeğini 66 kez başlatır: 1 doğrulama + 5 tur × (3 ısınma + 10 tekrar). İki karo sürümün adı aynıdır ve önce dolgusuz sürüm koşar. Bu yüzden <code>-c 1</code> dolgusuz sürümü, <code>--launch-skip 66 -c 1</code> dolgulu sürümü ölçer. İki raporda da yazma 4 sektör/istek çıkmalı. Banka çatışması sütunu dolgusuz karoda sıfırdan büyük, dolgulu karoda sıfır olmalı.</li>
+  </ol>
+  <p>Aynı işi grafik arayüzde de yapabilirsin: <code>ncu-ui transpoz_sektor.ncu-rep</code> açılır, "Raw" sayfası aynı metrikleri listeler.</p>
+  <p><strong>Raporda neye bakılır.</strong></p>
+  <ul>
+    <li><strong>Speed Of Light (<code>SpeedOfLight</code>).</strong> Profiling Guide: hesap ve bellek kaynaklarının verimine üst düzey bakış; her birimin kuramsal en yüksek değerin yüzde kaçında çalıştığını verir. Bellek yüzdesi yüksek, hesap yüzdesi düşükse çekirdek bellek sınırlıdır (roofline'ın sol tarafı).</li>
+    <li><strong>Bellek verimi (<code>MemoryWorkloadAnalysis</code>).</strong> DRAM'den okunan ve yazılan bayt, L1 ve L2 isabet oranı, istek başına sektör. Buradaki DRAM baytı donanımın <em>taşıdığı</em> bayttır. \(B_{\text{etkin}}\) ise §2'deki tanıma göre yalnız <em>gerekli</em> baytı sayar. İkisi aynı sayı değildir; farkları boşa taşınan bayttır.</li>
+    <li><strong>İstek başına sektör.</strong> Profiling Guide tanımları: <em>sektör</em> önbellek satırında ya da cihaz belleğinde 32 baytlık hizalı parçadır; <em>istek</em> bir donanım birimine verilen komuttur ve bir ya da daha çok sektöre erişir. Sektör sayacını istek sayacına bölünce 3. bölümdeki \(k(s)\) çıkar.</li>
+    <li><strong>Doluluk (<code>Occupancy</code>).</strong> SM başına etkin warp sayısının olası en çok warp sayısına oranı. Kuramsal değer ile ulaşılan değeri ayrı verir.</li>
+  </ul>
+  <p><strong>Beklenen değerler</strong> (3. ve 4. bölümün formülleri; kodun 9. bölümü basar). \(n = 8192\), \(n^2 = 67\,108\,864\) eleman. Bir warp isteği 32 eleman taşır; istek sayısı \(n^2/32 = 2\,097\,152\).</p>
+  <table>
+    <tr><th>Çekirdek / işlem</th><th>sektör / istek</th><th>toplam sektör</th></tr>
+    <tr><td>transpoz_saf, okuma</td><td>4</td><td>8 388 608</td></tr>
+    <tr><td>transpoz_saf, yazma</td><td>32</td><td>67 108 864</td></tr>
+    <tr><td>transpoz_karo, okuma ve yazma</td><td>4</td><td>8 388 608 (her biri)</td></tr>
+    <tr><td>adimli_kopya \(s = 32\), okuma</td><td>32</td><td>\(n\) (eleman sayısı)</td></tr>
+  </table>
+  <p>Dolgusuz karo transpozda ikinci yarının her paylaşımlı okuma isteği 32 yolludur. İstek başına 31 fazladan tur beklenir; sayacın tam tanımı sürüme göre değişebilir, bu yüzden sayıyı değil, dolgulu sürümde sıfıra inmesini denetle.</p>
+  <p><strong>Ölçülen bant genişliğinin tepeye oranı.</strong> \(\rho\) değerleri bu makinede: kopya 0,750, saf transpoz 0,472, karo +1 dolgu 0,812. <code>ncu</code> varsa SOL bölümündeki "DRAM Throughput" yüzdesine bak. Bu yüzde donanımın <em>taşıdığı</em> baytın tepeye oranıdır. \(\rho\) ise <em>gerekli</em> baytın oranıdır. İkisini karşılaştır: DRAM Throughput \(\rho\)'dan belirgin büyükse aradaki fark boşa taşınan bayttır (ör. hizasız ya da adımlı erişim). İkisi yakınsa çekirdek gereksiz bayt taşımıyordur.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>A. Bir warp kaç sektöre dokunur?</h3>
+  <p>float32, \(a_0 = 0\), 32 iş parçacığı. Son adres \(a_{31} = 4\cdot s\cdot 31\).</p>
+  <ul>
+    <li>\(s = 1\): adresler 0, 4, …, 124. Son bayt 127. Sektörler \(\lfloor 0/32\rfloor = 0\) ile \(\lfloor 124/32 \rfloor = 3\): \(k = 4\). Taşınan 128 B, kullanılan 128 B. Verim 1.</li>
+    <li>\(s = 2\): adresler 0, 8, …, 248. \(\lfloor 248/32\rfloor = 7\): \(k = 8\). Taşınan 256 B. Verim \(128/256 = 0{,}5\).</li>
+    <li>\(s = 4\): son adres 496, \(\lfloor 496/32 \rfloor = 15\): \(k = 16\). Verim \(0{,}25\).</li>
+    <li>\(s = 8\): adres \(32t\); her iş parçacığı kendi sektöründe: \(k = 32\). Taşınan 1024 B. Verim \(0{,}125\).</li>
+    <li>\(s = 1\), \(a_0 = 4\): adresler 4 ile 128 arası (son bayt 131). Sektörler 0 ile \(\lfloor 128/32\rfloor = 4\): \(k = 5\). Verim \(128/160 = 0{,}8\).</li>
+  </ul>
+  <p>Kodun 2. bölümü aynı tabloyu basar: 4, 8, 16, 32, 32, 32 ve kayma için 5 sektör.</p>
+
+  <h3>B. Banka çatışması</h3>
+  <p><code>karo[32][32]</code>, sütun \(c = 0\). İş parçacığı 0 kelime 0, iş parçacığı 1 kelime 32, iş parçacığı 2 kelime 64, iş parçacığı 31 kelime 992 okur. Bankalar: \(0 \bmod 32 = 0\), \(32 \bmod 32 = 0\), \(64 \bmod 32 = 0\), \(992 \bmod 32 = 0\). Hepsi banka 0. Derece 32 \(= \gcd(32, 32)\).</p>
+  <p><code>karo[32][33]</code>: kelimeler 0, 33, 66, …, 1023. Bankalar \(0\), \(33 \bmod 32 = 1\), \(66 \bmod 32 = 2\), …, \(1023 \bmod 32 = 31\). Hepsi farklı. Derece 1 \(= \gcd(33,32)\).</p>
+  <p>Başka bir örnek: <code>karo[32][48]</code>. \(\gcd(48, 32) = 16\). İş parçacığı 0 ve 2: kelime 0 ve 96; \(96 \bmod 32 = 0\). Aynı banka. 16 yollu çatışma. Kod 2. bölümde 32 ve 1'i doğrular; yayın durumu (bütün iş parçacıkları aynı kelime) da derece 1 verir.</p>
+
+  <h3>C. Karo çarpımda okuma sayısı</h3>
+  <p>\(n = 4\), \(T = 2\).</p>
+  <ul>
+    <li><strong>Saf:</strong> 16 iş parçacığı × (4 \(A\) + 4 \(B\)) = 128. Formül \(2\cdot4^3 = 128\).</li>
+    <li><strong>Karo:</strong> blok sayısı \((4/2)^2 = 4\). Aşama sayısı \(4/2 = 2\). Aşama başına \(2\cdot2^2 = 8\) okuma. Toplam \(4\cdot2\cdot8 = 64\). Formül \(2\cdot4^3/2 = 64\). Oran \(128/64 = 2 = T\).</li>
+  </ul>
+  <p>\(n = 64\) için kod saydı: 524 288, 32 768 (\(T = 16\)), 16 384 (\(T = 32\)). \(524\,288/32\,768 = 16\) ve \(524\,288/16\,384 = 32\).</p>
+
+  <h3>D. Etkin bant genişliği ve oran</h3>
+  <p>Transpoz, \(n = 8192\), karo +1 dolgu, süre 0,738 ms.</p>
+  <ol class="adim">
+    <li>Gerekli bayt: \(B_r + B_w = 2 \cdot 8192^2 \cdot 4 = 536\,870\,912\) B.</li>
+    <li>\(B_{\text{etkin}} = 536\,870\,912 / 10^9 / (0{,}738\times10^{-3}) = 727{,}5\) GB/s.</li>
+    <li>\(\rho = 727{,}5/896{,}06 = 0{,}812\).</li>
+    <li>Saf sürüm 1,271 ms: \(B_{\text{etkin}} = 422{,}4\) GB/s, \(\rho = 0{,}471\).</li>
+  </ol>
+  <p>Kod çıktısı 727,4 ve 422,5 GB/s basar (\(\rho\) 0,812 ve 0,472). Fark yuvarlamadandır: kod yuvarlanmamış süreyi kullanır, burada süre üç ondalığa yuvarlandı.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: CuPy RawKernel ile ölçüm</h2>
+  <p>Dosya: <code>asama-8/kod/0003_bellek_hiyerarsisi.py</code>. Çekirdekler CuPy <code>RawModule</code> ile NVRTC üzerinden derlenir; <code>nvcc</code> gerekmez. Aynı kaynak <code>-DKARO=16</code>, <code>-DDOLGU=1</code> ve <code>-DSAYAC_AC</code> seçenekleriyle beş kez derlenir. Çalıştırma (tek GPU süreci ve bellek kapısı için):</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe asama-8\kod\0003_bellek_hiyerarsisi.py</code></pre>
+  <p>Ortam: Python 3.12, CuPy 14.2.0, PyTorch 2.15.0+cu132, NVRTC 13.2, sürücü 621.14, RTX 5070 Ti. Tohum sabit (<code>default_rng(0)</code>). GPU sırası boşsa yaklaşık 2 dakika sürer. En büyük dizi adımlı okumanın 2 GiB'lik girdisidir; 6 GB sınırının altındadır.</p>
+  <div class="kutu uyari"><span class="etiket">Kurulum notu</span>CuPy <code>RawKernel</code> derlerken CUDA başlık dosyalarını arar. Bu ortamda CUDA araç seti yok. Başlıklar ve NVRTC, araç seti olmadan pip ile eklendi: <code>pip install "nvidia-cuda-runtime==13.2.*" "nvidia-cuda-nvrtc==13.2.*"</code>. <code>cupy.matmul</code> cuBLAS ister; betik önce <code>import torch</code> yapar, cuBLAS DLL'leri PyTorch'tan yüklenir.</div>
+  <div class="kutu uyari"><span class="etiket">Ölçüm notu</span>Bu GPU'yu aynı anda canlı bir uygulama da kullanıyor (ölçümden hemen önce <code>nvidia-smi</code> %19 kullanım gösterdi). Dış yük süreyi yalnız uzatır. Bu yüzden <code>kararli_ms</code> 5 turun ortancalarından en küçüğünü alır; gecikmede 5 ölçümün en küçüğü alınır. Adımlı okumada turlar iç içe döner: bir yük patlaması tek bir adımı bozmaz. Yine de sayılar çalıştırmadan çalıştırmaya birkaç yüzde oynar.</div>
+
+  <p><strong>Yardımcılar.</strong></p>
+  <ul>
+    <li><code>tavan_bol(a, b)</code>: blok sayısı için \(\lceil a/b\rceil\) (Ders 02).</li>
+    <li><code>sure_ms(fn)</code>: 3 ısınma, sonra 10 tekrar (bütün çağrılar <code>tekrar=10</code> geçirir; varsayılan 20 kullanılmaz); her tekrar iki CUDA olayı (event) arasında ölçülür; ortanca döner. Olay GPU zamanını ölçer; CPU'nun başlatma süresini katmaz.</li>
+    <li><code>kararli_ms(fn)</code>: <code>sure_ms</code>'i 5 kez çalıştırır, en küçük ortancayı döndürür.</li>
+    <li><code>goreli(a, b)</code>: \(\max|a-b| / \max|b|\). float32 eşiği \(10^{-4}\).</li>
+    <li><code>sektor_sayisi(adresler)</code>: \(\lfloor a/32\rfloor\) kümesinin boyu (3. bölümün \(k\)'si).</li>
+    <li><code>banka_derecesi(kelimeler)</code>: her bankaya düşen <em>farklı</em> kelime kümesi; en büyüğünün boyu. Aynı kelime bir kez sayılır (yayın).</li>
+  </ul>
+  <p><strong>Çekirdekler.</strong></p>
+  <ul>
+    <li><code>kovala</code>: tek iş parçacığı <code>j = sonraki[j]</code> zincirini izler. Her okuma bir öncekinin sonucuna bağlıdır; GPU sonraki okumayı önceden başlatamaz. <code>clock64()</code> SM saat döngüsünü okur. Zincir rastgele bir permütasyondur ve her düğüm ayrı 128 B satırdadır: önceden getirme (prefetch) ve aynı satırdan yararlanma olmaz. Isınma turu önbelleği doldurur. Son <code>j</code> <code>batak</code>'a yazılır; yazılmazsa derleyici döngüyü siler.</li>
+    <li><code>kovala_paylasimli</code>: zinciri 4096 elemanlık <code>__shared__</code> diziye kopyalar, <code>__syncthreads()</code> sonrası tek iş parçacığı izler.</li>
+    <li><code>fma_zinciri</code>: <code>x = fmaf(x, a, b)</code>; her işlem öncekini bekler. <code>#pragma unroll 16</code> döngü sayacının payını küçültür. Sonuç yazmaç gecikmesi değil, bağımlı FMA gecikmesidir; yazmaç okuması bunun içindedir.</li>
+    <li><code>adimli_kopya</code>: <code>cikti[i] = girdi[(size_t)i * adim]</code>. <code>size_t</code> çevrimi \(i\cdot s\)'nin 32 bit taşmasını önler (\(2^{24}\cdot32 = 2^{29}\) sınıra yakındır).</li>
+    <li><code>kaymali_kopya</code>: <code>girdi[i + kayma]</code>; hizasız başlangıç.</li>
+    <li><code>kopya_karo</code>, <code>transpoz_saf</code>, <code>transpoz_karo</code>: blok \(32\times8\); her iş parçacığı <code>for j</code> döngüsüyle karonun 4 satırını işler (\(32/8 = 4\)). <code>DOLGU</code> makrosu karo genişliğini 32 ya da 33 yapar. Hedef karonun konumu için blok indisleri yer değiştirir (<code>blockIdx.y</code> ↔ <code>blockIdx.x</code>).</li>
+    <li><code>matmul_saf</code>, <code>matmul_karo</code>: 5. bölümdeki algoritma. Karo sürümde sınır denetimi \(n\)'nin \(T\)'ye bölünmediği durumda dışarıyı sıfırla doldurur; böylece toplam değişmez. <code>OKU_SAY()</code> yalnız <code>-DSAYAC_AC</code> ile derlenince her küresel okumada <code>atomicAdd</code> yapar; ölçülen sürümde boş makrodur.</li>
+    <li><code>k_sabit</code>: 65 elemanlık <code>__constant__</code> dizi. Ana makineden <code>M32.get_global("k_sabit")</code> adres verir; üzerine kurulan <code>cupy.ndarray</code>'in <code>.set()</code> çağrısı <code>cudaMemcpyToSymbol</code> karşılığıdır (CuPy <code>RawModule.get_global</code> belgesi).</li>
+    <li><code>evrisim_*</code>: \(y_i = \sum_{j=0}^{64} k_j x_{i+j}\), üç bellek yolu. <code>sabit_okuma</code>/<code>kuresel_okuma</code>: <code>dagin = 1</code> ise indis <code>(threadIdx.x + j) &amp; 63</code>, yani warp'ta 32 farklı adres.</li>
+  </ul>
+  <p><strong>Doğrulamalar ve eşikler.</strong> Adımlı kopya <code>girdi[::s][:n]</code> ile birebir (<code>assert</code>). Transpoz <code>cp.ascontiguousarray(A.T)</code> ile birebir (<code>array_equal</code>). Üç matris çarpımı <code>cupy.matmul</code> ile göreli hata \(&lt; 10^{-4}\). Üç evrişim kaydırmalı toplam başvurusuyla göreli hata \(&lt; 10^{-4}\). Okuma sayacı formüle tam eşit.</p>
+<pre><code>"""Ders 0003 — CUDA bellek hiyerarşisi ve birleştirilmiş erişim.
+
+Bölümler:
+  1. Cihaz özellikleri ve kuramsal bant genişliği (Best Practices Guide 9.2.1)
+  2. Elle örnek: warp başına 32 baytlık sektör sayısı (adım, kayma); banka çatışması derecesi
+  3. Gecikme merdiveni: yazmaç (bağımlı FMA), paylaşımlı bellek, L1, L2, DRAM (işaretçi kovalama)
+  4. Kopya bant genişliği: L2'ye sığan ve sığmayan çalışma kümesi
+  5. Adımlı (strided) okuma: etkin GB/s, sektör modeli ile karşılaştırma
+  6. Transpoz: saf, karo (dolgusuz), karo (+1 dolgu); kopya üst sınırı
+  7. Matris çarpımı: saf ve karo (16, 32); küresel okuma sayacı; cupy.matmul ile doğrulama
+  8. Sabit bellek ve salt okunur önbellek: 65 katsayılı 1B evrişim; dağınık sabit okuma
+  9. ncu yerine: her çekirdek için beklenen istek başına sektör tablosu
+Çalıştırma: araclar/gpu_calistir.py ile (tek GPU süreci). Tohum sabit. Yaklaşık 2 dakika.
+"""
+import shutil
+from pathlib import Path
+
+import torch  # noqa: F401  # cuBLAS DLL'lerini yükler; cupy.matmul onları kullanır
+import matplotlib
+matplotlib.use("Agg")                      # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+import cupy as cp
+from cupy_backends.cuda.api import driver
+
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+rng = np.random.default_rng(0)             # tohum sabit
+ESIK_HATA = 1e-4                           # float32 doğrulama eşiği (göreli)
+TUR = 5                                    # ölçüm turu (bkz. kararli_ms)
+
+
+def tavan_bol(a, b):
+    """ceil(a / b), yalnız tamsayı işlemiyle."""
+    return (a + b - 1) // b
+
+
+def sure_ms(fn, tekrar=20, isinma=3):
+    """GPU süresini CUDA olaylarıyla ölçer; ortanca değeri (ms) döndürür."""
+    for _ in range(isinma):
+        fn()
+    cp.cuda.Device().synchronize()
+    sureler = []
+    for _ in range(tekrar):
+        bas, son = cp.cuda.Event(), cp.cuda.Event()
+        bas.record()
+        fn()
+        son.record()
+        son.synchronize()
+        sureler.append(cp.cuda.get_elapsed_time(bas, son))
+    return float(np.median(sureler))
+
+
+def kararli_ms(fn, tekrar=10):
+    """TUR turun ortancalarından en küçüğü: GPU canlı uygulamayla paylaşıldığı için."""
+    return min(sure_ms(fn, tekrar=tekrar) for _ in range(TUR))
+
+
+def goreli(a, b):
+    """max |a-b| / max |b|."""
+    return float(cp.abs(a - b).max() / cp.abs(b).max())
+
+
+# ---------------------------------------------------------------- çekirdekler
+KAYNAK = r'''
+#ifndef KARO
+#define KARO 32
+#endif
+#ifndef DOLGU
+#define DOLGU 0
+#endif
+#define SATIR 8                               // transpozda blok: KARO x SATIR iş parçacığı
+#ifdef SAYAC_AC
+#define OKU_SAY() atomicAdd(sayac, 1ULL)      // her küresel okumayı say
+#else
+#define OKU_SAY()
+#endif
+
+extern "C" {
+
+// ---------- 3. Gecikme: tek iş parçacığı bağımlı okuma zinciri ----------
+__global__ void kovala(const int* sonraki, int isinma, int adim, long long* sure, int* batak) {
+    int j = 0;
+    for (int k = 0; k &lt; isinma; ++k) j = sonraki[j];   // önbelleği ısıt
+    long long t0 = clock64();
+    for (int k = 0; k &lt; adim; ++k) j = sonraki[j];     // her okuma bir öncekine bağlı
+    long long t1 = clock64();
+    sure[0] = t1 - t0;
+    batak[0] = j;                                      // derleyici döngüyü silmesin
+}
+
+__global__ void kovala_paylasimli(const int* sonraki, int n, int adim, long long* sure, int* batak) {
+    __shared__ int s[4096];
+    for (int k = threadIdx.x; k &lt; n; k += blockDim.x) s[k] = sonraki[k];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int j = 0;
+        long long t0 = clock64();
+        for (int k = 0; k &lt; adim; ++k) j = s[j];
+        long long t1 = clock64();
+        sure[0] = t1 - t0;
+        batak[0] = j;
+    }
+}
+
+__global__ void fma_zinciri(float a, float b, int adim, long long* sure, float* batak) {
+    float x = threadIdx.x;
+    long long t0 = clock64();
+    #pragma unroll 16
+    for (int k = 0; k &lt; adim; ++k) x = fmaf(x, a, b);  // her FMA bir öncekini bekler
+    long long t1 = clock64();
+    sure[0] = t1 - t0;
+    batak[0] = x;
+}
+
+// ---------- 4-5. Kopya ve adımlı okuma ----------
+__global__ void adimli_kopya(const float* girdi, float* cikti, int n, int adim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) cikti[i] = girdi[(size_t)i * adim];
+}
+
+__global__ void kaymali_kopya(const float* girdi, float* cikti, int n, int kayma) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) cikti[i] = girdi[i + kayma];
+}
+
+// ---------- 6. Transpoz (n, KARO'nun katı) ----------
+__global__ void kopya_karo(const float* a, float* b, int n) {   // üst sınır: aynı desen, transpoz yok
+    int x = blockIdx.x * KARO + threadIdx.x;
+    int y = blockIdx.y * KARO + threadIdx.y;
+    for (int j = 0; j &lt; KARO; j += SATIR)
+        b[(y + j) * n + x] = a[(y + j) * n + x];
+}
+
+__global__ void transpoz_saf(const float* a, float* b, int n) {
+    int x = blockIdx.x * KARO + threadIdx.x;
+    int y = blockIdx.y * KARO + threadIdx.y;
+    for (int j = 0; j &lt; KARO; j += SATIR)
+        b[x * n + (y + j)] = a[(y + j) * n + x];      // okuma ardışık, yazma n adımlı
+}
+
+__global__ void transpoz_karo(const float* a, float* b, int n) {
+    __shared__ float karo[KARO][KARO + DOLGU];
+    int x = blockIdx.x * KARO + threadIdx.x;
+    int y = blockIdx.y * KARO + threadIdx.y;
+    for (int j = 0; j &lt; KARO; j += SATIR)
+        karo[threadIdx.y + j][threadIdx.x] = a[(y + j) * n + x];   // ardışık oku, satıra yaz
+    __syncthreads();
+    x = blockIdx.y * KARO + threadIdx.x;              // hedef karo: blok indisleri yer değiştirir
+    y = blockIdx.x * KARO + threadIdx.y;
+    for (int j = 0; j &lt; KARO; j += SATIR)
+        b[(y + j) * n + x] = karo[threadIdx.x][threadIdx.y + j];   // sütundan oku, ardışık yaz
+}
+
+// ---------- 7. Matris çarpımı C = A B (n x n, satır öncelikli) ----------
+__global__ void matmul_saf(const float* A, const float* B, float* C, int n,
+                           unsigned long long* sayac) {
+    int sat = blockIdx.y * blockDim.y + threadIdx.y;
+    int sut = blockIdx.x * blockDim.x + threadIdx.x;
+    if (sat &lt; n &amp;&amp; sut &lt; n) {
+        float t = 0.f;
+        for (int k = 0; k &lt; n; ++k) {
+            t += A[sat * n + k] * B[k * n + sut];
+            OKU_SAY(); OKU_SAY();
+        }
+        C[sat * n + sut] = t;
+    }
+}
+
+__global__ void matmul_karo(const float* A, const float* B, float* C, int n,
+                            unsigned long long* sayac) {
+    __shared__ float As[KARO][KARO];
+    __shared__ float Bs[KARO][KARO];
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int sat = blockIdx.y * KARO + ty;
+    int sut = blockIdx.x * KARO + tx;
+    float t = 0.f;
+    for (int p = 0; p &lt; (n + KARO - 1) / KARO; ++p) {
+        int ka = p * KARO + tx;                       // A karosunun sütunu
+        int kb = p * KARO + ty;                       // B karosunun satırı
+        As[ty][tx] = (sat &lt; n &amp;&amp; ka &lt; n) ? A[sat * n + ka] : 0.f;
+        Bs[ty][tx] = (kb &lt; n &amp;&amp; sut &lt; n) ? B[kb * n + sut] : 0.f;
+        OKU_SAY(); OKU_SAY();
+        __syncthreads();                              // 1: karo dolmadan kimse okumasın
+        for (int k = 0; k &lt; KARO; ++k) t += As[ty][k] * Bs[k][tx];
+        __syncthreads();                              // 2: herkes bitirmeden karo ezilmesin
+    }
+    if (sat &lt; n &amp;&amp; sut &lt; n) C[sat * n + sut] = t;
+}
+
+// ---------- 8. Sabit bellek ve salt okunur önbellek ----------
+__constant__ float k_sabit[65];
+
+__global__ void evrisim_sabit(const float* x, float* y, int m) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; m) {
+        float t = 0.f;
+        for (int j = 0; j &lt; 65; ++j) t += k_sabit[j] * x[i + j];   // warp aynı j'yi okur
+        y[i] = t;
+    }
+}
+
+__global__ void evrisim_kuresel(const float* x, const float* k, float* y, int m) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; m) {
+        float t = 0.f;
+        for (int j = 0; j &lt; 65; ++j) t += k[j] * x[i + j];
+        y[i] = t;
+    }
+}
+
+__global__ void evrisim_saltoku(const float* __restrict__ x, const float* __restrict__ k,
+                                float* __restrict__ y, int m) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; m) {
+        float t = 0.f;
+        for (int j = 0; j &lt; 65; ++j) t += __ldg(&amp;k[j]) * __ldg(&amp;x[i + j]);
+        y[i] = t;
+    }
+}
+
+__global__ void sabit_okuma(float* y, int n, int dagin) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) {
+        float t = 0.f;
+        for (int j = 0; j &lt; 256; ++j) {
+            int idx = dagin ? ((threadIdx.x + j) &amp; 63) : (j &amp; 63);   // dagin=1: warp'ta 32 farklı adres
+            t += k_sabit[idx];
+        }
+        y[i] = t;
+    }
+}
+
+__global__ void kuresel_okuma(const float* k, float* y, int n, int dagin) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) {
+        float t = 0.f;
+        for (int j = 0; j &lt; 256; ++j) {
+            int idx = dagin ? ((threadIdx.x + j) &amp; 63) : (j &amp; 63);
+            t += k[idx];
+        }
+        y[i] = t;
+    }
+}
+
+}  // extern "C"
+'''
+
+
+def modul(*secenekler):
+    return cp.RawModule(code=KAYNAK, options=tuple(secenekler))
+
+
+M32 = modul("-DKARO=32")
+M32_DOLGU = modul("-DKARO=32", "-DDOLGU=1")
+M16 = modul("-DKARO=16")
+M32_SAY = modul("-DKARO=32", "-DSAYAC_AC")
+M16_SAY = modul("-DKARO=16", "-DSAYAC_AC")
+
+# ================================================================ 1. Cihaz
+print("=== 1. Cihaz özellikleri ===")
+oz = cp.cuda.runtime.getDeviceProperties(0)
+saat_ghz = oz["clockRate"] / 1e6                   # kHz -&gt; GHz
+bellek_saat_ghz = oz["memoryClockRate"] / 1e6
+veri_yolu = oz["memoryBusWidth"]
+B_TEPE = bellek_saat_ghz * 1e9 * (veri_yolu / 8) * 2 / 1e9   # Best Practices 9.2.1
+print("ad:", oz["name"].decode(), "| hesaplama yeteneği:", f"{oz['major']}.{oz['minor']}",
+      "| SM:", oz["multiProcessorCount"])
+print(f"SM saati (en çok): {saat_ghz:.3f} GHz | bellek saati: {bellek_saat_ghz:.3f} GHz | veri yolu: {veri_yolu} bit")
+print(f"kuramsal bant genişliği = {bellek_saat_ghz:.3f}e9 * {veri_yolu // 8} B * 2 = {B_TEPE:.2f} GB/s")
+print(f"L2: {oz['l2CacheSize'] / 2**20:.0f} MiB | SM başına paylaşımlı: {oz['sharedMemPerMultiprocessor'] // 1024} KiB"
+      f" | blok başına (varsayılan/en çok): {oz['sharedMemPerBlock'] // 1024}/{oz['sharedMemPerBlockOptin'] // 1024} KiB")
+print(f"SM başına yazmaç: {oz['regsPerMultiprocessor']} (x 4 B = {oz['regsPerMultiprocessor'] * 4 // 1024} KiB)"
+      f" | sabit bellek: {oz['totalConstMem'] // 1024} KiB | warp: {oz['warpSize']}")
+pay_tepe = 32 * 4 * oz["multiProcessorCount"] * saat_ghz   # GB/s: 32 banka x 4 B x SM x saat
+print(f"paylaşımlı bellek kuramsal üst sınır: 32 banka * 4 B * {oz['multiProcessorCount']} SM * {saat_ghz:.3f} GHz"
+      f" = {pay_tepe / 1000:.1f} TB/s")
+
+
+# ================================================================ 2. Elle örnek
+def sektor_sayisi(adresler, sektor=32):
+    """Bir warp isteğinin dokunduğu farklı 32 B sektör sayısı."""
+    return len({a // sektor for a in adresler})
+
+
+def banka_derecesi(kelime_indisleri):
+    """Paylaşımlı bellek isteğinde en kalabalık bankadaki FARKLI kelime sayısı (yayın sayılmaz)."""
+    bankalar = {}
+    for w in kelime_indisleri:
+        bankalar.setdefault(w % 32, set()).add(w)
+    return max(len(s) for s in bankalar.values())
+
+
+print("\n=== 2. Elle örnek: warp başına sektör (float32, 32 iş parçacığı) ===")
+print("adım | bayt aralığı | sektör | kullanılan bayt / taşınan bayt")
+for s in [1, 2, 4, 8, 16, 32]:
+    adres = [4 * s * t for t in range(32)]
+    k = sektor_sayisi(adres)
+    print(f"{s:4d} | {adres[-1] + 4:12d} | {k:6d} | {128 / (32 * k):.4f}")
+adres = [4 * (t + 1) for t in range(32)]
+print("kayma 1 (hizasız):", sektor_sayisi(adres), "sektör, verim", f"{128 / (32 * sektor_sayisi(adres)):.4f}")
+print("banka derecesi, karo[32][32] sütun okuma :", banka_derecesi([t * 32 + 0 for t in range(32)]))
+print("banka derecesi, karo[32][33] sütun okuma :", banka_derecesi([t * 33 + 0 for t in range(32)]))
+print("banka derecesi, karo[32][32] satır okuma :", banka_derecesi([0 * 32 + t for t in range(32)]))
+print("banka derecesi, aynı kelime (yayın)      :", banka_derecesi([5] * 32))
+
+
+# ================================================================ 3. Gecikme
+print("\n=== 3. Gecikme merdiveni (tek iş parçacığı, clock64) ===")
+sure_d = cp.zeros(1, cp.int64)
+batak_i = cp.zeros(1, cp.int32)
+batak_f = cp.zeros(1, cp.float32)
+
+M32.get_function("fma_zinciri")((1,), (1,), (np.float32(0.999), np.float32(0.001), np.int32(100000),
+                                             sure_d, batak_f))
+M32.get_function("fma_zinciri")((1,), (1,), (np.float32(0.999), np.float32(0.001), np.int32(100000),
+                                             sure_d, batak_f))
+fma_dongu = int(sure_d.get()[0]) / 100000
+print(f"yazmaç (bağımlı FMA): {fma_dongu:.2f} döngü/işlem")
+
+n_pay = 4096
+zincir = np.empty(n_pay, np.int32)
+sira = rng.permutation(n_pay)
+zincir[sira] = np.roll(sira, -1)                    # tek döngülü rastgele permütasyon
+pay_adim = 100000
+M32.get_function("kovala_paylasimli")((1,), (256,), (cp.asarray(zincir), np.int32(n_pay),
+                                                     np.int32(pay_adim), sure_d, batak_i))
+pay_dongu = int(sure_d.get()[0]) / pay_adim
+print(f"paylaşımlı bellek: {pay_dongu:.1f} döngü/okuma")
+
+SATIR_B = 128                                       # her düğüm ayrı 128 B satırda
+boyutlar = [8 &lt;&lt; 10, 16 &lt;&lt; 10, 32 &lt;&lt; 10, 64 &lt;&lt; 10, 128 &lt;&lt; 10, 256 &lt;&lt; 10, 1 &lt;&lt; 20, 4 &lt;&lt; 20, 8 &lt;&lt; 20,
+            16 &lt;&lt; 20, 32 &lt;&lt; 20, 48 &lt;&lt; 20, 64 &lt;&lt; 20, 128 &lt;&lt; 20, 256 &lt;&lt; 20, 512 &lt;&lt; 20]
+gecikme = []
+kovala = M32.get_function("kovala")
+for W in boyutlar:
+    dugum = W // SATIR_B
+    sira = rng.permutation(dugum)
+    zincir = np.zeros(W // 4, np.int32)
+    zincir[sira * 32] = np.roll(sira, -1) * 32      # düğüm d -&gt; sonraki düğüm (int indisi)
+    z = cp.asarray(zincir)
+    adim = 20000
+    isinma = min(2 * dugum, 300000)
+    olc = []
+    for _ in range(TUR):                            # canlı yük yalnız gecikmeyi artırır: en küçüğü al
+        kovala((1,), (1,), (z, np.int32(isinma), np.int32(adim), sure_d, batak_i))
+        olc.append(int(sure_d.get()[0]) / adim)
+    d = min(olc)
+    gecikme.append(d)
+    print(f"çalışma kümesi {W / 1024:9.0f} KiB: {d:7.1f} döngü = {d / saat_ghz:6.1f} ns")
+    del z
+cp.get_default_memory_pool().free_all_blocks()
+
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.semilogx([w / 1024 for w in boyutlar], gecikme, "o-", label="küresel okuma (kovalama)")
+ax.axhline(pay_dongu, ls="--", c="C2", label=f"paylaşımlı bellek ({pay_dongu:.0f} döngü)")
+ax.axhline(fma_dongu, ls=":", c="C3", label=f"yazmaç / bağımlı FMA ({fma_dongu:.0f} döngü)")
+ax.axvline(oz["l2CacheSize"] / 1024, c="gray", lw=0.8)
+ax.text(oz["l2CacheSize"] / 1024 * 1.08, max(gecikme) * 0.5, "L2 = 48 MiB", color="gray")
+ax.set_xlabel("çalışma kümesi (KiB, log)")
+ax.set_ylabel("okuma başına döngü")
+ax.set_title("RTX 5070 Ti: bağımlı okuma gecikmesi")
+ax.legend(loc="upper left", fontsize=8)
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0003_gecikme.png", dpi=120)
+plt.close(fig)
+
+
+# ================================================================ 4. Kopya bant genişliği
+print("\n=== 4. Kopya bant genişliği (okuma + yazma baytı / süre) ===")
+adimli = M32.get_function("adimli_kopya")
+BLOK = 256
+for mib in [8, 16, 32, 64, 256, 1024]:
+    n = mib * 2**20 // 8                            # okunan + yazılan = mib MiB
+    a = cp.ones(n, cp.float32)
+    b = cp.empty(n, cp.float32)
+    tekrar = 50 if mib &lt;= 64 else 5
+
+    def is_():
+        for _ in range(tekrar):
+            adimli((tavan_bol(n, BLOK),), (BLOK,), (a, b, np.int32(n), np.int32(1)))
+    t = kararli_ms(is_) / tekrar
+    gbs = 8 * n / (t * 1e-3) / 1e9
+    print(f"toplam {mib:5d} MiB: {t * 1e3:8.1f} µs, {gbs:7.1f} GB/s, tepe oranı {gbs / B_TEPE:.3f}")
+    del a, b
+cp.get_default_memory_pool().free_all_blocks()
+
+
+# ================================================================ 5. Adımlı okuma
+print("\n=== 5. Adımlı okuma: cikti[i] = girdi[i * adim], n = 2^24 ===")
+n = 1 &lt;&lt; 24
+adimlar = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32]
+girdi = cp.asarray(rng.standard_normal(n * 32, dtype=np.float32))
+cikti = cp.empty(n, cp.float32)
+olculen, model = [], []
+for s in adimlar:                                  # önce doğruluk
+    adimli((tavan_bol(n, BLOK),), (BLOK,), (girdi, cikti, np.int32(n), np.int32(s)))
+    assert bool(cp.all(cikti == girdi[::s][:n]))
+turlar = {s: [] for s in adimlar}
+for _ in range(TUR):                               # turlar iç içe: canlı yükün patlaması tek adımı bozmasın
+    for s in adimlar:
+        turlar[s].append(sure_ms(lambda: adimli((tavan_bol(n, BLOK),), (BLOK,),
+                                                (girdi, cikti, np.int32(n), np.int32(s))), tekrar=10))
+t1 = min(turlar[1])                                # adım 1: modelin taban hızı
+for s in adimlar:
+    t = min(turlar[s])
+    etkin = 8 * n / (t * 1e-3) / 1e9               # yararlı bayt: 4 oku + 4 yaz
+    tasinan = n * min(4 * s, 32) + 4 * n            # sektör modeli: okunan sektör baytı + yazılan
+    m = 8 * n / (t1 * 1e-3 * tasinan / (8 * n)) / 1e9   # model: süre taşınan baytla orantılı, adım 1'e göre
+    olculen.append(etkin)
+    model.append(m)
+    print(f"adım {s:2d}: {t * 1e3:7.1f} µs, etkin {etkin:6.1f} GB/s, model {m:6.1f} GB/s, oran {etkin / m:.2f}")
+kaymali = M32.get_function("kaymali_kopya")
+for kay in [0, 1, 8]:
+    t = kararli_ms(lambda: kaymali((tavan_bol(n, BLOK),), (BLOK,), (girdi, cikti, np.int32(n), np.int32(kay))))
+    print(f"kayma {kay}: {8 * n / (t * 1e-3) / 1e9:6.1f} GB/s")
+del girdi, cikti
+cp.get_default_memory_pool().free_all_blocks()
+
+fig, ax = plt.subplots(figsize=(7, 4))
+ax.plot(adimlar, olculen, "o-", label="ölçülen etkin GB/s")
+ax.plot(adimlar, model, "s--", label="sektör modeli")
+ax.set_xlabel("adım (eleman)")
+ax.set_ylabel("etkin bant genişliği (GB/s)")
+ax.set_title("Adımlı okuma: n = 2^24 float32")
+ax.set_xticks(adimlar)
+ax.legend()
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0003_adimli.png", dpi=120)
+plt.close(fig)
+
+
+# ================================================================ 6. Transpoz
+print("\n=== 6. Transpoz, n = 8192 (her matris 256 MiB) ===")
+N = 8192
+A = cp.asarray(rng.standard_normal((N, N), dtype=np.float32))
+B = cp.empty_like(A)
+beklenen = cp.ascontiguousarray(A.T)
+izgara, blok = (N // 32, N // 32), (32, 8)
+tablo = []
+for ad, mod, fn in [("kopya (üst sınır)", M32, "kopya_karo"), ("saf", M32, "transpoz_saf"),
+                    ("karo, dolgusuz", M32, "transpoz_karo"), ("karo, +1 dolgu", M32_DOLGU, "transpoz_karo")]:
+    k = mod.get_function(fn)
+    B.fill(0)
+    k(izgara, blok, (A, B, np.int32(N)))
+    dogru = bool(cp.array_equal(B, A if fn == "kopya_karo" else beklenen))
+    t = kararli_ms(lambda: k(izgara, blok, (A, B, np.int32(N))))
+    gbs = 2 * N * N * 4 / (t * 1e-3) / 1e9
+    tablo.append((ad, t, gbs))
+    print(f"{ad:18s}: {t:6.3f} ms, {gbs:6.1f} GB/s, tepe oranı {gbs / B_TEPE:.3f}, doğru: {dogru}")
+del A, B, beklenen
+cp.get_default_memory_pool().free_all_blocks()
+
+
+# ================================================================ 7. Matris çarpımı
+print("\n=== 7. Matris çarpımı ===")
+n_k = 64                                            # sayaç için küçük boyut
+Ak = cp.asarray(rng.standard_normal((n_k, n_k), dtype=np.float32))
+Bk = cp.asarray(rng.standard_normal((n_k, n_k), dtype=np.float32))
+Ck = cp.empty_like(Ak)
+sayac = cp.zeros(1, cp.uint64)
+for ad, mod, fn, T in [("saf", M32_SAY, "matmul_saf", 1), ("karo 16", M16_SAY, "matmul_karo", 16),
+                       ("karo 32", M32_SAY, "matmul_karo", 32)]:
+    sayac.fill(0)
+    b = 16 if T == 1 else T
+    mod.get_function(fn)((tavan_bol(n_k, b), tavan_bol(n_k, b)), (b, b), (Ak, Bk, Ck, np.int32(n_k), sayac))
+    beklenen_say = 2 * n_k**3 // T
+    print(f"{ad:8s}: sayılan küresel okuma {int(sayac.get()[0]):7d}, formül 2n^3/T = {beklenen_say:7d}")
+
+N = 2048
+A = cp.asarray(rng.standard_normal((N, N), dtype=np.float32))
+Bm = cp.asarray(rng.standard_normal((N, N), dtype=np.float32))
+C = cp.empty_like(A)
+ref = cp.matmul(A, Bm)
+bos = cp.zeros(1, cp.uint64)
+print(f"n = {N}; GFLOP/s = 2n^3 / süre; istenen okuma = 2n^3/T * 4 B")
+for ad, mod, fn, T in [("saf", M32, "matmul_saf", 1), ("karo 16", M16, "matmul_karo", 16),
+                       ("karo 32", M32, "matmul_karo", 32)]:
+    k = mod.get_function(fn)
+    b = 16 if T == 1 else T
+    arg = ((tavan_bol(N, b), tavan_bol(N, b)), (b, b), (A, Bm, C, np.int32(N), bos))
+    k(*arg)
+    hata = goreli(C, ref)
+    t = kararli_ms(lambda: k(*arg))
+    istek = 2 * N**3 / T * 4
+    print(f"{ad:8s}: {t:7.3f} ms, {2 * N**3 / (t * 1e-3) / 1e9:8.1f} GFLOP/s, istenen okuma {istek / 2**30:6.2f} GiB"
+          f" ({istek / (t * 1e-3) / 1e9:7.1f} GB/s), göreli hata {hata:.1e} &lt; {ESIK_HATA}: {hata &lt; ESIK_HATA}")
+    bsm = driver.occupancyMaxActiveBlocksPerMultiprocessor(k.kernel.ptr, b * b, 0)
+    print(f"          yazmaç/iş parçacığı {k.num_regs}, paylaşımlı {k.shared_size_bytes} B/blok,"
+          f" SM başına blok {bsm}, doluluk {bsm * b * b}/{oz['maxThreadsPerMultiProcessor']}"
+          f" = {bsm * b * b / oz['maxThreadsPerMultiProcessor']:.3f}")
+t = kararli_ms(lambda: cp.matmul(A, Bm))
+print(f"cupy.matmul: {t:7.3f} ms, {2 * N**3 / (t * 1e-3) / 1e9:8.1f} GFLOP/s")
+del A, Bm, C, ref
+cp.get_default_memory_pool().free_all_blocks()
+
+
+# ================================================================ 8. Sabit bellek
+print("\n=== 8. Sabit bellek ve salt okunur önbellek ===")
+n = 1 &lt;&lt; 24
+m = n - 64
+x = cp.asarray(rng.standard_normal(n, dtype=np.float32))
+kat = rng.standard_normal(65).astype(np.float32)
+kat_d = cp.asarray(kat)
+y = cp.empty(m, cp.float32)
+sabit_ptr = M32.get_global("k_sabit")              # __constant__ dizinin adresi
+cp.ndarray((65,), cp.float32, sabit_ptr).set(kat)  # cudaMemcpyToSymbol karşılığı
+ref = cp.zeros(m, cp.float32)
+for j in range(65):
+    ref += kat_d[j] * x[j:j + m]
+izg = (tavan_bol(m, BLOK),)
+for ad, fn, arg in [("sabit (__constant__)", "evrisim_sabit", (x, y, np.int32(m))),
+                    ("küresel işaretçi", "evrisim_kuresel", (x, kat_d, y, np.int32(m))),
+                    ("salt okunur (__ldg)", "evrisim_saltoku", (x, kat_d, y, np.int32(m)))]:
+    k = M32.get_function(fn)
+    y.fill(0)
+    k(izg, (BLOK,), arg)
+    hata = goreli(y, ref)
+    t = kararli_ms(lambda: k(izg, (BLOK,), arg))
+    print(f"evrişim, {ad:22s}: {t:6.3f} ms, göreli hata {hata:.1e} &lt; {ESIK_HATA}: {hata &lt; ESIK_HATA}")
+yy = cp.empty(n, cp.float32)
+for dagin in [0, 1]:
+    ks = M32.get_function("sabit_okuma")
+    kk = M32.get_function("kuresel_okuma")
+    ts = kararli_ms(lambda: ks((tavan_bol(n, BLOK),), (BLOK,), (yy, np.int32(n), np.int32(dagin))))
+    tk = kararli_ms(lambda: kk((tavan_bol(n, BLOK),), (BLOK,), (kat_d, yy, np.int32(n), np.int32(dagin))))
+    print(f"tablo okuma, warp'ta {'32 farklı adres' if dagin else 'tek adres     '}: sabit {ts:6.3f} ms,"
+          f" küresel {tk:6.3f} ms")
+del x, y, yy, ref
+cp.get_default_memory_pool().free_all_blocks()
+
+
+# ================================================================ 9. ncu yerine
+print("\n=== 9. Beklenen istek başına sektör (ncu: l1tex__t_sectors / l1tex__t_requests) ===")
+print("ncu bu makinede:", shutil.which("ncu"))
+satirlar = [
+    ("adımlı kopya s=1, okuma", [4 * t for t in range(32)]),
+    ("adımlı kopya s=32, okuma", [4 * 32 * t for t in range(32)]),
+    ("transpoz saf, okuma", [4 * t for t in range(32)]),
+    ("transpoz saf, yazma (n=8192)", [4 * 8192 * t for t in range(32)]),
+    ("transpoz karo, yazma", [4 * t for t in range(32)]),
+]
+for ad, adres in satirlar:
+    print(f"{ad:30s}: {sektor_sayisi(adres):2d} sektör/istek")
+print("\nPNG:", "0003_gecikme.png", "0003_adimli.png")</code></pre>
+  <p>Gerçek çıktı (bu makinede çalıştırıldı):</p>
+<pre class="cikti"><code>=== 1. Cihaz özellikleri ===
+ad: NVIDIA GeForce RTX 5070 Ti | hesaplama yeteneği: 12.0 | SM: 70
+SM saati (en çok): 2.482 GHz | bellek saati: 14.001 GHz | veri yolu: 256 bit
+kuramsal bant genişliği = 14.001e9 * 32 B * 2 = 896.06 GB/s
+L2: 48 MiB | SM başına paylaşımlı: 100 KiB | blok başına (varsayılan/en çok): 48/99 KiB
+SM başına yazmaç: 65536 (x 4 B = 256 KiB) | sabit bellek: 64 KiB | warp: 32
+paylaşımlı bellek kuramsal üst sınır: 32 banka * 4 B * 70 SM * 2.482 GHz = 22.2 TB/s
+
+=== 2. Elle örnek: warp başına sektör (float32, 32 iş parçacığı) ===
+adım | bayt aralığı | sektör | kullanılan bayt / taşınan bayt
+   1 |          128 |      4 | 1.0000
+   2 |          252 |      8 | 0.5000
+   4 |          500 |     16 | 0.2500
+   8 |          996 |     32 | 0.1250
+  16 |         1988 |     32 | 0.1250
+  32 |         3972 |     32 | 0.1250
+kayma 1 (hizasız): 5 sektör, verim 0.8000
+banka derecesi, karo[32][32] sütun okuma : 32
+banka derecesi, karo[32][33] sütun okuma : 1
+banka derecesi, karo[32][32] satır okuma : 1
+banka derecesi, aynı kelime (yayın)      : 1
+
+=== 3. Gecikme merdiveni (tek iş parçacığı, clock64) ===
+yazmaç (bağımlı FMA): 4.44 döngü/işlem
+paylaşımlı bellek: 34.0 döngü/okuma
+çalışma kümesi         8 KiB:    44.1 döngü =   17.8 ns
+çalışma kümesi        16 KiB:    44.1 döngü =   17.8 ns
+çalışma kümesi        32 KiB:    44.1 döngü =   17.8 ns
+çalışma kümesi        64 KiB:    44.1 döngü =   17.8 ns
+çalışma kümesi       128 KiB:   294.9 döngü =  118.8 ns
+çalışma kümesi       256 KiB:   365.1 döngü =  147.1 ns
+çalışma kümesi      1024 KiB:   365.0 döngü =  147.0 ns
+çalışma kümesi      4096 KiB:   365.5 döngü =  147.3 ns
+çalışma kümesi      8192 KiB:  1148.2 döngü =  462.6 ns
+çalışma kümesi     16384 KiB:   849.9 döngü =  342.4 ns
+çalışma kümesi     32768 KiB:  1118.2 döngü =  450.5 ns
+çalışma kümesi     49152 KiB:   850.1 döngü =  342.5 ns
+çalışma kümesi     65536 KiB:   848.3 döngü =  341.8 ns
+çalışma kümesi    131072 KiB:   849.2 döngü =  342.1 ns
+çalışma kümesi    262144 KiB:   849.5 döngü =  342.3 ns
+çalışma kümesi    524288 KiB:   854.4 döngü =  344.2 ns
+
+=== 4. Kopya bant genişliği (okuma + yazma baytı / süre) ===
+toplam     8 MiB:     14.8 µs,   567.9 GB/s, tepe oranı 0.634
+toplam    16 MiB:     13.0 µs,  1292.1 GB/s, tepe oranı 1.442
+toplam    32 MiB:     16.1 µs,  2082.1 GB/s, tepe oranı 2.324
+toplam    64 MiB:     75.8 µs,   885.3 GB/s, tepe oranı 0.988
+toplam   256 MiB:    348.0 µs,   771.3 GB/s, tepe oranı 0.861
+toplam  1024 MiB:   1597.2 µs,   672.2 GB/s, tepe oranı 0.750
+
+=== 5. Adımlı okuma: cikti[i] = girdi[i * adim], n = 2^24 ===
+adım  1:   164.0 µs, etkin  818.2 GB/s, model  818.2 GB/s, oran 1.00
+adım  2:   249.7 µs, etkin  537.6 GB/s, model  545.5 GB/s, oran 0.99
+adım  3:   328.6 µs, etkin  408.4 GB/s, model  409.1 GB/s, oran 1.00
+adım  4:   404.4 µs, etkin  331.9 GB/s, model  327.3 GB/s, oran 1.01
+adım  6:   566.9 µs, etkin  236.8 GB/s, model  233.8 GB/s, oran 1.01
+adım  8:   738.5 µs, etkin  181.7 GB/s, model  181.8 GB/s, oran 1.00
+adım 12:   732.9 µs, etkin  183.1 GB/s, model  181.8 GB/s, oran 1.01
+adım 16:   726.0 µs, etkin  184.9 GB/s, model  181.8 GB/s, oran 1.02
+adım 24:   721.9 µs, etkin  185.9 GB/s, model  181.8 GB/s, oran 1.02
+adım 32:   772.8 µs, etkin  173.7 GB/s, model  181.8 GB/s, oran 0.96
+kayma 0:  821.1 GB/s
+kayma 1:  818.4 GB/s
+kayma 8:  814.5 GB/s
+
+=== 6. Transpoz, n = 8192 (her matris 256 MiB) ===
+kopya (üst sınır) :  0.694 ms,  774.0 GB/s, tepe oranı 0.864, doğru: True
+saf               :  1.271 ms,  422.5 GB/s, tepe oranı 0.472, doğru: True
+karo, dolgusuz    :  0.754 ms,  712.1 GB/s, tepe oranı 0.795, doğru: True
+karo, +1 dolgu    :  0.738 ms,  727.4 GB/s, tepe oranı 0.812, doğru: True
+
+=== 7. Matris çarpımı ===
+saf     : sayılan küresel okuma  524288, formül 2n^3/T =  524288
+karo 16 : sayılan küresel okuma   32768, formül 2n^3/T =   32768
+karo 32 : sayılan küresel okuma   16384, formül 2n^3/T =   16384
+n = 2048; GFLOP/s = 2n^3 / süre; istenen okuma = 2n^3/T * 4 B
+saf     :   5.571 ms,   3084.0 GFLOP/s, istenen okuma  64.00 GiB (12336.0 GB/s), göreli hata 2.1e-06 &lt; 0.0001: True
+          yazmaç/iş parçacığı 33, paylaşımlı 0 B/blok, SM başına blok 6, doluluk 1536/1536 = 1.000
+karo 16 :   4.156 ms,   4133.5 GFLOP/s, istenen okuma   4.00 GiB ( 1033.4 GB/s), göreli hata 2.1e-06 &lt; 0.0001: True
+          yazmaç/iş parçacığı 40, paylaşımlı 2048 B/blok, SM başına blok 6, doluluk 1536/1536 = 1.000
+karo 32 :   5.083 ms,   3380.0 GFLOP/s, istenen okuma   2.00 GiB (  422.5 GB/s), göreli hata 2.1e-06 &lt; 0.0001: True
+          yazmaç/iş parçacığı 40, paylaşımlı 8192 B/blok, SM başına blok 1, doluluk 1024/1536 = 0.667
+cupy.matmul:   0.555 ms,  30944.5 GFLOP/s
+
+=== 8. Sabit bellek ve salt okunur önbellek ===
+evrişim, sabit (__constant__)  :  0.371 ms, göreli hata 2.5e-07 &lt; 0.0001: True
+evrişim, küresel işaretçi      :  0.694 ms, göreli hata 2.5e-07 &lt; 0.0001: True
+evrişim, salt okunur (__ldg)   :  0.694 ms, göreli hata 2.5e-07 &lt; 0.0001: True
+tablo okuma, warp'ta tek adres     : sabit  1.358 ms, küresel  1.355 ms
+tablo okuma, warp'ta 32 farklı adres: sabit 52.784 ms, küresel  1.358 ms
+
+=== 9. Beklenen istek başına sektör (ncu: l1tex__t_sectors / l1tex__t_requests) ===
+ncu bu makinede: None
+adımlı kopya s=1, okuma       :  4 sektör/istek
+adımlı kopya s=32, okuma      : 32 sektör/istek
+transpoz saf, okuma           :  4 sektör/istek
+transpoz saf, yazma (n=8192)  : 32 sektör/istek
+transpoz karo, yazma          :  4 sektör/istek
+
+PNG: 0003_gecikme.png 0003_adimli.png</code></pre>
+  <p><strong>Okuma.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> kuramsal bant genişliği 896,06 GB/s; L2 48 MiB; SM başına paylaşımlı 100 KiB.</li>
+    <li><strong>2. bölüm:</strong> elle örnek A ve B birebir.</li>
+    <li><strong>3. bölüm:</strong> 64 KiB'ye kadar 44,1 döngü: zincir L1'e sığar. 128 KiB'de 294,9 döngü: kümenin bir kısmı L1'e sığar, bir kısmı L2'den gelir. 256 KiB ile 4 MiB arasında 365,0 döngü: L2. DRAM düzeyi 854,4 döngü. Geçiş 48 MiB'de değil, daha erken başlar: tek iş parçacığının rastgele deseni L2'nin tamamını kullanamaz ve canlı uygulama da L2'yi paylaşır. Bazı boyutlarda (bu çalıştırmada 8 ve 32 MiB) DRAM düzeyinin de üstünde değer çıktı; bu değerler çalıştırmadan çalıştırmaya değişti (bir önceki denemede 8 ve 16 MiB L2 düzeyindeydi). Nedeni (L2 bölümleri, değiştirme politikası, TLB, canlı yük) bu ölçümle ayrılamaz. Güvenilir olan basamakların sırasıdır: L1 &lt; L2 &lt; DRAM.</li>
+    <li><strong>4. bölüm:</strong> 8 MiB'de çekirdek çok kısadır (\(\approx\)14,8 µs); başlatma ve kuyruk etkisi baskındır. Değer çalıştırmaya göre çok oynar: bu çalıştırmada 16 MiB (13,0 µs) 8 MiB'den kısa sürdü; başka bir çalıştırmada 8 MiB 11,2 µs ve 750,3 GB/s verdi. 16 ve 32 MiB L2'den döner (tepe üstü). 256 MiB ve 1 GiB DRAM hızını verir.</li>
+    <li><strong>5. bölüm:</strong> etkin hız, \(2/(\min(s,8)+1)\) modelini 0,96–1,02 oranıyla izler (Şekil 6).</li>
+    <li><strong>6. bölüm:</strong> karo transpoz kopya üst sınırının %94'ine ulaşır; saf sürüm %55'inde kalır.</li>
+    <li><strong>7. bölüm:</strong> sayaç formülü doğrular. Doluluk satırları \(T = 32\)'nin yavaşlığı için en olası açıklamayı verir: SM başına 1 blok, doluluk 0,667. Bu ölçüm nedeni kanıtlamaz; 1024 iş parçacıklı blokta <code>__syncthreads()</code> beklemesi gibi başka etkenler de var. Fark da çalıştırmaya göre oynar: bu çalıştırmada 1,22 kat, başka bir çalıştırmada 1,06 kat.</li>
+    <li><strong>8. bölüm:</strong> sabit bellek yayında 1,87 kat kazandırır, dağınık okumada 38,9 kat kaybettirir.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0003_gecikme.png" alt="Çalışma kümesi boyutuna göre bağımlı okuma gecikmesi" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Bağımlı okuma gecikmesi, çalışma kümesine göre (log ölçek). Basamaklar: L1 (\(\le\) 64 KiB), L2, DRAM. Kesikli: paylaşımlı bellek; noktalı: bağımlı FMA. Dikey gri çizgi L2 boyu (48 MiB).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0003_adimli.png" alt="Adımlı okumada etkin bant genişliği ve sektör modeli" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Adımlı okuma, \(n = 2^{24}\). Daireler ölçülen etkin GB/s; kareler, adım 1 ölçümünden \(2/(\min(s,8)+1)\) ile ölçeklenen sektör modeli. \(s \ge 8\)'de iki eğri de düzleşir.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: threadIdx.x'i satır indisine bağlamak</span>Belirti: aynı çekirdek beklenenden 3-5 kat yavaş. Neden: satır öncelikli dizide <code>a[threadIdx.x * n + y]</code> warp'ı \(n\) adımlı okumaya iter; her iş parçacığı ayrı sektör ister (\(k = 32\)). Düzeltme: en hızlı değişen indis (<code>threadIdx.x</code>) dizinin en içteki boyutuna gitsin; gerekmezse diziyi ya da ızgarayı yeniden düzenle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: paylaşımlı karoda sütun okurken dolguyu unutmak</span>Belirti: paylaşımlı bellekli sürüm beklenenden yavaş; <code>ncu</code> paylaşımlı okumada banka çatışması gösterir. Neden: <code>karo[32][32]</code> sütunu 32 yollu çatışmadır (\(\gcd(32,32) = 32\)). Düzeltme: <code>karo[32][33]</code>. Genel kural: satır uzunluğu \(d\) için \(\gcd(d, 32) = 1\) olsun. float64'te kelime 8 bayttır; kuralı yeniden türet.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: karo döngüsünde ikinci __syncthreads()'i atlamak</span>Belirti: sonuç çoğu çalıştırmada doğru, bazen yanlış; hata boyuta ve GPU'ya göre değişir. Neden: hızlı warp bir sonraki karoyu yazarken yavaş warp eski karoyu hâlâ okur (yarış durumu). Düzeltme: iki engel de zorunlu; ikisini de bütün iş parçacıklarının geçtiği yere koy (koşullu dalın içine değil). Doğrulamayı birden çok boyutla yap.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: L2'ye sığan veriyle DRAM bant genişliği ölçmek</span>Belirti: ölçülen hız tepe değeri aşar (bu makinede 32 MiB kopyada 2082,1 GB/s). Neden: tekrarlanan çağrılar 48 MiB L2'den beslenir. Düzeltme: çalışma kümesini L2'nin birkaç katı seç (burada 256 MiB ve 1 GiB); küçük çekirdekte başlatma yükünü de ayır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: sabit belleği iş parçacığına göre değişen tablo için kullanmak</span>Belirti: "hızlı bellek" kullanılan çekirdek on kat yavaşlar. Neden: warp'taki farklı adresler sıraya girer (Best Practices §10.2.6). Bu makinede 32 farklı adres 38,9 kat yavaşlattı. Düzeltme: warp'ın aynı adresi okuduğu veri için sabit bellek; diğerleri için küresel ya da paylaşımlı bellek.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: yerel belleği hızlı sanmak</span>Belirti: çekirdeğe küçük bir dizi (<code>float tmp[16]</code>) ekleyince hız düşer. Neden: dizi indisi derleme anında bilinmiyorsa dizi yerel belleğe, yani DRAM'e gider (§2.3.3.4). Düzeltme: indisleri sabit tut (döngüyü aç), diziyi küçült ya da paylaşımlı belleğe al.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Hizalı float32 okumada warp'ın adımı \(s = 4\). İstek başına kaç sektör taşınır ve verim kaçtır?</p>
+    <button>4 sektör, verim 1</button>
+    <button>8 sektör, verim 0,5</button>
+    <button>16 sektör, verim 0,25</button>
+    <button>32 sektör, verim 0,125</button>
+    <p class="aciklama">Doğru: \(k(s) = 4\min(s,8) = 16\). Taşınan \(16\cdot32 = 512\) B, kullanılan 128 B: verim \(1/\min(4,8) = 0{,}25\). 4 sektör \(s=1\), 8 sektör \(s=2\), 32 sektör \(s\ge8\) içindir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. <code>__shared__ float t[32][48]</code> dizisinin bir sütununu warp okur. Banka çatışmasının derecesi kaçtır?</p>
+    <button>1 (çatışma yok)</button>
+    <button>16</button>
+    <button>32</button>
+    <button>48</button>
+    <p class="aciklama">Doğru: derece \(\gcd(48, 32) = 16\). İş parçacığı \(t\) ile \(t+2\)'nin kelimeleri \(96\) farklıdır ve \(96 \equiv 0 \pmod{32}\): aynı bankadır. 32 bankanın yalnız 2'si kullanılır, her birine 16 kelime düşer. Dolgu ile \(d = 49\) (\(\gcd = 1\)) çatışmayı kaldırır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. \(n = 1024\), \(T = 16\) karo matris çarpımı. Küresel bellekten kaç eleman okunur?</p>
+    <button>\(2n^3/T = 134\,217\,728\)</button>
+    <button>\(2n^3 = 2\,147\,483\,648\)</button>
+    <button>\(2n^2 = 2\,097\,152\)</button>
+    <button>\(2n^3/T^2 = 8\,388\,608\)</button>
+    <p class="aciklama">Doğru: \((n/T)^2\) blok × \(n/T\) aşama × \(2T^2\) okuma \(= 2n^3/T = 2\cdot2^{30}/16 = 2^{27}\). \(2n^3\) saf sürümdür. \(2n^2\) her elemanı bir kez okumak olurdu; bu, yazmaç karolamayla bile ulaşılmayan alt sınırdır. \(T^2\) paydası, aşama başına okumanın \(2T^2\) olduğunu unutmaktır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Hangi veri <code>__constant__</code> bellek için en uygundur?</p>
+    <button>Her iş parçacığının kendi pikseline göre indislediği 256 elemanlı renk tablosu</button>
+    <button>Çekirdeğin yazdığı ara sonuçlar</button>
+    <button>1 MiB'lik ağırlık matrisi</button>
+    <button>Bütün iş parçacıklarının aynı sırayla okuduğu 65 evrişim katsayısı</button>
+    <p class="aciklama">Doğru: warp aynı adresi okuyunca sabit önbellek yayın yapar. Piksele göre indislenen tablo warp'ta farklı adresler üretir ve sıraya girer (bu makinede 38,9 kat yavaş). Sabit bellek çekirdekten yazılamaz ve 64 KiB ile sınırlıdır; 1 MiB sığmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Bu makinede \(T = 32\) karo çarpım, \(T = 16\)'dan yavaş çıktı. En iyi açıklama hangisi?</p>
+    <button>\(T = 32\) daha çok küresel okuma yapar</button>
+    <button>1024 iş parçacıklı blokta SM'e tek blok sığar; doluluk 0,667'ye düşer</button>
+    <button>\(T = 32\)'de paylaşımlı bellek 48 KiB sınırını aşar</button>
+    <button>\(T = 32\)'de <code>As[ty][k]</code> okuması 32 yollu banka çatışması yapar</button>
+    <p class="aciklama">Doğru: SM başına en çok 1536 iş parçacığı; 1024'lük ikinci blok sığmaz. Kod 1 blok ve doluluk 0,667 basar; \(T=16\)'da 6 blok ve 1. Okuma sayısı \(T = 32\)'de yarıya iner (seçenek 1 ters). Paylaşımlı bellek yalnız 8 KiB'dir. <code>As[ty][k]</code>'yı warp'ın bütün iş parçacıkları aynı adresten okur: yayındır, çatışma değildir. Not: doluluk en olası açıklamadır, ölçümle kanıtlanmış neden değildir; fark çalıştırmaya göre 1,06 ile 1,22 kat arasında oynadı.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kaynağa bakmadan yaz.</strong> <code>transpoz_karo</code>'yu \(n\)'nin 32'ye bölünmediği durum için yaz (ör. \(1000\times 1500\), dikdörtgen). İki yarıda da sınır denetimi gerekir. Test: <code>cp.array_equal(B, A.T)</code>.
+      <details><summary>Cevap</summary><p>Izgara \((\lceil W/32\rceil, \lceil H/32\rceil)\). Okuma yarısında <code>if (x &lt; W &amp;&amp; y + j &lt; H)</code> ile <code>karo[ty+j][tx] = a[(y+j)*W + x]</code>. Yazma yarısında hedefin genişliği \(H\)'dir: <code>x = blockIdx.y*32 + tx</code>, <code>y = blockIdx.x*32 + ty</code>, <code>if (x &lt; H &amp;&amp; y + j &lt; W) b[(y+j)*H + x] = karo[tx][ty+j]</code>. <code>__syncthreads()</code> denetimlerin dışında kalmalı; yoksa sınır bloklarında kilitlenme olur.</p></details></li>
+    <li><strong>Formülü genelle.</strong> Eleman boyu \(e\) bayt (\(e\) 32'yi böler) için hizalı adımlı okumada \(k(s)\)'yi ve verimi türet. float64 (\(e = 8\)) ve uint8 (\(e = 1\)) için tablo yap.
+      <details><summary>Cevap</summary><p>Warp \(32e\) yararlı bayt ister. Ardışık adres farkı \(es\). Durum \(es \ge 32\): her iş parçacığı ayrı sektördedir, \(k = 32\). Durum \(es \le 32\): boşluk yoktur ve \(k = \lfloor 31es/32\rfloor + 1\). \(31es/32 = es - es/32\). \(es &lt; 32\) ise \(0 &lt; es/32 &lt; 1\), taban \(es - 1\), \(k = es\). \(es = 32\) ise \(k = 31 + 1 = 32 = es\). Birleşik: \(k = \min(es, 32)\). Verim \(32e/(32k) = e/\min(es, 32)\). float32 için \(1/\min(s,8)\) çıkar (3. bölüm). float64: \(k = 8\min(s,4)\), verim \(1/\min(s,4)\); verim \(s = 4\)'te tabana iner. uint8: \(s = 1\)'de \(k = 1\), verim 1 ama warp yalnız 32 bayt taşır; \(s \ge 32\)'de verim \(1/32\).</p></details></li>
+    <li><strong>Bozup ölç.</strong> <code>matmul_karo</code>'dan ikinci <code>__syncthreads()</code>'i sil, \(n = 2048\) ve \(n = 1000\) ile 20 kez çalıştır, en büyük göreli hatayı kaydet. Sonra karo yükleme satırında <code>Bs[ty][tx]</code> yerine <code>Bs[tx][ty]</code> yazıp (ve iç döngüyü <code>Bs[tx][k]</code> yapıp) süreyi ölç; çatışma derecesini hesapla.
+      <details><summary>Cevap</summary><p>Engel silinince hata bazı çalıştırmalarda \(10^{-4}\)'ü aşar, bazılarında aşmaz: yarış zamanlamaya bağlıdır. Tek çalıştırmanın geçmesi doğruluk kanıtı değildir. İkinci değişiklikte iç döngü <code>Bs[tx][k]</code>'yı okur; kelime \(T\cdot tx + k\). \(T = 32\): warp'ta 32 farklı \(tx\) var, derece \(\gcd(32,32) = 32\). \(T = 16\): warp iki \(ty\) satırını kapsar ama \(tx\) yalnız 16 değer alır; aynı \(tx\)'li iki iş parçacığı aynı kelimeyi okur (yayın). \(16\,tx + k\) yalnız 2 bankaya düşer, her bankaya 8 farklı kelime: derece 8. Süre belirgin artar; burada paylaşımlı bellek darboğazdır, transpozdaki gibi gizlenmez. <code>Bs[T][T+1]</code> dolgusu çatışmayı kaldırır.</p></details></li>
+  </ol>
+  <p><strong>Yazı fikri.</strong> Başlık: "Aynı bayt, farklı süre: GPU'da birleştirilmiş erişim". Üç şekil: (1) Şekil 2 gibi sektör çubukları, (2) bu makinenin gecikme merdiveni, (3) adımlı okuma eğrisi ve \(2/(\min(s,8)+1)\) modeli.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html">CUDA Programming Guide v13.5, 2.3 Writing SIMT Kernels</a> — §2.3.2.1 blok eşzamanlama; §2.3.3 Tablo 1 (bellek alanları: kapsam, ömür, konum); §2.3.3.4 yerel bellek; §2.3.3.5 sabit bellek (64 KiB, <code>cudaMemcpyToSymbol</code>); §2.3.4.1 ve §2.3.4.1.1 birleştirilmiş erişim ve saf transpoz; §2.3.4.2 ve §2.3.4.2.2 bankalar, çatışma ve +1 dolgu.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-kernel-programming.html">CUDA Programming Guide v13.5, 3.2 Advanced Kernel Programming</a> — §3.2.6 L1/paylaşımlı bellek dengesi (birleşik veri önbelleği, carveout, 48 KiB üstü izin).</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html">CUDA Programming Guide v13.5, 5.4 C/C++ Language Extensions</a> — §5.4.1.4 <code>__restrict__</code> ve salt okunur önbellek yüklemesi (<code>ld.global.nc</code>, <code>__ldg()</code>).</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html">CUDA C++ Best Practices Guide</a> — §9.2.1 kuramsal bant genişliği; §9.2.2 etkin bant genişliği; §10.2 bellek alanlarının gecikme sırası; §10.2.1 birleştirilmiş erişim (32 baytlık işlemler); §10.2.1.4 adımlı erişim; §10.2.3.1 bankalar; §10.2.3 paylaşımlı bellekle \(AB\) ve \(AA^\top\) örnekleri (dolgu); §10.2.4 yerel bellek; §10.2.6 sabit bellek (yayın ve sıraya girme).</li>
+    <li><a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html">Nsight Compute Profiling Guide</a> — bölümler: <code>SpeedOfLight</code>, <code>MemoryWorkloadAnalysis</code> (<code>_Chart</code>, <code>_Tables</code>), <code>Occupancy</code>; sektör (32 B) ve istek tanımları. <a href="https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html">Nsight Compute CLI</a> — <code>--section</code>, <code>--metrics</code>, <code>-k</code>, <code>-c</code>, <code>-o</code>, <code>--set full</code>.</li>
+    <li><a href="https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5070-family/">NVIDIA GeForce RTX 5070 ailesi ürün sayfası</a> — RTX 5070 Ti: 16 GB GDDR7, 256 bit arayüz. Bant genişliği sayfada yok; derste sürücü değerinden §9.2.1 ile hesaplandı.</li>
+    <li><a href="https://docs.cupy.dev/en/stable/reference/generated/cupy.RawModule.html">CuPy RawModule</a> — <code>get_function</code>, <code>get_global</code> (<code>__constant__</code> erişimi), <code>options</code>.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 03, şu adımı anlamadım". Sektör ve banka hesaplarını kâğıtta bir kez kendin yap.</p>
+</section>
+
+<nav class="alt">
+  <a href="0002-cuda-is-parcacigi-hiyerarsisi.html">← CUDA iş parçacığı hiyerarşisi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0004-cuda-akislar-cuda-graphs.html">Akışlar, eşzamansız kopya ve CUDA Graphs →</a>
+</nav>
+
+</main>
+</body>
+</html>

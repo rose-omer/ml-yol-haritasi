@@ -1,0 +1,1320 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 05 — Çıkarım profili: Nsight Systems ve PyTorch profiler</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0004-cuda-akislar-cuda-graphs.html">← Akışlar, eşzamansız kopya ve CUDA Graphs</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0006-nicemleme-olcek-sifir-noktasi.html">Nicemleme: ölçek ve sıfır noktası →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 1 · Ders 05 / 31</p>
+  <h1>Çıkarım profili: Nsight Systems ve PyTorch profiler</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> gecikmeyi ve verimi tanımlar, uçtan uca gecikmeyi aşamalarına ayırırsın; p50, p95, p99'u elle ve kodla hesaplar, ortalamanın neden yetmediğini gösterirsin; Little yasasını ispatlar ve eşzamanlı istek sayısını bulursun; NVTX ile işaretlenmiş bir ResNet-50 hattını <code>nsys</code> ve PyTorch profiler ile ölçer, zaman çizelgesinde boşluğu, eşzamanlama noktasını ve küçük çekirdek yığınını tanırsın; darboğazı dört sınıftan birine koyar ve ilk müdahaleyi seçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 3, Ders 0028): GPU'daki bir işi <code>synchronize</code> çağırmadan <code>time.perf_counter()</code> ile ölçersen ne ölçersin?</summary>
+  <p>Yalnız işi kuyruğa koyma (başlatma) süresini ölçersin. CUDA çağrıları eşzamansızdır (asynchronous): CPU çekirdeği kuyruğa bırakır ve hemen döner. Doğru ölçüm için saati okumadan önce ve sonra <code>torch.cuda.synchronize()</code> çağır ya da CUDA olayları kullan. Bu derste her ölçüm bu kurala uyar.</p></details>
+  <details><summary>Soru 2 (Ders 0004): Sayfalanabilir (pageable) CPU belleğinden <code>x.to("cuda")</code> CPU'yu bekletir mi? <code>non_blocking=True</code> hangi koşulda gerçekten eşzamansızdır?</summary>
+  <p>Bekletir. Sürücü veriyi önce sayfa kilitli bir ara tampona kopyalar; çağrı kopya bitince döner. <code>non_blocking=True</code> yalnız kaynak sayfa kilitli (pinned) bellekteyse CPU'yu serbest bırakır. Bu derste zaman çizelgesinde bu bekleme bir "eşzamanlama noktası" olarak görünecek.</p></details>
+  <details><summary>Soru 3 (Ders 0004): Çok küçük çekirdeklerden oluşan bir işte neden CPU darboğaz olur? CUDA Graphs ne kazandırır?</summary>
+  <p>Her çekirdek başlatması CPU'da birkaç mikrosaniye sürer. Çekirdeğin GPU'daki süresi bundan kısaysa GPU her çekirdekten sonra bir sonrakini bekler. İş, başlatma hızıyla sınırlanır. CUDA Graphs bütün diziyi bir kez yakalar ve tek bir başlatmayla yeniden oynatır; çekirdek başına CPU yükü kalkar. Bu derste bu örüntüye "küçük çekirdek yığını" diyeceğiz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Bir video analitik hattında her kare beş işten geçer: kod çözme, ön işleme, GPU'ya kopya, çıkarım, son işleme. Model çoğu zaman en yavaş parça değildir. Model hızlandırma (nicemleme, TensorRT; Ders 0006-0019) yalnız çıkarım parçasını kısaltır. Darboğaz kod çözmedeyse o emek boşa gider.</p>
+  <p>İkinci sorun ölçümün kendisidir. "Ortalama 14 ms" demek bir hizmet sözü (SLA) için yetmez. Kullanıcı ortalamayı değil, kendi isteğini yaşar. Bir kamera saniyede 25 kare gönderiyorsa, 100 karenin birinin 45 ms sürmesi o kamerada her 4 saniyede bir takılma demektir.</p>
+  <p>Bu ders iki soruyu yanıtlar. (1) Gecikme nasıl ölçülür ve nasıl raporlanır? (2) Zaman nereye gidiyor? İkinci soru için iki araç vardır: NVIDIA Nsight Systems (<code>nsys</code>) bütün süreci zaman çizelgesi olarak kaydeder; PyTorch profiler (<code>torch.profiler</code>) işlem düzeyinde tablo ve iz verir.</p>
+  <div class="kutu uyari"><span class="etiket">Bu makinede</span><code>nsys</code> kurulu değil (kaynak notu, "Bu makinede ne var, ne yok"). <code>nsys</code> adımları komutlarıyla tam yazılır ve <strong>bu makinede çalıştırılmadı</strong> diye işaretlenir. Aynı bilgiyi veren eşdeğer ölçüm PyTorch profiler'ın Chrome izinden çıkarılır: CPU bölgeleri, CUDA API çağrıları, çekirdekler ve kopyalar aynı zaman ekseninde çizilir (Şekil 5).</div>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir isteğin ömrünü dört şerit üzerinde düşün. Üstte CPU iş parçacığı çalışır: JPEG'i çözer, görüntüyü küçültür. Bu sırada GPU boştur. Sonra CPU kopyayı başlatır ve çekirdekleri kuyruğa koyar. GPU çekirdekleri sırayla yürütür. En sonda CPU sonucu ister (<code>.cpu()</code>) ve GPU bitene kadar bekler. Nsight Systems bu dört şeridi tam böyle çizer.</p>
+<figure>
+<svg viewBox="0 0 680 270" role="img" aria-label="Bir çıkarım isteğinin CPU, CUDA API, GPU çekirdek ve kopya şeritlerinde zaman çizelgesi">
+<defs><marker id="ok05a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk soluk" x="8" y="44">CPU iş parçacığı</text>
+<text class="kucuk soluk" x="8" y="94">CUDA API</text>
+<text class="kucuk soluk" x="8" y="144">GPU çekirdek</text>
+<text class="kucuk soluk" x="8" y="194">GPU kopya</text>
+<path class="ince" d="M110,25 L110,210"/>
+<rect class="zemin2" x="112" y="28" width="130" height="24" rx="3"/><text class="kucuk" x="177" y="44" text-anchor="middle">kod çözme</text>
+<rect class="zemin2" x="244" y="28" width="96" height="24" rx="3"/><text class="kucuk" x="292" y="44" text-anchor="middle">ön işleme</text>
+<rect class="zemin1" x="342" y="28" width="30" height="24" rx="3"/>
+<rect class="zemin1" x="374" y="28" width="150" height="24" rx="3"/><text class="kucuk" x="449" y="44" text-anchor="middle">çıkarım (başlatmalar)</text>
+<rect class="zemin3" x="526" y="28" width="140" height="24" rx="3"/><text class="kucuk" x="596" y="44" text-anchor="middle">son işleme</text>
+<rect class="kutu" x="342" y="80" width="30" height="20"/><text class="kucuk" x="357" y="76" text-anchor="middle">Memcpy</text>
+<path class="s4" d="M380,80 L380,100 M390,80 L390,100 M400,80 L400,100 M410,80 L410,100 M420,80 L420,100 M430,80 L430,100 M440,80 L440,100 M450,80 L450,100 M460,80 L460,100 M470,80 L470,100 M480,80 L480,100 M490,80 L490,100 M500,80 L500,100 M510,80 L510,100"/>
+<path class="s4" d="M530,80 L530,100 M534,80 L534,100 M538,80 L538,100 M542,80 L542,100 M546,80 L546,100 M550,80 L550,100 M554,80 L554,100 M558,80 L558,100"/>
+<rect class="zemin2" x="562" y="80" width="104" height="20"/><text class="kucuk" x="614" y="94" text-anchor="middle">Synchronize</text>
+<rect class="zemin1" x="384" y="130" width="22" height="20"/><rect class="zemin1" x="408" y="130" width="30" height="20"/><rect class="zemin1" x="440" y="130" width="18" height="20"/><rect class="zemin1" x="460" y="130" width="28" height="20"/><rect class="zemin1" x="490" y="130" width="24" height="20"/><rect class="zemin1" x="516" y="130" width="30" height="20"/>
+<path class="s1" d="M556,130 L556,150 M562,130 L562,150 M568,130 L568,150 M574,130 L574,150 M580,130 L580,150 M586,130 L586,150 M592,130 L592,150 M598,130 L598,150 M604,130 L604,150 M610,130 L610,150"/>
+<rect class="zemin2" x="348" y="180" width="24" height="20"/><text class="kucuk" x="360" y="216" text-anchor="middle">HtoD</text>
+<rect class="zemin2" x="626" y="180" width="12" height="20"/><text class="kucuk" x="632" y="216" text-anchor="middle">DtoH</text>
+<rect x="112" y="122" width="236" height="36" fill="none" stroke-dasharray="4 3" class="cizgi"/>
+<text class="kucuk" x="230" y="145" text-anchor="middle">GPU boşluğu</text>
+<text class="kucuk" x="583" y="172" text-anchor="middle">küçük çekirdek yığını</text>
+<path class="cizgi" d="M614,112 L614,104" marker-end="url(#ok05a)"/>
+<text class="kucuk" x="614" y="124" text-anchor="middle">eşzamanlama noktası</text>
+<path class="eksen" d="M110,235 L670,235" marker-end="url(#ok05a)"/>
+<text class="kucuk soluk" x="390" y="256" text-anchor="middle">zaman →</text>
+</svg>
+<figcaption>Şekil 1. Tek bir isteğin Nsight Systems tarzı zaman çizelgesi (şematik). CPU kod çözme ve ön işleme yaparken GPU boştur (kesikli kutu). Çıkarım çekirdekleri sıkışık dizilir. Son işleme çok sayıda kısa çekirdek başlatır; GPU çekirdekleri başlatma hızına bağlanır. <code>Synchronize</code> CPU'yu GPU bitene kadar bekletir; sonra DtoH kopyası gelir.</figcaption>
+</figure>
+  <p>İkinci sezgi kuyruktan gelir. Bir sunucuya saniyede \(\lambda\) istek geliyor ve her istek sistemde ortalama \(W\) saniye kalıyorsa, içeride ortalama \(\lambda W\) istek vardır. Bu cümle Little yasasıdır. Bir mağazaya dakikada 2 kişi giriyor ve her biri 10 dakika kalıyorsa, içeride ortalama 20 kişi vardır. GPU sunucusunda "içerideki istek" eşzamanlı istek (concurrency) demektir.</p>
+<figure>
+<svg viewBox="0 0 680 290" role="img" aria-label="Little yasası: sistemdeki istek sayısı N(t) basamak fonksiyonu ve altındaki alan">
+<path class="zemin1" d="M90,170 L90,135 L150,135 L150,100 L180,100 L180,65 L240,65 L240,100 L330,100 L330,135 L360,135 L360,170 Z"/>
+<path class="zemin1" d="M420,170 L420,135 L540,135 L540,170 Z"/>
+<path class="s1" d="M60,170 L90,170 L90,135 L150,135 L150,100 L180,100 L180,65 L240,65 L240,100 L330,100 L330,135 L360,135 L360,170 L420,170 L420,135 L540,135 L540,170 L600,170"/>
+<path class="eksen" d="M60,40 L60,170 L610,170"/>
+<text class="kucuk soluk" x="52" y="139" text-anchor="end">1</text>
+<text class="kucuk soluk" x="52" y="104" text-anchor="end">2</text>
+<text class="kucuk soluk" x="52" y="69" text-anchor="end">3</text>
+<text class="kucuk" x="64" y="34">N(t): sistemdeki istek sayısı</text>
+<text class="kucuk soluk" x="60" y="186" text-anchor="middle">0</text><text class="kucuk soluk" x="120" y="186" text-anchor="middle">1</text><text class="kucuk soluk" x="180" y="186" text-anchor="middle">2</text><text class="kucuk soluk" x="240" y="186" text-anchor="middle">3</text><text class="kucuk soluk" x="300" y="186" text-anchor="middle">4</text><text class="kucuk soluk" x="360" y="186" text-anchor="middle">5</text><text class="kucuk soluk" x="420" y="186" text-anchor="middle">6</text><text class="kucuk soluk" x="480" y="186" text-anchor="middle">7</text><text class="kucuk soluk" x="540" y="186" text-anchor="middle">8</text><text class="kucuk soluk" x="600" y="186" text-anchor="middle">9</text>
+<text class="kucuk soluk" x="640" y="174">t (s)</text>
+<text class="kucuk soluk" x="40" y="214" text-anchor="end">1</text><rect class="zemin3" x="90" y="205" width="150" height="11"/><text class="kucuk" x="246" y="214">W₁ = 2,5</text>
+<text class="kucuk soluk" x="40" y="231" text-anchor="end">2</text><rect class="zemin3" x="150" y="222" width="180" height="11"/><text class="kucuk" x="336" y="231">W₂ = 3,0</text>
+<text class="kucuk soluk" x="40" y="248" text-anchor="end">3</text><rect class="zemin3" x="180" y="239" width="180" height="11"/><text class="kucuk" x="366" y="248">W₃ = 3,0</text>
+<text class="kucuk soluk" x="40" y="265" text-anchor="end">4</text><rect class="zemin3" x="420" y="256" width="120" height="11"/><text class="kucuk" x="546" y="265">W₄ = 2,0</text>
+<text class="kucuk soluk" x="8" y="282">istek</text>
+<text class="kucuk" x="400" y="52">alan = ΣWᵢ = 10,5</text>
+<text class="kucuk" x="400" y="70">L = alan / T = 10,5 / 9 ≈ 1,167</text>
+<text class="kucuk" x="400" y="88">λ = 4/9, W̄ = 2,625 → λW̄ ≈ 1,167</text>
+</svg>
+<figcaption>Şekil 2. Little yasasının resmi. Mavi basamak çizgisi \(N(t)\)'dir: her gelişte bir artar, her çıkışta bir azalır. Alttaki yeşil çubuklar dört isteğin sistemde kaldığı aralıklardır. Mavi alanı iki yoldan sayabilirsin: dikey dilimlerle (\(\int N\,dt\)) ya da yatay çubuklarla (\(\sum W_i\)). İkisi aynı alanı verir: 10,5.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Gecikme ve verim</h3>
+  <p>\(i\). istek \(a_i\) anında gelir, \(d_i\) anında yanıtlanır.</p>
+  <ul>
+    <li><strong>Gecikme (latency):</strong> \(W_i = d_i - a_i\). Tek bir isteğin yaşadığı süredir. Birimi saniye ya da milisaniye.</li>
+    <li><strong>Verim (throughput):</strong> \([0, T]\) penceresinde tamamlanan istek sayısı \(n\) ise \(X = n/T\). Birimi istek/s ya da görüntü/s.</li>
+  </ul>
+  <p>Batch ile çalışan bir modelde \(B\) görüntü tek çağrıda işlenir. Çağrı \(t_B\) sürüyorsa ve çağrılar arka arkaya geliyorsa \(X = B/t_B\) olur. Her görüntünün gecikmesi ise en az \(t_B\)'dir. \(B\) büyüdükçe \(t_B\) artar ama genelde \(B\)'den yavaş artar: verim artar, gecikme de artar. Bu ikisi aynı sayı değildir; birini iyileştirmek ötekini kötüleştirebilir (Şekil 4, sağ panel).</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: iki ayrı ölçü</span>Gecikme tek isteğin süresidir (\(W_i\)); verim birim zamanda biten iştir (\(X = n/T\)). Batch verimi artırır, gecikmeyi de artırır.</div>
+
+  <h3>2. Uçtan uca gecikmenin bileşenleri</h3>
+  <p>Bir istek beş aşamadan geçer. Her aşamanın süresi \(t_k\) olsun:</p>
+  <ol class="adim">
+    <li><strong>Kod çözme</strong> \(t_{kç}\): JPEG ya da H.264 verisini piksel dizisine çevirir. Bu derste CPU'da <code>torchvision.io.decode_jpeg</code>.</li>
+    <li><strong>Ön işleme</strong> \(t_{ön}\): yeniden boyutlama, <code>float</code>'a çevirme, ortalama çıkarma ve standart sapmaya bölme.</li>
+    <li><strong>Kopya</strong> \(t_{kp}\): girdiyi ana makineden cihaza (host to device, HtoD) taşır.</li>
+    <li><strong>Çıkarım</strong> \(t_{ç}\): modelin ileri geçişi (forward pass).</li>
+    <li><strong>Son işleme</strong> \(t_{son}\): softmax, en iyi 5 sınıf, sonucun CPU'ya dönüşü (DtoH). Algılamada NMS de buradadır.</li>
+  </ol>
+  <p>Aşamalar sırayla ve örtüşmeden çalışırsa uçtan uca gecikme toplamdır:</p>
+  \[ W = t_{kç} + t_{ön} + t_{kp} + t_{ç} + t_{son} \]
+  <p><strong>Boru hattı verimi (ispat).</strong> Aşamalar farklı kaynaklarda çalışabilir: kod çözme bir CPU iş parçacığında, çıkarım GPU'da. \(r\) kaynağının bir istek için harcadığı meşgul süre \(s_r\) olsun (o kaynaktaki aşama sürelerinin toplamı).</p>
+  <ol class="adim">
+    <li>\([0,T]\) penceresinde \(n\) istek bitsin. \(r\) kaynağı bu işler için toplam \(n\,s_r\) süre meşgul olur.</li>
+    <li>Bir kaynak aynı anda tek iş yapar (varsayım). Meşgul süre pencereyi aşamaz: \(n\,s_r \le T\).</li>
+    <li>Her iki yanı \(T\,s_r\)'ye böl: \(X = n/T \le 1/s_r\). Bu her kaynak için doğrudur.</li>
+    <li>En sıkı sınır en büyük \(s_r\)'den gelir: \(X \le 1/\max_r s_r\). \(\blacksquare\)</li>
+  </ol>
+  <p>Örtüşme yoksa (her şey tek iş parçacığında, sırayla) \(X = 1/W\) olur. Örtüşme varsa verim en yavaş kaynağa bağlanır, gecikme ise yine aşamaların toplamından az olamaz. Sonuç: verimi artırmak için en yavaş kaynağı hızlandır; gecikmeyi azaltmak için toplamdaki en büyük terimi küçült. İkisi farklı aşamayı işaret edebilir.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: bileşenler</span>Sırayla: \(W = \sum_k t_k\), \(X = 1/W\). Örtüşmeyle: \(X \le 1/\max_r s_r\), \(W \ge \sum_k t_k\).</div>
+
+  <h3>3. Yüzdelik gecikme: p50, p95, p99</h3>
+  <p><strong>Tanım.</strong> \(q\) yüzdeliği (percentile), isteklerin \(q\) kesrinin altında kaldığı gecikmedir. p50 ortanca (median), p99 en yavaş %1'in eşiğidir. Elimizde \(n\) ölçüm var. Bunları küçükten büyüğe sırala: \(x_{(0)} \le x_{(1)} \le \dots \le x_{(n-1)}\) (0 tabanlı, kodla aynı).</p>
+  <p><strong>Doğrusal aradeğerli tahmin (adım adım).</strong></p>
+  <ol class="adim">
+    <li>Her sıralı değere bir birikimli düzey ver: \(x_{(i)}\) düzeyi \(i/(n-1)\). En küçük 0, en büyük 1 düzeyindedir.</li>
+    <li>\(q \in [0,1]\) düzeyinin sıradaki konumu: \(h = (n-1)\,q\). Bu genelde tam sayı değildir.</li>
+    <li>Alt komşu \(j = \lfloor h \rfloor\), kesir \(f = h - j\), \(0 \le f &lt; 1\).</li>
+    <li>İki komşu arasında doğru çiz ve \(f\) kadar ilerle:
+    \[ \hat x_q = x_{(j)} + f\,\big(x_{(j+1)} - x_{(j)}\big) \]</li>
+    <li>Uç durum: \(q = 1\) ise \(h = n-1\), \(j+1\) yoktur; sonuç \(x_{(n-1)}\)'dir.</li>
+  </ol>
+  <p>Bu, NumPy'nin <code>np.percentile</code> fonksiyonunun varsayılan (<code>method="linear"</code>) kuralıdır. Kodun 1. bölümü kendi <code>yuzdelik</code> fonksiyonunu 200 rastgele örnekte NumPy ile karşılaştırır.</p>
+  <p><strong>Ortalama neden yetmez (iki gerekçe).</strong></p>
+  <ol class="adim">
+    <li><strong>Kuyruk ortalamayı kaydırır, ortancayı kaydırmaz.</strong> Ortalama \(\bar x = \frac1n\sum_i x_i\). Bir ölçüm \(\Delta\) kadar büyürse ortalama \(\Delta/n\) kadar büyür. Ortanca ise o ölçüm zaten ortancanın üstündeyse hiç değişmez. Ortalama hem "tipik isteği" hem "kuyruğu" tek sayıya karıştırır ve ikisini de iyi anlatmaz.</li>
+    <li><strong>Hizmet sözü istek başınadır.</strong> "İsteklerin %99'u 30 ms altında" bir yüzdelik cümlesidir. Ortalamadan bu cümle çıkmaz: aynı ortalamayı hem dar hem çok kuyruklu bir dağılım verebilir.</li>
+  </ol>
+  <p><strong>Kuyruk neden büyür.</strong> Bir sonuç \(k\) bağımsız isteğin hepsini bekliyorsa (bir klipteki \(k\) kare ya da \(k\) alt hizmete dağılan bir istek), hiçbirinin p99'u aşmama olasılığı \(0{,}99^k\)'dır. \(k = 100\) için \(0{,}99^{100} = e^{100\ln 0{,}99} = e^{-1{,}005} \approx 0{,}366\). Yani 100 karelik kliplerin yaklaşık %63'ünde en az bir kare p99'dan yavaştır. Varsayım: karelerin gecikmeleri bağımsızdır. Gerçekte gecikmeler ilişkilidir (aynı anda gelen bir yük hepsini yavaşlatır); bu durumda oran farklı olur ama yön aynıdır: p99 kullanıcı deneyiminde nadir değildir.</p>
+  <p><strong>p99 için kaç ölçüm gerekir.</strong> Gerçek \(q\) yüzdeliğinin üstüne düşen ölçüm sayısı \(K\) olsun. Her ölçüm bağımsız ve \(1-q\) olasılıkla üstte kalır (varsayım: ölçümler bağımsız ve aynı dağılımlı). O zaman \(K \sim \mathrm{Binom}(n, 1-q)\):</p>
+  \[ \mathbb{E}[K] = n(1-q), \qquad \mathrm{Var}[K] = n\,q\,(1-q) \]
+  <p>p99 için \(q = 0{,}99\). \(n = 100\): \(\mathbb{E}[K] = 1\), standart sapma \(\sqrt{100\cdot0{,}99\cdot0{,}01} \approx 0{,}995\). Tahmin bir ya da iki ölçüme dayanır ve çok oynaktır. \(n = 1000\): \(10 \pm 3{,}15\). Pratik kural: kuyrukta en az 10 ölçüm kalsın; \(n(1-q) \ge 10\), yani p99 için \(n \ge 1000\), p99,9 için \(n \ge 10\,000\). Kodun 1. bölümü bunu ölçer: p99 tahmininin standart sapması \(n\) on katına çıkınca yaklaşık \(\sqrt{10} \approx 3{,}16\) kat düşer.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: yüzdelik</span>\(\hat x_q = x_{(j)} + f(x_{(j+1)} - x_{(j)})\), \(h = (n-1)q\). Gecikmeyi p50, p95, p99 ve en büyük değerle raporla. p99 için en az 1000 ölçüm al.</div>
+
+  <h3>4. Ölçüm yöntemi</h3>
+  <p>Temel kurallar Aşama 3, Ders 0028'de: ısınma, tekrar, <code>synchronize</code>, ortanca. Burada çıkarıma özgü dört ek vardır.</p>
+  <ol class="adim">
+    <li><strong>Isınma.</strong> Taze modelin ilk çağrısı pahalıdır: CUDA bağlamı ve çekirdek modülleri yüklenir, bellek ayırıcı ilk blokları alır, <code>cudnn.benchmark = True</code> ise cuDNN her yeni girdi şekli için algoritma dener. Isınmayı her girdi şekli için ayrı yap. Kodun 4a bölümü ilk 30 çağrıyı ayrı kaydeder (Şekil 4, sol).</li>
+    <li><strong>Tekrar sayısı.</strong> Bölüm 3'teki kural: raporlanan en yüksek yüzdelik \(q\) ise \(n \ge 10/(1-q)\). Uçtan uca ölçümde 1000 istek kullanıyoruz.</li>
+    <li><strong>Saat hızı ve sıcaklık.</strong> GPU saati sabit değildir. Sürücü saati güç sınırına ve sıcaklığa göre ayarlar. Soğuk bir GPU kısa ölçümde yüksek saatte çalışır; uzun yükte ısınır ve saat düşebilir. Bu yüzden: (a) ölçümden önce ve sonra <code>nvidia-smi --query-gpu=clocks.sm,temperature.gpu,power.draw --format=csv</code> ile saati, sıcaklığı ve gücü oku; (b) sürekli yükte verimi saniye saniye izle (kodun 4e bölümü); (c) GPU başka bir süreçle paylaşılıyorsa bunu rapora yaz. Bu makinede GPU canlı bir uygulamayla paylaşılır.</li>
+    <li><strong>Rapor.</strong> Sayı, ortamı olmadan anlamsızdır. Her sonuçla birlikte yaz: GPU adı ve belleği, sürücü sürümü, CPU ve iş parçacığı sayısı, işletim sistemi, Python, PyTorch, CUDA ve cuDNN sürümü, girdi boyutu, batch, veri tipi, ısınma ve tekrar sayısı, ölçülen yüzdelikler. Kodun 3. bölümü bu satırları basar.</li>
+  </ol>
+
+  <h3>5. Little yasası: \(L = \lambda W\)</h3>
+  <p><strong>Önerme.</strong> \([0, T]\) penceresinin başında ve sonunda sistem boş olsun. \(N(t)\) \(t\) anında sistemdeki istek sayısı, \(L = \frac1T\int_0^T N(t)\,dt\) zaman ortalaması, \(\lambda = n/T\) geliş hızı, \(\bar W = \frac1n\sum_i W_i\) ortalama gecikme olsun. O zaman \(L = \lambda \bar W\).</p>
+  <p><strong>İspat.</strong></p>
+  <ol class="adim">
+    <li><strong>\(N(t)\)'yi göstergelerle yaz.</strong> İstek \(i\), \(a_i \le t &lt; d_i\) iken sistemdedir. \(\mathbb{1}_i(t)\) bu koşulda 1, değilse 0 olsun. Sistemdeki istekleri saymak, göstergeleri toplamaktır: \(N(t) = \sum_{i=1}^{n}\mathbb{1}_i(t)\).</li>
+    <li><strong>İntegral al.</strong> Sonlu toplam ile integral yer değiştirir (integralin doğrusallığı): \(\int_0^T N(t)\,dt = \sum_i \int_0^T \mathbb{1}_i(t)\,dt\).</li>
+    <li><strong>Tek göstergenin integrali.</strong> \(\mathbb{1}_i\), \([a_i, d_i)\) aralığında 1'dir. Sistem başta ve sonda boş olduğu için bu aralık \([0,T]\)'nin içindedir. İntegral aralığın uzunluğudur: \(d_i - a_i = W_i\).</li>
+    <li><strong>Birleştir.</strong> \(\int_0^T N(t)\,dt = \sum_i W_i\). Bu Şekil 2'deki "aynı alanı iki yoldan sayma"dır.</li>
+    <li><strong>\(T\)'ye böl ve \(n/n\) ile çarp.</strong> \(L = \frac1T\sum_i W_i = \frac{n}{T}\cdot\frac{1}{n}\sum_i W_i = \lambda\,\bar W\). \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Varsayımlar.</strong> (a) Pencere başında ve sonunda sistem boş. Boş değilse 3. adımda yalnız pencere içindeki parça sayılır; fark, pencere sınırını kesen isteklerin pencere dışında kalan süreleriyle sınırlıdır. Bu süreler sınırlıysa fark, \(T\) büyüdükçe \(1/T\) ile sıfıra gider. Little'ın (1961) ispatı durağan süreçler içindir; bu limit biçimindeki örnek yol (sample-path) sürümü Stidham'a (1974) aittir. (b) İstek kaybolmaz: giren her istek çıkar. Reddedilen istekler ya hiç sayılmaz ya da sistemde kaldıkları süreyle sayılır; iki tarafta da aynı kural kullanılır. (c) Dağılım, sıra kuralı (FIFO ya da başka), sunucu sayısı hakkında hiçbir varsayım yoktur. Yasanın gücü budur.</p>
+  <p><strong>Çıkarım sunucusunda kullanım.</strong> \(L\) eşzamanlı istek sayısı, \(\lambda\) kararlı durumda verim \(X\), \(W\) gecikmedir: \(L = X\,W\).</p>
+  <ul>
+    <li>Hedef 400 görüntü/s ve gecikme 20 ms ise sistemde ortalama \(400\cdot0{,}020 = 8\) istek vardır. İstemci en çok 4 isteği aynı anda gönderiyorsa (\(L \le 4\)) ve gecikme 20 ms ise verim en çok \(4/0{,}020 = 200\) görüntü/s olur. Daha fazla verim için ya eşzamanlılığı artır ya gecikmeyi düşür.</li>
+    <li>Batch \(B\) ile tek çağrı aynı anda \(B\) istek taşır. Çağrılar arka arkaya ise \(X = B/t_B\), \(W = t_B\), \(L = X W = B\). \(X\)'i \(B/t_B\) diye hesaplayıp \(t_B\) ile çarpmak tanım gereği \(B\) verir; bu bir denetim değildir. Kodun 4d bölümü bu yüzden \(X\)'i pencerede biten görüntü sayısından (çağrılar arası boşluk dahil), \(\bar W\)'yi çağrı başına ayrı ölçer ve \(X\bar W\)'yi \(B\) ile karşılaştırır. \(X\bar W\), \(B\)'nin pencerede GPU çağrısının sürdüğü payla çarpımıdır; çağrılar arası boşluk büyüdükçe \(B\)'nin altına düşer.</li>
+    <li>Little yasası yalnız ortalamalar arasındadır. Yüzdelikleri bağlamaz. Doluluk \(\rho = \lambda\,\mathbb{E}[S]\) 1'e yaklaştıkça (\(S\): hizmet süresi) kuyrukta bekleme ve özellikle p99 hızla büyür. Kodun 2. bölümündeki benzetimde \(\rho \approx 0{,}91\)'de ortalama hizmet 6 ms iken gecikmenin p99'u yaklaşık 125 ms çıkar. Ders 0020 bunu dinamik batch ile ölçer.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç: Little</span>\(L = \lambda\bar W\) tam bir alan özdeşliğidir: \(\int N\,dt = \sum W_i\). Sunucuda: eşzamanlı istek = verim × gecikme.</div>
+
+  <h3>6. Nsight Systems zaman çizelgesi</h3>
+  <p>Nsight Systems bir sürecin tamamını kaydeder ve tek bir zaman ekseninde gösterir. Kullanıcı kılavuzuna göre CUDA izi "Runtime ve Driver çağrılarını" ve GPU'daki iş yükünü, yani bellek işlemlerini ve çekirdek yürütmelerini içerir. Zaman çizelgesinin satır ağacında şunlar bulunur:</p>
+  <ul>
+    <li><strong>CPU iş parçacıkları:</strong> her iş parçacığı bir satırdır. CUDA API kullanan iş parçacıklarının altında ek alt satırlar açılır: CUDA API çağrıları (<code>cudaLaunchKernel</code>, <code>cudaMemcpyAsync</code>, <code>cudaStreamSynchronize</code>) ve NVTX aralıkları.</li>
+    <li><strong>GPU düğümü:</strong> satır ağacının altına yakın bir CUDA düğümü vardır. Bunun altında her CUDA bağlamı ve o bağlamın akışları (streams) görünür. Kılavuza göre çekirdekler mavi, bellek aktarımları kırmızı çizilir.</li>
+    <li><strong>Bellek kopyaları:</strong> yönü (HtoD, DtoH, DtoD) ve kaynak türü (sayfalanabilir ya da sayfa kilitli) ile görünür.</li>
+  </ul>
+  <p><strong>Komut (bu makinede çalıştırılmadı).</strong></p>
+<pre><code>nsys profile -t cuda,nvtx --capture-range=cudaProfilerApi --capture-range-end=stop \
+    -o 0005_resnet50 --stats=true \
+    python 0005_cikarim_profili.py --nsys
+nsys stats -r cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,nvtx_sum 0005_resnet50.nsys-rep</code></pre>
+  <ul>
+    <li><code>-t cuda,nvtx</code> (<code>--trace</code>): izlenecek API'ler. Kılavuzdaki varsayılan küme cuda, opengl, nvtx ve osrt'dir. Gürültüyü azaltmak için yalnız ikisini seçiyoruz. Kılavuz cuDNN izinin Windows hedefinde olmadığını belirtir.</li>
+    <li><code>--capture-range=cudaProfilerApi</code>: kayıt programın başında değil, <code>cudaProfilerStart</code> çağrılınca başlar. PyTorch'ta <code>torch.cuda.profiler.start()</code> ve <code>stop()</code> bu çağrılardır. Böylece ısınma ve model yükleme izin dışında kalır.</li>
+    <li><code>--capture-range-end=stop</code>: aralık bitince kaydı durdur ama süreci öldürme (varsayılan <code>stop-shutdown</code>).</li>
+    <li><code>-o</code>: rapor adı; çıktı <code>.nsys-rep</code> uzantılıdır. <code>--stats=true</code> kayıttan sonra özet istatistik üretir ve bir SQLite veritabanı da oluşturur.</li>
+    <li><code>nsys stats -r ...</code>: rapordan tablo çıkarır. <code>cuda_api_sum</code> API çağrılarını, <code>cuda_gpu_kern_sum</code> çekirdekleri, <code>cuda_gpu_mem_time_sum</code> kopyaları, <code>nvtx_sum</code> NVTX aralıklarını süreye göre özetler.</li>
+    <li>Kılavuzdaki bir örnekte <code>--pytorch=functions-trace-shapes,autograd-nvtx</code> seçeneği de geçer: PyTorch işlemlerini kendiliğinden NVTX aralığı olarak işaretler. Bu derste aralıkları elle koyuyoruz.</li>
+  </ul>
+  <p><strong>NVTX ile bölge işaretleme.</strong> NVTX (NVIDIA Tools Extension) programın kendi koduna ad verilmiş aralıklar koymasını sağlar. PyTorch belgesine göre <code>torch.cuda.nvtx.range(msg, *args, **kwargs)</code> bir bağlam yöneticisi ve süsleyicidir: kapsamın başında bir NVTX aralığı iter (push), sonunda çıkarır (pop). Ek argümanlar <code>msg.format()</code>'a gider. Aralıklar yığın gibi iç içe geçer. Kod:</p>
+<pre><code>with torch.cuda.nvtx.range("on_isleme"):
+    x = on_isle_cpu(img)
+with torch.cuda.nvtx.range("istek_{}", i):     # ad: istek_0, istek_1, ...
+    hat.adim()</code></pre>
+  <p>NVTX aralığı CPU zamanını işaretler. Zaman çizelgesinde bir aralığın altındaki CUDA API çağrıları o bölgenin başlattığı GPU işini gösterir. GPU işi CPU aralığından sonra da sürebilir; eşzamansızlık bu demektir. Kılavuz NVTX aralıklarının GPU zaman çizelgesine yansıtılabildiğini de belirtir: hangi CPU aralığının hangi GPU işini başlattığı görülür.</p>
+
+  <h3>7. Zaman çizelgesinde üç örüntü</h3>
+  <ol class="adim">
+    <li><strong>Boşluk (gap).</strong> GPU satırında hiçbir çekirdek ya da kopya yoktur. Ölçü: GPU doluluk oranı \(u = \dfrac{\big|\bigcup_j [s_j, e_j]\big|}{T_{adım}}\); burada \([s_j, e_j]\) GPU işlerinin aralıklarıdır ve birleşimin uzunluğu alınır (örtüşen işler iki kez sayılmasın). Boşluğun üstündeki CPU satırına bak: orada hangi NVTX aralığı varsa (kod çözme, ön işleme, Python kodu) darboğaz odur.</li>
+    <li><strong>Eşzamanlama noktası (synchronization point).</strong> CPU satırında uzun bir <code>cudaStreamSynchronize</code>, <code>cudaDeviceSynchronize</code> ya da sayfalanabilir bellekle <code>cudaMemcpy</code> çağrısı görünür. CPU bu sürede bekler; GPU'ya yeni iş gönderemez. Kaynakları: <code>.cpu()</code>, <code>.item()</code>, <code>print(cuda_tensor)</code>, sonuca bağlı Python <code>if</code>'i, sayfalanabilir bellekten kopya. Tek bir eşzamanlama hattın sonunda zorunludur (sonucu okumak için). Hattın ortasındakiler GPU kuyruğunu boşaltır.</li>
+    <li><strong>Küçük çekirdek yığını.</strong> GPU satırında çok sayıda, her biri birkaç mikrosaniyelik çekirdek, aralarında boşluklarla dizilir. CUDA API satırında aynı sayıda <code>cudaLaunchKernel</code> sıkışık görünür. Çekirdek süresi \(\tau_k\), başlatma süresi \(\tau_b\) ise ve \(\tau_k &lt; \tau_b\) ise GPU hızı değil başlatma hızı belirleyicidir: \(m\) çekirdek için süre yaklaşık \(m\,\tau_b\)'dir. Çare: işlemleri vektörel yaz ya da kaynaştır (fuse), CUDA Graphs kullan (Ders 0004).</li>
+  </ol>
+
+  <h3>8. PyTorch profiler</h3>
+  <p>PyTorch profiler işlem (operator) düzeyinde ölçer. CUDA tarafında CUPTI kullanır ve çekirdekleri hangi PyTorch işleminin başlattığını bilir. Ana parçalar (PyTorch profiler tarifi ve <code>torch.profiler</code> belgesi, sürüm 2.15):</p>
+  <ul>
+    <li><code>profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True, profile_memory=True, with_stack=False, schedule=..., on_trace_ready=...)</code>. <code>record_shapes</code> işlem girdilerinin şekillerini kaydeder; <code>profile_memory</code> tensör belleğinin ayrılmasını ve bırakılmasını izler; <code>with_stack</code> işlemlerin kaynak dosya ve satırını kaydeder. Tarif bunun ek yük getirdiğini uyarır.</li>
+    <li><code>record_function("ad")</code>: istediğin kod aralığına ad verir. Tabloda ve izde ayrı satır olur. NVTX aralığının profiler'daki karşılığıdır. Kodda ikisini birlikte açan bir <code>bolge(ad, "ikisi")</code> yardımcısı var.</li>
+    <li><code>prof.key_averages().table(sort_by="cuda_time_total", row_limit=12)</code>: işlem tablosu. Sütunlar: <em>Self CPU</em> (işlemin kendi CPU süresi, çağırdıkları hariç), <em>CPU total</em> (çağırdıklarıyla birlikte), <em>Self CUDA</em> ve <em>CUDA total</em> (GPU süresi), <em># of Calls</em>. <code>group_by_input_shape=True</code> aynı işlemi girdi şekline göre ayırır; <code>record_shapes=True</code> ister.</li>
+    <li><code>prof.export_chrome_trace("iz.json")</code>: Chrome iz biçiminde JSON. <code>chrome://tracing</code> ya da Perfetto ile açılır. Belgeye göre zamanlama kullanılıyorsa yalnız son döngü dışa aktarılır.</li>
+    <li>Bellek profili: <code>profile_memory=True</code> ile tablo <code>sort_by="self_cuda_memory_usage"</code> sıralanır. Bellek zaman çizgisi için <code>export_memory_timeline(path, device)</code> vardır; belge bu yöntemi kullanımdan kalkmış (deprecated) diye işaretler ve yerine <code>torch.cuda.memory._record_memory_history</code> ile <code>torch.cuda.memory._export_memory_snapshot</code> önerir.</li>
+  </ul>
+  <p><strong>Zamanlama (schedule) aritmetiği.</strong> <code>schedule(wait, warmup, active, repeat, skip_first)</code> her <code>prof.step()</code> çağrısını bir adım sayar. Önce <code>skip_first</code> adım atlanır. Sonra bir döngü başlar: <code>wait</code> adım hiçbir şey kaydedilmez; <code>warmup</code> adım profiler çalışır ama sonuç atılır (tarif: başlangıçtaki ölçümler ek yükle bozuktur); <code>active</code> adım kaydedilir. Döngünün son aktif adımında iz hazırdır ve <code>on_trace_ready</code> çağrılır. Döngü uzunluğu \(c = \text{wait} + \text{warmup} + \text{active}\). <code>repeat</code> \(&gt; 0\) ise gereken toplam adım:</p>
+  \[ N_{adım} = s + r\cdot c \qquad (s = \texttt{skip_first},\ r = \texttt{repeat}) \]
+  <p>Not: torch 2.15'te <code>schedule</code> bir de <code>skip_first_wait</code> parametresi taşır (varsayılan 0). Sıfırdan farklıysa ilk döngünün <code>wait</code> adımları atlanır ve sayım kayar. Formül <code>skip_first_wait = 0</code> içindir.</p>
+  <p><code>repeat = 0</code> ise belgeye göre döngüler profil bitene kadar sürer.</p>
+<figure>
+<svg viewBox="0 0 680 150" role="img" aria-label="PyTorch profiler schedule: wait, warmup ve active adımları">
+<text class="kucuk soluk" x="20" y="22">adım (prof.step() sayısı)</text>
+<rect class="kutu" x="20" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="55" y="58" text-anchor="middle">0: wait</text>
+<rect class="zemin2" x="95" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="130" y="58" text-anchor="middle">1: warmup</text>
+<rect class="zemin2" x="170" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="205" y="58" text-anchor="middle">2: warmup</text>
+<rect class="zemin1" x="245" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="280" y="58" text-anchor="middle">3: active</text>
+<rect class="zemin1" x="320" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="355" y="58" text-anchor="middle">4: active</text>
+<rect class="zemin1" x="395" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="430" y="58" text-anchor="middle">5: active</text>
+<rect class="zemin1" x="470" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="505" y="58" text-anchor="middle">6: active</text>
+<rect class="zemin3" x="545" y="34" width="70" height="40" rx="4"/><text class="kucuk" x="580" y="58" text-anchor="middle">7: active</text>
+<text class="kucuk soluk" x="55" y="92" text-anchor="middle">kayıt yok</text>
+<text class="kucuk soluk" x="167" y="92" text-anchor="middle">kaydet, at</text>
+<text class="kucuk soluk" x="392" y="92" text-anchor="middle">kaydet (iz penceresi)</text>
+<text class="kucuk" x="580" y="92" text-anchor="middle">iz hazır</text>
+<text class="kucuk" x="580" y="108" text-anchor="middle">on_trace_ready</text>
+<path class="ince" d="M245,120 L615,120"/>
+<text class="kucuk soluk" x="430" y="138" text-anchor="middle">active = 5 adım → iz boyutu yaklaşık 5 × (adım başına olay)</text>
+</svg>
+<figcaption>Şekil 3. <code>schedule(wait=1, warmup=2, active=5, repeat=1)</code>. Beyaz (çerçeveli) adım kaydedilmez; turuncu adımlarda profiler çalışır ama sonuç atılır; mavi adımlar ize girer. Son aktif adımda (yeşil) iz hazırdır. Toplam \(0 + 1\cdot(1+2+5) = 8\) adım gerekir.</figcaption>
+</figure>
+
+  <h3>9. Darboğaz sınıflandırma tablosu</h3>
+  <p>Aşama sürelerini dört sınıfa topla. En büyük paylı sınıf baskın darboğazdır. İlk müdahale o sınıfa göre seçilir.</p>
+  <table>
+    <tr><th>Sınıf</th><th>Hangi aşama</th><th>Zaman çizelgesinde belirti</th><th>İlk müdahale</th></tr>
+    <tr><td>Veri yükleme</td><td>okuma, kod çözme</td><td>adımın başında GPU boşluğu; CPU'da <code>kod_cozme</code> aralığı uzun</td><td>kod çözmeyi ayrı iş parçacığına ya da sürece al ve önden oku; donanım kod çözme (nvJPEG, NVDEC; Ders 0023)</td></tr>
+    <tr><td>CPU ön işleme</td><td>yeniden boyut, normalizasyon, renk dönüşümü</td><td>GPU boşluğu; CPU'da <code>on_isleme</code> aralığı uzun</td><td>ön işlemeyi GPU'ya taşı; <code>uint8</code> kopyala, GPU'da boyutla ve normalle</td></tr>
+    <tr><td>Aktarım</td><td>HtoD ve DtoH kopya</td><td>kopya satırında uzun kırmızı çubuklar; "Pageable" kopya; CPU'da kopya süresince bekleme</td><td>sayfa kilitli bellek + <code>non_blocking=True</code>; daha küçük veri tipi; kopyayı hesapla örtüştür (Ders 0004)</td></tr>
+    <tr><td>GPU hesabı</td><td>çıkarım, GPU'daki son işleme</td><td>GPU satırı sıkışık (doluluk yüksek); tabloda başta evrişim ve matris çarpımı çekirdekleri</td><td>önce GPU doluluk oranına bak. Yüksekse: FP16/INT8 (Ders 0006-0009), TensorRT (Ders 0014), uygun batch. Düşükse (başlatma sınırlı, küçük çekirdek yığını): kaynaştırma, CUDA Graphs (Ders 0004), batch</td></tr>
+  </table>
+  <p>Kural: bir seferde tek müdahale yap ve yeniden ölç. Darboğaz yer değiştirir; düzelttiğin aşamadan sonra bir sonraki en yavaş aşama baskın olur (Bölüm 2'deki \(\max_r s_r\)).</p>
+
+  <h3>10. Profilcinin ölçüme kattığı yük</h3>
+  <p>Ölçmek sistemi değiştirir. Üç etki vardır:</p>
+  <ol class="adim">
+    <li><strong>Zaman yükü.</strong> Profiler her işlem için olay kaydeder. İşlem başına sabit bir \(\delta\) eklerse, adımında \(m\) işlem olan bir hat \(m\,\delta\) yavaşlar. Küçük işlemli hatlarda (küçük çekirdek yığını) göreli yük büyüktür. <code>with_stack=True</code> her olaya Python yığınını ekler; yük daha da artar.</li>
+    <li><strong>Bellek yükü.</strong> Olaylar süreç belleğinde tutulur. Adım başına \(e\) olay ve olay başına \(b\) bayt varsa, \(A\) aktif adımlık iz yaklaşık \(A\,e\,b\) bayttır: aktif adım sayısıyla doğrusal büyür. Kaynak notundaki kural da bunu söyler: <code>torch.profiler</code> belleği katlar; bellek kapısı gerekir.</li>
+    <li><strong>Davranış değişimi.</strong> Profiler bazı eşzamanlamaları ve kayıt işlerini ekler. Zaman çizelgesindeki göreli düzen (hangi aşama uzun, nerede boşluk var) güvenilirdir. Mutlak süreyi profilcisiz ölçümden al.</li>
+  </ol>
+  <p><strong>Kısa pencere seçimi.</strong> Isınmadan sonra, kararlı durumdan 3-10 adım yeter. Tek bir adım yetmez (rastlantısal bir yavaş adımı görebilirsin); yüzlerce adım izi büyütür ve görüntüleyiciyi yavaşlatır. <code>nsys</code>'te pencereyi <code>--capture-range=cudaProfilerApi</code> ile, PyTorch profiler'da <code>schedule</code> ile seç.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: on isteğin yüzdelikleri</h3>
+  <p>On isteğin gecikmesi (ms): 10, 11, 10, 12, 11, 10, 13, 11, 10, 48. Sonuncusu yavaş bir istektir.</p>
+  <ol class="adim">
+    <li>Sırala: \(x_{(0..9)} = 10, 10, 10, 10, 11, 11, 11, 12, 13, 48\). \(n = 10\), \(n - 1 = 9\).</li>
+    <li>Ortalama: toplam \(4\cdot10 + 3\cdot11 + 12 + 13 + 48 = 40 + 33 + 12 + 13 + 48 = 146\). \(\bar x = 146/10 = 14{,}6\) ms.</li>
+    <li>p50: \(h = 9\cdot0{,}50 = 4{,}5\); \(j = 4\), \(f = 0{,}5\). \(x_{(4)} = 11\), \(x_{(5)} = 11\). \(\hat x = 11 + 0{,}5\cdot0 = 11\) ms.</li>
+    <li>p90: \(h = 9\cdot0{,}90 = 8{,}1\); \(j = 8\), \(f = 0{,}1\). \(13 + 0{,}1\cdot(48-13) = 13 + 3{,}5 = 16{,}5\) ms.</li>
+    <li>p95: \(h = 8{,}55\); \(j = 8\), \(f = 0{,}55\). \(13 + 0{,}55\cdot35 = 13 + 19{,}25 = 32{,}25\) ms.</li>
+    <li>p99: \(h = 8{,}91\); \(j = 8\), \(f = 0{,}91\). \(13 + 0{,}91\cdot35 = 13 + 31{,}85 = 44{,}85\) ms.</li>
+    <li>Yorum: ortalama 14,6 ms. On isteğin dokuzu 13 ms ya da altında, biri 48 ms. Ortalamaya yakın gecikme yaşayan hiçbir istek yok. Yavaş istek 13 ms olsaydı ortalama \(111/10 = 11{,}1\) olurdu: tek istek ortalamayı \(35/10 = 3{,}5\) ms kaydırdı, ortancayı hiç kaydırmadı.</li>
+    <li>Uyarı: \(n = 10\) ile p99 tahmini anlamsızdır. Kuyrukta beklenen ölçüm \(10\cdot0{,}01 = 0{,}1\)'dir. p95 ve p99, en büyük iki değeri birleştiren doğrunun üstünden okunur; tek bir aykırı değer ikisini de belirler. Bölüm 3'teki kural \(n \ge 1000\) ister.</li>
+  </ol>
+
+  <h3>Örnek 2: Little yasası, Şekil 2</h3>
+  <ol class="adim">
+    <li>Gelişler ve çıkışlar (s): \((0{,}5;\ 3{,}0)\), \((1{,}5;\ 4{,}5)\), \((2{,}0;\ 5{,}0)\), \((6{,}0;\ 8{,}0)\). Pencere \([0, 9]\); başta ve sonda sistem boş.</li>
+    <li>Gecikmeler: \(W = 2{,}5;\ 3{,}0;\ 3{,}0;\ 2{,}0\). Toplam \(10{,}5\). \(\bar W = 10{,}5/4 = 2{,}625\) s.</li>
+    <li>\(N(t)\) aralıkları: \([0{,}5;1{,}5)\): 1; \([1{,}5;2{,}0)\): 2; \([2{,}0;3{,}0)\): 3; \([3{,}0;4{,}5)\): 2; \([4{,}5;5{,}0)\): 1; \([6{,}0;8{,}0)\): 1; geri kalan 0.</li>
+    <li>Alan: \(1\cdot1{,}0 + 2\cdot0{,}5 + 3\cdot1{,}0 + 2\cdot1{,}5 + 1\cdot0{,}5 + 1\cdot2{,}0 = 1 + 1 + 3 + 3 + 0{,}5 + 2 = 10{,}5\). Toplam gecikmeye eşit.</li>
+    <li>\(L = 10{,}5/9 = 1{,}1667\). \(\lambda = 4/9 = 0{,}4444\) istek/s. \(\lambda\bar W = 0{,}4444\cdot2{,}625 = 1{,}1667\). Eşit.</li>
+  </ol>
+
+  <h3>Örnek 3: aşamalardan verim ve eşzamanlılık</h3>
+  <p>Varsayımsal süreler (ms): kod çözme 6, ön işleme 4 (ikisi aynı CPU iş parçacığında), kopya 0,3, çıkarım 5, son işleme 0,5 (üçü GPU akışında).</p>
+  <ol class="adim">
+    <li>Gecikme (sırayla): \(W = 6 + 4 + 0{,}3 + 5 + 0{,}5 = 15{,}8\) ms.</li>
+    <li>Örtüşme yoksa: \(X = 1/0{,}0158 = 63{,}3\) istek/s.</li>
+    <li>Örtüşmeyle (CPU bir sonraki kareyi çözerken GPU öncekini işler): \(s_{CPU} = 10\) ms, \(s_{GPU} = 5{,}8\) ms. \(X \le 1/\max(0{,}010;\ 0{,}0058) = 100\) istek/s. Darboğaz CPU.</li>
+    <li>Little: 100 istek/s'de \(W = 15{,}8\) ms ise \(L = 100\cdot0{,}0158 = 1{,}58\) istek aynı anda sistemdedir. Bu, en az iki kare tamponu gerektiği anlamına gelir (Ders 0004'teki çift tampon).</li>
+    <li>Sınıflandırma: veri yükleme \(6/15{,}8 = \%38\), CPU ön işleme \(\%25{,}3\), aktarım \(\%1{,}9\), GPU hesabı \(5{,}5/15{,}8 = \%34{,}8\). Baskın: veri yükleme. Ama verim sınırı tek aşamadan değil, CPU kaynağının toplamından gelir: \(s_{CPU} = 6 + 4 = 10\) ms. İki CPU aşamasından GPU'ya taşınması kolay olan ön işlemedir. Kod çözme için ilk müdahale ayrı iş parçacığı ya da nvJPEG'dir; o daha çok iş ister. Ön işlemeyi GPU'ya taşımak \(s_{CPU}\)'yu 6 ms'ye indirir ve verim sınırını \(1/0{,}006 \approx 167\)'ye çıkarır; ama \(s_{GPU}\) da artar. Hangisinin baskın olacağını ölçüm söyler.</li>
+  </ol>
+
+  <h3>Örnek 4: zamanlama adımları</h3>
+  <p><code>schedule(wait=1, warmup=2, active=5, repeat=1)</code>, <code>skip_first=0</code>. Döngü \(c = 1 + 2 + 5 = 8\). Adım 0: kayıt yok. Adım 1-2: ısınma. Adım 3-7: kayıt; adım 7 kaydet ve iz hazır. Adım 8 ve sonrası: kayıt yok (repeat bitti). Toplam \(N_{adım} = 0 + 1\cdot8 = 8\).</p>
+
+  <h3>Örnek 5: p99 için örnek sayısı</h3>
+  <p>\(n = 100\): kuyrukta beklenen ölçüm \(100\cdot0{,}01 = 1\), standart sapma \(\sqrt{100\cdot0{,}99\cdot0{,}01} = \sqrt{0{,}99} = 0{,}995\). \(n = 1000\): \(10 \pm \sqrt{9{,}9} = 10 \pm 3{,}15\). \(n = 10\,000\): \(100 \pm 9{,}95\). Kuyruktaki sayının göreli belirsizliği \(1/\sqrt{n(1-q)}\) gibi azalır: \(\%99{,}5\), \(\%31{,}5\), \(\%9{,}95\).</p>
+  <p>Kodun 1. ve 2. bölümü Örnek 1, 2 ve 5'i (kuyruktaki sayının beklenen değeri ve standart sapması: 1 ± 0,995; 10 ± 3,146; 100 ± 9,950), 6. bölümün ilk satırı Örnek 4'ü doğrular.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: ölçüm, NVTX, profiler ve doğrulama</h2>
+  <p>Dosya: <code>asama-8/kod/0005_cikarim_profili.py</code>. Çalıştırma (GPU kuralı: tek GPU süreci ve bellek kapısı):</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe asama-8\kod\0005_cikarim_profili.py</code></pre>
+  <p>Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, NumPy, Matplotlib, psutil. Model: <code>torchvision.models.resnet50(weights=None)</code>. Ağırlıklar rastgele (tohum 0); indirme yok. Ağırlıkların değeri süreyi değiştirmez: aynı mimari aynı çekirdekleri aynı şekillerle çalıştırır. Girdi: 16 yapay JPEG (1280×720, kalite 90; yumuşak desen + gürültü), video karesine benzer. Süre: birkaç dakika. Tepe GPU belleği 2608 MiB, 6 GB'ın çok altında (çıktının son satırı; 7. bölüm tepe sayacını sıfırladığı için betik tepe değeri ondan önce saklar).</p>
+  <p><strong>Yardımcı fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>yuzdelik(x, q)</code>: Bölüm 3'teki formül. <code>h = (n-1)*q/100</code>, <code>i = floor(h)</code>, <code>f = h - i</code>; sonuç <code>s[i] + f*(s[i+1]-s[i])</code>. Son elemanda <code>s[-1]</code> döner.</li>
+    <li><code>ozet(ms)</code>: n, ortalama, örneklem standart sapması (<code>ddof=1</code>), p50, p95, p99, en büyük. <code>ozet_yaz</code> bunu tek satır basar.</li>
+    <li><code>olc(fn, isinma, tekrar)</code>: önce <code>isinma</code> kez çağırır, <code>synchronize</code> yapar, sonra her çağrının duvar saati süresini ms olarak toplar. <code>fn</code>'in GPU işini kendisi bitirmesi gerekir (hat <code>.cpu()</code> ile biter; yalnız çıkarım ölçümünde <code>synchronize</code> lambda'nın içindedir).</li>
+    <li><code>smi()</code>: <code>nvidia-smi --query-gpu=...</code> ile SM saati, bellek saati, sıcaklık, güç, kullanılan bellek ve kullanım yüzdesi.</li>
+    <li><code>bolge(ad, etiket)</code>: bölge işaretleyici. <code>"nvtx"</code>: yalnız <code>torch.cuda.nvtx.range</code>. <code>"ikisi"</code>: <code>contextlib.ExitStack</code> ile NVTX aralığı ve <code>record_function</code> birlikte açılır; böylece aynı ad hem <code>nsys</code>'te hem PyTorch profiler'da görünür. <code>"yok"</code>: hiçbir şey yapmayan bağlam.</li>
+    <li><code>on_isle_cpu</code> / <code>on_isle_gpu</code>: aynı işlem iki cihazda: <code>uint8</code>'den <code>float</code>'a, 255'e bölme, 224×224'e çift doğrusal küçültme (<code>antialias=True</code>), ImageNet ortalamasını çıkarma ve standart sapmaya bölme.</li>
+    <li><code>son_isle_iyi</code>: softmax ve en iyi 5; iki <code>.cpu()</code>. <code>son_isle_kotu</code>: aynı sonucu 200 dilimde hesaplar (her dilimde çıkarma ve üs alma: 400 küçük çekirdek). Küçük çekirdek yığınını bilerek üretir.</li>
+    <li><code>Hat.adim(etiket, ayrinti, gpu_on, kotu_son)</code>: bir isteği baştan sona işler. <code>ayrinti=True</code> ise her aşamadan sonra <code>synchronize</code> ve saat okuması yapar (aşama dökümü). <code>gpu_on=True</code> ise önce <code>uint8</code> kare kopyalanır, ön işleme GPU'da yapılır.</li>
+    <li><code>iz_profili</code>: <code>schedule(wait=1, warmup=2, active=aktif, repeat=1)</code> ile profil alır; <code>on_trace_ready</code> içinde Chrome izini geçici klasöre yazar; aktif adımların duvar saati süresini döndürür. <code>iz_oku</code> JSON'dan <code>"ph": "X"</code> (süreli) olayları alır. <code>birlesim</code> aralıkların birleşiminin uzunluğunu hesaplar (Bölüm 7'deki GPU doluluk oranı için): aralıkları başlangıca göre sıralar, önceki bitişin içinde kalanı atlar, taşan kısmı ekler.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Yüzdelik: Örnek 1'in değerleri; 200 rastgele lognormal örnekte (boyut 2-500) kendi fonksiyon ile <code>np.percentile</code> farkı, eşik \(10^{-9}\). Sonra \(n = 100, 1000, 10\,000\) için 300'er tekrar: p99 tahmininin ortalaması ve standart sapması. Lognormalin gerçek p99'u \(e^{\mu + \sigma z_{0{,}99}}\), \(z_{0{,}99} = 2{,}3263\).</li>
+    <li>Little: Örnek 2 (sayısal integral, 900 001 nokta). Sonra tek sunuculu FIFO kuyruk: 20 000 Poisson geliş (150 istek/s), hizmet 5 ms + üstel 1 ms. \(N(t)\) alanı olay süpürmesiyle tam hesaplanır: gelişler +1, çıkışlar −1, zamana göre sıralı birikimli toplam \(N\); alan \(\sum N_k\,\Delta t_k\). <code>np.lexsort</code> aynı andaki olaylarda çıkışı (−1) önce koyar. Eşik: göreli fark \(&lt; 10^{-9}\).</li>
+    <li>Donanım ve sürüm raporu; başta <code>nvidia-smi</code>.</li>
+    <li>Hat. 4.0: CPU ön işlemenin iş parçacığı sayısına duyarlılığı ("Ölçüm ortamı notu" kutusuna bak). 4a: taze modelin ilk 30 çağrısı. 4b: 300 isteklik aşama dökümü (aşama başına <code>synchronize</code>). 4c: 1000 isteklik uçtan uca ölçüm (ara eşzamanlama yok). 4d: batch taraması \(B = 1, 4, 16, 32\) ve Little denetimi: \(X\) pencerede biten görüntü sayısından, \(\bar W\) çağrı başına ölçülür; \(X\bar W\) ile \(B\) karşılaştırılır. 4e: 12 s sürekli yük, saniye saniye verim, saat, sıcaklık, güç.</li>
+    <li>NVTX yükü: etiketsiz ve NVTX'li istekler sırayla (ABAB), 400'er; tek push/pop çiftinin süresi. <code>--nsys</code> kipi: 30 ısınma, sonra <code>torch.cuda.profiler.start()</code>, 20 istek (her biri <code>istek_i</code> NVTX aralığında), <code>stop()</code>.</li>
+    <li>PyTorch profiler: <code>schedule</code> eylemleri (Örnek 4); kötü son işlemeli hatta 5 aktif adım; işlem tablosu (<code>cuda_time_total</code>) ve bellek tablosu (<code>self_cuda_memory_usage</code>); izden olay sayıları; son adımın zaman çizelgesi, GPU doluluk oranı, en uzun GPU boşluğu, eşzamanlama adayları; Şekil 5. Sonra iki son işlemenin eşdeğerliği (eşik \(10^{-6}\)) ve süresi.</li>
+    <li>Profilcinin yükü: beş yapılandırma (aktif adım, <code>with_stack</code>, <code>profile_memory</code>). Her birinin hemen öncesinde profilcisiz taban ölçülür (100 istek); yavaş kaymalar karşılaştırmayı bozmasın.</li>
+    <li>Darboğaz: iki hat (CPU ön işleme, GPU ön işleme) için aşama medyanları, sınıf payları (GPU'da çalışan ön işleme "GPU hesabı" sınıfına sayılır), baskın sınıf ve ilk müdahale; uçtan uca 500'er istek sırayla (ABAB); iki ön işlemenin sayısal eşdeğerliği (eşik \(10^{-3}\)).</li>
+  </ol>
+<pre><code>"""Ders 0005 — Çıkarım profili: Nsight Systems ve PyTorch profiler.
+
+Bölümler:
+  1. Yüzdelik yardımcısı: elle örnek, np.percentile ile karşılaştırma, p99 için örnek sayısı
+  2. Little yasası: kuyruk benzetimi, L = lambda * W denetimi
+  3. Donanım ve sürüm raporu (nvidia-smi: saat, sıcaklık, güç)
+  4. ResNet-50 uçtan uca hat: kod çözme, ön işleme, kopya, çıkarım, son işleme (NVTX ile)
+     ısınma eğrisi, aşama dökümü, p50/p95/p99, batch ile gecikme ve verim, sürekli yükte saat
+  5. NVTX yükü ve nsys penceresi (--nsys kipi: cudaProfilerStart/Stop arası 20 adım)
+  6. PyTorch profiler: schedule, record_function, işlem tablosu, Chrome izi, bellek,
+     izden zaman çizelgesi (boşluk, eşzamanlama, küçük çekirdek yığını)
+  7. Profilcinin yükü: gecikme, süreç belleği, iz boyutu ve pencere uzunluğu
+  8. Darboğaz sınıflandırma ve ilk müdahale (CPU ön işleme -&gt; GPU ön işleme)
+
+Çalıştırma (GPU kuralı):
+  python araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe asama-8/kod/0005_cikarim_profili.py
+nsys ile (bu makinede nsys yok; çalıştırılmadı):
+  nsys profile -t cuda,nvtx --capture-range=cudaProfilerApi --capture-range-end=stop \
+      -o 0005_resnet50 --stats=true python 0005_cikarim_profili.py --nsys
+"""
+import argparse
+import contextlib
+import json
+import math
+import os
+import platform
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import psutil
+import torch
+import torch.nn.functional as F
+import torchvision
+from torch.profiler import ProfilerActivity, profile, record_function, schedule
+from torchvision.io import decode_jpeg, encode_jpeg
+
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIHAZ = "cuda"
+ORT = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)   # ImageNet ortalaması
+SS = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)    # ImageNet standart sapması
+
+
+# ---------------------------------------------------------------- ölçüm yardımcısı
+def yuzdelik(x, q):
+    """Doğrusal aradeğerli yüzdelik (NumPy 'linear' yöntemi). q: 0..100."""
+    s = sorted(x)
+    n = len(s)
+    h = (n - 1) * q / 100.0          # 0 tabanlı sıra konumu
+    i = math.floor(h)
+    f = h - i                         # kesir kısmı: iki komşu arasında ağırlık
+    if i + 1 &gt;= n:
+        return float(s[-1])
+    return float(s[i] + f * (s[i + 1] - s[i]))
+
+
+def ozet(ms):
+    """Gecikme listesinden rapor satırı (ms)."""
+    a = np.asarray(ms, dtype=float)
+    return {"n": len(a), "ort": a.mean(), "std": a.std(ddof=1), "p50": yuzdelik(a, 50),
+            "p95": yuzdelik(a, 95), "p99": yuzdelik(a, 99), "max": a.max()}
+
+
+def ozet_yaz(ad, o):
+    print(f"{ad:&lt;26s} n={o['n']:4d} ort={o['ort']:7.3f} std={o['std']:6.3f} "
+          f"p50={o['p50']:7.3f} p95={o['p95']:7.3f} p99={o['p99']:7.3f} max={o['max']:7.3f}")
+
+
+def olc(fn, isinma, tekrar):
+    """Her çağrının duvar saati süresi (ms). fn GPU işini kendisi bitirmeli (.cpu() ya da sync)."""
+    for _ in range(isinma):
+        fn()
+    torch.cuda.synchronize()
+    sureler = []
+    for _ in range(tekrar):
+        t0 = time.perf_counter()
+        fn()
+        sureler.append((time.perf_counter() - t0) * 1e3)
+    return sureler
+
+
+def smi():
+    """nvidia-smi'den saat, sıcaklık, güç, bellek."""
+    alan = "clocks.sm,clocks.mem,temperature.gpu,power.draw,memory.used,utilization.gpu"
+    c = subprocess.run(["nvidia-smi", f"--query-gpu={alan}", "--format=csv,noheader,nounits"],
+                       capture_output=True, text=True).stdout.strip().split(", ")
+    return dict(zip(["sm_mhz", "mem_mhz", "sic_c", "guc_w", "bellek_mib", "kullanim"], c))
+
+
+# ---------------------------------------------------------------- hat aşamaları
+def bolge(ad, etiket):
+    """etiket: 'nvtx' (yalnız NVTX), 'ikisi' (NVTX + record_function), 'yok'."""
+    if etiket == "yok":
+        return contextlib.nullcontext()
+    if etiket == "nvtx":
+        return torch.cuda.nvtx.range(ad)
+    yigin = contextlib.ExitStack()
+    yigin.enter_context(torch.cuda.nvtx.range(ad))
+    yigin.enter_context(record_function(ad))
+    return yigin
+
+
+def on_isle_cpu(img):
+    """uint8 CHW -&gt; float 1x3x224x224, CPU'da."""
+    x = img.unsqueeze(0).float().div_(255)
+    x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False, antialias=True)
+    return (x - ORT) / SS
+
+
+def on_isle_gpu(img_gpu, ort_g, ss_g):
+    x = img_gpu.unsqueeze(0).float().div_(255)
+    x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False, antialias=True)
+    return (x - ort_g) / ss_g
+
+
+def son_isle_iyi(logit):
+    p = logit.softmax(1)
+    deger, sinif = p.topk(5, dim=1)
+    return deger.cpu(), sinif.cpu()            # .cpu(): eşzamanlama noktası
+
+
+def son_isle_kotu(logit):
+    """Aynı sonucu sınıf sınıf hesaplar: yüzlerce küçük çekirdek."""
+    p = []
+    m = logit.max(dim=1, keepdim=True).values
+    for k in range(0, 1000, 5):                # 200 dilim; her dilimde 2 küçük çekirdek
+        p.append((logit[:, k:k + 5] - m).exp())
+    e = torch.cat(p, dim=1)
+    e = e / e.sum(dim=1, keepdim=True)
+    deger, sinif = e.topk(5, dim=1)
+    return deger.cpu(), sinif.cpu()
+
+
+class Hat:
+    def __init__(self, model, jpegler):
+        self.model = model
+        self.jpegler = jpegler
+        self.i = 0
+        self.ort_g = ORT.to(CIHAZ)
+        self.ss_g = SS.to(CIHAZ)
+
+    def adim(self, etiket="nvtx", ayrinti=False, gpu_on=False, kotu_son=False):
+        """Bir isteği baştan sona işler. ayrinti=True: her aşamadan sonra sync + saat (ms)."""
+        z = {}
+        jpeg = self.jpegler[self.i % len(self.jpegler)]
+        self.i += 1
+
+        def damga(ad, t0):
+            if ayrinti:
+                torch.cuda.synchronize()
+                z[ad] = (time.perf_counter() - t0) * 1e3
+            return time.perf_counter()
+
+        t = time.perf_counter()
+        with torch.inference_mode():
+            with bolge("kod_cozme", etiket):
+                img = decode_jpeg(jpeg)                       # CPU, uint8 3xHxW
+            t = damga("kod_cozme", t)
+            if gpu_on:
+                with bolge("kopya", etiket):
+                    g = img.to(CIHAZ)                         # uint8 tam kare
+                t = damga("kopya", t)
+                with bolge("on_isleme", etiket):
+                    x = on_isle_gpu(g, self.ort_g, self.ss_g)
+                t = damga("on_isleme", t)
+            else:
+                with bolge("on_isleme", etiket):
+                    x = on_isle_cpu(img)
+                t = damga("on_isleme", t)
+                with bolge("kopya", etiket):
+                    x = x.to(CIHAZ)                           # float 1x3x224x224
+                t = damga("kopya", t)
+            with bolge("cikarim", etiket):
+                logit = self.model(x)
+            t = damga("cikarim", t)
+            with bolge("son_isleme", etiket):
+                sonuc = son_isle_kotu(logit) if kotu_son else son_isle_iyi(logit)
+            damga("son_isleme", t)
+        return z, sonuc
+
+
+def jpeg_uret(adet, h=720, w=1280, tohum=0):
+    """Video karesine benzeyen yumuşak desen + gürültü; JPEG kalite 90."""
+    g = torch.Generator().manual_seed(tohum)
+    yy, xx = torch.meshgrid(torch.linspace(0, 1, h), torch.linspace(0, 1, w), indexing="ij")
+    cikti = []
+    for k in range(adet):
+        faz = 6.28 * k / adet
+        kanal = [torch.sin(8 * xx + faz + c) * torch.cos(5 * yy - c) for c in range(3)]
+        img = (torch.stack(kanal) * 0.5 + 0.5) * 200 + torch.rand(3, h, w, generator=g) * 55
+        cikti.append(encode_jpeg(img.clamp(0, 255).to(torch.uint8), quality=90))
+    return cikti
+
+
+# ---------------------------------------------------------------- 1. yüzdelik
+def bolum1():
+    print("=== 1. Yüzdelik yardımcısı ===")
+    ornek = [10, 11, 10, 12, 11, 10, 13, 11, 10, 48]          # elle örnekteki 10 istek (ms)
+    print("sıralı:", sorted(ornek))
+    print(f"ortalama={np.mean(ornek):.2f}")
+    for q in (50, 90, 95, 99):
+        print(f"p{q}: kendi={yuzdelik(ornek, q):.4f}  np.percentile={np.percentile(ornek, q):.4f}")
+    rng = np.random.default_rng(0)
+    en_buyuk = 0.0
+    for _ in range(200):
+        x = rng.lognormal(2.0, 0.5, size=rng.integers(2, 500))
+        for q in (1, 50, 95, 99, 99.9):
+            en_buyuk = max(en_buyuk, abs(yuzdelik(x, q) - np.percentile(x, q)))
+    print(f"200 rastgele örnekte en büyük |kendi - numpy| = {en_buyuk:.2e}  (eşik 1e-9) -&gt;",
+          "GEÇTİ" if en_buyuk &lt; 1e-9 else "KALDI")
+    # p99 tahmininin dağılımı: n küçükse kuyrukta çok az örnek var
+    gercek = math.exp(2.0 + 0.5 * 2.3263479)                  # lognormal p99 = exp(mu + sigma*z_0.99)
+    for n in (100, 1000, 10000):
+        tah = [yuzdelik(rng.lognormal(2.0, 0.5, size=n), 99) for _ in range(300)]
+        print(f"n={n:5d}: p99 tahmini ort={np.mean(tah):6.3f} std={np.std(tah):5.3f} "
+              f"(gerçek {gercek:.3f}); kuyruktaki örnek = {n * 0.01:.0f} +- {math.sqrt(n * 0.99 * 0.01):.3f}")
+
+
+# ---------------------------------------------------------------- 2. Little
+def bolum2():
+    print("\n=== 2. Little yasası ===")
+    # elle örnek (Şekil 2): dört istek, gözlem penceresi [0, 9] s
+    ag = np.array([0.5, 1.5, 2.0, 6.0])
+    dg = np.array([3.0, 4.5, 5.0, 8.0])
+    tt = np.linspace(0, 9, 900001)
+    Nt = ((tt[:, None] &gt;= ag) &amp; (tt[:, None] &lt; dg)).sum(1)
+    print(f"elle örnek: W={dg - ag}, toplam W={np.sum(dg - ag):.2f}, alan (sayısal)={np.trapezoid(Nt, tt):.4f}, "
+          f"L={np.trapezoid(Nt, tt) / 9:.4f}, lambda*W_ort={4 / 9 * np.mean(dg - ag):.4f}")
+    print("tek sunuculu FIFO kuyruk benzetimi:")
+    rng = np.random.default_rng(0)
+    n = 20000
+    lam_gelis = 150.0                                          # istek/s
+    gelis = np.cumsum(rng.exponential(1 / lam_gelis, n))      # Poisson gelişler
+    hizmet = 0.005 + rng.exponential(0.001, n)                # 5 ms sabit + üstel 1 ms (ort. 6 ms)
+    bitis = np.empty(n)
+    serbest = 0.0
+    for i in range(n):                                         # FIFO: sunucu boşalınca başla
+        bas = max(gelis[i], serbest)
+        bitis[i] = bas + hizmet[i]
+        serbest = bitis[i]
+    W = bitis - gelis
+    T = bitis[-1]                                              # [0, T]: başta ve sonda sistem boş
+    # N(t) alanı: olayları sırala, her aralıkta N sabit
+    olay = np.concatenate([np.stack([gelis, np.ones(n)], 1), np.stack([bitis, -np.ones(n)], 1)])
+    olay = olay[np.lexsort((olay[:, 1], olay[:, 0]))]
+    N = np.cumsum(olay[:, 1])
+    alan = np.sum(N[:-1] * np.diff(olay[:, 0])) + N[-1] * (T - olay[-1, 0])
+    L = alan / T
+    lam = n / T
+    print(f"T={T:.3f} s, lambda=n/T={lam:.3f} istek/s, W_ort={W.mean() * 1e3:.4f} ms")
+    print(f"L (zaman ortalaması) = {L:.6f};  lambda*W = {lam * W.mean():.6f};  "
+          f"göreli fark = {abs(L - lam * W.mean()) / L:.2e} (eşik 1e-9) -&gt;",
+          "GEÇTİ" if abs(L - lam * W.mean()) / L &lt; 1e-9 else "KALDI")
+    print(f"doluluk rho = lambda*E[S] = {lam * hizmet.mean():.3f}; W p50={yuzdelik(W, 50) * 1e3:.2f} "
+          f"p99={yuzdelik(W, 99) * 1e3:.2f} ms (hizmet ort. {hizmet.mean() * 1e3:.2f} ms)")
+
+
+# ---------------------------------------------------------------- 3. rapor
+def bolum3():
+    print("\n=== 3. Donanım ve sürüm ===")
+    p = torch.cuda.get_device_properties(0)
+    surucu = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                            capture_output=True, text=True).stdout.strip()
+    print(f"GPU: {p.name}, {p.total_memory / 2**30:.1f} GiB, SM sayısı {p.multi_processor_count}, "
+          f"hesap yeteneği {p.major}.{p.minor}, sürücü {surucu}")
+    print(f"CPU: {platform.processor()}, mantıksal çekirdek {os.cpu_count()}, "
+          f"torch iş parçacığı {torch.get_num_threads()}")
+    print(f"İS: {platform.system()} {platform.release()}; Python {platform.python_version()}; "
+          f"torch {torch.__version__}; torchvision {torchvision.__version__}; "
+          f"CUDA (torch) {torch.version.cuda}; cuDNN {torch.backends.cudnn.version()}")
+    print("nvidia-smi (başta):", smi())
+
+
+# ---------------------------------------------------------------- 4. uçtan uca hat
+def bolum4(model, hat):
+    print("\n=== 4. ResNet-50 uçtan uca hat (batch 1, FP32, 1280x720 JPEG) ===")
+    sonuc = {}
+    # 4.0 CPU iş parçacığı sayısı: makine başka işlerle doluyken aşırı abonelik
+    img = decode_jpeg(hat.jpegler[0])
+    varsayilan = torch.get_num_threads()
+    for n_is in (varsayilan, 1):
+        torch.set_num_threads(n_is)
+        s = olc(lambda: on_isle_cpu(img), isinma=5, tekrar=40)
+        print(f"CPU ön işleme, {n_is} iş parçacığı: p50={yuzdelik(s, 50):.3f} ms p95={yuzdelik(s, 95):.3f} ms")
+    print(f"makine yükü: CPU %{psutil.cpu_percent(interval=1.0):.0f}, süreç sayısı {len(psutil.pids())}; "
+          "bundan sonra torch iş parçacığı = 1")
+    # 4a. ısınma: taze modelin ilk 30 çağrısı (yalnız çıkarım, girdi GPU'da)
+    x = torch.randn(1, 3, 224, 224, device=CIHAZ)
+    ilk = []
+    with torch.inference_mode():
+        for _ in range(30):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            model(x)
+            torch.cuda.synchronize()
+            ilk.append((time.perf_counter() - t0) * 1e3)
+    print("ilk 5 çağrı (ms):", " ".join(f"{v:.2f}" for v in ilk[:5]),
+          f"| 21-30. çağrıların medyanı {np.median(ilk[20:]):.2f} ms")
+    sonuc["ilk"] = ilk
+
+    # 4b. aşama dökümü: her aşamadan sonra sync (ölçüm için; hattı yavaşlatır)
+    for _ in range(20):
+        hat.adim(ayrinti=True)
+    asama = {k: [] for k in ("kod_cozme", "on_isleme", "kopya", "cikarim", "son_isleme")}
+    for _ in range(300):
+        z, _s = hat.adim(ayrinti=True)
+        for k, v in z.items():
+            asama[k].append(v)
+    print("aşama dökümü (her aşamadan sonra synchronize; ms):")
+    for k, v in asama.items():
+        ozet_yaz("  " + k, ozet(v))
+    toplam_medyan = sum(np.median(v) for v in asama.values())
+    sonuc["asama"] = asama
+
+    # 4c. uçtan uca: ara sync yok
+    e2e = olc(lambda: hat.adim(), isinma=20, tekrar=1000)
+    o = ozet(e2e)
+    ozet_yaz("uçtan uca (ara sync yok)", o)
+    print(f"aşama medyanları toplamı {toplam_medyan:.3f} ms; uçtan uca p50 {o['p50']:.3f} ms; "
+          f"oran {toplam_medyan / o['p50']:.3f}")
+    print(f"ortalama p50'den %{100 * (o['ort'] / o['p50'] - 1):.1f} büyük; p99/p50 = {o['p99'] / o['p50']:.2f}")
+    sonuc["e2e"] = e2e
+
+    # 4d. batch: gecikme ve verim (yalnız çıkarım)
+    # X: pencerede biten görüntü / pencere süresi (çağrılar arası boşluk dahil); W: her çağrının kendi süresi.
+    # X*W_ort = B * (GPU çağrısının pencere içindeki payı): B'ye eşitliği tanım değil, ölçüm sonucudur.
+    print("batch taraması (yalnız çıkarım, girdi GPU'da; 20 ısınma, 100 tekrar):")
+    batch = []
+    with torch.inference_mode():
+        for B in (1, 4, 16, 32):
+            xb = torch.randn(B, 3, 224, 224, device=CIHAZ)
+            for _ in range(20):
+                model(xb)
+            torch.cuda.synchronize()
+            s = []
+            p0 = time.perf_counter()
+            for _ in range(100):
+                t0 = time.perf_counter()
+                model(xb)
+                torch.cuda.synchronize()
+                s.append((time.perf_counter() - t0) * 1e3)
+            pencere = time.perf_counter() - p0
+            ob = ozet(s)
+            verim = B / (ob["p50"] / 1e3)
+            X = 100 * B / pencere
+            batch.append((B, ob["p50"], ob["p99"], verim))
+            print(f"  B={B:2d}: p50={ob['p50']:7.3f} ms p99={ob['p99']:7.3f} ms verim B/p50={verim:7.1f} görüntü/s | "
+                  f"pencere X={X:7.1f}/s W_ort={ob['ort']:6.3f} ms X*W_ort={X * ob['ort'] / 1e3:6.3f} (B={B})")
+    print(f"tepe GPU belleği (şimdiye dek): {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB")
+    sonuc["batch"] = batch
+
+    # 4e. sürekli yük: 12 s batch 32, her saniye saat ve sıcaklık
+    print("sürekli yük (B=32, 12 s; her satır 1 s):")
+    xb = torch.randn(32, 3, 224, 224, device=CIHAZ)
+    with torch.inference_mode():
+        for s in range(12):
+            t0 = time.perf_counter()
+            adet = 0
+            while time.perf_counter() - t0 &lt; 1.0:
+                model(xb)
+                adet += 1
+                if adet % 8 == 0:
+                    torch.cuda.synchronize()
+            torch.cuda.synchronize()
+            gecen = time.perf_counter() - t0
+            d = smi()
+            if s in (0, 1, 2, 5, 8, 11):
+                print(f"  s={s:2d}: {adet * 32 / gecen:7.1f} görüntü/s | SM {d['sm_mhz']} MHz, "
+                      f"{d['sic_c']} C, {d['guc_w']} W, kullanım %{d['kullanim']}")
+    return sonuc
+
+
+# ---------------------------------------------------------------- 5. NVTX ve nsys
+def bolum5(hat):
+    print("\n=== 5. NVTX yükü (GPU ön işlemeli hat; etiketsiz ve NVTX'li istekler sırayla) ===")
+    tur = {"yok": [], "nvtx": []}
+    for _ in range(10):
+        hat.adim(etiket="nvtx", gpu_on=True)
+    for _ in range(400):                                        # ABAB: yavaş kaymalar iki tarafa eşit düşer
+        for et in ("yok", "nvtx"):
+            t0 = time.perf_counter()
+            hat.adim(etiket=et, gpu_on=True)
+            tur[et].append((time.perf_counter() - t0) * 1e3)
+    p_yok, p_nvtx = yuzdelik(tur["yok"], 50), yuzdelik(tur["nvtx"], 50)
+    print(f"p50 etiketsiz {p_yok:.3f} ms, NVTX ile {p_nvtx:.3f} ms, fark %{100 * (p_nvtx / p_yok - 1):+.2f}")
+    # tek bir NVTX push/pop çiftinin süresi
+    t0 = time.perf_counter()
+    for _ in range(100000):
+        torch.cuda.nvtx.range_push("x")
+        torch.cuda.nvtx.range_pop()
+    print(f"bir range_push+range_pop (araç bağlı değil): {(time.perf_counter() - t0) * 1e6 / 100000:.3f} us")
+
+
+def nsys_kipi(hat):
+    """nsys --capture-range=cudaProfilerApi ile kullanılır: yalnız start/stop arası kaydedilir."""
+    for _ in range(30):
+        hat.adim()                                              # ısınma pencere dışında
+    torch.cuda.synchronize()
+    torch.cuda.profiler.start()                                 # cudaProfilerStart
+    for i in range(20):
+        with torch.cuda.nvtx.range(f"istek_{i}"):
+            hat.adim()
+    torch.cuda.synchronize()
+    torch.cuda.profiler.stop()                                  # cudaProfilerStop
+    print("nsys kipi: 20 istek cudaProfilerStart/Stop arasında işlendi.")
+
+
+# ---------------------------------------------------------------- 6. PyTorch profiler
+def iz_profili(hat, aktif, kotu_son=False, yigin=False, bellek=True, gpu_on=False):
+    """schedule(wait=1, warmup=2, active=aktif). Döner: prof, iz yolu, aktif adım süreleri."""
+    yol = Path(tempfile.gettempdir()) / f"0005_iz_{aktif}_{int(kotu_son)}_{int(yigin)}.json"
+    sureler = []
+
+    def hazir(p):
+        p.export_chrome_trace(str(yol))
+
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                 schedule=schedule(wait=1, warmup=2, active=aktif, repeat=1),
+                 on_trace_ready=hazir, record_shapes=True, profile_memory=bellek,
+                 with_stack=yigin) as prof:
+        for adim_no in range(1 + 2 + aktif):
+            t0 = time.perf_counter()
+            hat.adim(etiket="ikisi", kotu_son=kotu_son, gpu_on=gpu_on)
+            if adim_no &gt;= 3:
+                sureler.append((time.perf_counter() - t0) * 1e3)
+            prof.step()
+    return prof, yol, sureler
+
+
+def iz_oku(yol):
+    with open(yol, encoding="utf-8") as f:
+        ev = json.load(f)["traceEvents"]
+    return [e for e in ev if e.get("ph") == "X"]
+
+
+def birlesim(araliklar):
+    """Aralıkların birleşiminin toplam uzunluğu."""
+    toplam, son = 0.0, -1e30
+    for a, b in sorted(araliklar):
+        if b &lt;= son:
+            continue
+        toplam += b - max(a, son)
+        son = b
+    return toplam
+
+
+def bolum6(hat):
+    print("\n=== 6. PyTorch profiler (wait=1, warmup=2, active=5; kötü son işleme ile) ===")
+    sch = schedule(wait=1, warmup=2, active=5, repeat=1)
+    print("schedule eylemleri:", [sch(i).name for i in range(9)])
+    prof, yol, _ = iz_profili(hat, aktif=5, kotu_son=True)
+    ka = prof.key_averages()
+    print(ka.table(sort_by="cuda_time_total", row_limit=12, max_name_column_width=34))
+    print("bellek tablosu (self_cuda_memory_usage, ilk 6):")
+    print(ka.table(sort_by="self_cuda_memory_usage", row_limit=6, max_name_column_width=34))
+
+    ev = iz_oku(yol)
+    kat = {}
+    for e in ev:
+        kat[e.get("cat", "?")] = kat.get(e.get("cat", "?"), 0) + 1
+    print("iz olay sayıları:", dict(sorted(kat.items())))
+    print(f"iz dosyası: {os.path.getsize(yol) / 2**20:.2f} MiB")
+
+    # son ProfilerStep penceresini al
+    adimlar = sorted([e for e in ev if e["name"].startswith("ProfilerStep#")], key=lambda e: e["ts"])
+    a = adimlar[-1]
+    t0, t1 = a["ts"], a["ts"] + a["dur"]
+    icinde = lambda e: e["ts"] &gt;= t0 and e["ts"] &lt; t1
+    cekirdek = [e for e in ev if e.get("cat") == "kernel" and icinde(e)]
+    kopya = [e for e in ev if e.get("cat") in ("gpu_memcpy", "gpu_memset") and icinde(e)]
+    api = [e for e in ev if e.get("cat") in ("cuda_runtime", "cuda_driver") and icinde(e)]
+    bolgeler = [e for e in ev if e.get("cat") == "user_annotation" and icinde(e)
+                and not e["name"].startswith("ProfilerStep")]
+    gpu_mesgul = birlesim([(e["ts"], e["ts"] + e["dur"]) for e in cekirdek + kopya])
+    kucuk = [e for e in cekirdek if e["dur"] &lt; 5.0]
+    print(f"son adım: {a['dur'] / 1e3:.3f} ms; çekirdek {len(cekirdek)} (5 us altı {len(kucuk)}), "
+          f"kopya {len(kopya)}, CUDA API çağrısı {len(api)}")
+    print(f"GPU meşgul {gpu_mesgul / 1e3:.3f} ms -&gt; GPU doluluk oranı %{100 * gpu_mesgul / a['dur']:.1f}")
+    for b in sorted(bolgeler, key=lambda e: e["ts"]):
+        print(f"  bölge {b['name']:&lt;11s} CPU {b['dur'] / 1e3:7.3f} ms")
+    senk = [e for e in api if "Synchronize" in e["name"] or e["name"].startswith("cudaMemcpy")]
+    for e in sorted(senk, key=lambda e: -e["dur"])[:3]:
+        print(f"  eşzamanlama adayı: {e['name']} {e['dur'] / 1e3:.3f} ms")
+    # en uzun GPU boşluğu
+    gpu = sorted([(e["ts"], e["ts"] + e["dur"]) for e in cekirdek + kopya])
+    bosluk = [(gpu[0][0] - t0, t0, gpu[0][0])]
+    son = gpu[0][1]
+    for s, b in gpu[1:]:
+        if s &gt; son:
+            bosluk.append((s - son, son, s))
+        son = max(son, b)
+    bosluk.sort(reverse=True)
+    print(f"  en uzun GPU boşluğu {bosluk[0][0] / 1e3:.3f} ms (adım başından {(bosluk[0][1] - t0) / 1e3:.3f} ms sonra)")
+    ciz_zaman(t0, t1, bolgeler, api, cekirdek, kopya, bosluk[0])
+
+    # küçük çekirdek yığını: kötü ve iyi son işleme
+    logit = torch.randn(1, 1000, device=CIHAZ)
+    with torch.inference_mode():
+        d1, s1 = son_isle_iyi(logit)
+        d2, s2 = son_isle_kotu(logit)
+        print(f"son işleme eşdeğerliği: sınıflar aynı={torch.equal(s1, s2)}, "
+              f"en büyük olasılık farkı={(d1 - d2).abs().max().item():.2e} (eşik 1e-6) -&gt;",
+              "GEÇTİ" if torch.equal(s1, s2) and (d1 - d2).abs().max().item() &lt; 1e-6 else "KALDI")
+        i = ozet(olc(lambda: son_isle_iyi(logit), 20, 300))
+        k = ozet(olc(lambda: son_isle_kotu(logit), 20, 300))
+    print(f"son işleme p50: vektörel {i['p50']:.3f} ms, sınıf sınıf {k['p50']:.3f} ms "
+          f"({k['p50'] / i['p50']:.1f} kat)")
+    os.remove(yol)
+
+
+def ciz_zaman(t0, t1, bolgeler, api, cekirdek, kopya, bosluk):
+    fig, (ax, az) = plt.subplots(2, 1, figsize=(11, 6.4), gridspec_kw={"height_ratios": [3.6, 2.2]})
+    satir = {"CPU: NVTX/record_function": 3, "CPU: CUDA API": 2, "GPU: çekirdek": 1, "GPU: kopya": 0}
+    renk = {"kod_cozme": "#7a3fb5", "on_isleme": "#c2571a", "kopya": "#b3261e",
+            "cikarim": "#1f5fbf", "son_isleme": "#1a7f37"}
+    for b in bolgeler:
+        ax.broken_barh([((b["ts"] - t0) / 1e3, b["dur"] / 1e3)], (3 - 0.35, 0.7),
+                       color=renk.get(b["name"], "gray"), alpha=0.85)
+        dar = b["dur"] / (t1 - t0) &lt; 0.08
+        ax.text((b["ts"] - t0 + b["dur"] / 2) / 1e3, 3.5 if dar else 3, b["name"], ha="center",
+                va="center", fontsize=7, color="black" if dar else "white")
+    for e in api:
+        senk = "Synchronize" in e["name"] or e["name"].startswith("cudaMemcpy")
+        ax.broken_barh([((e["ts"] - t0) / 1e3, max(e["dur"], 2) / 1e3)], (2 - 0.3, 0.6),
+                       color="#b3261e" if senk else "#5c6570")
+    for e in cekirdek:
+        ax.broken_barh([((e["ts"] - t0) / 1e3, max(e["dur"], 2) / 1e3)], (1 - 0.3, 0.6), color="#1f5fbf")
+    for e in kopya:
+        ax.broken_barh([((e["ts"] - t0) / 1e3, max(e["dur"], 2) / 1e3)], (0 - 0.3, 0.6), color="#b3261e")
+    ax.axvspan((bosluk[1] - t0) / 1e3, (bosluk[2] - t0) / 1e3, color="#8a5a00", alpha=0.12)
+    ax.text((bosluk[1] + bosluk[2] - 2 * t0) / 2e3, 1.55, f"GPU boşluğu {bosluk[0] / 1e3:.1f} ms",
+            ha="center", fontsize=8, color="#8a5a00")
+    ax.set_yticks(list(satir.values()))
+    ax.set_yticklabels(list(satir.keys()), fontsize=8)
+    ax.set_xlim(0, (t1 - t0) / 1e3)
+    ax.set_ylim(-0.6, 3.8)
+    ax.set_xlabel("adım başından süre (ms)")
+    ax.set_title("PyTorch profiler izinden zaman çizelgesi (tek istek, kötü son işleme; çubuklar en az 2 us)",
+                 fontsize=10)
+    ax.grid(axis="x", alpha=0.3)
+    # alt panel: son_isleme ortasından 0,5 ms, gerçek süreyle (en az genişlik yok)
+    son = [b for b in bolgeler if b["name"] == "son_isleme"][0]
+    z0 = son["ts"] + son["dur"] / 3
+    z1 = z0 + 500.0
+    zk = [e for e in cekirdek if e["ts"] &lt; z1 and e["ts"] + e["dur"] &gt; z0]
+    za = [e for e in api if e["ts"] &lt; z1 and e["ts"] + e["dur"] &gt; z0]
+    for e in za:
+        az.broken_barh([((e["ts"] - z0) / 1e3, e["dur"] / 1e3)], (1 - 0.3, 0.6), color="#5c6570")
+    for e in zk:
+        az.broken_barh([((e["ts"] - z0) / 1e3, e["dur"] / 1e3)], (0 - 0.3, 0.6), color="#1f5fbf")
+    mesgul = birlesim([(max(e["ts"], z0), min(e["ts"] + e["dur"], z1)) for e in zk])
+    ax.axvspan((z0 - t0) / 1e3, (z1 - t0) / 1e3, ymin=0, ymax=1, fill=False, ec="black", lw=1)
+    az.set_yticks([1, 0])
+    az.set_yticklabels(["CPU: CUDA API", "GPU: çekirdek"], fontsize=8)
+    az.set_xlim(0, 0.5)
+    az.set_ylim(-0.6, 1.6)
+    az.set_xlabel(f"yakınlaştırma: son_isleme içinden 0,5 ms (adım başından {(z0 - t0) / 1e3:.2f} ms sonra), gerçek süre")
+    az.set_title(f"Yakınlaştırma: bu dilimde {len(zk)} çekirdek, GPU meşgul %{100 * mesgul / (z1 - z0):.0f}",
+                 fontsize=10)
+    az.grid(axis="x", alpha=0.3)
+    print(f"  Şekil 5 yakınlaştırma: {len(zk)} çekirdek, GPU meşgul %{100 * mesgul / (z1 - z0):.1f} (0,5 ms dilim)")
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0005_zaman_cizelgesi.png", dpi=130)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- 7. profilci yükü
+def bolum7(hat):
+    print("\n=== 7. Profilcinin yükü (GPU ön işlemeli hat) ===")
+    surec = psutil.Process()
+    satirlar = []
+    for aktif, yigin, bellek in ((5, False, True), (20, False, False), (20, False, True),
+                                 (20, True, True), (80, False, True)):
+        taban = yuzdelik(olc(lambda: hat.adim(gpu_on=True), 10, 100), 50)   # her yapılandırmanın hemen öncesi
+        torch.cuda.reset_peak_memory_stats()
+        rss0 = surec.memory_info().rss
+        prof, yol, sure = iz_profili(hat, aktif, yigin=yigin, bellek=bellek, gpu_on=True)
+        rss1 = surec.memory_info().rss
+        boyut = os.path.getsize(yol) / 2**20
+        olay = len(iz_oku(yol))
+        satirlar.append((aktif, yigin, bellek, taban, yuzdelik(sure, 50), (rss1 - rss0) / 2**20, boyut,
+                         olay, torch.cuda.max_memory_allocated() / 2**20))
+        del prof
+        os.remove(yol)
+    print("aktif  yığın  bellek  taban p50  profilli p50  yük%   RSS artışı(MiB)  iz(MiB)    olay  tepe GPU(MiB)")
+    for a, y, b, t, p, r, sz, o, g in satirlar:
+        print(f"{a:5d}  {str(y):5s}  {str(b):6s}  {t:9.3f}  {p:12.3f}  {100 * (p / t - 1):+5.0f}  "
+              f"{r:15.1f}  {sz:7.2f}  {o:6d}  {g:12.0f}")
+    a5, a80 = satirlar[0], satirlar[4]
+    print(f"iz boyutu adım başına: active=5 -&gt; {a5[6] / 5:.3f} MiB, active=80 -&gt; {a80[6] / 80:.3f} MiB")
+
+
+# ---------------------------------------------------------------- 8. darboğaz
+SINIF = {"kod_cozme": "veri yükleme", "on_isleme": "CPU ön işleme", "kopya": "aktarım",
+         "cikarim": "GPU hesabı", "son_isleme": "GPU hesabı"}
+MUDAHALE = {"veri yükleme": "kod çözmeyi GPU'ya (nvJPEG/NVDEC) ya da ayrı iş parçacığına al; önden oku",
+            "CPU ön işleme": "ön işlemeyi GPU'ya taşı; uint8 kopyala, GPU'da yeniden boyutla",
+            "aktarım": "pinned bellek + non_blocking; uint8 gönder; kopyayı hesapla örtüştür",
+            "GPU hesabı": "FP16/INT8, batch, TensorRT, CUDA Graphs; küçük çekirdekleri kaynaştır"}
+
+
+def siniflandir(asama_ms, gpu_on=False):
+    pay = {}
+    for k, v in asama_ms.items():
+        sinif = "GPU hesabı" if (gpu_on and k == "on_isleme") else SINIF[k]   # GPU'da çalışan ön işleme
+        pay[sinif] = pay.get(sinif, 0.0) + v
+    toplam = sum(pay.values())
+    bas = max(pay, key=pay.get)
+    return {k: v / toplam for k, v in pay.items()}, bas
+
+
+def bolum8(hat):
+    print("\n=== 8. Darboğaz sınıflandırma ve ilk müdahale ===")
+    for ad, gpu_on in (("CPU ön işleme", False), ("GPU ön işleme", True)):
+        for _ in range(20):
+            hat.adim(ayrinti=True, gpu_on=gpu_on)
+        top = {}
+        for _ in range(200):
+            z, _s = hat.adim(ayrinti=True, gpu_on=gpu_on)
+            for k, v in z.items():
+                top.setdefault(k, []).append(v)
+        med = {k: float(np.median(v)) for k, v in top.items()}
+        pay, bas = siniflandir(med, gpu_on)
+        print(f"[{ad}] aşama medyanları (ms): " + ", ".join(f"{k}={v:.3f}" for k, v in med.items()))
+        print("   paylar: " + ", ".join(f"{k} %{100 * v:.1f}" for k, v in pay.items()))
+        print(f"   baskın: {bas} -&gt; ilk müdahale: {MUDAHALE[bas]}")
+    ta, tb = [], []
+    for _ in range(500):                                        # ABAB: iki yol sırayla
+        for liste, g in ((ta, False), (tb, True)):
+            t0 = time.perf_counter()
+            hat.adim(gpu_on=g)
+            liste.append((time.perf_counter() - t0) * 1e3)
+    a, b = ozet(ta), ozet(tb)
+    ozet_yaz("uçtan uca CPU ön işleme", a)
+    ozet_yaz("uçtan uca GPU ön işleme", b)
+    # iki yolun girdisi aynı mı? (aynı JPEG, iki ön işleme)
+    img = decode_jpeg(hat.jpegler[0])
+    with torch.inference_mode():
+        xc = on_isle_cpu(img).to(CIHAZ)
+        xg = on_isle_gpu(img.to(CIHAZ), hat.ort_g, hat.ss_g)
+    fark = (xc - xg).abs().max().item()
+    print(f"CPU ve GPU ön işleme en büyük fark = {fark:.2e} (eşik 1e-3) -&gt;", "GEÇTİ" if fark &lt; 1e-3 else "KALDI")
+    print(f"p50 hızlanma {a['p50'] / b['p50']:.2f} kat; p99 {a['p99']:.3f} -&gt; {b['p99']:.3f} ms")
+    return a, b
+
+
+def ciz_olcum(s4):
+    fig, ax = plt.subplots(1, 3, figsize=(13, 3.8))
+    ax[0].plot(range(1, 31), s4["ilk"], "o-", ms=3, color="#1f5fbf")
+    ax[0].set_yscale("log")
+    ax[0].set_xlabel("çağrı sırası")
+    ax[0].set_ylabel("gecikme (ms, log)")
+    ax[0].set_title("Isınma: taze ResNet-50, B=1", fontsize=10)
+    ax[0].grid(alpha=0.3)
+    e = np.asarray(s4["e2e"])
+    ax[1].hist(e, bins=80, color="#9aa4af")
+    o = ozet(e)
+    for ad, d, r in (("p50", o["p50"], "#1a7f37"), ("ort", o["ort"], "#7a3fb5"),
+                     ("p95", o["p95"], "#c2571a"), ("p99", o["p99"], "#b3261e")):
+        ax[1].axvline(d, color=r, lw=1.5, label=f"{ad} {d:.2f}")
+    ax[1].set_yscale("log")
+    ax[1].set_xlabel("uçtan uca gecikme (ms)")
+    ax[1].set_title("1000 istek, uçtan uca", fontsize=10)
+    ax[1].legend(fontsize=8)
+    ax[2].plot([b[1] for b in s4["batch"]], [b[3] for b in s4["batch"]], "o-", color="#c2571a")
+    for b in s4["batch"]:
+        ax[2].annotate(f"B={b[0]}", (b[1], b[3]), textcoords="offset points", xytext=(5, -10), fontsize=8)
+    ax[2].set_xlabel("p50 gecikme (ms)")
+    ax[2].set_ylabel("verim (görüntü/s)")
+    ax[2].set_title("Batch: gecikme ve verim", fontsize=10)
+    ax[2].grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0005_olcum.png", dpi=130)
+    plt.close(fig)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--nsys", action="store_true", help="yalnız nsys penceresini çalıştır")
+    arg = ap.parse_args()
+    torch.manual_seed(0)
+    torch.backends.cudnn.benchmark = True
+    CIKTI.mkdir(exist_ok=True)
+    model = torchvision.models.resnet50(weights=None).eval().to(CIHAZ)   # ağırlık değeri süreyi değiştirmez
+    hat = Hat(model, jpeg_uret(16))
+    if arg.nsys:
+        nsys_kipi(hat)
+        return
+    bolum1()
+    bolum2()
+    bolum3()
+    s4 = bolum4(model, hat)
+    ciz_olcum(s4)
+    bolum5(hat)
+    bolum6(hat)
+    tepe = torch.cuda.max_memory_allocated()            # bolum7 tepe sayacını sıfırlar; önce sakla
+    bolum7(hat)
+    bolum8(hat)
+    tepe = max(tepe, torch.cuda.max_memory_allocated())
+    print("\nnvidia-smi (sonda):", smi())
+    print(f"tepe GPU belleği (bütün betik): {tepe / 2**20:.0f} MiB")
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+  <p><strong>Çıktı</strong> (bu makinede; RTX 5070 Ti canlı bir uygulamayla paylaşımlı; CPU başka işlerle yüklü). Kineto'nun stderr'e bastığı <code>profiler_start</code>/<code>profiler_stop</code> satırları ayrı akışta olduğu için burada yok.</p>
+<pre class="cikti"><code>=== 1. Yüzdelik yardımcısı ===
+sıralı: [10, 10, 10, 10, 11, 11, 11, 12, 13, 48]
+ortalama=14.60
+p50: kendi=11.0000  np.percentile=11.0000
+p90: kendi=16.5000  np.percentile=16.5000
+p95: kendi=32.2500  np.percentile=32.2500
+p99: kendi=44.8500  np.percentile=44.8500
+200 rastgele örnekte en büyük |kendi - numpy| = 1.48e-12  (eşik 1e-9) -&gt; GEÇTİ
+n=  100: p99 tahmini ort=22.131 std=3.626 (gerçek 23.646); kuyruktaki örnek = 1 +- 0.995
+n= 1000: p99 tahmini ort=23.436 std=1.268 (gerçek 23.646); kuyruktaki örnek = 10 +- 3.146
+n=10000: p99 tahmini ort=23.663 std=0.415 (gerçek 23.646); kuyruktaki örnek = 100 +- 9.950
+
+=== 2. Little yasası ===
+elle örnek: W=[2.5 3.  3.  2. ], toplam W=10.50, alan (sayısal)=10.5000, L=1.1667, lambda*W_ort=1.1667
+tek sunuculu FIFO kuyruk benzetimi:
+T=132.436 s, lambda=n/T=151.016 istek/s, W_ort=34.0005 ms
+L (zaman ortalaması) = 5.134636;  lambda*W = 5.134636;  göreli fark = 0.00e+00 (eşik 1e-9) -&gt; GEÇTİ
+doluluk rho = lambda*E[S] = 0.907; W p50=25.27 p99=125.45 ms (hizmet ort. 6.01 ms)
+
+=== 3. Donanım ve sürüm ===
+GPU: NVIDIA GeForce RTX 5070 Ti, 15.9 GiB, SM sayısı 70, hesap yeteneği 12.0, sürücü 621.14
+CPU: AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD, mantıksal çekirdek 16, torch iş parçacığı 8
+İS: Windows 11; Python 3.12.10; torch 2.15.0+cu132; torchvision 0.29.2+cu132; CUDA (torch) 13.2; cuDNN 92600
+nvidia-smi (başta): {'sm_mhz': '2887', 'mem_mhz': '13801', 'sic_c': '47.90', 'guc_w': '83.21', 'bellek_mib': '6004', 'kullanim': '52'}
+
+=== 4. ResNet-50 uçtan uca hat (batch 1, FP32, 1280x720 JPEG) ===
+CPU ön işleme, 8 iş parçacığı: p50=2.338 ms p95=11.642 ms
+CPU ön işleme, 1 iş parçacığı: p50=6.788 ms p95=9.089 ms
+makine yükü: CPU %100, süreç sayısı 654; bundan sonra torch iş parçacığı = 1
+ilk 5 çağrı (ms): 3137.64 6.94 8.82 6.70 7.65 | 21-30. çağrıların medyanı 7.33 ms
+aşama dökümü (her aşamadan sonra synchronize; ms):
+  kod_cozme                n= 300 ort=  4.436 std= 0.592 p50=  4.333 p95=  5.305 p99=  7.038 max=  9.503
+  on_isleme                n= 300 ort=  8.244 std= 1.312 p50=  8.069 p95= 10.505 p99= 12.277 max= 13.007
+  kopya                    n= 300 ort=  0.332 std= 0.121 p50=  0.302 p95=  0.500 p99=  0.778 max=  1.356
+  cikarim                  n= 300 ort=  8.003 std= 1.742 p50=  7.797 p95= 11.539 p99= 12.780 max= 16.151
+  son_isleme               n= 300 ort=  0.429 std= 0.249 p50=  0.361 p95=  0.826 p99=  1.503 max=  2.544
+uçtan uca (ara sync yok)   n=1000 ort= 20.775 std= 2.356 p50= 20.578 p95= 24.757 p99= 27.253 max= 31.970
+aşama medyanları toplamı 20.861 ms; uçtan uca p50 20.578 ms; oran 1.014
+ortalama p50'den %1.0 büyük; p99/p50 = 1.32
+batch taraması (yalnız çıkarım, girdi GPU'da; 20 ısınma, 100 tekrar):
+  B= 1: p50=  6.579 ms p99= 14.472 ms verim B/p50=  152.0 görüntü/s | pencere X=  142.8/s W_ort= 7.000 ms X*W_ort= 1.000 (B=1)
+  B= 4: p50=  8.247 ms p99= 15.186 ms verim B/p50=  485.0 görüntü/s | pencere X=  473.1/s W_ort= 8.454 ms X*W_ort= 3.999 (B=4)
+  B=16: p50= 12.986 ms p99= 15.580 ms verim B/p50= 1232.1 görüntü/s | pencere X= 1270.2/s W_ort=12.595 ms X*W_ort=15.998 (B=16)
+  B=32: p50= 22.966 ms p99= 27.326 ms verim B/p50= 1393.4 görüntü/s | pencere X= 1338.7/s W_ort=23.902 ms X*W_ort=31.998 (B=32)
+tepe GPU belleği (şimdiye dek): 2608 MiB
+sürekli yük (B=32, 12 s; her satır 1 s):
+  s= 0:  1343.6 görüntü/s | SM 2857 MHz, 57.70 C, 225.69 W, kullanım %95
+  s= 1:  1346.0 görüntü/s | SM 2857 MHz, 57.87 C, 217.90 W, kullanım %96
+  s= 2:  1346.4 görüntü/s | SM 2857 MHz, 58.64 C, 212.85 W, kullanım %95
+  s= 5:  1345.3 görüntü/s | SM 2857 MHz, 59.55 C, 220.06 W, kullanım %97
+  s= 8:  1351.0 görüntü/s | SM 2857 MHz, 59.30 C, 221.43 W, kullanım %95
+  s=11:  1350.6 görüntü/s | SM 2857 MHz, 59.81 C, 219.38 W, kullanım %95
+
+=== 5. NVTX yükü (GPU ön işlemeli hat; etiketsiz ve NVTX'li istekler sırayla) ===
+p50 etiketsiz 13.239 ms, NVTX ile 13.209 ms, fark %-0.23
+bir range_push+range_pop (araç bağlı değil): 0.432 us
+
+=== 6. PyTorch profiler (wait=1, warmup=2, active=5; kötü son işleme ile) ===
+schedule eylemleri: ['NONE', 'WARMUP', 'WARMUP', 'RECORD', 'RECORD', 'RECORD', 'RECORD', 'RECORD_AND_SAVE', 'NONE']
+----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                              Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg       CPU Mem  Self CPU Mem      CUDA Mem  Self CUDA Mem    # of Calls  
+----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                           cikarim         0.00%       0.000us         0.00%       0.000us       0.000us      91.836ms       718.74%      91.836ms      18.367ms           0 B           0 B           0 B           0 B             5  
+                        son_isleme         0.00%       0.000us         0.00%       0.000us       0.000us      78.437ms       613.87%      78.437ms      15.687ms           0 B           0 B           0 B           0 B             5  
+                     ProfilerStep*         2.79%       7.635ms       100.00%     273.788ms      54.758ms       0.000us         0.00%      12.777ms       2.555ms           0 B     -13.18 MB           0 B      -2.89 MB             5  
+                           cikarim         7.37%      20.192ms        34.70%      95.005ms      19.001ms       0.000us         0.00%      10.526ms       2.105ms           0 B           0 B      20.00 KB    -458.30 MB             5  
+                      aten::conv2d         0.84%       2.308ms        13.22%      36.207ms     136.629us       0.000us         0.00%       9.311ms      35.134us           0 B           0 B     227.92 MB           0 B           265  
+                 aten::convolution         0.97%       2.664ms        12.38%      33.898ms     127.918us       0.000us         0.00%       9.311ms      35.134us           0 B           0 B     227.92 MB           0 B           265  
+                aten::_convolution         1.15%       3.146ms        11.41%      31.234ms     117.866us       0.000us         0.00%       9.311ms      35.134us           0 B           0 B     227.92 MB           0 B           265  
+           aten::cudnn_convolution         4.51%      12.342ms        10.26%      28.089ms     105.995us       9.311ms        72.87%       9.311ms      35.134us           0 B           0 B     227.92 MB     227.92 MB           265  
+_ZN5cudnn19engines_precompiled1...         0.00%       0.000us         0.00%       0.000us       0.000us       3.782ms        29.60%       3.782ms      11.459us           0 B           0 B           0 B           0 B           330  
+                        son_isleme         7.54%      20.654ms        29.79%      81.574ms      16.315ms       0.000us         0.00%       2.141ms     428.207us         300 B           0 B           0 B      -1.03 MB             5  
+_ZN17cutlass__5x_cudnn6KernelI6...         0.00%       0.000us         0.00%       0.000us       0.000us       1.865ms        14.60%       1.865ms      23.316us           0 B           0 B           0 B           0 B            80  
+_ZN17cutlass__5x_cudnn6KernelI6...         0.00%       0.000us         0.00%       0.000us       0.000us       1.138ms         8.91%       1.138ms      15.173us           0 B           0 B           0 B           0 B            75  
+----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 273.800ms
+Self CUDA time total: 12.777ms
+
+bellek tablosu (self_cuda_memory_usage, ilk 6):
+----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                              Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg       CPU Mem  Self CPU Mem      CUDA Mem  Self CUDA Mem    # of Calls  
+----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+           aten::cudnn_convolution         4.51%      12.342ms        10.26%      28.089ms     105.995us       9.311ms        72.87%       9.311ms      35.134us           0 B           0 B     227.92 MB     227.92 MB           265  
+                       aten::empty         1.58%       4.328ms         1.58%       4.328ms       3.864us       0.000us         0.00%       0.000us       0.000us      22.57 MB      22.57 MB     226.51 MB     226.51 MB          1120  
+     aten::max_pool2d_with_indices         0.07%     200.600us         0.12%     319.900us      63.980us      23.328us         0.18%      23.328us       4.666us           0 B           0 B      14.14 MB      14.14 MB             5  
+               aten::empty_strided         0.23%     621.700us         0.23%     621.700us      24.868us       0.000us         0.00%       0.000us       0.000us      52.73 MB      52.73 MB       2.87 MB       2.87 MB            25  
+                         aten::sub         3.21%       8.798ms         9.89%      27.092ms      26.958us       1.011ms         7.91%       1.011ms       1.006us       2.87 MB       2.87 MB     500.00 KB     500.00 KB          1005  
+                         aten::exp         3.07%       8.399ms         8.96%      24.525ms      24.525us       1.040ms         8.14%       1.040ms       1.040us           0 B           0 B     500.00 KB     500.00 KB          1000  
+----------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 273.800ms
+Self CUDA time total: 12.777ms
+
+iz olay sayıları: {'Trace': 1, 'cpu_op': 8325, 'cuda_runtime': 4856, 'gpu_memcpy': 15, 'gpu_user_annotation': 15, 'kernel': 3430, 'user_annotation': 30}
+iz dosyası: 11.59 MiB
+son adım: 49.566 ms; çekirdek 686 (5 us altı 611), kopya 3, CUDA API çağrısı 971
+GPU meşgul 2.423 ms -&gt; GPU doluluk oranı %4.9
+  bölge kod_cozme   CPU   4.641 ms
+  bölge on_isleme   CPU  11.921 ms
+  bölge kopya       CPU   0.533 ms
+  bölge cikarim     CPU  17.634 ms
+  bölge son_isleme  CPU  13.649 ms
+  eşzamanlama adayı: cudaMemcpyAsync 0.153 ms
+  eşzamanlama adayı: cudaMemcpyAsync 0.066 ms
+  eşzamanlama adayı: cudaStreamSynchronize 0.060 ms
+  en uzun GPU boşluğu 17.266 ms (adım başından 0.000 ms sonra)
+  Şekil 5 yakınlaştırma: 19 çekirdek, GPU meşgul %3.9 (0,5 ms dilim)
+son işleme eşdeğerliği: sınıflar aynı=True, en büyük olasılık farkı=0.00e+00 (eşik 1e-6) -&gt; GEÇTİ
+son işleme p50: vektörel 0.279 ms, sınıf sınıf 8.992 ms (32.2 kat)
+
+=== 7. Profilcinin yükü (GPU ön işlemeli hat) ===
+aktif  yığın  bellek  taban p50  profilli p50  yük%   RSS artışı(MiB)  iz(MiB)    olay  tepe GPU(MiB)
+    5  False  True       14.355        23.236    +62             36.0     5.50    8617           122
+   20  False  False      14.875        23.842    +60            162.5    19.71   34462           122
+   20  False  True       15.670        24.287    +55            120.6    22.01   34462           122
+   20  True   True       14.561        26.079    +79            218.4    37.84   80797           122
+   80  False  True       15.639        23.013    +47            744.7    88.14  137848           122
+iz boyutu adım başına: active=5 -&gt; 1.100 MiB, active=80 -&gt; 1.102 MiB
+
+=== 8. Darboğaz sınıflandırma ve ilk müdahale ===
+[CPU ön işleme] aşama medyanları (ms): kod_cozme=4.474, on_isleme=8.325, kopya=0.334, cikarim=9.618, son_isleme=0.446
+   paylar: veri yükleme %19.3, CPU ön işleme %35.9, aktarım %1.4, GPU hesabı %43.4
+   baskın: GPU hesabı -&gt; ilk müdahale: FP16/INT8, batch, TensorRT, CUDA Graphs; küçük çekirdekleri kaynaştır
+[GPU ön işleme] aşama medyanları (ms): kod_cozme=4.524, kopya=0.622, on_isleme=0.531, cikarim=8.919, son_isleme=0.413
+   paylar: veri yükleme %30.1, aktarım %4.1, GPU hesabı %65.7
+   baskın: GPU hesabı -&gt; ilk müdahale: FP16/INT8, batch, TensorRT, CUDA Graphs; küçük çekirdekleri kaynaştır
+uçtan uca CPU ön işleme    n= 500 ort= 25.168 std= 3.024 p50= 25.126 p95= 30.320 p99= 32.759 max= 40.526
+uçtan uca GPU ön işleme    n= 500 ort= 15.793 std= 2.219 p50= 15.664 p95= 19.633 p99= 21.236 max= 25.532
+CPU ve GPU ön işleme en büyük fark = 3.46e-06 (eşik 1e-3) -&gt; GEÇTİ
+p50 hızlanma 1.60 kat; p99 32.759 -&gt; 21.236 ms
+
+nvidia-smi (sonda): {'sm_mhz': '2887', 'mem_mhz': '13801', 'sic_c': '48.10', 'guc_w': '99.14', 'bellek_mib': '6579', 'kullanim': '66'}
+tepe GPU belleği (bütün betik): 2608 MiB</code></pre>
+  <div class="kutu uyari"><span class="etiket">Ölçüm ortamı notu</span>Bu çalıştırma sırasında CPU %100 yüklüydü (654 süreç; başka betikler ve canlı bir uygulama). GPU da canlı bir uygulamayla ve öteki GPU işleriyle paylaşımlıydı. Bu yüzden sayılar gürültülüdür ve bir çalıştırmadan ötekine değişir. CPU ön işleme bu yüke en duyarlı aşamadır. Nedeni 4.0 satırındadır: PyTorch'un CPU işlemleri varsayılan 8 iş parçacığıyla çalışır; makine doluyken bu iş parçacıkları çekirdek bekler (aşırı abonelik, oversubscription). Bunun etkisi çalıştırmadan çalıştırmaya değişir; betik karşılaştırmalar kararlı olsun diye 4. bölümden sonra <code>torch.set_num_threads(1)</code> kullanır. Aşağıdaki yorumlar bu çalıştırmanın sayılarıdır; yöntemi öğren, sayıyı genelleme.</div>
+  <p><strong>Çıktının yorumu.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> Örnek 1'in dört yüzdeliği elle hesapla birebir aynı (11; 16,5; 32,25; 44,85). Kendi fonksiyon ile <code>np.percentile</code> arasındaki en büyük fark \(1{,}48\times10^{-12}\) (eşik \(10^{-9}\)): GEÇTİ. Kuyruktaki örnek sayısı Örnek 5 ile aynı: \(1 \pm 0{,}995\), \(10 \pm 3{,}146\), \(100 \pm 9{,}950\). p99 tahmininin standart sapması \(n = 100, 1000, 10\,000\) için 3,63; 1,27; 0,415. Oranlar 2,86 ve 3,06: \(\sqrt{10} \approx 3{,}16\)'ya yakın. \(n = 100\)'de tahmin ortalaması 22,13 (gerçek 23,65): az örnekte p99 kuyruğu küçük gösterir.</li>
+    <li><strong>2. bölüm:</strong> Örnek 2: sayısal alan 10,5; \(L = 1{,}1667 = \lambda\bar W\). Kuyruk benzetiminde \(L = 5{,}134636\), \(\lambda\bar W = 5{,}134636\); göreli fark 0 (eşik \(10^{-9}\)): GEÇTİ. Fark tam sıfır, çünkü ispat bir alan özdeşliğidir; yaklaşıklık yoktur. Doluluk 0,907'de hizmet ortalaması 6,01 ms iken gecikme p50 25,27 ms, p99 125,45 ms.</li>
+    <li><strong>3. bölüm:</strong> rapor satırları: RTX 5070 Ti (15,9 GiB, 70 SM, hesap yeteneği 12.0), sürücü 621.14, 16 mantıksal çekirdek, Windows 11, Python 3.12.10, torch 2.15.0+cu132, CUDA 13.2, cuDNN 9.26 (<code>92600</code>). Başta SM saati 2887 MHz, 47,9 °C, 83 W; GPU kullanımı %52 (başka bir süreç GPU'yu kullanıyor).</li>
+    <li><strong>4.0:</strong> CPU ön işleme 8 iş parçacığıyla p50 2,34 ms, p95 11,64 ms; 1 iş parçacığıyla p50 6,79 ms, p95 9,09 ms. Bu çalıştırmada 8 iş parçacığı ortancada 2,9 kat hızlı, ama kuyrukta (p95) daha yavaş. Aynı betiğin önceki bir çalıştırmasında sonuç tersti: 8 iş parçacığıyla p50 34,4 ms, 1 iş parçacığıyla 8,25 ms (4 kat yavaş). Dolu bir makinede çok iş parçacığı daha yavaş <em>olabilir</em>; sonuç o anki yüke bağlıdır. Kural: iş parçacığı sayısını açıkça koy ve kendi makinende iki değeri de ölç.</li>
+    <li><strong>4a (ısınma):</strong> ilk çağrı 3138 ms, sonrakiler 5-13 ms; 21-30. çağrıların medyanı 7,33 ms. İlk çağrı kararlı durumun yaklaşık 430 katı (Şekil 4, sol). Isınmasız bir p99 bu tek değerle bozulur.</li>
+    <li><strong>4b-4c:</strong> aşama medyanları: kod çözme 4,33; ön işleme 8,07; kopya 0,30; çıkarım 7,80; son işleme 0,36 ms. Toplam 20,86 ms; ara eşzamanlamasız uçtan uca p50 20,58 ms (oran 1,01). Bu hatta aşamalar zaten sırayla çalıştığı için toplam ile uçtan uca yakın. Uçtan uca: ortalama 20,77, p95 24,76, p99 27,25, en büyük 31,97 ms; p99/p50 = 1,32. Aşamaların p99'larını toplarsan (7,04 + 12,28 + 0,78 + 12,78 + 1,50 = 34,4 ms) uçtan uca p99'dan büyük çıkar: yüzdelikler toplanmaz, çünkü her aşamanın yavaş isteği aynı istek değildir. Hizmet sözü için uçtan uca sayıyı kullan.</li>
+    <li><strong>4d (batch):</strong> \(B = 1\): p50 6,58 ms, 152 görüntü/s. \(B = 4\): 8,25 ms, 485 görüntü/s; gecikme %25 artarken verim 3,2 kat arttı. \(B = 1\)'de GPU büyük ölçüde boştur. \(B = 16\): 12,99 ms, 1232 görüntü/s. \(B = 32\): 22,97 ms, 1393 görüntü/s; verim yalnız %13 arttı, gecikme 1,8 katına çıktı: verim doyuyor (Şekil 4, sağ). Little denetimi: pencerede ölçülen \(X\) ile çağrı başına ölçülen \(\bar W\)'nin çarpımı 1,000; 3,999; 15,998; 31,998. \(B\)'ye eşitlik binde birden iyidir: arka arkaya çağrılarda çağrılar arası boşluk (Python döngüsü, saat okuması) çağrı süresinin yanında çok küçüktür. Bu bir ölçüm sonucudur; boşluk büyüseydi \(X\bar W\) \(B\)'nin altında kalırdı. \(B/\text{p50}\) ile pencere \(X\)'i biraz farklıdır (152 ve 142,8), çünkü \(X = B/\bar W\) ortalamaya, \(B/\text{p50}\) ortancaya bağlıdır.</li>
+    <li><strong>4e (sürekli yük):</strong> 12 s boyunca SM saati 2857 MHz'de sabit; sıcaklık 57,7-59,8 °C, güç 213-226 W, kullanım %95-97. Verim 1344-1351 görüntü/s: bu GPU bu sürede saat düşürmedi. <code>nvidia-smi</code>'nin kullanım yüzdesi anlık bir örnektir; tek başına darboğaz kanıtı değildir.</li>
+    <li><strong>5. bölüm:</strong> bir NVTX push+pop çifti 0,432 µs. Bir istekte 5 aralık var: \(5\cdot0{,}432 \approx 2{,}2\) µs, yani 13,2 ms'lik isteğin yaklaşık %0,016'sı. Ölçülen p50 farkı %−0,23: beklenenden bir mertebe büyük ve işareti ters (NVTX'li istek daha hızlı). Bu fark NVTX değil, yük altındaki ölçüm gürültüsüdür. Ders: farkın beklenen büyüklüğünü önce hesapla; ölçülen fark ondan çok büyükse ya da işareti tersse ölçüme güvenme. <code>--nsys</code> kipi bu makinede hatasız çalıştı ("nsys kipi: 20 istek cudaProfilerStart/Stop arasında işlendi."); <code>nsys</code> olmadan bu çağrılar bir şey kaydetmez.</li>
+    <li><strong>6. bölüm, zamanlama:</strong> eylemler <code>NONE, WARMUP, WARMUP, RECORD×4, RECORD_AND_SAVE, NONE</code>: Örnek 4 ile aynı.</li>
+    <li><strong>6. bölüm, işlem tablosu:</strong> en üstteki iki satır (<code>cikarim</code>, <code>son_isleme</code>; Self CUDA 91,84 ve 78,44 ms) <code>record_function</code>'ın GPU tarafındaki izdüşümüdür (izde <code>gpu_user_annotation</code>). Bu süre bölgenin ilk çekirdeğinden son çekirdeğine kadar geçen süredir; aradaki boşluklar da içindedir. Bu yüzden yüzde 100'ü aşar ve çekirdek süresi değildir. Gerçek GPU süresi alttadır: 5 adımda toplam Self CUDA 12,78 ms, adım başına 2,56 ms. Evrişim (<code>aten::cudnn_convolution</code>) GPU süresinin %72,9'u. <code>aten::sub</code> 1005 ve <code>aten::exp</code> 1000 çağrı: kötü son işlemenin adım başına 200'er çağrısı. Her biri ortalama yaklaşık 1,0 µs GPU süresi alır.</li>
+    <li><strong>6. bölüm, bellek tablosu:</strong> evrişimler 5 adımda 227,9 MB GPU belleği ayırıp bırakır (ara aktivasyonlar). <code>max_pool2d_with_indices</code> 14,1 MB. Bu sayılar anlık doluluk değil, ayırmaların toplamıdır. Tepe bellek için <code>torch.cuda.max_memory_allocated()</code> ya da bellek anlık görüntüsü (snapshot) kullan.</li>
+    <li><strong>6. bölüm, zaman çizelgesi (Şekil 5):</strong> son adım 49,6 ms. GPU yalnız 2,42 ms meşgul: doluluk %4,9. En uzun GPU boşluğu adımın başında, 17,3 ms: kod çözme (4,64 ms), ön işleme (11,92 ms) ve kopyanın başlatılması süresince GPU boş. <code>cikarim</code> bölgesi CPU'da 17,6 ms sürüyor ama çekirdekleri GPU'da adım başına yaklaşık 2,1 ms tutuyor (tablodaki <code>cikarim</code> CUDA total 10,53 ms / 5): çıkarım bu yük altında başlatma sınırlı. <code>son_isleme</code> 686 çekirdeğin çoğunu üretiyor; 611 çekirdek 5 µs'den kısa: küçük çekirdek yığını. Yakınlaştırmada (Şekil 5, alt) <code>son_isleme</code>'nin 0,5 ms'lik diliminde 19 çekirdek var ve GPU yalnız %3,9 meşgul. En uzun eşzamanlama adayı <code>cudaMemcpyAsync</code> 0,15 ms: bu hatta <code>.cpu()</code> beklemesi kısa, çünkü CPU GPU'nun gerisinde kalıyor; GPU işi CPU sonucu istediğinde zaten bitmiş oluyor.</li>
+    <li><strong>6. bölüm, son işleme:</strong> iki sürüm aynı sınıfları ve aynı olasılıkları verir (fark 0, eşik \(10^{-6}\)): GEÇTİ. Vektörel sürüm p50 0,279 ms, sınıf sınıf sürüm 8,99 ms: 32 kat.</li>
+    <li><strong>7. bölüm:</strong> iz boyutu aktif adım başına 1,100-1,102 MiB: Bölüm 10'daki \(A\,e\,b\) doğrusal büyümesi tam görülür (5 adım 5,50 MiB, 80 adım 88,1 MiB). Süreç belleği (RSS) artışı 20 adımda 121-163 MiB, <code>with_stack</code> ile 218 MiB, 80 adımda 745 MiB. <code>with_stack=True</code> olay sayısını 34 462'den 80 797'ye çıkarır (Python işlev olayları). Zaman yükü %+47 ile %+79 arasında; <code>with_stack</code> ile en büyük. Taban p50 yapılandırmadan yapılandırmaya 14,4 ile 15,7 ms arasında oynadı; bu yüzden yüzdeler kabadır. Tepe GPU belleği değişmedi (122 MiB): profiler olayları CPU belleğinde tutar.</li>
+    <li><strong>8. bölüm:</strong> CPU ön işlemeli hatta paylar: veri yükleme %19,3, CPU ön işleme %35,9, aktarım %1,4, GPU hesabı %43,4. Baskın sınıf GPU hesabı; CPU ön işleme 7,5 puan geride. Ön işleme GPU'ya taşınınca GPU'daki ön işleme (0,53 ms) "GPU hesabı" sınıfına sayılır ve "CPU ön işleme" sınıfı ortadan kalkar. Uçtan uca p50 25,13 ms'den 15,66 ms'ye (1,60 kat), p99 32,8 ms'den 21,2 ms'ye düşer. İki ön işleme sayısal olarak aynı (en büyük fark \(3{,}46\times10^{-6}\), eşik \(10^{-3}\)): GEÇTİ. Yeni baskın sınıf GPU hesabı (%65,7), ardından veri yükleme (%30,1).</li>
+  </ul>
+  <div class="kutu"><span class="etiket">Sınıflandırmanın sınırı</span>Aşama payı "GPU hesabı" diyor. Zaman çizelgesi ise GPU'nun adımın yalnız %4,9'unda meşgul olduğunu gösteriyor. İkisi çelişmez: \(B = 1\)'de ResNet-50'nin çıkarımı yaklaşık 270 çekirdek başlatır (adımdaki 686 çekirdekten son işlemenin yaklaşık 410 çekirdeği çıkınca) ve CPU yüklü olduğunda bu başlatmalar çekirdeklerin kendisinden uzun sürer. Yani bu "GPU hesabı" aslında başlatma sınırlıdır. İlk müdahale INT8 değil, başlatma sayısını azaltan bir yoldur: CUDA Graphs (Ders 0004), TensorRT motoru (Ders 0014) ya da batch. Kural: "GPU hesabı" sınıfında her zaman GPU doluluk oranına da bak. Doluluk yüksekse hesap sınırlısın; düşükse başlatma sınırlısın.</div>
+<figure>
+<img src="../kod/cikti/0005_olcum.png" alt="Isınma eğrisi, uçtan uca gecikme histogramı ve batch ile gecikme-verim eğrisi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Sol: taze ResNet-50'nin ilk 30 çağrısı (log ölçek); ilk çağrı 3,1 s, sonra 5-13 ms. Orta: 1000 isteğin uçtan uca gecikmesi (log ölçekli sayım); p50 20,58, ortalama 20,77, p95 24,76, p99 27,25 ms. Ortalama ve p50 bu çalıştırmada yakın; sağdaki seyrek kuyruk (28-32 ms) yalnız p99'da ve en büyük değerde görünür. Sağ: batch boyutuna göre p50 gecikme ve verim; \(B = 16\)'dan sonra verim az artar, gecikme hızla artar.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0005_zaman_cizelgesi.png" alt="PyTorch profiler izinden çizilen tek isteğin zaman çizelgesi ve son işlemeden 0,5 ms'lik gerçek süreli yakınlaştırma" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Üst: PyTorch profiler'ın Chrome izinden çizilen tek adım (kötü son işlemeli hat). Bu, <code>nsys</code> zaman çizelgesinin bu makinedeki eşdeğeridir. Üst satır <code>record_function</code>/NVTX bölgeleri; ikinci satır CUDA API çağrıları (kırmızı: <code>cudaMemcpy</code>/<code>Synchronize</code>); üçüncü satır çekirdekler; alt satır kopyalar. Taralı alan 17,3 ms'lik GPU boşluğudur. Çok kısa çekirdekler görünsün diye üst panelde her çubuk en az 2 µs genişlikte çizildi. Eksende 1 piksel yaklaşık 40 µs olduğu için bu kural çekirdek satırını olduğundan çok daha dolu gösterir: gerçek doluluk %4,9'dur. Alt: üstteki siyah çerçeveli dilim, yani <code>son_isleme</code> içinden 0,5 ms, gerçek süreyle (en az genişlik yok). Bu dilimde 19 çekirdek var ve GPU %3,9 meşgul: çekirdekler 1 µs sürer, aralarında CPU'nun başlatmaları beklenir. CPU başlatma hızı belirleyicidir.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Yalnız ortalamayı raporlamak</span>Belirti: "ortalama 14 ms" denir; sahada kullanıcılar takılma bildirir. Neden: ortalama kuyruğu gizler (Örnek 1'de 14,6 ms ortalama, 48 ms'lik istek). Düzeltme: p50, p95, p99 ve en büyük değeri, ölçüm sayısıyla birlikte raporla. p99 için en az 1000 ölçüm al.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Aşama dökümünü uçtan uca gecikme sanmak</span>Belirti: aşama sürelerinin toplamı, hattın gerçek gecikmesinden büyük çıkar; ya da bir aşama "bedava" görünür. Neden: her aşamadan sonra <code>synchronize</code> çağırmak GPU kuyruğunu boşaltır ve CPU ile GPU'nun örtüşmesini öldürür. Eşzamanlama olmadan ise <code>perf_counter</code> yalnız başlatma süresini ölçer ve GPU işi bir sonraki eşzamanlamaya (genelde <code>.cpu()</code>) yazılır. Düzeltme: dökümü ayrı, uçtan uca gecikmeyi ayrı ölç (kodun 4b ve 4c bölümü). Aşama payını döküm verir; hizmet sözünü uçtan uca ölçüm verir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Isınmayı ve ilk izi ölçüme katmak</span>Belirti: p99 ve en büyük değer bir ölçümden ötekine çok değişir; profiler tablosunda <code>cudaMalloc</code>, cuDNN algoritma araması ya da ilk modül yüklemesi başta görünür. Neden: ilk çağrı(lar) bağlam kurulumu, bellek ayırma ve <code>cudnn.benchmark</code> araması taşır. Profiler'ın ilk adımları da tarifin uyardığı ek yükü taşır. Düzeltme: her girdi şekli için ısınma yap; <code>schedule</code>'da <code>wait</code> ve <code>warmup</code> kullan; <code>nsys</code>'te <code>--capture-range=cudaProfilerApi</code> ile ısınmayı pencere dışında bırak.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Profilci açıkken mutlak süre raporlamak</span>Belirti: profilcili koşu yavaş çıkar; "model 2 kat yavaşlamış" sanılır; ya da <code>with_stack=True</code> ile süreç belleği şişer. Neden: profiler her işlem için olay kaydeder ve bunları bellekte tutar (Bölüm 10). Düzeltme: profilciyi neyin nerede olduğunu görmek için kullan; süreyi profilcisiz ölç. Pencereyi kısa tut (3-10 aktif adım); <code>with_stack</code>'i yalnız gerektiğinde aç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Hattın ortasında gizli eşzamanlama</span>Belirti: zaman çizelgesinde CPU uzun bir <code>cudaStreamSynchronize</code> ya da <code>cudaMemcpy</code> içinde bekler; GPU kuyruğu boşalır. Neden: <code>.item()</code>, <code>.cpu()</code>, <code>print(cuda_tensor)</code>, GPU sonucuna bağlı <code>if</code>, sayfalanabilir bellekten kopya. Düzeltme: sonucu hattın en sonunda bir kez oku; eşikleme gibi kararları GPU'da tensör işlemiyle yap; girdiyi sayfa kilitli bellekten <code>non_blocking=True</code> ile gönder.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Paylaşılan ya da ısınmış GPU'da ölçüp ortamı yazmamak</span>Belirti: aynı betik iki gün farklı sonuç verir. Neden: saat hızı sıcaklık ve güç sınırıyla değişir; başka bir süreç GPU'yu kullanır. Düzeltme: ölçümden önce ve sonra <code>nvidia-smi</code> ile saat, sıcaklık, güç ve kullanımı kaydet; GPU adı, sürücü, PyTorch, CUDA, cuDNN sürümlerini rapora yaz (kodun 3. bölümü).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: CPU iş parçacığı sayısını varsayılanda bırakmak</span>Belirti: CPU ön işleme bazen birkaç ms, bazen yüzlerce ms sürer; p99 patlar. Neden: PyTorch CPU işlemleri varsayılan olarak çok iş parçacıklı çalışır. Makinede başka işler (öteki akışlar, veri yükleyici süreçleri) çekirdekleri tutuyorsa iş parçacıkları birbirini bekleyebilir. Bu makinede CPU %100 yüklüyken bir çalıştırmada aynı ön işleme 8 iş parçacığıyla p50 34,4 ms, 1 iş parçacığıyla 8,25 ms sürdü (4 kat yavaş). Başka bir çalıştırmada ise 8 iş parçacığı ortancada 2,9 kat hızlıydı, ama p95'i daha kötüydü (11,6 ve 9,1 ms). Etki yüke bağlıdır; tek bir ölçümden genel kural çıkmaz. Düzeltme: hat başına iş parçacığı sayısını açıkça koy (<code>torch.set_num_threads</code>) ve kendi makinende iki değeri de ölç (p50 ve p99 ile); toplam iş parçacığı sayısını çekirdek sayısıyla sınırla; ağır ön işlemeyi GPU'ya taşı.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. 20 gecikme ölçümü sıralanmış (0 tabanlı): \(x_{(18)} = 30\) ms, \(x_{(19)} = 50\) ms. Doğrusal aradeğerli p99 nedir?</p>
+    <button>30 ms</button>
+    <button>40 ms</button>
+    <button>46,2 ms</button>
+    <button>50 ms</button>
+    <p class="aciklama">Doğru: \(h = (n-1)q = 19\cdot0{,}99 = 18{,}81\); \(j = 18\), \(f = 0{,}81\). \(30 + 0{,}81\cdot(50-30) = 30 + 16{,}2 = 46{,}2\) ms. 40 ms iki komşunun ortasıdır (\(f = 0{,}5\) olurdu). 50 ms en büyük değerdir. Not: \(n = 20\) ile p99 tahmini çok oynaktır (Bölüm 3).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. Bir çıkarım sunucusu kararlı durumda 250 istek/s işliyor; ortalama gecikme 32 ms. Sistemde ortalama kaç istek vardır?</p>
+    <button>7,8</button>
+    <button>8</button>
+    <button>32</button>
+    <button>250</button>
+    <p class="aciklama">Doğru: Little yasası \(L = \lambda W = 250\cdot0{,}032 = 8\). Bu, dağılım ve sıra kuralından bağımsızdır. 7,8: \(\lambda\)'yı \(W\) ile çarpmak yerine \(W\)'ye bölmek (\(250/32\)); 32 ve 250 tek başına gecikme ve verimdir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Nsight Systems zaman çizelgesinde GPU satırı adımın ilk 9 ms'sinde boş; aynı sürede CPU'da <code>on_isleme</code> NVTX aralığı açık. İlk müdahale nedir?</p>
+    <button>Ön işlemeyi GPU'ya taşımak (uint8 kopyala, GPU'da boyutla ve normalle)</button>
+    <button>Modeli INT8'e nicemlemek</button>
+    <button>Batch boyutunu artırmak</button>
+    <button>Kopyayı <code>non_blocking=True</code> yapmak</button>
+    <p class="aciklama">Doğru: GPU boşluğunun üstündeki CPU aralığı darboğazı söyler: CPU ön işleme. Nicemleme yalnız GPU hesabını kısaltır; boşluk kalır. Batch verimi artırabilir ama tek isteğin gecikmesini düşürmez. <code>non_blocking</code> aktarım sınıfının müdahalesidir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. <code>schedule(skip_first=10, wait=5, warmup=1, active=3, repeat=2)</code> ile iki izin de hazır olması için kaç kez <code>prof.step()</code> çağrılmalıdır?</p>
+    <button>9</button>
+    <button>13</button>
+    <button>19</button>
+    <button>28</button>
+    <p class="aciklama">Doğru: döngü \(c = 5 + 1 + 3 = 9\); \(N = 10 + 2\cdot9 = 28\). 9 tek döngüdür; 19 <code>skip_first</code> artı tek döngüdür; 13 <code>skip_first</code> artı yalnız aktif adımlardır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Son işleme 200 küçük çekirdek başlatıyor; her çekirdek GPU'da 2 µs, her başlatma CPU'da 6 µs sürüyor. Son işlemenin yaklaşık süresi ve uygun müdahale nedir?</p>
+    <button>0,4 ms; daha hızlı GPU</button>
+    <button>1,2 ms; işlemleri vektörel yazmak ya da CUDA Graphs</button>
+    <button>1,6 ms; pinned bellek</button>
+    <button>0,4 ms; batch'i büyütmek</button>
+    <p class="aciklama">Doğru: çekirdek süresi başlatma süresinden kısa; GPU her çekirdekten sonra bir sonrakini bekler. Süre yaklaşık \(m\,\tau_b = 200\cdot6\ \mu s = 1{,}2\) ms (Bölüm 7). 0,4 ms yalnız GPU süresidir; daha hızlı GPU bunu değiştirmez. 1,6 ms iki süreyi toplar ama başlatma ile yürütme örtüşür. Çare çekirdek sayısını azaltmaktır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Little yasasını benzetimde zorla.</strong> Kodun 2. bölümünde geliş hızını 100, 150 ve 160 istek/s yap (hizmet ortalaması 6 ms kalsın). Her biri için \(\rho\), \(L\), \(\bar W\) ve gecikmenin p99'unu tabloya koy. \(L = \lambda\bar W\) her satırda tutuyor mu? \(\rho \to 1\) iken p99'a ne olur?
+      <details><summary>Cevap</summary>
+      <p>\(\rho = \lambda\cdot0{,}006\): yaklaşık 0,60; 0,90; 0,96. \(L = \lambda\bar W\) her satırda yuvarlama hatası düzeyinde tutar, çünkü ispat (Bölüm 5) dağılımdan bağımsız bir alan özdeşliğidir ve benzetim penceresi başta ve sonda boştur. Bu makinede aynı tohumla (0) ölçülen değerler: \(\rho = 0{,}605\): \(\bar W = 10{,}7\) ms, p99 35,9 ms; \(\rho = 0{,}907\): \(\bar W = 34{,}0\) ms, p99 125,5 ms; \(\rho = 0{,}967\): \(\bar W = 96{,}2\) ms, p99 371,9 ms. Hizmet süresi hep 6 ms iken gecikme doğrusal değil, kabaca \(1/(1-\rho)\) gibi büyür. Sonuç: bir GPU sunucusunu %95 dolulukta çalıştırmak verimi az artırır, kuyruğu çok uzatır. Kod iskeleti: <code>for lam_gelis in (100.0, 150.0, 160.0):</code> döngüsüyle aynı hesabı tekrarla ve her turda <code>rng</code>'yi aynı tohumla yeniden kur.</p></details></li>
+    <li><strong>Aktarım darboğazı üret ve düzelt.</strong> <code>Hat.adim</code>'de kopyayı <code>float32</code> tam kare (\(3\times720\times1280\)) olarak yap; ön işlemeyi GPU'da bırak. Aşama dökümünü al. Sonra kaynağı sayfa kilitli belleğe al (<code>img.pin_memory()</code>) ve <code>non_blocking=True</code> kullan; <code>uint8</code> gönder. Üç sürümün kopya süresini karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>\(3\cdot720\cdot1280 = 2\,764\,800\) eleman. <code>float32</code> 11,06 MB, <code>uint8</code> 2,76 MB: veri 4 kat küçülür. Kopya süresi yaklaşık bayt / bant genişliği olduğundan <code>uint8</code> ile süre de yaklaşık 4 kat düşer. Sayfalanabilir kaynakta sürücü önce ara tampona kopyalar; sayfa kilitli kaynak hem bant genişliğini artırır hem <code>non_blocking</code> ile CPU'yu serbest bırakır (Aşama 3, Ders 0028'de bu makinede sayfalanabilir 8,4 GB/s, sayfa kilitli 32 GB/s ölçülmüştü). Dikkat: <code>pin_memory()</code> her çağrıda yeni sayfa kilitli bellek ayırır ve kendisi pahalıdır; gerçek hatta sayfa kilitli tamponları bir kez ayır ve yeniden kullan. Zaman çizelgesinde HtoD çubuğu kısalır ve CPU'daki bekleme kalkar.</p></details></li>
+    <li><strong>Küçük çekirdek yığınını CUDA Graphs ile gider.</strong> <code>son_isle_kotu</code>'yu (çıktıyı <code>.cpu()</code>'ya taşıyan son satır hariç) <code>torch.cuda.CUDAGraph</code> ile yakala (Ders 0004). Sabit bir <code>logit</code> tamponu kullan. Yeniden oynatma süresini, vektörel <code>son_isle_iyi</code> ve yakalanmamış <code>son_isle_kotu</code> ile karşılaştır. Profiler tablosunda çekirdek sayısı değişir mi?
+      <details><summary>Cevap</summary>
+      <p>Yakalama: sabit adresli <code>logit_buf</code> ve çıktı tamponları ayır; bir yan akışta birkaç ısınma çağrısı yap; sonra <code>with torch.cuda.graph(g): out = govde(logit_buf)</code>. Oynatırken <code>logit_buf.copy_(yeni)</code> ve <code>g.replay()</code>. GPU'daki çekirdek sayısı aynı kalır (yaklaşık 400): grafik çekirdekleri birleştirmez. Değişen, CPU'daki başlatma sayısıdır: 400 <code>cudaLaunchKernel</code> yerine bir grafik başlatması. Bu yüzden süre başlatma sınırından çıkıp GPU yürütme süresine iner. Vektörel sürüm ise çekirdek sayısını da azaltır (birkaç çekirdek); genelde en basit ve en hızlı çözüm odur. Grafik, kodu yeniden yazamadığın durumda işe yarar.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Modelin hızlı, hattın yavaş: bir çıkarım isteğinin 20 milisaniyesi nereye gidiyor?" Üç şekil: (1) Şekil 5 gibi izden çizilmiş zaman çizelgesi, GPU boşluğu işaretli; (2) Şekil 4'teki gecikme histogramı, ortalama ve p99 çizgileriyle; (3) Şekil 2 gibi Little yasasının alan resmi.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/nsight-systems/UserGuide/index.html">NVIDIA Nsight Systems User Guide</a> — <code>nsys profile</code> seçenekleri: <code>-t/--trace</code> (izlenebilen API'ler ve varsayılanlar; cuDNN izinin Windows hedefinde olmaması), <code>-c/--capture-range</code> (<code>none</code>, <code>cudaProfilerApi</code>, <code>hotkey</code>, <code>nvtx</code>), <code>--capture-range-end</code>, <code>-o/--output</code> (<code>.nsys-rep</code>), <code>--stats</code>; <code>nsys stats</code> ve varsayılan rapor kümesi (<code>nvtx_sum</code>, <code>osrt_sum</code>, <code>cuda_api_sum</code>, <code>cuda_gpu_kern_sum</code>, <code>cuda_gpu_mem_time_sum</code>); CUDA izinin zaman çizelgesindeki satırları (iş parçacığı alt satırları, GPU düğümü altında bağlam ve akışlar, çekirdekler mavi, bellek aktarımları kırmızı); NVTX aralıklarının GPU'ya yansıtılması; <code>--pytorch</code> seçeneği örneği. Erişim: 2026-12-01.</li>
+    <li><a href="https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html">PyTorch Profiler tarifi</a> — <code>profile</code> argümanları (<code>activities</code>, <code>record_shapes</code>, <code>profile_memory</code>), <code>record_function</code>, <code>key_averages().table(sort_by=...)</code>, <code>group_by_input_shape</code>, <code>export_chrome_trace</code>, <code>schedule</code> örneği (<code>skip_first</code>, <code>wait</code>, <code>warmup</code>, <code>active</code>, <code>repeat</code>) ve ısınmanın neden atıldığı, ilk CUDA profilinin ve yığın izinin ek yükü.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/profiler.html"><code>torch.profiler</code> API belgesi (2.15)</a> — <code>schedule</code> imzası ve <code>repeat=0</code> anlamı; <code>export_chrome_trace</code> (yalnız son döngü); <code>export_memory_timeline</code> ve kullanımdan kalkma notu (<code>torch.cuda.memory._record_memory_history</code>, <code>_export_memory_snapshot</code>); <code>profile_memory</code>, <code>with_stack</code>, <code>record_shapes</code>; <code>step()</code>.</li>
+    <li><a href="https://docs.pytorch.org/docs/2.15/generated/torch.cuda.nvtx.range.html"><code>torch.cuda.nvtx.range</code> belgesi (2.15)</a> — NVTX aralığını kapsamın başında iten, sonunda çıkaran bağlam yöneticisi ve süsleyici; ek argümanların <code>msg.format()</code>'a gitmesi.</li>
+    <li>Aşama 3, Ders 0028 (<a href="../../asama-3/lessons/0028-performans-torch-compile.html">Performans ve torch.compile</a>) — GPU zaman ölçümü, <code>synchronize</code>, ısınma, tekrar, ortanca; bu dersin ölçüm yönteminin temeli.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 05, şu adımı anlamadım". Little yasasının ispatını ve yüzdelik formülünü kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0004-cuda-akislar-cuda-graphs.html">← Akışlar, eşzamansız kopya ve CUDA Graphs</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0006-nicemleme-olcek-sifir-noktasi.html">Nicemleme: ölçek ve sıfır noktası →</a>
+</nav>
+
+</main>
+</body>
+</html>

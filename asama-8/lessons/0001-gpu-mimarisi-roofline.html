@@ -1,0 +1,1068 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 01 — GPU mimarisi ve roofline modeli</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <span></span>
+  <a href="../index.html">Dizin</a>
+  <a href="0002-cuda-is-parcacigi-hiyerarsisi.html">CUDA iş parçacığı hiyerarşisi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 1 · Ders 01 / 31</p>
+  <h1>GPU mimarisi ve roofline modeli</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> CPU ile GPU'nun tasarım farkını gecikme ve verim ile açıklarsın; bir akış çoklu işlemcisinin (SM) parçalarını sayarsın; yazmaç ve paylaşımlı belleğin doluluğu nasıl sınırladığını elle hesaplar ve sürücüyle doğrularsın; veri sayfasından tepe FLOP/s ve bant genişliğini okursun; matris çarpımı, toplama, evrişim ve softmax için aritmetik yoğunluğu türetirsin; roofline sınırını ispatlar, ölçtüğün noktaları üzerine koyarsın; tensör çekirdeğinin veri tiplerini ve boyutların neden 8'in katı istendiğini ölçümle gösterirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 3, Ders 0028): <code>t0 = time.perf_counter(); C = A @ B; t1 = time.perf_counter()</code> GPU'da neden yanlış süre verir?</summary>
+  <p>CUDA çağrıları eşzamansızdır. <code>A @ B</code> çekirdek fonksiyonunu (kernel) kuyruğa koyar ve hemen döner. <code>t1</code>, GPU işi bitirmeden okunur. Doğru yol iki tanedir: saat okumadan önce ve sonra <code>torch.cuda.synchronize()</code> çağır, ya da <code>torch.cuda.Event(enable_timing=True)</code> ile olay kaydet. Bu derste her ölçüm olaylarla yapılır. Isınma ve medyan da aynı dersten gelir.</p></details>
+  <details><summary>Soru 2 (Aşama 3, Ders 0006): \(A \in \mathbb{R}^{m\times k}\), \(B \in \mathbb{R}^{k\times n}\). \(C = AB\) kaç kayan nokta işlemi (FLOP) tutar?</summary>
+  <p>\(C\)'nin her elemanı \(C_{ij} = \sum_{p=1}^{k} A_{ip}B_{pj}\)'dir: \(k\) çarpma ve \(k-1\) toplama. \(C\)'de \(mn\) eleman vardır. Toplam \(mn(2k-1) \approx 2mnk\). GPU'da çarpma ve toplama tek komutta yapılır: birleşik çarp-topla (fused multiply-add, FMA), \(d = a\cdot b + c\). Bir FMA iki FLOP sayılır. Bu derste \(W = 2mnk\) kullanıyoruz.</p></details>
+  <details><summary>Soru 3 (Aşama 3, Ders 0027): float16 ile bfloat16'nın bit düzeni nasıl ayrılır? Hangisi float32 ile aynı aralığı kapsar?</summary>
+  <p>Üçü de işaret, üs ve mantis bitlerinden oluşur. float32: 1 + 8 + 23 bit. float16: 1 + 5 + 10 bit. bfloat16: 1 + 8 + 7 bit. bfloat16 float32'nin üs alanını korur; aralığı aynıdır, duyarlığı düşüktür. float16 üsten 3 bit vazgeçip mantise verir; aralığı dardır. Bu derste bu iki tipin tensör çekirdeğinde aynı hızda çalıştığını veri sayfasından okuyacağız.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Aşama 8 bir modeli hızlı ve ucuz çalıştırmayı öğretir. Nicemleme, budama, TensorRT, kaynaştırma: hepsi "daha hızlı" vaat eder. Ama bir işlemi hızlandırmanın yolu, onu neyin yavaşlattığına bağlıdır. İki olası darboğaz vardır:</p>
+  <ul>
+    <li><strong>Hesap sınırlı (compute-bound) işlem.</strong> Hesap birimleri tam meşguldür. Hızlandırmak için daha hızlı hesap birimi gerekir: tensör çekirdeği, daha düşük duyarlıklı tip (FP16, FP8, INT8).</li>
+    <li><strong>Bellek sınırlı (memory-bound) işlem.</strong> Hesap birimleri veri bekler. Hızlandırmak için daha az bayt taşımak gerekir: kaynaştırma (Aşama 3, Ders 0028), daha küçük tip, ara sonucu belleğe yazmamak.</li>
+  </ul>
+  <p>Yanlış teşhis boşa emektir. Bellek sınırlı bir eleman bazlı işlemi tensör çekirdeğine taşımak hiçbir şey kazandırmaz. Roofline modeli bu teşhisi iki sayıyla yapar: işlemin aritmetik yoğunluğu ve donanımın kırılma noktası. Bu ders iki sayıyı da sıfırdan kurar. Modülün sonraki dersleri (CUDA iş parçacığı ve bellek hiyerarşisi, akışlar, profil çıkarma) bu dersin dilini kullanır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>CPU bir spor araba, GPU bir otobüs filosudur.</strong> Spor araba bir kişiyi en kısa sürede götürür: gecikme (latency) düşüktür. Otobüs filosu saatte en çok kişiyi taşır: verim (throughput) yüksektir. Tek bir yolcu için otobüs yavaştır. Bir milyon yolcu için spor araba umutsuzdur.</p>
+  <p>CPU çekirdeği tek bir komut akışını hızlı bitirmek için tasarlanır. Alanının büyük kısmı hesaba değil, beklemeyi azaltmaya gider: büyük önbellek, dallanma tahmini, sıra dışı yürütme. GPU ise aynı alana binlerce basit hesap birimi koyar. Bellekten veri beklemeyi azaltmaz; <em>gizler</em>. Bir grup iş parçacığı veri beklerken başka bir grup hesap yapar (Şekil 3). Bunun için çok sayıda iş parçacığı hazır beklemelidir. "Doluluk" bu hazır bekleyen iş parçacığının ölçüsüdür.</p>
+<figure>
+<svg viewBox="0 0 680 250" role="img" aria-label="CPU ile GPU'nun alan dağılımı">
+<text x="170" y="22" text-anchor="middle">CPU: gecikme odaklı</text>
+<rect class="kutu" x="20" y="34" width="300" height="160" rx="6"/>
+<rect class="zemin2" x="32" y="46" width="130" height="58"/>
+<text class="kucuk" x="97" y="80" text-anchor="middle">denetim</text>
+<rect class="zemin3" x="170" y="46" width="66" height="58"/>
+<text class="kucuk" x="203" y="80" text-anchor="middle">çekirdek</text>
+<rect class="zemin3" x="242" y="46" width="66" height="58"/>
+<text class="kucuk" x="275" y="80" text-anchor="middle">çekirdek</text>
+<rect class="zemin1" x="32" y="112" width="276" height="70"/>
+<text class="kucuk" x="170" y="151" text-anchor="middle">büyük önbellek</text>
+<text class="kucuk soluk" x="170" y="214" text-anchor="middle">az iş parçacığı; her biri hızlı biter</text>
+<text class="kucuk soluk" x="170" y="232" text-anchor="middle">bekleme önbellek ve tahminle azaltılır</text>
+<text x="510" y="22" text-anchor="middle">GPU: verim odaklı</text>
+<rect class="kutu" x="360" y="34" width="300" height="160" rx="6"/>
+<g>
+<rect class="zemin3" x="372" y="46" width="22" height="22"/><rect class="zemin3" x="398" y="46" width="22" height="22"/><rect class="zemin3" x="424" y="46" width="22" height="22"/><rect class="zemin3" x="450" y="46" width="22" height="22"/><rect class="zemin3" x="476" y="46" width="22" height="22"/><rect class="zemin3" x="502" y="46" width="22" height="22"/><rect class="zemin3" x="528" y="46" width="22" height="22"/><rect class="zemin3" x="554" y="46" width="22" height="22"/><rect class="zemin3" x="580" y="46" width="22" height="22"/><rect class="zemin3" x="606" y="46" width="22" height="22"/><rect class="zemin3" x="632" y="46" width="16" height="22"/>
+<rect class="zemin3" x="372" y="72" width="22" height="22"/><rect class="zemin3" x="398" y="72" width="22" height="22"/><rect class="zemin3" x="424" y="72" width="22" height="22"/><rect class="zemin3" x="450" y="72" width="22" height="22"/><rect class="zemin3" x="476" y="72" width="22" height="22"/><rect class="zemin3" x="502" y="72" width="22" height="22"/><rect class="zemin3" x="528" y="72" width="22" height="22"/><rect class="zemin3" x="554" y="72" width="22" height="22"/><rect class="zemin3" x="580" y="72" width="22" height="22"/><rect class="zemin3" x="606" y="72" width="22" height="22"/><rect class="zemin3" x="632" y="72" width="16" height="22"/>
+<rect class="zemin3" x="372" y="98" width="22" height="22"/><rect class="zemin3" x="398" y="98" width="22" height="22"/><rect class="zemin3" x="424" y="98" width="22" height="22"/><rect class="zemin3" x="450" y="98" width="22" height="22"/><rect class="zemin3" x="476" y="98" width="22" height="22"/><rect class="zemin3" x="502" y="98" width="22" height="22"/><rect class="zemin3" x="528" y="98" width="22" height="22"/><rect class="zemin3" x="554" y="98" width="22" height="22"/><rect class="zemin3" x="580" y="98" width="22" height="22"/><rect class="zemin3" x="606" y="98" width="22" height="22"/><rect class="zemin3" x="632" y="98" width="16" height="22"/>
+<rect class="zemin3" x="372" y="124" width="22" height="22"/><rect class="zemin3" x="398" y="124" width="22" height="22"/><rect class="zemin3" x="424" y="124" width="22" height="22"/><rect class="zemin3" x="450" y="124" width="22" height="22"/><rect class="zemin3" x="476" y="124" width="22" height="22"/><rect class="zemin3" x="502" y="124" width="22" height="22"/><rect class="zemin3" x="528" y="124" width="22" height="22"/><rect class="zemin3" x="554" y="124" width="22" height="22"/><rect class="zemin3" x="580" y="124" width="22" height="22"/><rect class="zemin3" x="606" y="124" width="22" height="22"/><rect class="zemin3" x="632" y="124" width="16" height="22"/>
+</g>
+<rect class="zemin1" x="372" y="154" width="276" height="28"/>
+<text class="kucuk" x="510" y="172" text-anchor="middle">L2 önbellek (paylaşılır)</text>
+<text class="kucuk soluk" x="510" y="214" text-anchor="middle">binlerce iş parçacığı; tek tek yavaş</text>
+<text class="kucuk soluk" x="510" y="232" text-anchor="middle">bekleme, warp değiştirerek gizlenir</text>
+</svg>
+<figcaption>Şekil 1. Alan dağılımının şeması (ölçekli değildir). CPU alanını denetime ve önbelleğe ayırır; az ama güçlü çekirdeği vardır. GPU aynı alanı çok sayıda basit hesap birimine ayırır (yeşil kareler). Kesin sayılar Bölüm 2'de: RTX 5070 Ti'de 70 SM × 128 = 8960 CUDA çekirdeği.</figcaption>
+</figure>
+  <p><strong>Roofline sezgisi.</strong> Bir mutfak düşün. Aşçı dakikada en çok \(P_{tepe}\) yemek yapar. Kiler kapısından dakikada en çok \(B\) kilo malzeme gelir. Bir yemek \(1/I\) kilo malzeme ister. O hâlde kapı dakikada en çok \(I\cdot B\) yemeklik malzeme getirir. Aşçı ne kadar hızlı olursa olsun, dakikada \(\min(P_{tepe}, I\cdot B)\) yemekten fazlası çıkmaz. Malzemesi çok, işçiliği az yemekte (küçük \(I\)) kapı darboğazdır. İşçiliği çok yemekte (büyük \(I\)) aşçı darboğazdır. Roofline modeli budur.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(W\): bir işlemin kayan nokta işlemi sayısı (FLOP). \(Q\): işlemin DRAM ile çip arasında taşıdığı bayt. \(t\): süre (s). \(P = W/t\): başarım (FLOP/s). \(P_{tepe}\): donanımın tepe hesap gücü. \(B\): DRAM bant genişliği (bandwidth, bayt/s). \(I = W/Q\): aritmetik yoğunluk. \(s\): bir elemanın bayt sayısı (FP32 için 4, FP16 için 2). Bu derste \(B\) batch boyutu <em>değildir</em>; batch boyutunu \(N\) ile yazıyoruz. Kısaltmalar: 1 TFLOP/s \(= 10^{12}\) FLOP/s, 1 GB/s \(= 10^{9}\) bayt/s (veri sayfası ondalık birim kullanır). 1 KB \(= 1024\) bayt, 1 MB \(= 2^{20}\) bayt (bellek boyutlarında).</p>
+
+  <h3>1. CPU ile GPU: gecikme odaklı ve verim odaklı tasarım</h3>
+  <p>Bir bellek okuması yüzlerce saat döngüsü sürer. Bu süre boyunca okuyan iş parçacığı bekler. İki çözüm vardır:</p>
+  <ol class="adim">
+    <li><strong>Beklemeyi azalt (CPU).</strong> Veriyi önbellekte tut, sonraki adresi tahmin et, bağımsız komutları sıra dışı yürüt. Tek iş parçacığı hızlanır; alan ve güç bu işe harcanır.</li>
+    <li><strong>Beklemeyi gizle (GPU).</strong> Beklerken başka iş parçacığına geç. Geçiş bedava olmalı. Bu yüzden GPU her warp'ın yürütme bağlamını (program sayacı, yazmaçlar) warp'ın ömrü boyunca çipte tutar; CUDA Programming Guide §3.2.2.2: "switching between warps incurs no cost". Bir SM'de aynı anda en çok 48 warp, yani 1536 iş parçacığı yerleşik kalabilir (hesap yeteneği 12.x; CUDA Programming Guide, Tablo 33).</li>
+  </ol>
+  <p><strong>Kaç iş parçacığı gerekir?</strong> Belleği tam hızda kullanmak için, her an "yolda" belli miktarda veri olmalıdır: yolda bayt \(= B \times \text{gecikme}\). Bu ilişkinin genel biçimi (Little yasası) Ders 0005'tedir. Burada yalnız büyüklüğü görelim. <em>Varsayım:</em> DRAM gecikmesi 500 ns olsun (bu sayı örnek içindir; veri sayfasında yoktur). \(896\cdot10^9 \times 500\cdot10^{-9} = 448\,000\) bayt yolda olmalı. 70 SM'e bölünce SM başına 6400 bayt. Bir warp tek komutla 32 × 4 = 128 bayt okursa, SM başına 50 okuma komutu aynı anda yolda olmalıdır. Bunu tek iş parçacığı sağlayamaz; çok sayıda warp sağlar.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: tasarım farkı</span>CPU gecikmeyi azaltır; GPU gecikmeyi çok sayıda hazır warp ile gizler. GPU'da hız, yeterince iş parçacığı ve yeterince bağımsız işle gelir.</div>
+
+  <h3>2. Akış çoklu işlemcisi (streaming multiprocessor, SM)</h3>
+  <p>CUDA Programming Guide, §1.2.2: "the GPU can be considered to be a collection of Streaming Multiprocessors (SMs)". Bir iş parçacığı bloğunun (thread block) bütün iş parçacıkları tek bir SM'de çalışır; bloklar SM'lere hiçbir sıra garantisi olmadan dağıtılır (§1.2.2.1). Blok kavramının ayrıntısı Ders 0002'dedir.</p>
+  <p>RTX Blackwell mimari belgesi (whitepaper, s. 10) SM'yi şöyle verir: 128 CUDA çekirdeği, 4 adet 5. nesil tensör çekirdeği, 1 RT çekirdeği, 4 doku birimi, 256 KB yazmaç dosyası (register file), 128 KB L1/paylaşımlı bellek. Aynı belgenin Şekil 5'i (s. 11) SM'yi dört işlem bölümüne ayırır. Her bölümde:</p>
+  <ul>
+    <li><strong>Warp zamanlayıcı ve gönderim birimi (warp scheduler + dispatch).</strong> Şekildeki etiket: "32 thread/clk". Her saat döngüsünde hazır bir warp seçer, onun bir komutunu 32 iş parçacığına birden verir.</li>
+    <li><strong>Yazmaç dosyası:</strong> 16 384 × 32 bit = 64 KB. Dört bölüm × 64 KB = 256 KB; metindeki değerle aynı. SM başına \(4\times16\,384 = 65\,536\) adet 32 bit yazmaç eder; CUDA Programming Guide Tablo 34 de "64 K" verir.</li>
+    <li><strong>FP32/INT32 çekirdekleri.</strong> 128/4 = 32 tane (bölme bizim; şekil sayıyı yazmaz). Blackwell'de bu çekirdekler birleşiktir: bir saat döngüsünde ya FP32 ya INT32 işler (whitepaper, s. 12). CUDA çekirdeği (CUDA core) bu birimlerin pazarlama adıdır; "çekirdek fonksiyonu" (kernel) ile karıştırma.</li>
+    <li><strong>Bir tensör çekirdeği (tensor core).</strong> Küçük matris çarpımını tek komutla yapar (Bölüm 9).</li>
+    <li>Yükle/sakla birimleri (LD/ST) ve özel fonksiyon birimi (SFU; üs, sinüs gibi).</li>
+  </ul>
+  <p>Dört bölüm 128 KB L1 veri önbelleğini ve paylaşımlı belleği (shared memory) paylaşır. Paylaşımlı bellek, bloğun iş parçacıklarının ortak kullandığı, yazılımla yönetilen hızlı bellektir (Ders 0003). RTX 5070 Ti'de 70 SM vardır (whitepaper Tablo 5; <code>torch.cuda.get_device_properties</code> da 70 verir).</p>
+<figure>
+<svg viewBox="0 0 680 392" role="img" aria-label="Blackwell SM'sinin dört işlem bölümü">
+<rect class="kutu" x="10" y="10" width="660" height="372" rx="6"/>
+<text x="24" y="32">SM (RTX Blackwell) · RTX 5070 Ti'de 70 adet</text>
+<rect class="kutu" x="25" y="45" width="315" height="140" rx="4"/>
+<rect class="zemin2" x="33" y="53" width="299" height="22"/><text class="kucuk" x="182" y="68" text-anchor="middle">warp zamanlayıcı · 32 iş parçacığı/saat</text>
+<rect class="zemin1" x="33" y="81" width="299" height="22"/><text class="kucuk" x="182" y="96" text-anchor="middle">yazmaç dosyası 16 384 × 32 bit = 64 KB</text>
+<rect class="zemin3" x="33" y="109" width="180" height="68"/><text class="kucuk" x="123" y="147" text-anchor="middle">32 FP32/INT32 çekirdeği</text>
+<rect class="kutu" x="221" y="109" width="111" height="68"/><text class="kucuk" x="276" y="140" text-anchor="middle">tensör çekirdeği</text><text class="kucuk soluk" x="276" y="156" text-anchor="middle">5. nesil</text>
+<rect class="kutu" x="340" y="45" width="315" height="140" rx="4"/>
+<rect class="zemin2" x="348" y="53" width="299" height="22"/><text class="kucuk" x="497" y="68" text-anchor="middle">warp zamanlayıcı · 32 iş parçacığı/saat</text>
+<rect class="zemin1" x="348" y="81" width="299" height="22"/><text class="kucuk" x="497" y="96" text-anchor="middle">yazmaç dosyası 16 384 × 32 bit = 64 KB</text>
+<rect class="zemin3" x="348" y="109" width="180" height="68"/><text class="kucuk" x="438" y="147" text-anchor="middle">32 FP32/INT32 çekirdeği</text>
+<rect class="kutu" x="536" y="109" width="111" height="68"/><text class="kucuk" x="591" y="140" text-anchor="middle">tensör çekirdeği</text><text class="kucuk soluk" x="591" y="156" text-anchor="middle">5. nesil</text>
+<rect class="kutu" x="25" y="195" width="315" height="140" rx="4"/>
+<rect class="zemin2" x="33" y="203" width="299" height="22"/><text class="kucuk" x="182" y="218" text-anchor="middle">warp zamanlayıcı · 32 iş parçacığı/saat</text>
+<rect class="zemin1" x="33" y="231" width="299" height="22"/><text class="kucuk" x="182" y="246" text-anchor="middle">yazmaç dosyası 16 384 × 32 bit = 64 KB</text>
+<rect class="zemin3" x="33" y="259" width="180" height="68"/><text class="kucuk" x="123" y="297" text-anchor="middle">32 FP32/INT32 çekirdeği</text>
+<rect class="kutu" x="221" y="259" width="111" height="68"/><text class="kucuk" x="276" y="290" text-anchor="middle">tensör çekirdeği</text><text class="kucuk soluk" x="276" y="306" text-anchor="middle">5. nesil</text>
+<rect class="kutu" x="340" y="195" width="315" height="140" rx="4"/>
+<rect class="zemin2" x="348" y="203" width="299" height="22"/><text class="kucuk" x="497" y="218" text-anchor="middle">warp zamanlayıcı · 32 iş parçacığı/saat</text>
+<rect class="zemin1" x="348" y="231" width="299" height="22"/><text class="kucuk" x="497" y="246" text-anchor="middle">yazmaç dosyası 16 384 × 32 bit = 64 KB</text>
+<rect class="zemin3" x="348" y="259" width="180" height="68"/><text class="kucuk" x="438" y="297" text-anchor="middle">32 FP32/INT32 çekirdeği</text>
+<rect class="kutu" x="536" y="259" width="111" height="68"/><text class="kucuk" x="591" y="290" text-anchor="middle">tensör çekirdeği</text><text class="kucuk soluk" x="591" y="306" text-anchor="middle">5. nesil</text>
+<rect class="zemin1" x="25" y="345" width="630" height="26"/>
+<text class="kucuk" x="340" y="362" text-anchor="middle">128 KB L1 veri önbelleği / paylaşımlı bellek (dört bölüm ortak)</text>
+</svg>
+<figcaption>Şekil 2. Bir Blackwell SM'si, whitepaper Şekil 5'e (s. 11) göre sadeleştirilmiş. Her bölümde bir warp zamanlayıcı, 64 KB yazmaç dosyası, 32 FP32/INT32 çekirdeği ve bir tensör çekirdeği vardır. Çizilmeyenler: LD/ST birimleri, SFU, doku birimleri, RT çekirdeği. "32 FP32/INT32" sayısı 128/4 bölmesinden gelir.</figcaption>
+</figure>
+
+  <h3>3. SIMT yürütme ve warp</h3>
+  <p>CUDA Programming Guide §1.2.2.2: "Within a thread block, threads are organized into groups of 32 threads called warps." Aynı bölüm devam eder: warp, çekirdek fonksiyonunu SIMT (single instruction, multiple threads; tek komut, çok iş parçacığı) biçiminde yürütür. Anlamı:</p>
+  <ol class="adim">
+    <li><strong>Bir komut, 32 iş parçacığı.</strong> Zamanlayıcı warp'a bir komut verir. 32 iş parçacığı bu komutu kendi verisi ve kendi yazmaçlarıyla yürütür. Örnek: <code>c[i] = a[i] + b[i]</code>; her iş parçacığının <code>i</code>'si farklıdır.</li>
+    <li><strong>Her iş parçacığının kendi durumu vardır.</strong> §2.3.1: "The SIMT model allows each thread to maintain its own state and control flow." İş parçacıkları farklı dallara girebilir.</li>
+    <li><strong>Dallanmanın bedeli.</strong> Bir warp'ın iş parçacıkları farklı dala girerse (ayrışma, divergence), warp her dalı sırayla yürütür; o dalda olmayan iş parçacıkları devre dışı kalır (§3.2.2.1, SIMT Execution Model). Ayrışma yalnız warp içinde olur; farklı warp'lar birbirinden bağımsızdır. §2.3.1 bu yüzden ayrışmayı azaltmayı önerir. Ayrıntı ve ölçüm Ders 0002'dedir.</li>
+    <li><strong>Blok warp'lara bölünür.</strong> \(T\) iş parçacıklı bir blok \(\lceil T/32\rceil\) warp tutar. \(T = 100\) ise 4 warp; son warp'ın 28 şeridi boştur (§3.2.2.2 aynı tavan formülünü verir). Bu yüzden blok boyutu 32'nin katı seçilir.</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 680 215" role="img" aria-label="Dört warp ile bellek gecikmesinin gizlenmesi">
+<text x="20" y="45">warp 0</text><text x="20" y="75">warp 1</text><text x="20" y="105">warp 2</text><text x="20" y="135">warp 3</text>
+<rect class="zemin1" x="100" y="30" width="40" height="20"/><rect class="ince" x="140" y="30" width="120" height="20"/><rect class="zemin1" x="260" y="30" width="40" height="20"/><rect class="ince" x="300" y="30" width="120" height="20"/><rect class="zemin1" x="420" y="30" width="40" height="20"/><rect class="ince" x="460" y="30" width="120" height="20"/><rect class="zemin1" x="580" y="30" width="40" height="20"/>
+<text class="kucuk soluk" x="200" y="44" text-anchor="middle">bellek bekler</text>
+<rect class="zemin1" x="140" y="60" width="40" height="20"/><rect class="ince" x="180" y="60" width="120" height="20"/><rect class="zemin1" x="300" y="60" width="40" height="20"/><rect class="ince" x="340" y="60" width="120" height="20"/><rect class="zemin1" x="460" y="60" width="40" height="20"/><rect class="ince" x="500" y="60" width="120" height="20"/><rect class="zemin1" x="620" y="60" width="40" height="20"/>
+<rect class="zemin1" x="180" y="90" width="40" height="20"/><rect class="ince" x="220" y="90" width="120" height="20"/><rect class="zemin1" x="340" y="90" width="40" height="20"/><rect class="ince" x="380" y="90" width="120" height="20"/><rect class="zemin1" x="500" y="90" width="40" height="20"/><rect class="ince" x="540" y="90" width="120" height="20"/>
+<rect class="zemin1" x="220" y="120" width="40" height="20"/><rect class="ince" x="260" y="120" width="120" height="20"/><rect class="zemin1" x="380" y="120" width="40" height="20"/><rect class="ince" x="420" y="120" width="120" height="20"/><rect class="zemin1" x="540" y="120" width="40" height="20"/><rect class="ince" x="580" y="120" width="80" height="20"/>
+<text x="20" y="175">zamanlayıcı</text>
+<rect class="zemin3" x="100" y="160" width="560" height="20"/>
+<text class="kucuk" x="380" y="174" text-anchor="middle">her döngüde bir hazır warp'a komut verir; hiç boş kalmaz</text>
+<path class="eksen" d="M100,195 L660,195"/>
+<text class="kucuk soluk" x="660" y="210" text-anchor="end">zaman (döngü) →</text>
+<rect class="zemin1" x="100" y="200" width="14" height="10"/><text class="kucuk" x="120" y="209">hesap (40)</text>
+<rect class="ince" x="200" y="200" width="14" height="10"/><text class="kucuk" x="220" y="209">bekleme (120)</text>
+</svg>
+<figcaption>Şekil 3. Gecikmeyi gizleme, örnek sayılarla. Her warp 40 döngü hesap yapar, sonra 120 döngü bellek bekler. Dört warp sırayla çalışınca zamanlayıcı hiç boş kalmaz: \(4 \times 40 = 160 \ge 40 + 120\). Tek warp olsaydı zamanlayıcı her 160 döngünün 120'sinde boş kalırdı. Sayılar gösterim içindir, ölçüm değildir.</figcaption>
+</figure>
+  <p>Şekil 3 genel bir kural verir. Bir warp \(c\) döngü hesap yapıp \(w\) döngü bekliyorsa, zamanlayıcıyı doldurmak için en az \(\lceil (c + w)/c \rceil\) warp gerekir. Örnekte \(\lceil 160/40\rceil = 4\).</p>
+
+  <h3>4. Doluluk (occupancy)</h3>
+  <p><strong>Tanım</strong> (CUDA C++ Best Practices Guide §11.1): "Occupancy is the ratio of the number of active warps per multiprocessor to the maximum number of possible active warps." Hesap yeteneği 12.x için en çok etkin warp 48'dir. Yani</p>
+  \[ \text{doluluk} = \frac{\text{SM başına etkin warp}}{48}. \tag{1} \]
+  <p>Bir SM'ye kaç blok sığar? Dört kaynak sınırlar. Değerler hesap yeteneği 12.x için, CUDA Programming Guide Tablo 33 ve 34'ten. Bu makinede <code>torch.cuda.get_device_properties</code> aynı değerleri verir (kodun 2. bölümü).</p>
+  <table>
+    <tr><th>Kaynak</th><th>SM sınırı (12.x)</th><th>Blok ne ister</th><th>Sığan blok</th></tr>
+    <tr><td>Warp</td><td>48 warp (1536 iş parçacığı)</td><td>\(W_b = \lceil T/32\rceil\) warp</td><td>\(\lfloor 48/W_b\rfloor\)</td></tr>
+    <tr><td>Blok yuvası</td><td>24 blok</td><td>1</td><td>24</td></tr>
+    <tr><td>Yazmaç</td><td>65 536 (64 K)</td><td>\(r\cdot T\) (\(r\): iş parçacığı başına yazmaç, en çok 255)</td><td>\(\lfloor 65\,536/(rT)\rfloor\)</td></tr>
+    <tr><td>Paylaşımlı bellek</td><td>100 KB (blok başına en çok 99 KB)</td><td>\(S_b\) KB</td><td>\(\lfloor 100/(S_b + S_r)\rfloor\)</td></tr>
+  </table>
+  <p>Son satırdaki \(S_r\), sürücünün her blok için ayırdığı paylaşımlı bellektir. Yeni belge bu sayıyı açıkça vermez; SM (100 KB) ile blok (99 KB) sınırı arasındaki 1 KB fark bununla uyumludur. Kodun 3. bölümü onu ölçer: sürücünün occupancy API'si 32 durumun 32'sinde \(S_r = 1\) KB ile, ancak 27'sinde \(S_r = 0\) ile uyar. Bu derste \(S_r = 1\) KB alıyoruz ve bunu bir ölçüm olarak işaretliyoruz.</p>
+  <p><strong>Formül.</strong> SM başına blok sayısı dört sınırın en küçüğüdür:</p>
+  \[ n_b = \min\left( \left\lfloor \frac{48}{W_b} \right\rfloor,\; 24,\; \left\lfloor \frac{65\,536}{r\,T} \right\rfloor,\; \left\lfloor \frac{100}{S_b + S_r} \right\rfloor \right), \qquad \text{doluluk} = \frac{n_b\, W_b}{48}. \tag{2} \]
+  <p><strong>Türetme.</strong> Her sınır aynı akıldan çıkar.</p>
+  <ol class="adim">
+    <li><strong>Yerleşik olma koşulu.</strong> Bir blok SM'ye ancak bütün kaynakları ayrılırsa girer. §1.2.3.3 yazmaç için bunu açıkça söyler: iş parçacığı başına yazmaç × bloktaki iş parçacığı, SM'deki boş yazmaçtan büyük olamaz. §3.2.2.2 genel kuralı verir: yazmaçlar warp'lara, paylaşımlı bellek bloklara bölüştürülür; ayrıca SM başına en çok blok ve warp sınırı vardır.</li>
+    <li><strong>\(n\) blok için toplam istek.</strong> \(n\) blok \(nW_b\) warp, \(n\) blok yuvası, \(n\,r\,T\) yazmaç ve \(n(S_b+S_r)\) KB paylaşımlı bellek ister.</li>
+    <li><strong>Her kaynağın eşitsizliği.</strong> \(nW_b \le 48\), \(n \le 24\), \(nrT \le 65\,536\), \(n(S_b+S_r) \le 100\). Her biri \(n \le\) (sınır / istek) verir; \(n\) tam sayı olduğundan taban alınır.</li>
+    <li><strong>Hepsi birden.</strong> Dört eşitsizliği birden sağlayan en büyük tam sayı, dört tabanın en küçüğüdür. Bu (2)'dir. Etkin warp \(n_bW_b\); (1)'e koy. \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Varsayımlar.</strong> (a) Yazmaçlar gerçekte belli birimlerle (granülerlik) ayrılır; \(r\) yukarı yuvarlanabilir. Bu derste \(r\)'yi 8'in katı seçiyoruz; kodun sürücüyle karşılaştırması bu durumda tam uyar. (b) Paylaşımlı bellek, L1 ile aynı 128 KB'tan bölünür; bölme çekirdek fonksiyonu başına ayarlanabilir (CUDA Programming Guide §3.2.6, "carveout"; 12.0 için seçenekler 0, 8, 16, 32, 64 ve 100 KB). Formül, paylaşımlı belleğe en çok payın (100 KB) verildiğini varsayar. (c) Doluluk "teorik" bir üst sınırdır. Gerçekte bloklar farklı anlarda biter; ölçülen (achieved) doluluk daha düşük olabilir.</p>
+  <div class="kutu uyari"><span class="etiket">Doluluk amaç değildir</span>Doluluk yalnız gecikmeyi gizlemenin bir aracıdır. Şekil 3'teki koşul sağlandıktan sonra daha çok warp bir şey kazandırmaz. Çok yazmaç kullanan bir çekirdek fonksiyonu düşük dolulukla en hızlı olabilir: veriyi yazmaçta tuttuğu için bellek trafiği azalır. Best Practices Guide §10.2.7.1 tersine durumu da anar: yazmaç yetmezse (register pressure) derleyici veriyi yavaş yerel belleğe taşır.</div>
+
+  <h3>5. Veri sayfasından tepe FLOP/s ve bant genişliği</h3>
+  <p>Kaynak: NVIDIA RTX Blackwell GPU Architecture, Ek B, Tablo 5 (s. 51-53), RTX 5070 Ti sütunu. Tablonun dipnotu: "Peak rates are based on GPU Boost Clock." Ürün sayfası (nvidia.com) aynı çekirdek sayısını, saat hızını ve bellek genişliğini verir; bant genişliğini vermez.</p>
+  <table>
+    <tr><th>Satır (Tablo 5)</th><th>RTX 5070 Ti</th></tr>
+    <tr><td>SM; CUDA çekirdeği/SM; CUDA çekirdeği</td><td>70; 128; 8960</td></tr>
+    <tr><td>Tensör çekirdeği/SM; tensör çekirdeği</td><td>4 (5. nesil); 280</td></tr>
+    <tr><td>GPU Boost Clock</td><td>2452 MHz</td></tr>
+    <tr><td>Peak FP32 TFLOPS (non-Tensor)</td><td>43,9</td></tr>
+    <tr><td>Peak FP16 Tensor TFLOPS, FP16 birikim / FP32 birikim</td><td>175,8 / 87,9</td></tr>
+    <tr><td>Peak BF16 Tensor TFLOPS, FP32 birikim</td><td>87,9</td></tr>
+    <tr><td>Peak TF32 Tensor TFLOPS</td><td>43,9</td></tr>
+    <tr><td>Peak FP8 Tensor TFLOPS, FP16 birikim / FP32 birikim</td><td>351,5 / 175,8</td></tr>
+    <tr><td>Peak INT8 Tensor TOPS</td><td>351,5</td></tr>
+    <tr><td>Peak FP4 Tensor TFLOPS (FP4 AI TOPS)</td><td>703</td></tr>
+    <tr><td>Bellek; arayüz; veri hızı; bant genişliği</td><td>16 GB GDDR7; 256 bit; 28 Gbps; 896 GB/s</td></tr>
+    <tr><td>L1/paylaşımlı (toplam); L2; yazmaç dosyası (toplam)</td><td>8960 KB; 49 152 KB (48 MB); 17 920 KB</td></tr>
+    <tr><td>TGP</td><td>300 W</td></tr>
+  </table>
+  <p>Tablo her tensör değerini iki kez verir: biri yoğun (dense), ötekisi seyreklik (sparsity) özelliğiyle. Yukarıda yalnız yoğun değerler var; seyrek değer tam iki katıdır (ör. FP4 1406). Ürün sayfasındaki "1406 AI TOPS" seyrek FP4 değeridir.</p>
+  <p><strong>Tepe FP32'yi türet.</strong></p>
+  <ol class="adim">
+    <li>Bir CUDA çekirdeği her döngüde bir FMA yapabilir. Bir FMA \(= 2\) FLOP (Soru 2).</li>
+    <li>Çekirdek sayısı: \(70 \times 128 = 8960\).</li>
+    <li>\(P_{FP32} = 8960 \times 2 \times 2{,}452\cdot10^{9} = 43{,}940\cdot10^{12}\) FLOP/s. Tablo: 43,9. Uyar.</li>
+  </ol>
+  \[ P_{tepe} = (\text{SM sayısı}) \times (\text{birim/SM}) \times (\text{FLOP/birim/döngü}) \times f_{saat}. \tag{3} \]
+  <p><strong>Tensör çekirdeğinin döngü başına işi.</strong> (3)'ü tersine çöz: \(87{,}9\cdot10^{12} / (2 \times 280 \times 2{,}452\cdot10^9) = 64{,}0\) FMA. Yani tablo, her tensör çekirdeğinin her döngüde 64 FP16 FMA yaptığını (FP32 birikimle) söyler. FP16 birikimle 128.</p>
+  <p><strong>Bant genişliğini türet.</strong></p>
+  <ol class="adim">
+    <li>Veri hızı: her bellek hattı (pin) saniyede \(28\cdot10^9\) bit taşır.</li>
+    <li>Arayüz 256 bit: aynı anda 256 hat.</li>
+    <li>\(B = 28\cdot10^9 \times 256 / 8 = 896\cdot10^9\) bayt/s. Tablo: 896 GB/s. Uyar.</li>
+  </ol>
+  \[ B = \frac{(\text{hat başına veri hızı}) \times (\text{arayüz genişliği, bit})}{8}. \tag{4} \]
+  <div class="kutu uyari"><span class="etiket">Veri sayfası bir taban değildir</span>Değerler boost saatinde hesaplanır. Kart bu saatin üstüne çıkabilir: <code>nvidia-smi</code> bu kartta en yüksek SM saatini 3090 MHz gösterir (kodun 2. bölümü). Saat yükselirse hesap tepesi (3)'e göre orantılı yükselir; bant genişliği değişmez. Bu yüzden ölçülen FP16 matris çarpımı 87,9 TFLOP/s'yi geçebilir (Bölüm 5 çıktısı). Ayrıca ürün sayfasının notu: kart üreticileri değerleri değiştirebilir.</div>
+
+  <h3>6. Aritmetik yoğunluk (arithmetic intensity)</h3>
+  <p><strong>Tanım.</strong></p>
+  \[ I = \frac{W}{Q} \quad \left[\frac{\text{FLOP}}{\text{bayt}}\right]. \tag{5} \]
+  <p>\(W\) işlemin FLOP sayısıdır. \(Q\) ise DRAM ile çip arasında taşınan bayttır; önbellek içindeki trafik sayılmaz. Bu derste \(Q\) için <em>en az trafiği</em> kullanıyoruz: her girdi bir kez okunur, her çıktı bir kez yazılır. Gerçek trafik bundan büyük olabilir (önbelleğe sığmayan veri yeniden okunur). O hâlde gerçek yoğunluk \(\le\) hesapladığımız yoğunluktur. Tersine bir durum da var: ölçüm döngüsünde veri bir önceki çağrıdan L2'de kalırsa DRAM trafiği en az trafiğin de altına iner. Bölüm 5'teki ölçümde bunu göreceğiz.</p>
+
+  <h3>7. Roofline modeli</h3>
+  <p>Model Williams, Waterman ve Patterson'ındır (Communications of the ACM, 2009). Kaynak notundaki formül:</p>
+  \[ P \le \min\left(P_{tepe},\; I\cdot B\right). \tag{6} \]
+  <p><strong>Varsayımlar.</strong> (V1) İşlem \(W\) FLOP yapar ve DRAM'den \(Q\) bayt taşır. (V2) Hesap birimleri saniyede en çok \(P_{tepe}\) FLOP yapar. (V3) Bellek saniyede en çok \(B\) bayt taşır. (V4) Hesap ile bellek trafiği birbirini bekletmez; en iyi durumda tam örtüşür.</p>
+  <p><strong>İspat.</strong></p>
+  <ol class="adim">
+    <li><strong>Hesap süresi alt sınırı.</strong> (V2)'den \(t \ge W/P_{tepe}\): \(W\) FLOP'u \(P_{tepe}\)'den hızlı yapmak olanaksız.</li>
+    <li><strong>Bellek süresi alt sınırı.</strong> (V3)'ten \(t \ge Q/B\).</li>
+    <li><strong>İkisi birden.</strong> \(t\) iki alt sınırı da sağlar: \(t \ge \max(W/P_{tepe},\ Q/B)\). Bu, (V2) ve (V3)'ten her durumda gelir; (V4) gerekmez.</li>
+    <li><strong>Başarıma çevir.</strong> \(P = W/t \le \dfrac{W}{\max(W/P_{tepe},\ Q/B)} = \min\left(\dfrac{W}{W/P_{tepe}},\ \dfrac{W}{Q/B}\right)\). Kural: pozitif sayılarda \(1/\max(a,b) = \min(1/a, 1/b)\).</li>
+    <li><strong>Sadeleştir.</strong> \(W/(W/P_{tepe}) = P_{tepe}\); \(W/(Q/B) = (W/Q)\,B = I\,B\) (tanım (5)). Sonuç (6). \(\blacksquare\)</li>
+  </ol>
+  <p><strong>(V4) ne işe yarar?</strong> (V4) sınırı geçerli kılmaz; ulaşılabilir kılar. Tam örtüşmede süre \(\max(W/P_{tepe},\ Q/B)\)'ye inebilir. Örtüşme yoksa daha sıkı sınır \(t \ge W/P_{tepe} + Q/B\) olur.</p>
+  <p><strong>Kırılma noktası (ridge point).</strong> İki terim eşit olduğunda: \(I^\star B = P_{tepe}\), yani</p>
+  \[ I^\star = \frac{P_{tepe}}{B}. \tag{7} \]
+  <ul>
+    <li>\(I &lt; I^\star\): \(I B &lt; P_{tepe}\). Sınırı bellek koyar: <strong>bellek sınırlı</strong>. Başarım \(I\)'yla doğru orantılı büyür.</li>
+    <li>\(I &gt; I^\star\): sınırı hesap koyar: <strong>hesap sınırlı</strong>. Başarım \(P_{tepe}\)'de düzleşir.</li>
+  </ul>
+  <p><strong>Neden log-log çizilir?</strong> \(P = IB\) iki yanın logaritmasıyla \(\log_{10} P = \log_{10} I + \log_{10} B\) olur: eğimi 1 olan doğru. \(B\) değişince doğru kayar, eğim değişmez. Tavan yatay doğrudur. Grafik bu yüzden bir "çatı" gibi görünür (Şekil 4).</p>
+  <p><strong>RTX 5070 Ti'nin kırılma noktaları</strong> (Tablo 5 ve (7)):</p>
+  <ul>
+    <li>FP32 (CUDA çekirdeği) ve TF32 (tensör): \(43{,}9\cdot10^{12}/896\cdot10^9 = 49{,}0\) FLOP/bayt.</li>
+    <li>FP16/BF16 tensör, FP32 birikim: \(87{,}9/0{,}896 = 98{,}1\).</li>
+    <li>FP16 tensör, FP16 birikim: \(196{,}2\). INT8 tensör: \(392{,}3\) işlem/bayt.</li>
+  </ul>
+  <p>Hızlı tip kırılma noktasını sağa iter. Aynı işlem FP32'de hesap sınırlıyken FP16 tensörde bellek sınırlı olabilir.</p>
+  <p><strong>Çok tavan, çok çatı.</strong> Her hesap birimi kendi tavanını, her bellek düzeyi kendi eğik doğrusunu verir. Çalışma kümesi L2'ye (48 MB) sığarsa DRAM doğrusunun üstündeki L2 doğrusu geçerli olur (hiyerarşik roofline). Nsight Compute bu grafikleri çizer (aşağıda komut).</p>
+<figure>
+<svg viewBox="0 0 680 330" role="img" aria-label="Roofline modelinin şeması">
+<path class="eksen" d="M70,290 L70,30 M70,290 L650,290"/>
+<text class="kucuk" x="76" y="24">P (FLOP/s, log)</text>
+<text class="kucuk" x="650" y="312" text-anchor="end">I (FLOP/bayt, log)</text>
+<path class="s1" d="M70,250 L380,90 L640,90"/>
+<path class="s2" stroke-dasharray="6 4" d="M70,200 L283,90"/>
+<text class="kucuk" x="120" y="118">L2 çatısı</text>
+<path class="ince" stroke-dasharray="4 4" d="M380,90 L380,290"/>
+<text class="kucuk" x="380" y="306" text-anchor="middle">I* = P_tepe / B</text>
+<text class="kucuk" x="520" y="80" text-anchor="middle">P_tepe (yatay tavan)</text>
+<text class="kucuk" x="250" y="185">eğim 1: P = I·B</text>
+<text class="kucuk soluk" x="180" y="275" text-anchor="middle">bellek sınırlı</text>
+<text class="kucuk soluk" x="520" y="130" text-anchor="middle">hesap sınırlı</text>
+<circle class="d3" cx="110" cy="232" r="4"/><text class="kucuk" x="100" y="250" text-anchor="middle">toplama</text>
+<circle class="d4" cx="170" cy="201" r="4"/><text class="kucuk" x="176" y="214">softmax</text>
+<circle class="d2" cx="290" cy="165" r="4"/><text class="kucuk" x="296" y="178">küçük matmul</text>
+<circle class="d1" cx="560" cy="94" r="4"/><text class="kucuk" x="560" y="112" text-anchor="middle">büyük matmul</text>
+</svg>
+<figcaption>Şekil 4. Roofline şeması. Mavi çatı: \(\min(P_{tepe}, IB)\). Turuncu kesikli: aynı eğimde ama daha yüksek L2 doğrusu; çalışma kümesi L2'ye sığınca geçerli olur. Noktalar işlem türlerinin tipik yeridir: eleman bazlı toplama ve softmax eğik bölgede, büyük matris çarpımı tavanda. Küçük matris çarpımı çatının altında kalır: çekirdek fonksiyonu başlatma yükü baskındır (kodda ölçülür). Gerçek ölçümler Şekil 5'tedir.</figcaption>
+</figure>
+
+  <h3>8. Dört işlemin aritmetik yoğunluğu</h3>
+  <p><strong>(a) Matris çarpımı</strong> \(C = AB\), \(A\): \(m\times k\), \(B\): \(k\times n\), eleman \(s\) bayt.</p>
+  <ol class="adim">
+    <li>\(W = 2mnk\) (Soru 2).</li>
+    <li>En az trafik: \(A\)'yı oku (\(mk\)), \(B\)'yi oku (\(kn\)), \(C\)'yi yaz (\(mn\)). \(Q = s(mk + kn + mn)\).</li>
+    <li>\(I = \dfrac{2mnk}{s(mk+kn+mn)}\).</li>
+    <li>Kare durum \(m=n=k\): \(I = \dfrac{2n^3}{3sn^2} = \dfrac{2n}{3s}\). FP16 (\(s=2\)): \(I = n/3\). FP32: \(I = n/6\).</li>
+    <li>Sonuç: kare matris çarpımının yoğunluğu \(n\) ile doğrusal büyür. FP16 tensör çatısında (\(I^\star = 98{,}1\)) hesap sınırlı olmak için \(n/3 &gt; 98{,}1\), yani \(n &gt; 294\) gerekir.</li>
+    <li>Matris-vektör (\(m = 1\)): \(I = \dfrac{2nk}{s(k + kn + n)} \approx \dfrac{2}{s}\) (\(kn\) baskın). FP16'da \(\approx 1\). Batch 1'de tam bağlı katman bu yüzden bellek sınırlıdır.</li>
+  </ol>
+  <p><strong>(b) Eleman bazlı toplama</strong> \(c = a + b\), \(n\) eleman.</p>
+  <ol class="adim">
+    <li>\(W = n\) (eleman başına bir toplama).</li>
+    <li>\(Q = 3ns\): iki okuma, bir yazma. Yazmayı unutmak sık hatadır.</li>
+    <li>\(I = 1/(3s)\). FP32: \(1/12 = 0{,}0833\). Boyuttan bağımsızdır; büyük \(n\) yoğunluğu artırmaz.</li>
+  </ol>
+  <p><strong>(c) Evrişim</strong> (kanal simgeleri Aşama 5, Ders 0001'deki gibi; genişliği \(W\) FLOP sayısıyla karışmasın diye \(G\) yazıyoruz), girdi \(N\times C_{in}\times H\times G\), \(C_{out}\) çıkış kanalı, \(k\times k\) çekirdek, adım 1, dolgu \(\lfloor k/2\rfloor\) (çıktı \(H\times G\)), grup sayısı \(g\).</p>
+  <ol class="adim">
+    <li>Her çıktı elemanı \((C_{in}/g)\,k^2\) çarpım-toplam ister: \(2(C_{in}/g)k^2\) FLOP.</li>
+    <li>Çıktı elemanı sayısı \(N C_{out} H G\). \(W_{ev} = 2\,N C_{out} H G\,(C_{in}/g)\,k^2\).</li>
+    <li>En az trafik: girdi \(N C_{in} H G\), ağırlık \(C_{out} (C_{in}/g) k^2\), çıktı \(N C_{out} H G\) eleman; hepsi \(\times s\).</li>
+    <li>Standart evrişimde (\(g = 1\)) pay \(C_{in} k^2\) ile büyür: yoğunluk yüksektir. Derinlemesine (depthwise) evrişimde \(g = C_{in} = C_{out}\); pay yalnız \(k^2\) ile büyür, yoğunluk eleman bazlı işleme yaklaşır. MobileNet tipi ağlar bu yüzden FLOP'ta ucuz, sürede o kadar ucuz değildir.</li>
+  </ol>
+  <p><strong>(d) Softmax</strong>, \(R\) satır, \(C\) sütun, satır boyunca.</p>
+  <ol class="adim">
+    <li>Sayı kuralı (bizim seçimimiz; kaynakta yoktur): eleman başına en büyüğü bulma 1, çıkarma 1, üs 1, toplama 1, bölme 1: 5 FLOP. Üs aslında SFU'da birkaç komuttur; tek sayıyoruz.</li>
+    <li>En az trafik: her eleman bir kez okunur, bir kez yazılır: \(Q = 2RCs\).</li>
+    <li>\(I = 5/(2s)\). FP32: \(0{,}625\). Tek geçişte kaynaştırılmamış bir uygulama girdiyi iki-üç kez okur; gerçek yoğunluk daha da düşer.</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: yoğunluk tablosu</span>Kare matmul \(2n/(3s)\); toplama \(1/(3s)\); softmax \(5/(2s)\); evrişim kanal sayısı ve \(k^2\) ile büyür, derinlemesinde küçük kalır. Eleman bazlı işlemler ve normalizasyonlar her GPU'da bellek sınırlıdır.</div>
+
+  <h3>9. Tensör çekirdeği: veri tipleri ve 8'in katı boyut</h3>
+  <p><strong>Desteklenen girdi tipleri.</strong> CUDA Programming Guide Tablo 36, hesap yeteneği 12.x satırı: TF32, BF16, FP16, FP8, FP6, FP4, INT8. FP64 ve INT4 bu satırda yoktur. Hızları Tablo 5'te (Bölüm 5) okuduk. Üç gözlem:</p>
+  <ul>
+    <li>FP16 ile BF16 aynı hızdadır (87,9; FP32 birikim). Seçim hıza değil, aralığa göre yapılır (Soru 3).</li>
+    <li>FP16 birikimli hız (175,8) FP32 birikimlinin iki katıdır. PyTorch'un FP16 matris çarpımı FP32'de biriktirir; doğru tavan 87,9'dur.</li>
+    <li>TF32 (19 bitlik iç format: 8 bit üs, 10 bit mantis) FP32 tensörleri tensör çekirdeğinde çarpar. Tavanı 43,9: bu kartta CUDA çekirdeği FP32 tavanıyla aynıdır. PyTorch'ta matris çarpımı için TF32 varsayılan olarak kapalıdır; kod onu açıkça kapatır (<code>torch.backends.cuda.matmul.allow_tf32 = False</code>).</li>
+  </ul>
+  <p><strong>Boyutlar neden 8'in ya da 16'nın katı?</strong></p>
+  <ol class="adim">
+    <li><strong>Tensör çekirdeği sabit karolarla çalışır.</strong> CUDA Programming Guide §5.4.11.6 (Warp Matrix Functions): <code>__half</code> girdiler için desteklenen matris boyutları (m-n-k) 16×16×16, 32×8×16 ve 8×32×16'dır. Bir warp bu karoyu tek komutla çarpar (\(D = AB + C\), §5.4.11).</li>
+    <li><strong>Hizalama.</strong> Aynı bölüm: satır adımı <code>ldm</code>, <code>__half</code> için 8'in, <code>float</code> için 4'ün katı olmalıdır, "multiple of 16 bytes in both cases". 8 FP16 eleman = 16 bayt.</li>
+    <li><strong>Boyut karoya bölünmezse.</strong> Kütüphane ya kenarı dolgu ile karoya tamamlar (boşa hesap) ya da hizalama isteyen hızlı yolu kullanamaz. Her iki durumda başarım düşer.</li>
+    <li><strong>Pratik kural.</strong> FP16/BF16'da kanal, gizli boyut ve batch gibi boyutları 8'in katı seç; INT8/FP8'de (1 bayt) 16 elemanın katı aynı 16 baytı verir.</li>
+  </ol>
+  <p>Kodun 6. bölümü bunu ölçer: \(n = 4095\) ve \(4097\), 8'in katı komşularından belirgin yavaş çıkar. \(n = 4096\) ise 8'in katı komşularından da hızlıdır: 4096 daha büyük karolara da tam bölünür. Kütüphanenin hangi karoyu seçtiğini ölçmedik; bu yalnız bir açıklama adayıdır.</p>
+
+  <h3>10. <code>nvidia-smi</code> ile GPU durumunu okumak</h3>
+  <p><code>nvidia-smi</code> sürücüyle gelir. Sorgu biçimi CSV verir; alan adlarının tam listesi <code>nvidia-smi --help-query-gpu</code> ile basılır:</p>
+<pre><code>nvidia-smi --query-gpu=name,driver_version,clocks.sm,clocks.max.sm,clocks.mem,clocks.max.mem,power.draw,power.limit,temperature.gpu,utilization.gpu,memory.used,memory.total --format=csv</code></pre>
+  <ul>
+    <li><code>clocks.sm</code> anlık SM saatidir; <code>clocks.max.sm</code> en yüksek değerdir. Boşta saat yüzlerce MHz'e iner; bu yüzden ölçümden önce ısınma gerekir. Kod çıktısındaki başlangıç değeri (2647 MHz, kullanım %9) GPU'yu paylaşan canlı uygulamanın yükünden gelir.</li>
+    <li><code>clocks.mem</code> bu kartta en çok 14 001 MHz gösterir. Veri sayfasındaki hat başına 28 Gbps bunun iki katıdır; ilişkiyi yalnız sayı olarak not ediyoruz.</li>
+    <li><code>power.draw</code> ve <code>power.limit</code>: anlık güç ve sınır (300 W, TGP ile aynı). Güç sınırına dayanan kart saatini düşürür.</li>
+    <li><code>temperature.gpu</code>: sıcaklık arttıkça saat düşebilir. Uzun ölçümlerde saati ve sıcaklığı rapora yaz.</li>
+    <li><code>utilization.gpu</code>: son örnekleme aralığında en az bir çekirdek fonksiyonu çalışan zamanın yüzdesidir. %100 olması hesap birimlerinin dolu olduğu anlamına gelmez.</li>
+  </ul>
+  <p><strong>Bu makinede çalıştırılmadı: Nsight Compute.</strong> Teorik ve ölçülen doluluğu ve bir çekirdek fonksiyonunun roofline üzerindeki yerini Nsight Compute (<code>ncu</code>) ölçer. Bölüm adları Nsight Compute Profiling Guide'dan:</p>
+<pre><code>ncu --section SpeedOfLight --section SpeedOfLight_RooflineChart --section Occupancy --section LaunchStats -o rapor0001 python asama-8/kod/0001_roofline.py
+ncu --import rapor0001.ncu-rep --page details</code></pre>
+  <p><code>ncu</code> bu makinede kurulu değildir. Yerine: doluluk için sürücünün occupancy API'si (kodun 3. bölümü), roofline için CUDA olaylarıyla süre ve elle sayılmış \(W\), \(Q\) (kodun 5. bölümü).</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Adım 1: RTX 5070 Ti'nin roofline'ı</h3>
+  <ul>
+    <li>\(P_{FP32} = 8960 \times 2 \times 2{,}452\cdot10^9 = 43\,940\cdot10^9\) FLOP/s \(= 43{,}94\) TFLOP/s.</li>
+    <li>\(B = 28\cdot10^9 \times 256/8 = 896\cdot10^9\) bayt/s.</li>
+    <li>\(I^\star_{FP32} = 43{,}9/0{,}896 = 49{,}00\); \(I^\star_{FP16} = 87{,}9/0{,}896 = 98{,}10\).</li>
+    <li>Tensör çekirdeği başına döngü başına FMA: \(87{,}9\cdot10^{12}/(2 \times 70 \times 4 \times 2{,}452\cdot10^9) = 87{,}9\cdot10^{12}/1{,}373\cdot10^{12} = 64{,}0\).</li>
+  </ul>
+
+  <h3>Adım 2: doluluk</h3>
+  <p>Blok \(T = 256\) iş parçacığı, \(r = 64\) yazmaç, \(S_b = 32\) KB paylaşımlı bellek. \(S_r = 1\) KB.</p>
+  <ol class="adim">
+    <li>\(W_b = \lceil 256/32\rceil = 8\) warp.</li>
+    <li>Warp sınırı: \(\lfloor 48/8\rfloor = 6\) blok.</li>
+    <li>Blok yuvası: 24.</li>
+    <li>Yazmaç: \(64 \times 256 = 16\,384\) yazmaç/blok; \(\lfloor 65\,536/16\,384\rfloor = 4\) blok.</li>
+    <li>Paylaşımlı: \(\lfloor 100/(32+1)\rfloor = \lfloor 3{,}03\rfloor = 3\) blok.</li>
+    <li>\(n_b = \min(6, 24, 4, 3) = 3\). Etkin warp \(3\times8 = 24\). Doluluk \(24/48 = 0{,}50\). Sınırı paylaşımlı bellek koyar.</li>
+    <li>Paylaşımlı bellek kullanılmazsa \(n_b = \min(6,24,4) = 4\): doluluk \(32/48 = 0{,}667\); sınırı yazmaç koyar. \(r = 32\) olursa yazmaç sınırı \(\lfloor 65\,536/8192\rfloor = 8\) olur ve \(n_b = 6\): doluluk 1.</li>
+    <li>\(T = 1024\), \(r = 32\): \(W_b = 32\), warp sınırı \(\lfloor 48/32\rfloor = 1\). Doluluk \(32/48 = 0{,}667\). Büyük blok 48'i tam bölmez; 16 warp boşa düşer.</li>
+  </ol>
+  <p>\(S_r\)'nin etkisi: \(T = 128\), \(S_b = 20\) KB. \(S_r = 0\) ile \(\lfloor 100/20\rfloor = 5\); \(S_r = 1\) ile \(\lfloor 100/21\rfloor = \lfloor 4{,}76\rfloor = 4\). Sürücü 4 der (kod çıktısı, 3. bölüm).</p>
+
+  <h3>Adım 3: aritmetik yoğunluk ve roofline tahmini</h3>
+  <table>
+    <tr><th>İşlem</th><th>\(W\) (FLOP)</th><th>\(Q\) (bayt)</th><th>\(I\)</th><th>Sınıf (FP16 tensör, \(I^\star = 98{,}1\))</th></tr>
+    <tr><td>matmul FP16, \(n=64\)</td><td>\(2\cdot64^3 = 524\,288\)</td><td>\(3\cdot64^2\cdot2 = 24\,576\)</td><td>21,33</td><td>bellek sınırlı</td></tr>
+    <tr><td>matmul FP16, \(n=256\)</td><td>33 554 432</td><td>393 216</td><td>85,33</td><td>bellek sınırlı (sınıra yakın)</td></tr>
+    <tr><td>matmul FP16, \(n=1024\)</td><td>2 147 483 648</td><td>6 291 456</td><td>341,33</td><td>hesap sınırlı</td></tr>
+    <tr><td>matmul FP16, \(n=4096\)</td><td>137 438 953 472</td><td>100 663 296</td><td>1365,33</td><td>hesap sınırlı</td></tr>
+    <tr><td>matris-vektör FP16, \(n=k=4096\)</td><td>33 554 432</td><td>33 570 816</td><td>0,9995</td><td>bellek sınırlı</td></tr>
+    <tr><td>toplama FP32, \(n = 2^{26}\)</td><td>67 108 864</td><td>805 306 368</td><td>0,0833</td><td>bellek sınırlı</td></tr>
+    <tr><td>evrişim 3×3 FP16, \(1\times64\times56\times56\to64\)</td><td>231 211 008</td><td>876 544</td><td>263,78</td><td>hesap sınırlı</td></tr>
+    <tr><td>derinlemesine 3×3 FP16, aynı girdi</td><td>3 612 672</td><td>803 968</td><td>4,494</td><td>bellek sınırlı</td></tr>
+    <tr><td>softmax FP32, \(4096\times4096\)</td><td>83 886 080</td><td>134 217 728</td><td>0,625</td><td>bellek sınırlı</td></tr>
+  </table>
+  <p>Ara sonuçlar:</p>
+  <ul>
+    <li>Matris-vektör: \(W = 2\cdot4096\cdot4096\); \(Q = 2(4096 + 4096^2 + 4096) = 2\cdot16\,785\,408 = 33\,570\,816\); \(I = 33\,554\,432/33\,570\,816 = 0{,}9995\).</li>
+    <li>Evrişim: girdi \(64\cdot56\cdot56 = 200\,704\) eleman = 401 408 bayt; ağırlık \(64\cdot64\cdot9 = 36\,864\) eleman = 73 728 bayt; çıktı 401 408 bayt. \(Q = 876\,544\). \(W = 2\cdot64\cdot3136\cdot64\cdot9 = 231\,211\,008\). \(I = 263{,}78\).</li>
+    <li>Derinlemesine: \(W = 2\cdot64\cdot3136\cdot1\cdot9 = 3\,612\,672\); ağırlık \(64\cdot9\cdot2 = 1152\) bayt; \(Q = 802\,816 + 1152 = 803\,968\); \(I = 4{,}494\). Aynı girdide yoğunluk 59 kat düşer.</li>
+    <li>Kodun ölçtüğü evrişimde batch \(N = 32\): \(W\) 32 katına çıkar, ağırlık trafiği sabit kalır; \(I = 7\,398\,752\,256/25\,763\,840 = 287{,}18\).</li>
+  </ul>
+  <p><strong>Roofline tahmini.</strong> \(t_{min} = \max(W/P_{tepe},\ Q/B)\).</p>
+  <ul>
+    <li>matmul FP16 \(n = 64\): \(P \le 21{,}33\times0{,}896 = 19{,}11\) TFLOP/s. \(t_{min} = \max(5{,}96\ \text{ns},\ 27{,}4\ \text{ns}) = 27{,}4\) ns. Ölçüm on mikrosaniyeler mertebesinde çıkar: süreyi başlatma yükü belirler, roofline değil.</li>
+    <li>matmul FP16 \(n = 4096\): \(I = 1365 \gg 98{,}1\). \(t_{min} = 137{,}44\cdot10^9/87{,}9\cdot10^{12} = 1{,}5636\) ms.</li>
+    <li>toplama FP32 \(n = 2^{26}\): \(P \le 0{,}0833 \times 896 = 74{,}7\) GFLOP/s. \(t_{min} = 805\,306\,368/896\cdot10^9 = 0{,}8988\) ms. Hesap süresi \(67\cdot10^6/43{,}9\cdot10^{12} = 1{,}5\ \mu\)s: önemsiz.</li>
+  </ul>
+  <p>Kodun 4. bölümü bu sayıları basar; 5. bölüm ölçer.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: ölçüm ve doğrulama</h2>
+  <p>Dosya: <code>asama-8/kod/0001_roofline.py</code>. Çalıştırma (GPU kuralı; tek GPU süreci ve bellek kapısı):</p>
+<pre><code>py -3.12 araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe asama-8/kod/0001_roofline.py</code></pre>
+  <p>Ortam: Python 3.12, torch 2.15.0+cu132 (CUDA 13.2), CuPy 14.2.0, NumPy 2.4.6, Matplotlib 3.11.2, sürücü 621.14. Tohum sabit (<code>torch.manual_seed(0)</code>). Süre yaklaşık bir dakika; tepe GPU belleği 1,5 GB. GPU bu makinede canlı bir uygulamayla paylaşılır; ölçümler birkaç yüzde oynar.</p>
+  <p><strong>Satır satır yardımcılar.</strong></p>
+  <ul>
+    <li><code>os.environ.setdefault("CUDA_PATH", ...)</code>: CuPy, NVRTC ile derlerken CUDA başlık dosyalarını arar. Araç seti kurulu değildir; pip paketi başlıkları <code>.venv-gpu/Lib/site-packages/nvidia/cu13</code> altına koyar. Satır CuPy'yi oraya yönlendirir. <code>import cupy</code>'den önce gelmelidir.</li>
+    <li><code>VS</code> sözlüğü: Tablo 5'in değerleri. Kod hiçbir tepe değerini kendisi uydurmaz; (3) ve (4)'le yeniden hesaplar ve tabloyla karşılaştırır.</li>
+    <li><code>doluluk(blok_ip, yazmac_ip, pb_kb, ayrilmis_kb)</code>: formül (2). <code>-(-a // b)</code> tavan bölmedir: \(\lceil a/b\rceil\). Sınır uygulanmayan kaynak için \(10^9\) döner (min'i etkilemesin diye).</li>
+    <li><code>cp.RawKernel(kod, "kopya")</code>: küçük bir çekirdek fonksiyonu. <code>extern __shared__</code> dinamik paylaşımlı bellektir: boyutu başlatırken verilir. <code>f.num_regs</code> derleyicinin ayırdığı yazmaç sayısıdır. <code>cp.cuda.driver.occupancyMaxActiveBlocksPerMultiprocessor(f.kernel.ptr, blok, pb)</code> sürücüye sorar: bu blok boyutu ve bu paylaşımlı bellekle SM'ye kaç blok sığar? RawKernel'in ayrıntısı Ders 0002'dedir.</li>
+    <li><code>ay_matmul</code>, <code>ay_toplama</code>, <code>ay_evrisim</code>, <code>ay_softmax</code>: Bölüm 8'in formülleri; \((W, Q, I)\) döndürür.</li>
+    <li><code>zamanla(fn, tekrar, ic)</code>: 3 ısınma; sonra iç döngü sayısı <code>ic</code>, bir ölçüm yaklaşık 2 ms sürecek biçimde seçilir (en çok 1000). Her ölçüm iki <code>torch.cuda.Event</code> arasında <code>ic</code> çağrıdır; süre <code>ic</code>'ye bölünür. Medyan döner (Aşama 3, Ders 0028).</li>
+    <li><code>torch.add(a, b, out=c)</code>: çıktıyı önceden ayrılmış tampona yazar; ölçüme bellek ayırma girmez. Matris çarpımında da <code>out=C</code>.</li>
+    <li>Denetim: çalışma kümesi \(Q\) L2'nin iki katını (96 MB) aşan noktalar DRAM'den çalışır. Bunlar için \(P/\min(k\,P_{tepe},\ IB) \le 1{,}05\) istenir; \(k\) = en yüksek SM saati / boost saati. Küçük noktalar L2'den çalışabilir ve DRAM çatısını geçebilir; denetime girmez.</li>
+    <li>Yük altında saat: 1500 tane 4096 FP16 matris çarpımı kuyruğa konur (yaklaşık 2 s iş), GPU çalışırken <code>nvidia-smi</code> okunur.</li>
+  </ul>
+<pre><code>"""Ders 0001 — GPU mimarisi ve roofline modeli.
+
+Bölümler:
+  1. Veri sayfası: tepe FLOP/s, bant genişliği, kırılma noktaları
+  2. Bu makinedeki GPU: nvidia-smi ve torch.cuda.get_device_properties
+  3. Doluluk (occupancy): elle hesap ve sürücünün occupancy API'si
+  4. Aritmetik yoğunluk: matris çarpımı, toplama, evrişim, softmax
+  5. Ölçüm: eleman bazlı toplama ve matris çarpımı (FP32, FP16), roofline denetimi
+  6. Boyut 8'in katı mı: FP16 matris çarpımında 4096 ile komşuları
+  7. Şekiller: roofline ve toplamanın bant genişliği eğrisi
+
+Çalıştırma (GPU kuralı):
+  py -3.12 araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe asama-8/kod/0001_roofline.py
+"""
+import os
+import subprocess
+import sys
+
+# CuPy, NVRTC için CUDA başlık dosyalarını arar. Araç seti yok; pip paketi
+# nvidia/cu13 başlıkları getirir. CUDA_PATH oraya yönlendirilir.
+os.environ.setdefault(
+    "CUDA_PATH", os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "cu13"))
+
+import numpy as np
+import torch
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+torch.manual_seed(0)
+np.random.seed(0)
+CIKTI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cikti")
+os.makedirs(CIKTI, exist_ok=True)
+
+# ---------------------------------------------------------------- 1
+# NVIDIA RTX Blackwell GPU Architecture, Tablo 5 (RTX 5070 Ti sütunu).
+# "Peak rates are based on GPU Boost Clock." Seyrek değil (dense) değerler.
+VS = {
+    "sm": 70,
+    "cuda_cekirdek_sm": 128,
+    "tensor_cekirdek_sm": 4,
+    "boost_mhz": 2452,
+    "bellek_gbps_pin": 28,          # Memory Clock (Data Rate), Gbps
+    "bellek_bit": 256,              # Memory Interface
+    "fp32": 43.9e12,                # Peak FP32 TFLOPS (non-Tensor)
+    "fp16_tc_fp32acc": 87.9e12,     # Peak FP16 Tensor, FP32 accumulate
+    "fp16_tc_fp16acc": 175.8e12,    # Peak FP16 Tensor, FP16 accumulate
+    "bf16_tc_fp32acc": 87.9e12,
+    "tf32_tc": 43.9e12,
+    "fp8_tc_fp32acc": 175.8e12,
+    "int8_tc": 351.5e12,            # TOPS
+    "bant": 896e9,                  # Memory Bandwidth, GB/sec
+}
+
+
+def bolum1():
+    print("=== 1. Veri sayfası ===")
+    cekirdek = VS["sm"] * VS["cuda_cekirdek_sm"]
+    p32 = cekirdek * 2 * VS["boost_mhz"] * 1e6           # FMA = 2 FLOP
+    b = VS["bellek_gbps_pin"] * 1e9 * VS["bellek_bit"] / 8
+    print(f"CUDA çekirdeği          : {VS['sm']} x {VS['cuda_cekirdek_sm']} = {cekirdek}")
+    print(f"FP32 tepe (hesap)       : {cekirdek} x 2 x {VS['boost_mhz']} MHz = {p32/1e12:.3f} TFLOP/s"
+          f"  (veri sayfası {VS['fp32']/1e12:.1f})")
+    print(f"Bant genişliği (hesap)  : {VS['bellek_gbps_pin']} Gbps x {VS['bellek_bit']} bit / 8"
+          f" = {b/1e9:.1f} GB/s  (veri sayfası {VS['bant']/1e9:.0f})")
+    for ad in ("fp32", "tf32_tc", "fp16_tc_fp32acc", "fp16_tc_fp16acc", "int8_tc"):
+        print(f"kırılma noktası {ad:16s}: {VS[ad]/1e12:6.1f} T / {VS['bant']/1e9:.0f} G"
+              f" = {VS[ad]/VS['bant']:7.2f} FLOP/bayt")
+    # Tensör çekirdeği başına saat başına FP16 FMA (FP32 biriktirme)
+    fma = VS["fp16_tc_fp32acc"] / 2 / (VS["sm"] * VS["tensor_cekirdek_sm"] * VS["boost_mhz"] * 1e6)
+    print(f"tensör çekirdeği başına saat başına FP16 FMA (FP32 birikim): {fma:.1f}")
+    print()
+
+
+# ---------------------------------------------------------------- 2
+def bolum2():
+    print("=== 2. Bu makinedeki GPU ===")
+    alanlar = ("name,driver_version,clocks.sm,clocks.max.sm,clocks.mem,clocks.max.mem,"
+               "power.draw,power.limit,temperature.gpu,utilization.gpu,memory.used,memory.total")
+    r = subprocess.run(["nvidia-smi", f"--query-gpu={alanlar}", "--format=csv"],
+                       capture_output=True, text=True)
+    print(r.stdout.strip())
+    p = torch.cuda.get_device_properties(0)
+    print(f"torch {torch.__version__}, CUDA {torch.version.cuda}")
+    print(f"ad={p.name}  hesap yeteneği={p.major}.{p.minor}  SM={p.multi_processor_count}")
+    print(f"warp boyu={p.warp_size}  SM başına en çok iş parçacığı={p.max_threads_per_multi_processor}"
+          f"  -&gt; en çok warp={p.max_threads_per_multi_processor // p.warp_size}")
+    print(f"SM başına yazmaç={p.regs_per_multiprocessor}  "
+          f"SM başına paylaşımlı bellek={p.shared_memory_per_multiprocessor // 1024} KB  "
+          f"blok başına (opt-in)={p.shared_memory_per_block_optin // 1024} KB")
+    print(f"L2={p.L2_cache_size / 2**20:.0f} MB  bellek yolu={p.memory_bus_width} bit")
+    print()
+    return p
+
+
+# ---------------------------------------------------------------- 3
+SINIR = {"warp_sm": 48, "blok_sm": 24, "yazmac_sm": 65536, "pb_sm_kb": 100}  # CC 12.x
+
+
+def doluluk(blok_ip, yazmac_ip, pb_kb, ayrilmis_kb=0.0):
+    """SM başına blok sayısını dört sınırdan hesaplar; (bloklar, doluluk, sınırlar)."""
+    warp_blok = -(-blok_ip // 32)                      # tavan bölme
+    s = {
+        "warp": SINIR["warp_sm"] // warp_blok,
+        "blok": SINIR["blok_sm"],
+        "yazmac": SINIR["yazmac_sm"] // (yazmac_ip * blok_ip) if yazmac_ip else 10**9,
+        "paylasimli": int(SINIR["pb_sm_kb"] // (pb_kb + ayrilmis_kb)) if pb_kb + ayrilmis_kb &gt; 0 else 10**9,
+    }
+    n = min(s.values())
+    return n, n * warp_blok / SINIR["warp_sm"], s
+
+
+def bolum3():
+    print("=== 3. Doluluk ===")
+    for blok, yaz, pb in ((256, 32, 0), (256, 64, 0), (256, 64, 32), (128, 128, 0), (1024, 32, 0)):
+        n, d, s = doluluk(blok, yaz, pb)
+        print(f"blok={blok:4d} yazmaç={yaz:3d} paylaşımlı={pb:2d} KB -&gt; sınırlar {s} -&gt; "
+              f"{n} blok, doluluk {d:.4f}")
+    # Sürücüye sor: dinamik paylaşımlı bellekli küçük bir çekirdek.
+    try:
+        import cupy as cp
+        kod = r'''
+extern "C" __global__ void kopya(const float* x, float* y, int n) {
+    extern __shared__ float tampon[];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) tampon[threadIdx.x] = x[i];
+    __syncthreads();
+    if (i &lt; n) y[i] = 2.0f * tampon[threadIdx.x];
+}'''
+        f = cp.RawKernel(kod, "kopya")
+        f.compile()
+        yaz = f.num_regs
+        print(f"CuPy {cp.__version__}; çekirdeğin yazmaç sayısı (NVRTC): {yaz}")
+        print("blok  pb_KB  sürücü  formül(ayrılmış 0)  formül(ayrılmış 1 KB)")
+        esit0 = esit1 = toplam = 0
+        for blok in (128, 256, 512, 1024):
+            for pb in (0, 8, 16, 20, 24, 32, 40, 48):
+                sur = cp.cuda.driver.occupancyMaxActiveBlocksPerMultiprocessor(
+                    f.kernel.ptr, blok, pb * 1024)
+                f0 = doluluk(blok, yaz, pb, 0.0)[0]
+                f1 = doluluk(blok, yaz, pb, 1.0)[0]
+                esit0 += sur == f0
+                esit1 += sur == f1
+                toplam += 1
+                print(f"{blok:4d}  {pb:5d}  {sur:6d}  {f0:18d}  {f1:21d}")
+        print(f"eşleşme: ayrılmış 0 -&gt; {esit0}/{toplam}, ayrılmış 1 KB -&gt; {esit1}/{toplam}")
+    except Exception as e:                                # CuPy derleyemezse
+        print("CuPy occupancy denetimi çalışmadı:", repr(e)[:200])
+    print()
+
+
+# ---------------------------------------------------------------- 4
+def ay_matmul(m, n, k, s):
+    flop = 2 * m * n * k
+    bayt = (m * k + k * n + m * n) * s
+    return flop, bayt, flop / bayt
+
+
+def ay_toplama(n, s):
+    return n, 3 * n * s, 1 / (3 * s)
+
+
+def ay_evrisim(nb, cg, cc, h, w, k, s, grup=1):
+    """Adım 1, dolgu k//2 (çıktı h x w). Doğrudan evrişim FLOP'u ve en az trafik."""
+    flop = 2 * nb * cc * h * w * (cg // grup) * k * k
+    bayt = (nb * cg * h * w + cc * (cg // grup) * k * k + nb * cc * h * w) * s
+    return flop, bayt, flop / bayt
+
+
+def ay_softmax(satir, sutun, s, flop_eleman=5):
+    flop = flop_eleman * satir * sutun
+    bayt = 2 * satir * sutun * s
+    return flop, bayt, flop / bayt
+
+
+def bolum4():
+    print("=== 4. Aritmetik yoğunluk (elle örnekler) ===")
+    for n in (64, 256, 1024, 4096):
+        f, b, i = ay_matmul(n, n, n, 2)
+        print(f"matmul FP16 n={n:5d}: FLOP={f:,} bayt={b:,} I={i:.3f}")
+    f, b, i = ay_matmul(4096, 4096, 4096, 4)
+    print(f"matmul FP32 n= 4096: FLOP={f:,} bayt={b:,} I={i:.3f}")
+    f, b, i = ay_matmul(1, 4096, 4096, 2)
+    print(f"matris-vektör FP16 (m=1, n=k=4096): I={i:.4f}")
+    f, b, i = ay_toplama(2**26, 4)
+    print(f"toplama FP32 n=2^26: FLOP={f:,} bayt={b:,} I={i:.5f}")
+    f, b, i = ay_evrisim(1, 64, 64, 56, 56, 3, 2)
+    print(f"evrişim 3x3 FP16 1x64x56x56 -&gt; 64: FLOP={f:,} bayt={b:,} I={i:.3f}")
+    f, b, i = ay_evrisim(1, 64, 64, 56, 56, 3, 2, grup=64)
+    print(f"derinlemesine 3x3 FP16 1x64x56x56: FLOP={f:,} bayt={b:,} I={i:.4f}")
+    f, b, i = ay_softmax(4096, 4096, 4)
+    print(f"softmax FP32 4096x4096 (5 FLOP/eleman): I={i:.4f}")
+    print("roofline tahmini (FP16 tensör tavanı 87.9 T, 896 GB/s):")
+    for ad, (f, b, i) in {"matmul n=64": ay_matmul(64, 64, 64, 2),
+                          "matmul n=4096": ay_matmul(4096, 4096, 4096, 2),
+                          "toplama 2^26 FP32": ay_toplama(2**26, 4)}.items():
+        p = min(VS["fp16_tc_fp32acc"], i * VS["bant"])
+        t = max(f / VS["fp16_tc_fp32acc"], b / VS["bant"])
+        print(f"  {ad:18s}: P={p/1e12:9.4f} TFLOP/s  t={t*1e3:.4f} ms")
+    print()
+
+
+# ---------------------------------------------------------------- 5
+def zamanla(fn, tekrar=20, ic=None, isinma=3):
+    """Medyan süre (s). Her ölçüm ic kez çalıştırılır; olaylar GPU zamanını verir."""
+    for _ in range(isinma):
+        fn()
+    torch.cuda.synchronize()
+    if ic is None:                                       # ~2 ms'lik iç döngü seç
+        bas, bit = torch.cuda.Event(True), torch.cuda.Event(True)
+        bas.record(); fn(); bit.record(); torch.cuda.synchronize()
+        ic = max(1, min(1000, int(2.0 / max(bas.elapsed_time(bit), 1e-3))))
+    sure = []
+    for _ in range(tekrar):
+        bas, bit = torch.cuda.Event(True), torch.cuda.Event(True)
+        bas.record()
+        for _ in range(ic):
+            fn()
+        bit.record()
+        torch.cuda.synchronize()
+        sure.append(bas.elapsed_time(bit) / 1e3 / ic)
+    return float(np.median(sure))
+
+
+def bolum5():
+    print("=== 5. Ölçüm ===")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    noktalar = []          # (etiket, tür, I, P, çalışma kümesi bayt)
+
+    print("toplama FP32: n, MB, süre_us, GB/s, GFLOP/s")
+    for us in range(12, 28, 1):
+        n = 2 ** us
+        a = torch.randn(n, device="cuda"); b = torch.randn(n, device="cuda")
+        c = torch.empty_like(a)
+        t = zamanla(lambda: torch.add(a, b, out=c))
+        f, by, i = ay_toplama(n, 4)
+        print(f"  2^{us:2d} {by/2**20:9.2f} {t*1e6:10.2f} {by/t/1e9:8.1f} {f/t/1e9:8.2f}")
+        noktalar.append((f"toplama 2^{us}", "toplama", i, f / t, by))
+        del a, b, c
+
+    for tur, dt, s in (("matmul FP32", torch.float32, 4), ("matmul FP16", torch.float16, 2)):
+        print(f"{tur}: n, I, süre_ms, TFLOP/s")
+        for n in (64, 128, 256, 512, 1024, 2048, 4096, 8192):
+            A = torch.randn(n, n, device="cuda", dtype=dt)
+            B = torch.randn(n, n, device="cuda", dtype=dt)
+            C = torch.empty(n, n, device="cuda", dtype=dt)
+            t = zamanla(lambda: torch.matmul(A, B, out=C), tekrar=10)
+            f, by, i = ay_matmul(n, n, n, s)
+            print(f"  {n:5d} {i:9.2f} {t*1e3:10.4f} {f/t/1e12:8.2f}")
+            noktalar.append((f"{tur} {n}", tur, i, f / t, by))
+            del A, B, C
+
+    # Yük altında saat: 4096 FP16 matmul kuyruğu dolu iken nvidia-smi oku.
+    A = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
+    B = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
+    for _ in range(1500):                                # ~2 s iş kuyruğa girer
+        A @ B
+    yuk = subprocess.run(["nvidia-smi", "--query-gpu=clocks.sm,power.draw,temperature.gpu",
+                          "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.strip()
+    torch.cuda.synchronize()
+    sm_mhz = float(yuk.split(",")[0])
+    print(f"yük altında (SM MHz, güç W, sıcaklık C): {yuk}")
+    print(f"bu saatte FP16 tensör tepe: 87.9 x {sm_mhz:.0f} / {VS['boost_mhz']} = "
+          f"{87.9 * sm_mhz / VS['boost_mhz']:.1f} TFLOP/s")
+    del A, B
+
+    # Ek noktalar: evrişim (FP16, channels_last) ve softmax (FP32)
+    x = torch.randn(32, 64, 56, 56, device="cuda", dtype=torch.float16).to(memory_format=torch.channels_last)
+    for ad, grup in (("evrişim 3x3", 1), ("derinlemesine 3x3", 64)):
+        conv = torch.nn.Conv2d(64, 64, 3, padding=1, groups=grup, bias=False).cuda().half()
+        conv = conv.to(memory_format=torch.channels_last)
+        with torch.no_grad():
+            t = zamanla(lambda: conv(x))
+        f, by, i = ay_evrisim(32, 64, 64, 56, 56, 3, 2, grup)
+        print(f"{ad} FP16 32x64x56x56: I={i:.3f} süre={t*1e3:.4f} ms {f/t/1e12:.3f} TFLOP/s {by/t/1e9:.1f} GB/s")
+        noktalar.append((ad, "evrişim", i, f / t, by))
+    s_x = torch.randn(4096, 4096, device="cuda")
+    t = zamanla(lambda: torch.softmax(s_x, dim=1))
+    f, by, i = ay_softmax(4096, 4096, 4)
+    print(f"softmax FP32 4096x4096: I={i:.3f} süre={t*1e3:.4f} ms {f/t/1e9:.1f} GFLOP/s {by/t/1e9:.1f} GB/s")
+    noktalar.append(("softmax", "softmax", i, f / t, by))
+    del x, s_x
+
+    # Denetim: çalışma kümesi L2'nin iki katından büyük noktalar roofline altında mı?
+    saat = float(subprocess.run(["nvidia-smi", "--query-gpu=clocks.max.sm", "--format=csv,noheader,nounits"],
+                                capture_output=True, text=True).stdout.strip())
+    k = saat / VS["boost_mhz"]
+    print(f"saat katsayısı: en yüksek SM saati {saat:.0f} MHz / boost {VS['boost_mhz']} = {k:.3f}")
+    L2 = 48 * 2**20
+    en_kotu = 0.0
+    for et, tur, i, p, by in noktalar:
+        tavan = VS["fp16_tc_fp32acc"] if tur in ("matmul FP16", "evrişim") else VS["fp32"]
+        cati = min(tavan * k, i * VS["bant"])
+        if by &gt; 2 * L2:
+            en_kotu = max(en_kotu, p / cati)
+    print(f"DRAM noktalarında en büyük P/çatı oranı: {en_kotu:.3f} (eşik 1.05) -&gt; "
+          f"{'GEÇTİ' if en_kotu &lt;= 1.05 else 'KALDI'}")
+    sozluk = {et: (i, p, by) for et, tur, i, p, by in noktalar}
+    bw = sozluk["toplama 2^27"][1] * 12 / VS["bant"]
+    m16 = sozluk["matmul FP16 4096"][1] / VS["fp16_tc_fp32acc"]
+    m32 = sozluk["matmul FP32 4096"][1] / VS["fp32"]
+    print(f"toplama 2^27 bant oranı: {bw:.3f} (eşik &gt;= 0.60) -&gt; {'GEÇTİ' if bw &gt;= 0.6 else 'KALDI'}")
+    print(f"matmul FP16 4096 / 87.9 T: {m16:.3f} (eşik &gt;= 0.50) -&gt; {'GEÇTİ' if m16 &gt;= 0.5 else 'KALDI'}")
+    print(f"matmul FP32 4096 / 43.9 T: {m32:.3f} (eşik &gt;= 0.50) -&gt; {'GEÇTİ' if m32 &gt;= 0.5 else 'KALDI'}")
+    print()
+    return noktalar, k
+
+
+# ---------------------------------------------------------------- 6
+def bolum6():
+    print("=== 6. Boyut 8'in katı mı (FP16 matmul) ===")
+    sonuc = {}
+    for n in (4088, 4095, 4096, 4097, 4104):
+        A = torch.randn(n, n, device="cuda", dtype=torch.float16)
+        B = torch.randn(n, n, device="cuda", dtype=torch.float16)
+        t = zamanla(lambda: A @ B, tekrar=10)
+        sonuc[n] = 2 * n**3 / t / 1e12
+        print(f"  n={n}: n%8={n % 8}  {t*1e3:.4f} ms  {sonuc[n]:.2f} TFLOP/s")
+        del A, B
+    kat_degil = max(sonuc[4095], sonuc[4097])
+    komsu = min(sonuc[4088], sonuc[4104])
+    print(f"8'in katı olmayanların en iyisi / 4096       : {kat_degil / sonuc[4096]:.3f}")
+    print(f"8'in katı olmayanların en iyisi / 4088-4104 en kötüsü: {kat_degil / komsu:.3f}"
+          f" (eşik &lt; 0.90) -&gt; {'GEÇTİ' if kat_degil / komsu &lt; 0.9 else 'KALDI'}")
+    print()
+
+
+# ---------------------------------------------------------------- 7
+def bolum7(noktalar, k):
+    I = np.logspace(-2, 4, 400)
+    fig, ax = plt.subplots(figsize=(8, 5.2), dpi=120)
+    ax.loglog(I, np.minimum(VS["fp16_tc_fp32acc"], I * VS["bant"]) / 1e12, "C0-",
+              label="FP16 tensör çatısı (87,9 T)")
+    ax.loglog(I, np.minimum(VS["fp32"], I * VS["bant"]) / 1e12, "C1-",
+              label="FP32 çatısı (43,9 T)")
+    ax.loglog(I, I * VS["bant"] / 1e12, "k:", lw=0.8)
+    for ridge, ad, hiza in ((VS["fp32"] / VS["bant"], "49,0", "right"),
+                            (VS["fp16_tc_fp32acc"] / VS["bant"], "98,1", "left")):
+        ax.axvline(ridge, color="gray", lw=0.6, ls="--")
+        ax.text(ridge * (0.93 if hiza == "right" else 1.07), 2e-3, f"I*={ad}",
+                fontsize=8, color="gray", ha=hiza)
+    stil = {"toplama": ("C2", "o"), "matmul FP32": ("C1", "s"), "matmul FP16": ("C0", "^"),
+            "evrişim": ("C3", "D"), "softmax": ("C4", "v")}
+    goruldu = set()
+    for et, tur, i, p, by in noktalar:
+        renk, isaret = stil[tur]
+        dolu = by &gt; 2 * 48 * 2**20
+        ax.loglog(i, p / 1e12, isaret, color=renk, mfc=renk if dolu else "none", ms=6,
+                  label=tur if tur not in goruldu else None)
+        goruldu.add(tur)
+    ax.set_xlabel("aritmetik yoğunluk I (FLOP/bayt)")
+    ax.set_ylabel("başarım P (TFLOP/s)")
+    ax.set_title("RTX 5070 Ti roofline (veri sayfası) ve ölçülen noktalar")
+    ax.set_xlim(1e-2, 1e4); ax.set_ylim(1e-3, 300)
+    ax.grid(True, which="both", lw=0.3)
+    ax.legend(fontsize=8, loc="upper left")
+    fig.tight_layout()
+    fig.savefig(os.path.join(CIKTI, "0001_roofline.png"))
+    plt.close(fig)
+
+    top = [(by, p * 12) for et, tur, i, p, by in noktalar if tur == "toplama"]
+    fig, ax = plt.subplots(figsize=(8, 4), dpi=120)
+    ax.semilogx([b / 2**20 for b, _ in top], [g / 1e9 for _, g in top], "C2o-", label="ölçülen")
+    ax.axhline(VS["bant"] / 1e9, color="k", ls="--", lw=0.8, label="veri sayfası 896 GB/s")
+    ax.axvline(48, color="gray", ls=":", lw=0.8)
+    ax.text(50, 50, "L2 = 48 MB", fontsize=8, color="gray")
+    ax.set_xlabel("çalışma kümesi 3·n·4 bayt (MB)")
+    ax.set_ylabel("etkin bant genişliği (GB/s)")
+    ax.set_title("Eleman bazlı toplama c = a + b (FP32)")
+    ax.grid(True, which="both", lw=0.3); ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(os.path.join(CIKTI, "0001_toplama_bant.png"))
+    plt.close(fig)
+    print("=== 7. Şekiller ===")
+    print("kaydedildi: cikti/0001_roofline.png, cikti/0001_toplama_bant.png")
+    print(f"tepe GPU belleği: {torch.cuda.max_memory_allocated() / 2**30:.2f} GB")
+
+
+if __name__ == "__main__":
+    bolum1()
+    bolum2()
+    bolum3()
+    bolum4()
+    noktalar, k = bolum5()
+    bolum6()
+    bolum7(noktalar, k)</code></pre>
+  <p><strong>Çıktı</strong> (bu makinede, tek çalıştırma):</p>
+<pre class="cikti"><code>=== 1. Veri sayfası ===
+CUDA çekirdeği          : 70 x 128 = 8960
+FP32 tepe (hesap)       : 8960 x 2 x 2452 MHz = 43.940 TFLOP/s  (veri sayfası 43.9)
+Bant genişliği (hesap)  : 28 Gbps x 256 bit / 8 = 896.0 GB/s  (veri sayfası 896)
+kırılma noktası fp32            :   43.9 T / 896 G =   49.00 FLOP/bayt
+kırılma noktası tf32_tc         :   43.9 T / 896 G =   49.00 FLOP/bayt
+kırılma noktası fp16_tc_fp32acc :   87.9 T / 896 G =   98.10 FLOP/bayt
+kırılma noktası fp16_tc_fp16acc :  175.8 T / 896 G =  196.21 FLOP/bayt
+kırılma noktası int8_tc         :  351.5 T / 896 G =  392.30 FLOP/bayt
+tensör çekirdeği başına saat başına FP16 FMA (FP32 birikim): 64.0
+
+=== 2. Bu makinedeki GPU ===
+name, driver_version, clocks.current.sm [MHz], clocks.max.sm [MHz], clocks.current.memory [MHz], clocks.max.memory [MHz], power.draw [W], power.limit [W], temperature.gpu, utilization.gpu [%], memory.used [MiB], memory.total [MiB]
+NVIDIA GeForce RTX 5070 Ti, 621.14, 2647 MHz, 3090 MHz, 13801 MHz, 14001 MHz, 61.99 W, 300.00 W, 44.36, 9 %, 5098 MiB, 16303 MiB
+torch 2.15.0+cu132, CUDA 13.2
+ad=NVIDIA GeForce RTX 5070 Ti  hesap yeteneği=12.0  SM=70
+warp boyu=32  SM başına en çok iş parçacığı=1536  -&gt; en çok warp=48
+SM başına yazmaç=65536  SM başına paylaşımlı bellek=100 KB  blok başına (opt-in)=99 KB
+L2=48 MB  bellek yolu=256 bit
+
+=== 3. Doluluk ===
+blok= 256 yazmaç= 32 paylaşımlı= 0 KB -&gt; sınırlar {'warp': 6, 'blok': 24, 'yazmac': 8, 'paylasimli': 1000000000} -&gt; 6 blok, doluluk 1.0000
+blok= 256 yazmaç= 64 paylaşımlı= 0 KB -&gt; sınırlar {'warp': 6, 'blok': 24, 'yazmac': 4, 'paylasimli': 1000000000} -&gt; 4 blok, doluluk 0.6667
+blok= 256 yazmaç= 64 paylaşımlı=32 KB -&gt; sınırlar {'warp': 6, 'blok': 24, 'yazmac': 4, 'paylasimli': 3} -&gt; 3 blok, doluluk 0.5000
+blok= 128 yazmaç=128 paylaşımlı= 0 KB -&gt; sınırlar {'warp': 12, 'blok': 24, 'yazmac': 4, 'paylasimli': 1000000000} -&gt; 4 blok, doluluk 0.3333
+blok=1024 yazmaç= 32 paylaşımlı= 0 KB -&gt; sınırlar {'warp': 1, 'blok': 24, 'yazmac': 2, 'paylasimli': 1000000000} -&gt; 1 blok, doluluk 0.6667
+CuPy 14.2.0; çekirdeğin yazmaç sayısı (NVRTC): 8
+blok  pb_KB  sürücü  formül(ayrılmış 0)  formül(ayrılmış 1 KB)
+ 128      0      12                  12                     12
+ 128      8      11                  12                     11
+ 128     16       5                   6                      5
+ 128     20       4                   5                      4
+ 128     24       4                   4                      4
+ 128     32       3                   3                      3
+ 128     40       2                   2                      2
+ 128     48       2                   2                      2
+ 256      0       6                   6                      6
+ 256      8       6                   6                      6
+ 256     16       5                   6                      5
+ 256     20       4                   5                      4
+ 256     24       4                   4                      4
+ 256     32       3                   3                      3
+ 256     40       2                   2                      2
+ 256     48       2                   2                      2
+ 512      0       3                   3                      3
+ 512      8       3                   3                      3
+ 512     16       3                   3                      3
+ 512     20       3                   3                      3
+ 512     24       3                   3                      3
+ 512     32       3                   3                      3
+ 512     40       2                   2                      2
+ 512     48       2                   2                      2
+1024      0       1                   1                      1
+1024      8       1                   1                      1
+1024     16       1                   1                      1
+1024     20       1                   1                      1
+1024     24       1                   1                      1
+1024     32       1                   1                      1
+1024     40       1                   1                      1
+1024     48       1                   1                      1
+eşleşme: ayrılmış 0 -&gt; 27/32, ayrılmış 1 KB -&gt; 32/32
+
+=== 4. Aritmetik yoğunluk (elle örnekler) ===
+matmul FP16 n=   64: FLOP=524,288 bayt=24,576 I=21.333
+matmul FP16 n=  256: FLOP=33,554,432 bayt=393,216 I=85.333
+matmul FP16 n= 1024: FLOP=2,147,483,648 bayt=6,291,456 I=341.333
+matmul FP16 n= 4096: FLOP=137,438,953,472 bayt=100,663,296 I=1365.333
+matmul FP32 n= 4096: FLOP=137,438,953,472 bayt=201,326,592 I=682.667
+matris-vektör FP16 (m=1, n=k=4096): I=0.9995
+toplama FP32 n=2^26: FLOP=67,108,864 bayt=805,306,368 I=0.08333
+evrişim 3x3 FP16 1x64x56x56 -&gt; 64: FLOP=231,211,008 bayt=876,544 I=263.776
+derinlemesine 3x3 FP16 1x64x56x56: FLOP=3,612,672 bayt=803,968 I=4.4936
+softmax FP32 4096x4096 (5 FLOP/eleman): I=0.6250
+roofline tahmini (FP16 tensör tavanı 87.9 T, 896 GB/s):
+  matmul n=64       : P=  19.1147 TFLOP/s  t=0.0000 ms
+  matmul n=4096     : P=  87.9000 TFLOP/s  t=1.5636 ms
+  toplama 2^26 FP32 : P=   0.0747 TFLOP/s  t=0.8988 ms
+
+=== 5. Ölçüm ===
+toplama FP32: n, MB, süre_us, GB/s, GFLOP/s
+  2^12      0.05      11.99      4.1     0.34
+  2^13      0.09      11.59      8.5     0.71
+  2^14      0.19      12.62     15.6     1.30
+  2^15      0.38      12.02     32.7     2.73
+  2^16      0.75      11.30     69.6     5.80
+  2^17      1.50      11.31    139.0    11.58
+  2^18      3.00      11.02    285.4    23.79
+  2^19      6.00      13.50    466.2    38.85
+  2^20     12.00      15.59    807.3    67.27
+  2^21     24.00      12.53   2008.0   167.34
+  2^22     48.00      18.02   2793.7   232.80
+  2^23     96.00     114.99    875.4    72.95
+  2^24    192.00     255.57    787.7    65.65
+  2^25    384.00     516.26    779.9    65.00
+  2^26    768.00    1013.38    794.7    66.22
+  2^27   1536.00    2120.54    759.5    63.29
+matmul FP32: n, I, süre_ms, TFLOP/s
+     64     10.67     0.0279     0.02
+    128     21.33     0.0234     0.18
+    256     42.67     0.0278     1.21
+    512     85.33     0.0308     8.73
+   1024    170.67     0.0882    24.34
+   2048    341.33     0.5958    28.83
+   4096    682.67     4.2876    32.05
+   8192   1365.33    34.2041    32.15
+matmul FP16: n, I, süre_ms, TFLOP/s
+     64     21.33     0.0154     0.03
+    128     42.67     0.0153     0.27
+    256     85.33     0.0180     1.86
+    512    170.67     0.0209    12.86
+   1024    341.33     0.0307    69.96
+   2048    682.67     0.1840    93.36
+   4096   1365.33     1.5425    89.10
+   8192   2730.67    12.2562    89.71
+yük altında (SM MHz, güç W, sıcaklık C): 2692, 268.77, 63.13
+bu saatte FP16 tensör tepe: 87.9 x 2692 / 2452 = 96.5 TFLOP/s
+evrişim 3x3 FP16 32x64x56x56: I=287.176 süre=0.1010 ms 73.260 TFLOP/s 255.1 GB/s
+derinlemesine 3x3 FP16 32x64x56x56: I=4.500 süre=0.0332 ms 3.482 TFLOP/s 773.7 GB/s
+softmax FP32 4096x4096: I=0.625 süre=0.1700 ms 493.4 GFLOP/s 789.4 GB/s
+saat katsayısı: en yüksek SM saati 3090 MHz / boost 2452 = 1.260
+DRAM noktalarında en büyük P/çatı oranı: 0.887 (eşik 1.05) -&gt; GEÇTİ
+toplama 2^27 bant oranı: 0.848 (eşik &gt;= 0.60) -&gt; GEÇTİ
+matmul FP16 4096 / 87.9 T: 1.014 (eşik &gt;= 0.50) -&gt; GEÇTİ
+matmul FP32 4096 / 43.9 T: 0.730 (eşik &gt;= 0.50) -&gt; GEÇTİ
+
+=== 6. Boyut 8'in katı mı (FP16 matmul) ===
+  n=4088: n%8=0  2.2029 ms  62.03 TFLOP/s
+  n=4095: n%8=7  2.8436 ms  48.30 TFLOP/s
+  n=4096: n%8=0  1.4931 ms  92.05 TFLOP/s
+  n=4097: n%8=1  3.2750 ms  42.00 TFLOP/s
+  n=4104: n%8=0  2.0762 ms  66.59 TFLOP/s
+8'in katı olmayanların en iyisi / 4096       : 0.525
+8'in katı olmayanların en iyisi / 4088-4104 en kötüsü: 0.779 (eşik &lt; 0.90) -&gt; GEÇTİ
+
+=== 7. Şekiller ===
+kaydedildi: cikti/0001_roofline.png, cikti/0001_toplama_bant.png
+tepe GPU belleği: 1.50 GB</code></pre>
+  <p><strong>Sonuçların okunuşu.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> (3) ve (4) tabloyu yeniden üretir: 43,940 TFLOP/s ve 896,0 GB/s. Kırılma noktaları 49,00 (FP32, TF32), 98,10 (FP16 tensör, FP32 birikim), 196,21 (FP16 birikim), 392,30 (INT8). Tensör çekirdeği başına döngü başına 64,0 FMA.</li>
+    <li><strong>2. bölüm:</strong> hesap yeteneği 12.0, 70 SM, warp 32, SM başına 1536 iş parçacığı (48 warp), 65 536 yazmaç, 100 KB paylaşımlı bellek (blok başına 99 KB), L2 48 MB, 256 bit yol: Tablo 33-34 ve Tablo 5 ile aynı. Ölçüm başında SM saati 2647 MHz ve kullanım %9: GPU'yu paylaşan canlı uygulama çalışıyordu.</li>
+    <li><strong>3. bölüm:</strong> elle hesaplanan beş doluluk (1,0; 0,667; 0,50; 0,333; 0,667) Adım 2 ile aynı. Sürücünün occupancy API'si 32 durumun 32'sinde \(S_r = 1\) KB'lı formülle aynı sayıyı verir; \(S_r = 0\) ile yalnız 27'sinde. Ayrım 8, 16 ve 20 KB'ta görünür: örneğin 128'lik blok ve 20 KB'ta sürücü 4 der, \(\lfloor100/20\rfloor = 5\) değil.</li>
+    <li><strong>4. bölüm:</strong> Elle örnek tablosunun her satırı birebir çıkar.</li>
+    <li><strong>5. bölüm, toplama:</strong> \(2^{12}\)-\(2^{18}\) elemanda süre 11-13 µs'de sabit kalır: iş, başlatma yükünün altında kalır. GPU başka işlerle paylaşıldığı için küçük boyutlu süreler ve L2 bölgesindeki değerler çalıştırmadan çalıştırmaya iki kata kadar değişir; eşikler yine geçer. 24-48 MB arasında etkin bant genişliği 896 GB/s'yi aşar (48 MB'ta 2793,7 GB/s): tamponlar L2'de kalır (Şekil 6). 96 MB ve üstünde DRAM'e iner: 759,5-875,4 GB/s (denetim yalnız 96 MB'ı aşanları alır); \(2^{27}\)'de veri sayfasının 0,848'i (eşik \(\ge 0{,}60\)). \(n = 2^{26}\) için süre 1,0134 ms; roofline sınırı 0,8988 ms.</li>
+    <li><strong>5. bölüm, matris çarpımı:</strong> FP16 \(n = 4096\) 89,10 TFLOP/s ölçüldü: veri sayfası tavanının 1,014 katı. Yük altında okunan saat 2692 MHz (268,77 W, 63,13 °C); bu saatte (3)'e göre tavan \(87{,}9\times2692/2452 = 96{,}5\) TFLOP/s. Ölçüm bu tavanın altındadır. FP32 (TF32 kapalı) 32,05 TFLOP/s: CUDA çekirdeği tavanının 0,730'u. \(n \le 256\)'da süre 15-30 µs'de sabittir; nokta çatının çok altındadır (Hata 5).</li>
+    <li><strong>5. bölüm, ek noktalar:</strong> softmax 789,4 GB/s ile DRAM sınırına yakındır; \(I = 0{,}625\)'te başarım 493,4 GFLOP/s. Derinlemesine evrişim \(I = 4{,}5\)'te 3,48 TFLOP/s; standart evrişim \(I = 287\)'de 73,26 TFLOP/s. İkisi de yaklaşık 24,6 MB'lık kümeyle L2'den çalışır; DRAM denetimine girmez.</li>
+    <li><strong>Roofline denetimi:</strong> çalışma kümesi 96 MB'ı aşan her noktada \(P/\text{çatı} \le 0{,}887\) (eşik 1,05). Hiçbir DRAM noktası çatıyı geçmez.</li>
+    <li><strong>6. bölüm:</strong> 8'in katı olmayan \(n = 4095\) ve \(4097\) en iyi 48,30 TFLOP/s verir; 8'in katı komşular (4088, 4104) en az 62,03; \(4096\) ise 92,05. Oran 0,779 (eşik \(&lt; 0{,}90\)).</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0001_roofline.png" alt="RTX 5070 Ti roofline ve ölçülen noktalar" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Veri sayfası değerleriyle RTX 5070 Ti roofline'ı (log-log). Mavi: FP16 tensör çatısı, turuncu: FP32 çatısı; eğik kısım ikisinde ortaktır (896 GB/s). Dolu işaretler çalışma kümesi 96 MB'ı aşan (DRAM'den çalışan) noktalardır; boş işaretler L2'ye sığar. Yeşil toplama noktaları aynı \(I = 1/12\)'de dikey bir sütun oluşturur: küçük boyutlar başlatma yüküyle aşağıda, L2'ye sığanlar çatının üstünde, büyükler çatının hemen altında. Büyük FP16 matris çarpımları mavi tavanın üstüne çıkar: saat boost değerinin üstündedir.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0001_toplama_bant.png" alt="Eleman bazlı toplamanın etkin bant genişliği" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. FP32 \(c = a + b\) için etkin bant genişliği \(12n/t\), çalışma kümesine göre. 6 MB ve altında süre on mikrosaniye mertebesinde sabit kalır: başlatma yükü baskındır (bu çalıştırmada 11-14 µs; paylaşılan GPU'da iki kata kadar değişir). Kesikli dikey çizgi L2 boyutudur (48 MB): küme L2'ye sığınca etkin değer 896 GB/s'yi (yatay kesikli) aşar. Küme L2'yi aşınca değer DRAM'e iner ve yaklaşık 760-875 GB/s'de durur.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Seyrek ya da FP16 birikimli değeri tepe sanmak</span>Belirti: ölçülen başarım "tepenin %25'i" çıkar; boşuna optimizasyon aranır. Neden: ürün sayfasındaki "1406 AI TOPS" seyrek FP4 değeridir. Tablo 5'te her tensör değerinin yanında seyrek değer (iki katı) vardır. FP16 için de 175,8 FP16 birikimli değerdir; PyTorch FP32'de biriktirir. Düzeltme: tavan olarak yoğun ve doğru birikimli satırı kullan: FP16 için 87,9 TFLOP/s.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Küçük çalışma kümesiyle bant genişliği ölçmek</span>Belirti: eleman bazlı toplama 896 GB/s'yi aşar; kodda 48 MB'ta 2793,7 GB/s. Neden: aynı tamponlar ölçüm döngüsünde tekrar okunur; 48 MB L2'ye sığar. DRAM'e hiç gidilmez. Düzeltme: DRAM bant genişliği için çalışma kümesini L2'nin birkaç katı seç (kodda 96 MB'tan büyük). Küçük kümeyi ölçüyorsan L2 çatısıyla karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Trafiği yanlış saymak</span>Belirti: toplama için \(I = 1/8\) bulunur; tahmin edilen süre %33 kısa çıkar. Neden: yalnız okumalar sayılmış, çıktının yazılması unutulmuş. Ya da eleman sayısı bayt sayısı sanılmış (\(s\) çarpanı unutulmuş). Düzeltme: \(Q\)'yu her tensör için "okunur mu, yazılır mı, kaç bayt" diye tek tek yaz. Yerinde (in-place) işlemde de okuma ve yazma ayrı sayılır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Boyutları 8'in katı seçmemek</span>Belirti: \(4097\times4097\) FP16 matris çarpımı \(4096\times4096\)'nın yarı hızında çalışır (kodda 42,00 / 92,05 TFLOP/s). Neden: tensör çekirdeği 16×16×16 gibi sabit karolarla ve 16 baytlık hizalamayla çalışır (§5.4.11). Düzeltme: gizli boyutu, kanal sayısını ve sözlük boyutunu 8'in katına (FP16/BF16) ya da 16'nın katına (INT8/FP8) dolgu ile yuvarla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Küçük işin düşük başarımını roofline'a bağlamak</span>Belirti: \(n = 64\) matris çarpımı çatının yüzlerce kat altında kalır; "bellek sınırlı" denir. Neden: çatı \(19{,}1\) TFLOP/s izin verir; süre on mikrosaniye mertebesindedir ve çekirdek fonksiyonu başlatma yükünden gelir. Roofline bu yükü modellemez (varsayım V1-V4'te yok). Düzeltme: küçük işleri birleştir (batch), kaynaştır ya da CUDA Graphs kullan (Ders 0004).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Doluluğu en üste çıkarmaya çalışmak</span>Belirti: yazmaç sayısı zorla düşürülür (<code>-maxrregcount</code>); çekirdek fonksiyonu yavaşlar. Neden: azalan yazmaç, veriyi yerel belleğe taşır (register pressure, Best Practices §10.2.7.1); bellek trafiği artar. Düzeltme: doluluğu yalnız gecikme gizlenmiyorsa artır. Önce ölç: süre doluluk arttıkça kısalıyor mu?</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Saat hızını ve sıcaklığı yazmadan sonuç raporlamak</span>Belirti: aynı kod farklı günlerde %10-20 farklı çıkar. Neden: GPU Boost saati güce ve sıcaklığa göre değiştirir; boşta saat yüzlerce MHz'e iner. Düzeltme: ısın, yük altında <code>nvidia-smi</code> ile saati, gücü, sıcaklığı oku ve rapora yaz (kodun 5. bölümü bunu yapar).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Bir GPU'nun FP16 tensör tavanı 87,9 TFLOP/s, bant genişliği 896 GB/s. Aritmetik yoğunluğu 20 FLOP/bayt olan bir işlemin roofline sınırı nedir?</p>
+    <button>87,9 TFLOP/s</button>
+    <button>4,4 TFLOP/s</button>
+    <button>17,9 TFLOP/s</button>
+    <button>44,8 TFLOP/s</button>
+    <p class="aciklama">Doğru: \(\min(87{,}9,\ 20\times0{,}896) = \min(87{,}9,\ 17{,}92) = 17{,}9\) TFLOP/s. \(20 &lt; I^\star = 98{,}1\): bellek sınırlı. 87,9 tavanı yalnız \(I &gt; 98{,}1\)'de geçerlidir. 4,4, \(87{,}9/20\) bölmesidir: anlamsız. 44,8, \(896/20\)'dir: birimler karışmış.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Blok 256 iş parçacığı, iş parçacığı başına 64 yazmaç, paylaşımlı bellek yok. Hesap yeteneği 12.x (48 warp, 64 K yazmaç). Doluluk nedir?</p>
+    <button>0,667</button>
+    <button>1,0</button>
+    <button>0,5</button>
+    <button>0,333</button>
+    <p class="aciklama">Doğru: warp sınırı \(48/8 = 6\) blok; yazmaç sınırı \(65\,536/(64\cdot256) = 4\) blok. \(n_b = 4\); etkin warp 32; \(32/48 = 0{,}667\). 1,0 yazmacı unutur. 0,5, 32 KB paylaşımlı bellekli durumdur. 0,333, 128 yazmaçlı 128'lik bloğun sonucudur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. FP32 \(c = a + b\) işleminin aritmetik yoğunluğu nedir? Eleman sayısı \(n\) artınca ne olur?</p>
+    <button>\(1/8\); \(n\) ile artar</button>
+    <button>\(1/4\); sabit kalır</button>
+    <button>\(n/12\); doğrusal artar</button>
+    <button>\(1/12\); sabit kalır</button>
+    <p class="aciklama">Doğru: \(W = n\), \(Q = 3\cdot4n = 12n\) (iki okuma, bir yazma). \(I = 1/12\), \(n\)'den bağımsız. \(1/8\) yazmayı unutur. \(1/4\) yalnız bir okuma sayar. Doğrusal artış matris çarpımının özelliğidir (\(2n/(3s)\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. Ölçülen FP16 matris çarpımı 89 TFLOP/s verdi; veri sayfası tavanı 87,9. En olası açıklama hangisi?</p>
+    <button>Ölçüm hatalıdır; tavan aşılamaz.</button>
+    <button>Tavan boost saatinde (2452 MHz) hesaplanır; kart yük altında daha yüksek saatte çalışmıştır.</button>
+    <button>Seyreklik özelliği kendiliğinden devreye girmiştir.</button>
+    <button>Veri L2'ye sığdığı için hesap hızlanmıştır.</button>
+    <p class="aciklama">Doğru: Tablo 5'in dipnotu "Peak rates are based on GPU Boost Clock" der. Hesap tavanı saatle orantılıdır ((3)). Yük altında okunan saat çıktıda yazılıdır. Seyreklik özel veri düzeni ister; yoğun <code>A @ B</code> onu kullanmaz. L2 bellek tarafını hızlandırır, hesap tavanını yükseltmez; bu işlem zaten hesap sınırlıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Hesap yeteneği 12.x'in tensör çekirdeği hangi girdi tipini desteklemez (CUDA Programming Guide Tablo 36)?</p>
+    <button>BF16</button>
+    <button>FP8</button>
+    <button>FP64</button>
+    <button>INT8</button>
+    <p class="aciklama">Doğru: 12.x satırında TF32, BF16, FP16, FP8, FP6, FP4 ve INT8 vardır; FP64 ve INT4 yoktur. FP64 tensör desteği 8.0, 9.0 ve 10.0 gibi veri merkezi hesap yeteneklerindedir. Ayrıca 12.x'te FP32:FP64 hız oranı 64:1'dir (Tablo 33).</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>FP8 kırılma noktası.</strong> RTX 5070 Ti'nin FP8 tensör tavanını (FP32 birikim) Tablo 5'ten oku. Kırılma noktasını hesapla. \(n = 1024\) kare FP8 matris çarpımı (\(s = 1\)) hesap sınırlı mı? \(n = 128\) için yanıt ne?
+      <details><summary>Cevap</summary>
+      <p>Tavan 175,8 TFLOPS. \(I^\star = 175{,}8\cdot10^{12}/896\cdot10^9 = 196{,}2\) FLOP/bayt. Kare matmul \(I = 2n/(3s) = 2n/3\). \(n = 1024\): \(I = 682{,}7 &gt; 196{,}2\): hesap sınırlı; \(t_{min} = 2\cdot1024^3/175{,}8\cdot10^{12} = 12{,}2\ \mu\)s. \(n = 128\): \(I = 85{,}3 &lt; 196{,}2\): bellek sınırlı; çatı \(85{,}3\times0{,}896 = 76{,}5\) TFLOP/s. Gözlem: tip küçüldükçe hem tavan yükselir hem \(s\) küçülür; ama kırılma noktası tavanla birlikte sağa kayar. Küçük matrisler FP8'den beklenen kazancı vermez.</p></details></li>
+    <li><strong>Doluluk ve sürücü.</strong> Blok 128 iş parçacığı, 96 yazmaç, 12 KB paylaşımlı bellek. Formül (2) ile SM başına blok sayısını ve doluluğu bul. Sonra kodun 3. bölümündeki çekirdek fonksiyonuyla sürücüye sor (yazmaç sayısı farklı olacak; formülü onun yazmaç sayısıyla da çalıştır).
+      <details><summary>Cevap</summary>
+      <p>\(W_b = 4\). Warp: \(\lfloor 48/4\rfloor = 12\). Blok yuvası 24. Yazmaç: \(96\times128 = 12\,288\); \(\lfloor 65\,536/12\,288\rfloor = \lfloor 5{,}33\rfloor = 5\). Paylaşımlı: \(\lfloor 100/13\rfloor = 7\). \(n_b = 5\); etkin warp 20; doluluk \(20/48 = 0{,}417\). Sınırı yazmaç koyar. Kodun çekirdeği 8 yazmaç kullanır; onunla yazmaç sınırı \(\lfloor 65\,536/1024\rfloor = 64\), sınır paylaşımlı bellekten gelir: 7 blok. Sorgu:</p>
+<pre><code>cp.cuda.driver.occupancyMaxActiveBlocksPerMultiprocessor(f.kernel.ptr, 128, 12 * 1024)   # 7 beklenir</code></pre></details></li>
+    <li><strong>Kaynaştırmanın kazancı.</strong> \(y = \mathrm{GELU}(x) + z\), \(n = 2^{26}\) FP16 eleman. (a) İki ayrı çekirdek fonksiyonu (önce GELU, sonra toplama) ve (b) tek kaynaşmış çekirdek için en az trafiği ve roofline süresini hesapla. Sonra PyTorch'ta (a)'yı ölç; <code>zamanla</code> fonksiyonunu kullan.
+      <details><summary>Cevap</summary>
+      <p>(a) GELU: \(x\)'i oku, ara sonucu yaz: \(2ns\). Toplama: ara sonucu ve \(z\)'yi oku, \(y\)'yi yaz: \(3ns\). Toplam \(5ns = 5\cdot2^{26}\cdot2 = 671\,088\,640\) bayt; \(t = 671\,088\,640/896\cdot10^9 = 0{,}749\) ms. (b) \(x\) ve \(z\)'yi oku, \(y\)'yi yaz: \(3ns = 402\,653\,184\) bayt; \(t = 0{,}449\) ms. Kazanç \(5/3 = 1{,}67\) kat. İkisi de bellek sınırlıdır: GELU'nun birkaç on FLOP'u bile \(I\)'yı 98'e yaklaştırmaz. Ölçüm iskeleti:</p>
+<pre><code>x = torch.randn(2**26, device="cuda", dtype=torch.float16)
+z = torch.randn_like(x)
+t = zamanla(lambda: torch.nn.functional.gelu(x) + z)
+print(t * 1e3, "ms; model 0.749 ms (ayrı) / 0.449 ms (kaynaşmış)")</code></pre>
+      <p>Ölçtüğün süreyi 0,749 ms ile karşılaştır. Bu derste toplama, DRAM bant genişliğinin yaklaşık %85'ini kullandı (kod çıktısı); benzer bir oran beklenir. Kaynaştırılmış sürümü <code>torch.compile</code> ile kur (Aşama 3, Ders 0028) ve 0,449 ms'lik sınıra ne kadar yaklaştığını ölç. Bu iki ölçüm derste yapılmadı; alıştırmanın parçasıdır.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Kartının iki sayısı: 87,9 TFLOP/s ve 896 GB/s". Üç şekil: (1) Şekil 3 gibi warp'larla gecikme gizleme; (2) Şekil 5 gibi ölçülmüş roofline; (3) Şekil 6 gibi L2 tepesi olan bant genişliği eğrisi.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li>Williams, Waterman, Patterson — "Roofline: An Insightful Visual Performance Model for Multicore Architectures", Communications of the ACM 52(4), 2009. Model ve formül (6). PDF'e erişilemedi; ad ve formül kaynak notundan.</li>
+    <li><a href="https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf">NVIDIA RTX Blackwell GPU Architecture (whitepaper)</a> — SM mimarisi (s. 10), Şekil 5 Blackwell SM (s. 11), FP32/INT32 birleşik çekirdekler (s. 12), Ek B Tablo 5: RTX 5070 Ti, 4070 Ti, 3070 Ti özellikleri (s. 51-53).</li>
+    <li><a href="https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5070-family/">NVIDIA GeForce RTX 5070 ailesi ürün sayfası</a> — 8960 CUDA çekirdeği, 2,45/2,3 GHz boost/taban saat, 16 GB GDDR7, 256 bit, 300 W, 1406 AI TOPS.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html">CUDA Programming Guide — Programming Model</a>: §1.2.2 GPU donanım modeli, §1.2.2.1 blok ve ızgara, §1.2.2.2 warp ve SIMT, §1.2.3.3 çip üstü bellek (yazmaç koşulu).</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html">CUDA Programming Guide — Writing CUDA Kernels</a>: §2.3.1 SIMT temelleri ve ayrışma.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html">CUDA Programming Guide — Compute Capabilities</a>: Tablo 33 (warp, iş parçacığı, blok sınırları), Tablo 34 (yazmaç, paylaşımlı bellek), Tablo 36 (tensör çekirdeği girdi tipleri).</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html">CUDA Programming Guide — C++ Language Extensions</a>: §5.4.11 Warp Matrix Functions, §5.4.11.6 eleman tipleri ve matris boyutları, <code>ldm</code> hizalama koşulu.</li>
+    <li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html">CUDA C++ Best Practices Guide</a>: §11.1 Occupancy (tanım), §11.1.1 doluluk hesabı, §10.2.7.1 Register Pressure.</li>
+    <li><a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html">Nsight Compute Profiling Guide</a> — yalnız <code>ncu</code> komutundaki bölüm adları için (SpeedOfLight_RooflineChart, Occupancy).</li>
+    <li><code>nvidia-smi --help-query-gpu</code> (sürücü 621.14) — sorgu alanları.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 01, şu adımı anlamadım". Roofline ispatını ve doluluk formülünü kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <span></span>
+  <a href="../index.html">Dizin</a>
+  <a href="0002-cuda-is-parcacigi-hiyerarsisi.html">CUDA iş parçacığı hiyerarşisi →</a>
+</nav>
+
+</main>
+</body>
+</html>
