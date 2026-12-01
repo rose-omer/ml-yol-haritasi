@@ -1,0 +1,1086 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 04 — Çok başlı dikkat ve maskeleme</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0003-gomme-ve-olcekli-nokta-carpimi-dikkat.html">← Gömme ve ölçekli nokta çarpımı dikkat</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0005-konum-kodlama-mutlak-ve-rope.html">Konum kodlama: mutlak ve RoPE →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 04 / 33</p>
+  <h1>Çok başlı dikkat ve maskeleme</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> tek başlığın neden yetmediğini gösterirsin; çok başlı dikkati blok matris çarpımından türetir, <code>view</code> ve <code>transpose</code> ile tek çarpımda hesaplarsın; parametre sayısının \(4d^2\) olduğunu ve başlık sayısına bağlı olmadığını ispatlarsın; nedensel, dolgu ve belge sınırı maskelerini kurar, birleştirir ve tümü \(-\infty\) satırdaki NaN sorununu çözersin; sızıntı testini ve <code>nn.MultiheadAttention</code> ile sayısal karşılaştırmayı kendin yazarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 03): Skorları neden \(\sqrt{d_k}\)'ye böleriz?</summary>
+  <p>\(q\) ve \(k\)'nın bileşenleri bağımsız, ortalaması 0, varyansı 1 olsun. O zaman \(q^\top k = \sum_{r=1}^{d_k} q_r k_r\) toplamının varyansı \(d_k\) olur. Bölme varyansı 1'e indirir. Bölmezsek skorlar büyür, softmax doyar ve gradyan söner. Bu derste \(d_k = d/h\) olur; ölçek başlık boyutuyla yapılır, model boyutuyla değil.</p></details>
+  <details><summary>Soru 2 (Ders 03): Konumsuz öz-dikkat bir permütasyona nasıl tepki verir?</summary>
+  <p>Eşdeğişir (equivariant) davranır. Girdinin satırlarını \(P\) permütasyon matrisiyle karıştırırsan çıktının satırları da aynı biçimde karışır: \(f(PX) = P\,f(X)\). Model sırayı göremez. Bu derste nedensel maske sıraya bağlı bir yapı ekler: \(i\). konum yalnız \(j \le i\) konumlarına bakar.</p></details>
+  <details><summary>Soru 3 (Ders 01): Bir dizinin olasılığını otoregresif olarak nasıl yazarız?</summary>
+  <p>Zincir kuralıyla: \(p(x_1,\dots,x_T) = \prod_{t=1}^{T} p(x_t \mid x_{\lt t})\). Her çarpan yalnız geçmişe bağlıdır. Nedensel maske bu koşulu dikkate taşır: \(t\). konumun çıktısı geleceği görmez.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 03'teki dikkat her konumda <em>bir</em> olasılık dağılımı üretir. Çıktının bütün boyutları bu tek dağılımla karışır. Oysa bir token aynı anda birkaç şeye bakmak ister: öznesine, bir önceki kelimeye, açılan paranteze. Çok başlı dikkat (multi-head attention) bu ihtiyacı karşılar. Her başlık kendi alt uzayında kendi dağılımını kurar.</p>
+  <p>Dil modeli bir de geleceği görmemelidir. Eğitimde bütün dizi elimizdedir. Maske olmazsa model sonraki token'ı girdiden kopyalamayı öğrenir; eğitim kaybı düşer, ama üretimde işe yaramaz. Nedensel maske (causal mask) bunu engeller. Aynı maske eğitimi hızlandırır: tek ileri geçişte \(T\) tahmin yapılır.</p>
+  <p>Gerçek batch'lerde diziler farklı uzunluktadır. Dolgu (padding) ve paketleme (packing) gerekir. Her biri kendi maskesini ister. Maske yanlışsa iki tür hata çıkar: sessiz sızıntı (model hile yapar, kayıp şüpheli biçimde iyi görünür) ya da NaN (eğitim çöker). Bu ders iki hatayı da üretir, ölçer ve düzeltir.</p>
+  <p><strong>Kapsam.</strong> Görü tarafı (ViT'de çok başlı dikkat, yama belirteçleri) <a href="../../asama-5/lessons/0008-oz-dikkat-ve-vit.html">Aşama 5, Ders 0008</a>'dedir. Burada dil modeli tarafı ve maskeleme anlatılır. Konum bilgisi Ders 05'te, dikkatin bellek verimli hesabı Ders 14'te gelir.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir cümle düşün: "Kedi, dün aldığım mamayı yedi." "yedi" token'ı iki bilgi ister: kim yedi (kedi) ve ne yedi (mama). Tek başlık bunu tek bir karışımla yapmak zorundadır: \(0{,}5\) kedi \(+\ 0{,}5\) mama gibi. Bu karışım ne özneyi ne nesneyi temiz taşır. İki başlık işi böler. Birinci başlık kendi alt uzayında "kedi"ye, ikinci başlık kendi alt uzayında "mama"ya bakar. Çıkış izdüşümü \(W_O\) iki sonucu birleştirir.</p>
+  <p>Başlık sayısını artırmak hesabı büyütmez. \(d\) boyutlu izdüşüm \(h\) parçaya bölünür. Her başlık \(d_k = d/h\) boyutta çalışır. Şekil 1 bu bölmenin tensör şekillerini gösterir: bölme yalnız bir <code>view</code> ve bir <code>transpose</code>'tur.</p>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="Çok başlı dikkatte tensör şekillerinin akışı">
+<defs><marker id="ok04a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="15" y="30" width="135" height="54" rx="6"/>
+<text x="82.5" y="52" text-anchor="middle">X</text>
+<text class="kucuk soluk" x="82.5" y="72" text-anchor="middle">(B, T, d)</text>
+<path class="cizgi" d="M150,57 L168,57" marker-end="url(#ok04a)"/>
+<rect class="kutu" x="170" y="30" width="135" height="54" rx="6"/>
+<text x="237.5" y="52" text-anchor="middle">X W<tspan baseline-shift="sub" font-size="75%">Q</tspan></text>
+<text class="kucuk soluk" x="237.5" y="72" text-anchor="middle">(B, T, d)</text>
+<path class="cizgi" d="M305,57 L323,57" marker-end="url(#ok04a)"/>
+<rect class="zemin1" x="325" y="30" width="135" height="54" rx="6"/>
+<text x="392.5" y="52" text-anchor="middle">view</text>
+<text class="kucuk soluk" x="392.5" y="72" text-anchor="middle">(B, T, h, dₖ)</text>
+<path class="cizgi" d="M460,57 L478,57" marker-end="url(#ok04a)"/>
+<rect class="zemin1" x="480" y="30" width="135" height="54" rx="6"/>
+<text x="547.5" y="52" text-anchor="middle">transpose(1, 2)</text>
+<text class="kucuk soluk" x="547.5" y="72" text-anchor="middle">Q: (B, h, T, dₖ)</text>
+<text class="kucuk soluk" x="547.5" y="20" text-anchor="middle">K ve V aynı yoldan</text>
+<path class="cizgi" d="M547.5,84 L547.5,108 L82.5,108 L82.5,128" marker-end="url(#ok04a)"/>
+<rect class="kutu" x="15" y="130" width="135" height="54" rx="6"/>
+<text x="82.5" y="152" text-anchor="middle">S = QKᵀ / √dₖ</text>
+<text class="kucuk soluk" x="82.5" y="172" text-anchor="middle">(B, h, T, T)</text>
+<path class="cizgi" d="M150,157 L168,157" marker-end="url(#ok04a)"/>
+<rect class="zemin2" x="170" y="130" width="135" height="54" rx="6"/>
+<text x="237.5" y="152" text-anchor="middle">maske + softmax</text>
+<text class="kucuk soluk" x="237.5" y="172" text-anchor="middle">A: (B, h, T, T)</text>
+<path class="cizgi" d="M305,157 L323,157" marker-end="url(#ok04a)"/>
+<rect class="kutu" x="325" y="130" width="135" height="54" rx="6"/>
+<text x="392.5" y="152" text-anchor="middle">A V</text>
+<text class="kucuk soluk" x="392.5" y="172" text-anchor="middle">(B, h, T, dₖ)</text>
+<path class="cizgi" d="M460,157 L478,157" marker-end="url(#ok04a)"/>
+<rect class="zemin3" x="480" y="130" width="135" height="54" rx="6"/>
+<text x="547.5" y="152" text-anchor="middle">transpose + view</text>
+<text class="kucuk soluk" x="547.5" y="172" text-anchor="middle">(B, T, d) → W<tspan baseline-shift="sub" font-size="75%">O</tspan></text>
+<text class="kucuk" x="20" y="226" text-anchor="start">d = h · dₖ sütun (h = 4):</text>
+<rect class="zemin1" x="170" y="210" width="110" height="26"/>
+<text class="kucuk" x="225" y="227" text-anchor="middle">başlık 1</text>
+<rect class="zemin2" x="280" y="210" width="110" height="26"/>
+<text class="kucuk" x="335" y="227" text-anchor="middle">başlık 2</text>
+<rect class="zemin3" x="390" y="210" width="110" height="26"/>
+<text class="kucuk" x="445" y="227" text-anchor="middle">başlık 3</text>
+<rect class="zemin1" x="500" y="210" width="110" height="26"/>
+<text class="kucuk" x="555" y="227" text-anchor="middle">başlık 4</text>
+<text class="kucuk soluk" x="170" y="256" text-anchor="start">view sütunları dₖ'lık gruplara ayırır; bellekte veri taşınmaz.</text>
+<text class="kucuk soluk" x="170" y="276" text-anchor="start">transpose başlık eksenini öne alır; matmul (B, h) üzerinde toplu çalışır.</text>
+<text class="kucuk soluk" x="170" y="296" text-anchor="start">Geri dönüşte contiguous gerekir: transpose bitişik olmayan görünüm verir.</text>
+</svg>
+<figcaption>Şekil 1. Çok başlı dikkatin tensör şekilleri. Üst satır: izdüşüm ve başlıklara bölme. Alt satır: skor, maske ve softmax, değerlerle çarpım, başlıkları birleştirme. En alttaki şerit \(d\) sütununun \(h\) başlığa nasıl paylaştırıldığını gösterir.</figcaption>
+</figure>
+  <p>İkinci sezgi maske içindir. Skor matrisinin \(i\). satırı "\(i\). token kime bakıyor" sorusunun cevabıdır. Dil modelinde \(i\). token yalnız kendine ve soluna bakabilir. Sağ üst üçgene \(-\infty\) yazarız. Softmax \(e^{-\infty} = 0\) verir. Gelecek token'ın ağırlığı tam olarak sıfır olur (Şekil 2). Böylece \(t\). konumun çıktısı \(x_{t+1}\)'i tahmin etmek için meşru bir girdi olur.</p>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="Nedensel maske matrisi ve öğretmen zorlaması">
+<defs><marker id="ok04b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk" x="180" y="30" text-anchor="middle">anahtar j</text>
+<text class="kucuk" x="105" y="58" text-anchor="middle">1</text>
+<text class="kucuk" x="155" y="58" text-anchor="middle">2</text>
+<text class="kucuk" x="205" y="58" text-anchor="middle">3</text>
+<text class="kucuk" x="255" y="58" text-anchor="middle">4</text>
+<text class="kucuk" x="30" y="170" text-anchor="middle" transform="rotate(-90 30 170)">sorgu i</text>
+<text class="kucuk" x="66" y="94" text-anchor="middle">1</text>
+<text class="kucuk" x="66" y="144" text-anchor="middle">2</text>
+<text class="kucuk" x="66" y="194" text-anchor="middle">3</text>
+<text class="kucuk" x="66" y="244" text-anchor="middle">4</text>
+<rect class="zemin1" x="80" y="65" width="50" height="50"/><text x="105" y="94" text-anchor="middle">s₁₁</text>
+<rect class="zemin2" x="130" y="65" width="50" height="50"/><text x="155" y="94" text-anchor="middle">−∞</text>
+<rect class="zemin2" x="180" y="65" width="50" height="50"/><text x="205" y="94" text-anchor="middle">−∞</text>
+<rect class="zemin2" x="230" y="65" width="50" height="50"/><text x="255" y="94" text-anchor="middle">−∞</text>
+<rect class="zemin1" x="80" y="115" width="50" height="50"/><text x="105" y="144" text-anchor="middle">s₂₁</text>
+<rect class="zemin1" x="130" y="115" width="50" height="50"/><text x="155" y="144" text-anchor="middle">s₂₂</text>
+<rect class="zemin2" x="180" y="115" width="50" height="50"/><text x="205" y="144" text-anchor="middle">−∞</text>
+<rect class="zemin2" x="230" y="115" width="50" height="50"/><text x="255" y="144" text-anchor="middle">−∞</text>
+<rect class="zemin1" x="80" y="165" width="50" height="50"/><text x="105" y="194" text-anchor="middle">s₃₁</text>
+<rect class="zemin1" x="130" y="165" width="50" height="50"/><text x="155" y="194" text-anchor="middle">s₃₂</text>
+<rect class="zemin1" x="180" y="165" width="50" height="50"/><text x="205" y="194" text-anchor="middle">s₃₃</text>
+<rect class="zemin2" x="230" y="165" width="50" height="50"/><text x="255" y="194" text-anchor="middle">−∞</text>
+<rect class="zemin1" x="80" y="215" width="50" height="50"/><text x="105" y="244" text-anchor="middle">s₄₁</text>
+<rect class="zemin1" x="130" y="215" width="50" height="50"/><text x="155" y="244" text-anchor="middle">s₄₂</text>
+<rect class="zemin1" x="180" y="215" width="50" height="50"/><text x="205" y="244" text-anchor="middle">s₄₃</text>
+<rect class="zemin1" x="230" y="215" width="50" height="50"/><text x="255" y="244" text-anchor="middle">s₄₄</text>
+<text class="kucuk soluk" x="180" y="288" text-anchor="middle">üst üçgen: j &gt; i → −∞ → softmax'ta 0</text>
+<text class="kucuk" x="330" y="94" text-anchor="start">girdi</text>
+<rect class="kutu" x="375" y="72" width="55" height="34" rx="5"/><text x="402.5" y="94" text-anchor="middle">x₁</text>
+<rect class="kutu" x="440" y="72" width="55" height="34" rx="5"/><text x="467.5" y="94" text-anchor="middle">x₂</text>
+<rect class="kutu" x="505" y="72" width="55" height="34" rx="5"/><text x="532.5" y="94" text-anchor="middle">x₃</text>
+<rect class="kutu" x="570" y="72" width="55" height="34" rx="5"/><text x="597.5" y="94" text-anchor="middle">x₄</text>
+<path class="cizgi" d="M402.5,106 L402.5,168" marker-end="url(#ok04b)"/>
+<path class="cizgi" d="M467.5,106 L467.5,168" marker-end="url(#ok04b)"/>
+<path class="cizgi" d="M532.5,106 L532.5,168" marker-end="url(#ok04b)"/>
+<path class="cizgi" d="M597.5,106 L597.5,168" marker-end="url(#ok04b)"/>
+<text class="kucuk soluk" x="500" y="140" text-anchor="middle">tek ileri geçiş, 4 tahmin</text>
+<text class="kucuk" x="330" y="192" text-anchor="start">hedef</text>
+<rect class="zemin3" x="375" y="170" width="55" height="34" rx="5"/><text x="402.5" y="192" text-anchor="middle">x₂</text>
+<rect class="zemin3" x="440" y="170" width="55" height="34" rx="5"/><text x="467.5" y="192" text-anchor="middle">x₃</text>
+<rect class="zemin3" x="505" y="170" width="55" height="34" rx="5"/><text x="532.5" y="192" text-anchor="middle">x₄</text>
+<rect class="zemin3" x="570" y="170" width="55" height="34" rx="5"/><text x="597.5" y="192" text-anchor="middle">x₅</text>
+<text class="kucuk soluk" x="500" y="234" text-anchor="middle">t. çıktı yalnız x₁ … xₜ'yi görür</text>
+<text class="kucuk soluk" x="500" y="252" text-anchor="middle">ve xₜ₊₁'i tahmin eder</text>
+</svg>
+<figcaption>Şekil 2. Solda nedensel maske: \(T = 4\) için skor matrisi. Mavi hücreler kalır, turuncu hücrelere \(-\infty\) yazılır. Sağda öğretmen zorlaması: girdi bir konum kaydırılmış hedefle eşlenir; maske sayesinde dört tahmin tek geçişte ve sızıntısız yapılır.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(T\) dizi uzunluğu, \(d\) model boyutu, \(h\) başlık sayısı, \(d_k = d/h\) başlık boyutu, \(B\) batch boyutu. \(X \in \mathbb{R}^{T\times d}\): satırları token temsilleri \(x_1,\dots,x_T\) (satır vektörü). Dikkat makalenin denklem (1)'i (Vaswani ve ark., §3.2.1): \(\mathrm{Attention}(Q,K,V) = \mathrm{softmax}(QK^\top/\sqrt{d_k})\,V\). Softmax satır bazındadır. \(L\) kayıp için ayrılmıştır; maske için \(\Lambda\) kullanılır.</p>
+
+  <h3>1. Tek başlığın sınırı</h3>
+  <p>Tek başlıkta \(i\). konumun çıktısı (çıkış izdüşümünden önce) şudur:</p>
+  \[ z_i = \sum_{j=1}^{T} a_{ij}\, v_j, \qquad a_{ij} \ge 0, \qquad \sum_{j=1}^{T} a_{ij} = 1. \]
+  <ol class="adim">
+    <li><strong>Ağırlıklar bir olasılık dağılımıdır.</strong> \(a_{ij} = e^{s_{ij}}/\sum_l e^{s_{il}}\). Pay pozitif, payda payların toplamı. Bu yüzden \(a_{ij} \ge 0\) ve satır toplamı 1'dir.</li>
+    <li><strong>Çıktı dışbükey zarftadır.</strong> Negatif olmayan, toplamı 1 olan katsayılarla kurulan doğrusal birleşim dışbükey birleşimdir (convex combination). Yani \(z_i \in \mathrm{conv}\{v_1,\dots,v_T\}\).</li>
+    <li><strong>Bütün boyutlar aynı dağılımı paylaşır.</strong> \(z_i\)'nin \(r\). bileşeni \(\sum_j a_{ij} v_{jr}\)'dir. \(a_{ij}\) \(r\)'ye bağlı değildir. "İlk yarıyı 1. token'dan, ikinci yarıyı 2. token'dan al" isteği tek dağılımla yazılamaz.</li>
+    <li><strong>Somut karşı örnek.</strong> \(d = 2\), \(v_1 = (1, 0)\), \(v_2 = (0, 1)\). İstenen \(z = (1, 1)\). Tek başlık \(a\,v_1 + (1-a)\,v_2 = (a,\ 1-a)\) verir. Bileşenlerin toplamı her \(a\) için 1'dir; \((1,1)\)'in toplamı 2'dir. Ulaşılamaz. İki başlık (\(d_k = 1\)) ile birinci başlık 1. boyutta \(a \to 1\), ikinci başlık 2. boyutta \(a \to 0\) seçer. Softmax ağırlığı sonlu skorla tam 0 ya da 1 olmaz; ama skor farkı büyüdükçe \((1, 1)\)'e istenen kadar yaklaşılır. \(\blacksquare\)</li>
+  </ol>
+  <p>Not: \(W_O\) öğrenilebilir olduğu için bu tek örneği bir ölçekleme de kurtarabilir. Asıl kısıt şudur: tek başlık, girdiye bağlı olarak <em>farklı alt uzaylar için farklı token</em> seçemez. Makale bunu tek cümleyle söyler: tek başlıkta ortalama alma bunu engeller (Vaswani ve ark., §3.2.2). Elle örnekte bu farkı sayılarla göreceğiz.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: tek başlığın sınırı</span>Tek başlıkta her konumun çıktısı değer vektörlerinin tek bir dışbükey birleşimidir. Bütün boyutlar aynı karışımı kullanır.</div>
+
+  <h3>2. Çok başlı dikkatin tanımı</h3>
+  <p>Vaswani ve ark. §3.2.2 (numarasız denklem; SLP3 §7.1, denklem (7.15)-(7.19) aynı tanımı tek konum için yazar):</p>
+  \[ \mathrm{head}_i = \mathrm{Attention}\big(XW_Q^{i},\ XW_K^{i},\ XW_V^{i}\big), \qquad i = 1,\dots,h \]
+  \[ \mathrm{MultiHead}(X) = \mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)\,W_O \]
+  <p>Şekiller: \(W_Q^{i}, W_K^{i} \in \mathbb{R}^{d\times d_k}\), \(W_V^{i} \in \mathbb{R}^{d\times d_v}\), \(W_O \in \mathbb{R}^{h d_v\times d}\). Makale \(d_k = d_v = d/h\) seçer (\(d = 512\), \(h = 8\), \(d_k = 64\)). Bu derste de \(d_v = d_k = d/h\).</p>
+  <ol class="adim">
+    <li><strong>Her başlığın şekli.</strong> \(XW_Q^{i}\): \((T\times d)(d\times d_k) = T\times d_k\). Skor \(Q_iK_i^\top\): \(T\times T\). \(\mathrm{head}_i\): \((T\times T)(T\times d_k) = T\times d_k\).</li>
+    <li><strong>Birleştirme.</strong> \(h\) tane \(T\times d_k\) matris yan yana konur: \(T\times h d_k = T\times d\).</li>
+    <li><strong>Çıkış izdüşümü.</strong> \((T\times d)(d\times d) = T\times d\). Çıktı girdiyle aynı şekildedir; artık bağlantı (residual connection) bu yüzden mümkündür (Ders 07).</li>
+  </ol>
+
+  <h3>3. Tek matris çarpımıyla hesap: blok matris eşdeğerliği</h3>
+  <p>Amaç: \(h\) ayrı izdüşümü tek bir \(d\times d\) matrisle yapmak. Kural: blok matris çarpımı. \(X[A_1\ A_2] = [XA_1\ \ XA_2]\) (sütun blokları ayrı ayrı çarpılır).</p>
+  <ol class="adim">
+    <li><strong>Matrisleri yan yana koy.</strong> \(W_Q = [\,W_Q^{1}\ W_Q^{2}\ \cdots\ W_Q^{h}\,] \in \mathbb{R}^{d\times d}\). \(W_K\) ve \(W_V\) aynı biçimde.</li>
+    <li><strong>Blok çarpım.</strong> \(XW_Q = [\,XW_Q^{1}\ \cdots\ XW_Q^{h}\,]\). \(i\). başlığın sorgusu \(XW_Q\)'nun \((i-1)d_k+1\)'den \(i\,d_k\)'ya kadar olan sütunlarıdır.</li>
+    <li><strong>Çıkışı bloklara ayır.</strong> \(W_O\)'yu satır bloklarına böl: \(W_O = \begin{bmatrix} W_O^{1} \\ \vdots \\ W_O^{h}\end{bmatrix}\), \(W_O^{i} \in \mathbb{R}^{d_k\times d}\).</li>
+    <li><strong>Satır-sütun blok çarpımı.</strong> \([\,H_1\ \cdots\ H_h\,]\begin{bmatrix} W_O^{1} \\ \vdots \\ W_O^{h}\end{bmatrix} = \sum_{i=1}^{h} H_i W_O^{i}\).</li>
+    <li><strong>Sonuç.</strong> \(\mathrm{MultiHead}(X) = \sum_{i=1}^{h} \mathrm{head}_i\, W_O^{i}\). Her başlık kendi \(d_k\)-boyutlu sonucunu \(d\) boyuta kendi \(W_O^{i}\) bloğuyla yazar; sonuçlar toplanır. \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Bellek düzeni.</strong> PyTorch tensörü satır öncelikli (row-major) saklar. \((B, T, d)\) tensöründe son eksen bitişiktir. Sütun indisi \(c\) ile başlık indisi \(i\) ve başlık içi indis \(r\) arasında \(c = i\,d_k + r\) (0'dan sayarak) bağı vardır. <code>view(B, T, h, d_k)</code> tam bu bölmeyi yapar: veri taşınmaz, yalnız indis yorumu değişir. Sonra <code>transpose(1, 2)</code> şekli \((B, h, T, d_k)\) yapar. Artık <code>@</code> işlemi son iki eksende matris çarpımı yapar ve önceki \((B, h)\) eksenlerinde toplu (batched) çalışır. Bütün başlıklar tek çağrıda hesaplanır.</p>
+  <p>Geri dönüşte sıra terstir: <code>transpose(1, 2)</code> \((B, T, h, d_k)\) verir. Bu görünüm bellekte bitişik değildir; <code>view</code> bitişik bellek ister. Önce <code>contiguous()</code> (kopya) gerekir, sonra <code>view(B, T, d)</code>. <code>reshape</code> bu iki adımı gerektiğinde kendisi yapar.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: tek çarpım</span>\(h\) başlığın izdüşümü tek \(d\times d\) çarpımdır; başlıklara bölme <code>view</code> + <code>transpose</code>, birleştirme <code>transpose</code> + <code>contiguous</code> + <code>view</code>'dur. \(\mathrm{Concat}(\mathrm{head}_i)W_O = \sum_i \mathrm{head}_i W_O^{i}\).</div>
+
+  <h3>4. Parametre sayısı \(4d^2\) ve başlık sayısından bağımsızlığı</h3>
+  <ol class="adim">
+    <li><strong>Sorgu izdüşümleri.</strong> \(h\) matris, her biri \(d\times d_k\): \(h\cdot d\cdot d_k = h\cdot d\cdot (d/h) = d^2\).</li>
+    <li><strong>Anahtar ve değer.</strong> Aynı hesap: \(d^2 + d^2\).</li>
+    <li><strong>Çıkış.</strong> \(W_O\): \(h d_k\times d = d\times d = d^2\).</li>
+    <li><strong>Toplam (sapmasız).</strong> \(d^2 + d^2 + d^2 + d^2 = 4d^2\). \(h\) ifadede sadeleşti; toplam \(h\)'ye bağlı değildir. \(\blacksquare\)</li>
+    <li><strong>Sapmalı.</strong> \(b_Q, b_K, b_V\) her biri \(h\,d_k = d\) eleman, \(b_O\) \(d\) eleman: \(4d\). Toplam \(4d^2 + 4d\).</li>
+  </ol>
+  <p>Örnek: \(d = 512\) için \(4\cdot 512^2 = 1\,048\,576\) ağırlık; \(h = 1\) de \(h = 8\) de aynıdır. Hesap da \(h\)'den bağımsızdır: izdüşümler \(4\cdot 2Td^2\) FLOP; skorlar \(h\cdot 2T^2 d_k = 2T^2 d\) FLOP; \(AV\) yine \(2T^2 d\) FLOP. Makale bunu "toplam hesap maliyeti tam boyutlu tek başlığa benzer" diye belirtir (§3.2.2). Başlık sayısı bir kapasite dağıtma kararıdır. Çok fazla başlık \(d_k\)'yı küçültür; makalenin Tablo 3, (A) satırları tek başlığın 0,9 BLEU geride kaldığını, çok fazla başlıkta da kalitenin düştüğünü raporlar (§6.2).</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: parametre sayısı</span>Sapmasız \(4d^2\), sapmalı \(4d^2 + 4d\). Başlık sayısı parametre ve FLOP sayısını değiştirmez; yalnız \(d\)'nin nasıl paylaşıldığını değiştirir.</div>
+
+  <h3>5. Nedensel maske: üst üçgen ve \(-\infty\)</h3>
+  <p>Toplamsal maske \(\Lambda \in \{0, -\infty\}^{T\times T}\) tanımla (SLP3 §7.3, denklem (7.34) ve çevresindeki metin):</p>
+  \[ \Lambda_{ij} = \begin{cases} 0, & j \le i \\ -\infty, & j \gt i \end{cases} \qquad A = \mathrm{softmax}\!\Big(\frac{QK^\top}{\sqrt{d_k}} + \Lambda\Big) \]
+  <ol class="adim">
+    <li><strong>Üstel fonksiyon.</strong> \(e^{s + (-\infty)} = e^{-\infty} = 0\). IEEE 754 kayan noktada <code>exp(-inf)</code> tam olarak 0 döner; yaklaşık değil.</li>
+    <li><strong>Softmax.</strong> \(a_{ij} = \dfrac{e^{s_{ij}+\Lambda_{ij}}}{\sum_{l} e^{s_{il}+\Lambda_{il}}} = \dfrac{e^{s_{ij}}\,[j\le i]}{\sum_{l\le i} e^{s_{il}}}\).</li>
+    <li><strong>Gelecek ağırlıkları.</strong> \(j \gt i\) için pay 0'dır; \(a_{ij} = 0\). Payda en az \(l = i\) terimini içerir (\(e^{s_{ii}} \gt 0\)); bölme tanımlıdır.</li>
+    <li><strong>Satır toplamı.</strong> \(\sum_{j\le i} a_{ij} = 1\). Olasılık izinli konumlara yeniden dağılır.</li>
+  </ol>
+  <p><strong>İddia: \(y_i\) yalnız \(x_1,\dots,x_i\)'ye bağlıdır.</strong></p>
+  <ol class="adim">
+    <li>\(y_i = \big(\sum_{j\le i} a_{ij} v_j\big) W_O\) (her başlık için; başlıklar toplanır).</li>
+    <li>\(v_j = x_j W_V\) yalnız \(x_j\)'ye bağlıdır. \(s_{ij} = x_i W_Q (x_j W_K)^\top/\sqrt{d_k}\) yalnız \(x_i, x_j\)'ye bağlıdır.</li>
+    <li>\(a_{ij}\) (\(j\le i\)) yalnız \(\{s_{il}: l\le i\}\)'ye, yani \(x_1,\dots,x_i\)'ye bağlıdır.</li>
+    <li>Toplamda yalnız \(j\le i\) terimleri vardır. Sonuç: \(\partial y_i/\partial x_s = 0\) her \(s \gt i\) için. \(\blacksquare\)</li>
+    <li><strong>Çok katman.</strong> Tümevarım: \(l\). katmanın \(i\). çıktısı yalnız \(x_{\le i}\)'ye bağlıysa, \(l{+}1\). katmanın \(i\). çıktısı da öyledir. Dikkat yukarıdaki ispatla, konum bazlı katmanlar (FFN, normalizasyon) ve artık bağlantı zaten yalnız \(i\). konumu kullandığı için. \(\blacksquare\)</li>
+  </ol>
+  <p>Kodda iki test bunu sınar: gelecek token'ları değiştirip geçmiş çıktıları karşılaştırmak (sızıntı testi) ve Jacobian'ın \(\|\partial y_t/\partial x_s\|\) matrisinin üst üçgeninin sıfır olduğunu görmek.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: nedensel maske</span>Üst üçgene \(-\infty\) eklenir; softmax orada tam 0 verir, olasılık sol tarafa yeniden dağılır. Her katmanda \(y_i\) yalnız \(x_{\le i}\)'ye bağlıdır.</div>
+
+  <h3>6. Maskenin eğitimde \(T\) tahmini paralel yaptırması (öğretmen zorlaması)</h3>
+  <p>Dil modeli kaybı (Ders 01'in otoregresif ayrıştırması; SLP3 §7.7, denklem (7.54)):</p>
+  \[ L = -\frac{1}{T}\sum_{t=1}^{T} \ln p_\theta\big(x_{t+1} \mid x_1,\dots,x_t\big) \]
+  <ol class="adim">
+    <li><strong>Kaydırma.</strong> Girdi \(x_1,\dots,x_T\), hedef \(x_2,\dots,x_{T+1}\). \(t\). konumun çıktısı \(x_{t+1}\)'i tahmin eder. Makale bunu "çıktı gömmeleri bir konum kaydırılır" diye yazar (§3.1).</li>
+    <li><strong>Öğretmen zorlaması (teacher forcing).</strong> Her konumda girdi olarak modelin kendi tahmini değil, gerçek geçmiş verilir (SLP3 §7.7). Böylece \(T\) tahmin birbirini beklemez.</li>
+    <li><strong>Eşdeğerlik.</strong> Tam dizideki \(t\). çıktı, yalnız \(x_{1..t}\) önekiyle yapılan geçişin son çıktısına eşittir. Neden: 5. bölümdeki ifadede \(j \gt t\) terimleri 0'dır ve paydalar aynıdır; dizi \(t\)'den sonra kesilse de bir şey değişmez.</li>
+    <li><strong>Kazanç.</strong> Tek geçiş \(T\) ayrı geçişin işini yapar. Ayrı geçişlerde toplam skor sayısı \(\sum_{t=1}^{T} t^2 = T(T+1)(2T+1)/6\); tek geçişte \(T^2\). \(T = 8\) için 204'e karşı 64.</li>
+  </ol>
+  <p>Çıkarımda (üretimde) durum farklıdır: gerçek \(x_{t+1}\) yoktur; token'lar tek tek üretilir (Ders 08, Ders 12). Eğitim paralel, üretim ardışıktır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: paralel eğitim</span>Nedensel maske ve bir konum kaydırma birlikte, tek ileri geçişte \(T\) bağımsız ve sızıntısız tahmin verir. Her tahmin, kendi önekiyle yapılan ayrı geçişe birebir eşittir.</div>
+
+  <h3>7. Dolgu maskesi ve iki maskenin birleştirilmesi</h3>
+  <p>Batch'teki \(b\). dizinin gerçek uzunluğu \(n_b \le T\) olsun. Sağ dolguda \(n_b\)'den sonraki konumlar dolgu token'ıdır. Bunlar anlam taşımaz; anahtar olarak görülmemelidir.</p>
+  <ol class="adim">
+    <li><strong>Anahtar maskesi.</strong> \(\Lambda^{\text{dolgu}}_{b,j} = 0\) eğer \(j \le n_b\), değilse \(-\infty\). Bu yalnız anahtar ekseninde değişir; şekli \((B, 1, 1, T)\)'dir: başlık ve sorgu eksenlerinde yayınlanır (broadcast).</li>
+    <li><strong>Birleştirme.</strong> Toplamsal biçimde \(\Lambda = \Lambda^{\text{nedensel}} + \Lambda^{\text{dolgu}}\). \(0 + 0 = 0\); \(0 + (-\infty) = -\infty\); \(-\infty + (-\infty) = -\infty\). Bool biçimde "bakabilir" maskeleri <strong>VE</strong> ile birleşir: izin \(= [j\le i] \wedge [j \le n_b]\). Şekil \((T,T)\) ile \((B,1,1,T)\) yayınlanarak \((B,1,T,T)\) olur.</li>
+    <li><strong>Sağ dolgu + nedensel.</strong> Gerçek konum \(i \le n_b\) yalnız \(j \le i \le n_b\)'ye bakar. Dolgu zaten sağdadır; nedensel maske onu gizler. Dolgu maskesi bu satırlarda bir şey değiştirmez (kod: fark \(1{,}11\times10^{-16}\) iki durumda da).</li>
+    <li><strong>Çift yönlü + dolgu.</strong> Maske yoksa gerçek konumlar dolguya bakar. Dolgu maskesi burada zorunludur (kod: dolgu maskesiz fark \(8{,}13\times10^{2}\)).</li>
+    <li><strong>Dolgu sorguları.</strong> \(i \gt n_b\) satırlarının çıktısı anlamsızdır. Kayıpta bu konumlar atılır (hedefe yok sayma etiketi verilir ya da kayıp maskelenir).</li>
+  </ol>
+
+  <h3>8. Tümü \(-\infty\) olan satır: NaN sorunu ve çözümü</h3>
+  <p>Sol dolgu (üretimde batch'i hizalamak için yaygın) ile nedensel maske birleşince ilk satırlar boşalır. \(n_b = 5\), \(T = 8\) ise ilk 3 konum dolgudur. 1. sorgu yalnız 1. anahtara bakabilir (nedensel), o da dolgudur (dolgu maskesi). Satırın tamamı \(-\infty\) olur.</p>
+  <ol class="adim">
+    <li><strong>Matematiksel softmax.</strong> \(a_{ij} = e^{-\infty}/\sum_l e^{-\infty} = 0/0\). Tanımsızdır.</li>
+    <li><strong>Sayısal softmax.</strong> Kararlı softmax önce en büyüğü çıkarır: \(a_{ij} = e^{s_{ij}-m}/\sum_l e^{s_{il}-m}\), \(m = \max_l s_{il}\) (Aşama 3, Ders 0007). Burada \(m = -\infty\). \(-\infty - (-\infty)\) IEEE 754'te NaN'dır. Satırın hepsi NaN olur.</li>
+    <li><strong>Yayılma.</strong> NaN satırı bir sonraki katmanda değer vektörü olur. O konum anahtar olarak maskelidir; ağırlığı \(a = 0\)'dır. Ama \(0\cdot\mathrm{NaN} = \mathrm{NaN}\). Toplam \(\sum_j a_{ij} v_j\) NaN olur. İkinci katmanda dizinin bütün konumları NaN'dır (kod: 3/8'den 8/8'e). Kayıp ve gradyan NaN olur.</li>
+    <li><strong>Çözüm 1: boş satırı sıfırla.</strong> Softmax'tan sonra, hiç izinli anahtarı olmayan satırları 0 yap: \(a_{i\cdot} = 0\). Çıktı \(y_i = 0\cdot W_O\) (sapma varsa \(b_O\)) olur; sonludur. Bu derste <code>guvenli=True</code> bunu yapar.</li>
+    <li><strong>Çözüm 2: sonlu çok küçük sayı.</strong> \(-\infty\) yerine veri türünün en küçük sonlu değeri (<code>torch.finfo(dtype).min</code>) yazılır. Boş satırda bütün skorlar eşit olur; softmax düzgün dağılım verir (\(1/T\)). Sonlu ama anlamsız çıktı; kayıpta atılır. Dikkat: dolu satırda da \(e^{\text{min} - m}\) sıfıra yuvarlanır; davranış \(-\infty\) ile aynıdır.</li>
+    <li><strong>Çözüm 3: bu satırları hiç kullanma.</strong> Dolgu konumlarını kayıptan ve sonraki katmanların değerlerinden ayır. Kayıpta atmak tek başına yetmez: ileri değer sonlu kalsa da geri geçişte NaN satırlar \(W_V\) ve \(W_O\) gradyanına \(0\cdot\mathrm{NaN}\) ile girer. Çözüm 1 ya da 2 gerekir.</li>
+  </ol>
+  <p>Bu makinede (PyTorch 2.15, CPU, float64) <code>F.scaled_dot_product_attention</code> bool maskeyle boş satırlarda NaN değil 0 döndürdü (kod bölüm 8). Bu davranış arka uca (backend) ve sürüme bağlı olabilir; kendi kodunda Çözüm 1 ya da 2'ye güven.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: NaN</span>Tümü \(-\infty\) satır \(0/0\) ve \(-\infty-(-\infty)\) yüzünden NaN verir; NaN \(0\cdot\mathrm{NaN}\) yoluyla sonraki katmanda bütün diziye yayılır. Boş satırı softmax'tan sonra sıfırla ya da \(-\infty\) yerine sonlu en küçük değeri kullan.</div>
+
+  <h3>9. Paketlenmiş dizilerde belge sınırı maskesi</h3>
+  <p>Ön eğitimde dolgu israfını önlemek için kısa belgeler uç uca eklenir ve \(T\) uzunlukta paketler kurulur (Ders 09). Paket içinde bir belge ötekine bakmamalıdır. \(\mathrm{belge}(i)\), \(i\). token'ın belge numarası olsun:</p>
+  \[ \text{izin}_{ij} = \big[\mathrm{belge}(i) = \mathrm{belge}(j)\big] \wedge \big[j \le i\big] \]
+  <ol class="adim">
+    <li><strong>Yapı.</strong> Maske blok köşegendir; her blok kendi içinde alt üçgendir (Şekil 3'teki dördüncü panel).</li>
+    <li><strong>Eşdeğerlik.</strong> 5. bölümdeki ispatın aynısı: \(i\). konumun toplamında yalnız aynı belgenin önceki token'ları kalır. Paketteki çıktı, belgeyi tek başına çalıştırmanın çıktısıyla aynıdır (kod: \(4{,}44\times10^{-16}\)).</li>
+    <li><strong>Maske yoksa.</strong> Bir belgenin token'ı önceki ilgisiz belgeye bakar. Sonuç ayrı çalıştırmadan çok farklıdır (kod: \(0{,}770\)). Model rastgele bağlamdan bilgi taşımayı öğrenir.</li>
+    <li><strong>Konum.</strong> Konum kodlaması da her belgenin başında sıfırdan başlatılabilir; bu Ders 05'in konusudur.</li>
+  </ol>
+  <p>Pratikte çok kullanılan bir kısayol yalnız nedensel maske ve belgeler arasına <code>&lt;|endoftext|&gt;</code> token'ı koymaktır (Ders 02). Model ayırıcıdan sonra önceki belgeyi görmezden gelmeyi öğrenmek zorunda kalır. Belge maskesi bunu yapısal olarak garanti eder. Yoğun (dense) maskeyle hesap yine \(T^2\)'dir; değişken uzunluklu çekirdekler boş blokları atlar (Ders 14).</p>
+
+  <h3>10. Öz-dikkat ve çapraz dikkat</h3>
+  <p>Makale çok başlı dikkati üç yerde kullanır (§3.2.3): kodlayıcı öz-dikkati, kod çözücü maskeli öz-dikkati ve kodlayıcı-kod çözücü dikkati. Tanımlar:</p>
+  \[ \text{öz-dikkat:}\quad Q = XW_Q,\ K = XW_K,\ V = XW_V \]
+  \[ \text{çapraz dikkat:}\quad Q = H_{\text{dec}}W_Q,\ K = H_{\text{enc}}W_K,\ V = H_{\text{enc}}W_V \]
+  <ol class="adim">
+    <li><strong>Öz-dikkat (self-attention).</strong> Sorgu, anahtar ve değer aynı diziden gelir. \(A\): \(T\times T\).</li>
+    <li><strong>Çapraz dikkat (cross-attention).</strong> Sorgu kod çözücüden (\(T_q\) satır), anahtar ve değer kodlayıcı çıktısından (\(T_k\) satır) gelir (SLP3 §13.3, denklem (13.11)-(13.12)). \(A\): \(T_q\times T_k\). Çıktı \(T_q\times d\): sorgu dizisinin uzunluğunda.</li>
+    <li><strong>Maske.</strong> Çapraz dikkatte nedensel maske gerekmez: kaynak cümlenin tamamı zaten bilinir. Yalnız kodlayıcı tarafındaki dolguyu gizleyen anahtar maskesi gerekir.</li>
+    <li><strong>Parametreler.</strong> Sayı aynıdır (\(4d^2\)); yalnız girdiler değişir. Kodda aynı sınıf <code>x_kv</code> verilince çapraz dikkat yapar.</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 640 250" role="img" aria-label="Öz-dikkat ve çapraz dikkatte Q, K, V kaynakları">
+<defs><marker id="ok04c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="160" y="24" text-anchor="middle">Öz-dikkat</text>
+<rect class="zemin1" x="100" y="40" width="120" height="40" rx="6"/>
+<text x="160" y="65" text-anchor="middle">X  (T × d)</text>
+<path class="cizgi" d="M130,80 L70,128" marker-end="url(#ok04c)"/>
+<path class="cizgi" d="M160,80 L160,128" marker-end="url(#ok04c)"/>
+<path class="cizgi" d="M190,80 L250,128" marker-end="url(#ok04c)"/>
+<rect class="kutu" x="40" y="130" width="60" height="34" rx="5"/><text x="70" y="152" text-anchor="middle">Q</text>
+<rect class="kutu" x="130" y="130" width="60" height="34" rx="5"/><text x="160" y="152" text-anchor="middle">K</text>
+<rect class="kutu" x="220" y="130" width="60" height="34" rx="5"/><text x="250" y="152" text-anchor="middle">V</text>
+<text class="kucuk soluk" x="160" y="196" text-anchor="middle">A: T × T</text>
+<text class="kucuk soluk" x="160" y="216" text-anchor="middle">nedensel (GPT) ya da maskesiz (BERT)</text>
+<path class="ince" d="M320,20 L320,230"/>
+<text x="480" y="24" text-anchor="middle">Çapraz dikkat</text>
+<rect class="zemin2" x="345" y="40" width="120" height="40" rx="6"/>
+<text x="405" y="58" text-anchor="middle">kod çözücü</text>
+<text class="kucuk soluk" x="405" y="74" text-anchor="middle">H<tspan baseline-shift="sub" font-size="75%">dec</tspan> (T<tspan baseline-shift="sub" font-size="75%">q</tspan> × d)</text>
+<rect class="zemin3" x="490" y="40" width="130" height="40" rx="6"/>
+<text x="555" y="58" text-anchor="middle">kodlayıcı</text>
+<text class="kucuk soluk" x="555" y="74" text-anchor="middle">H<tspan baseline-shift="sub" font-size="75%">enc</tspan> (T<tspan baseline-shift="sub" font-size="75%">k</tspan> × d)</text>
+<path class="cizgi" d="M405,80 L395,128" marker-end="url(#ok04c)"/>
+<path class="cizgi" d="M530,80 L485,128" marker-end="url(#ok04c)"/>
+<path class="cizgi" d="M580,80 L575,128" marker-end="url(#ok04c)"/>
+<rect class="kutu" x="365" y="130" width="60" height="34" rx="5"/><text x="395" y="152" text-anchor="middle">Q</text>
+<rect class="kutu" x="455" y="130" width="60" height="34" rx="5"/><text x="485" y="152" text-anchor="middle">K</text>
+<rect class="kutu" x="545" y="130" width="60" height="34" rx="5"/><text x="575" y="152" text-anchor="middle">V</text>
+<text class="kucuk soluk" x="485" y="196" text-anchor="middle">A: T<tspan baseline-shift="sub" font-size="75%">q</tspan> × T<tspan baseline-shift="sub" font-size="75%">k</tspan>, çıktı T<tspan baseline-shift="sub" font-size="75%">q</tspan> × d</text>
+<text class="kucuk soluk" x="485" y="216" text-anchor="middle">yalnız kodlayıcı dolgusu maskelenir</text>
+</svg>
+<figcaption>Şekil 3. Solda öz-dikkat: Q, K, V aynı \(X\)'ten. Sağda çapraz dikkat: Q kod çözücüden, K ve V kodlayıcıdan. Skor matrisi dikdörtgen olur; çıktı sorgu dizisinin uzunluğundadır.</figcaption>
+</figure>
+
+  <h3>11. Çift yönlü (BERT tarzı) ve nedensel dikkat</h3>
+  <p>Çift yönlü kodlayıcı (BERT ve ardılları) maske kullanmaz: her token bütün diziye bakar (SLP3 §9.2, denklem (9.1); uygulama "maskeleme adımını kaldırmak"tır). Karşılaştırma:</p>
+  <table>
+    <tr><th>Özellik</th><th>Nedensel (GPT, yalnız kod çözücü)</th><th>Çift yönlü (BERT, yalnız kodlayıcı)</th></tr>
+    <tr><td>Maske</td><td>alt üçgen \(+\) dolgu</td><td>yalnız dolgu</td></tr>
+    <tr><td>\(y_i\) neye bağlı</td><td>\(x_1,\dots,x_i\)</td><td>\(x_1,\dots,x_T\)</td></tr>
+    <tr><td>Sıfır olmayan dikkat girdisi</td><td>\(T(T+1)/2\)</td><td>\(T^2\)</td></tr>
+    <tr><td>Eğitim hedefi</td><td>sonraki token (her konumda, Bölüm 6)</td><td>maskeli token (seçilen %15 civarı konumda)</td></tr>
+    <tr><td>Metin üretimi</td><td>doğal: soldan sağa</td><td>doğrudan yapılamaz</td></tr>
+    <tr><td>Güçlü olduğu iş</td><td>üretim, sohbet, kod</td><td>sınıflandırma, etiketleme, gömme</td></tr>
+    <tr><td>KV önbelleği</td><td>mümkün: geçmiş değişmez (Ders 13)</td><td>yok: yeni token eski temsilleri değiştirir</td></tr>
+  </table>
+  <p>Son satırın nedeni 5. bölümdeki ispattır: nedensel modelde geçmiş konumların çıktısı gelecekten etkilenmez, bu yüzden saklanıp yeniden kullanılabilir. Çift yönlü modelde bu özellik yoktur; sızıntı testi bunu sayıyla gösterir (kod: maskesiz fark \(0{,}297\)). Yoğun çekirdeklerde nedensel maske hesabı yarıya indirmez; skorlar yine hesaplanıp sonra maskelenir. Bloklu çekirdekler (Ders 14) tamamen maskeli blokları atlar.</p>
+
+  <h3>12. Dikkat dropout'u</h3>
+  <p>Dropout (Aşama 3, <a href="../../asama-3/lessons/0021-duzenlilestirme.html">Ders 0021</a>) dikkat ağırlıklarına da uygulanır. Makale "hem dikkat hem artık dropout'u"ndan söz eder (§6.3; artık dropout §5.4, \(P_{drop} = 0{,}1\)). Tutma olasılığı \(q_{\text{drop}}\) olsun (Aşama 3 gösterimindeki \(q\); sorgu vektörüyle karışmasın diye alt indisli yazıyoruz). PyTorch'un <code>p</code> değeri \(1 - q_{\text{drop}}\)'dur.</p>
+  <ol class="adim">
+    <li><strong>Tanım.</strong> \(\tilde a_{ij} = a_{ij}\,\xi_{ij}/q_{\text{drop}}\), \(\xi_{ij} \sim \mathrm{Bernoulli}(q_{\text{drop}})\), bağımsız. Yer: softmax'tan sonra, \(V\) ile çarpmadan önce.</li>
+    <li><strong>Beklenen değer.</strong> \(\mathbb{E}[\tilde a_{ij}] = a_{ij}\,\mathbb{E}[\xi_{ij}]/q_{\text{drop}} = a_{ij}\,q_{\text{drop}}/q_{\text{drop}} = a_{ij}\). Beklenen çıktı \(\mathbb{E}[\sum_j \tilde a_{ij}v_j] = \sum_j a_{ij} v_j\) (doğrusallık).</li>
+    <li><strong>Satır toplamı.</strong> Tek örnekte \(\sum_j \tilde a_{ij} \ne 1\) olabilir; yalnız beklenen değeri 1'dir. Dropout'lu \(A\) artık bir olasılık dağılımı değildir.</li>
+    <li><strong>Etki.</strong> Model her adımda bazı bağlantıları kaybeder; tek bir token'a aşırı yaslanamaz.</li>
+    <li><strong>Değerlendirme.</strong> <code>eval()</code> modunda dropout kapalıdır; çıktı deterministiktir.</li>
+  </ol>
+  <p>Büyük dil modellerinin ön eğitiminde dikkat dropout'u çoğu zaman 0'dır: veri çok, epoch azdır; aşırı öğrenme baskın sorun değildir. İnce ayarda ve küçük veride yeniden açılabilir.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: dikkat dropout'u</span>Softmax'tan sonra \(A\)'ya uygulanır, tutulanlar \(1/q_{\text{drop}}\) ile ölçeklenir. Beklenen değer korunur; tek örnekte satır toplamı 1 olmaz.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: \(T = 3\), \(d = 4\), \(h = 2\), nedensel maske</h2>
+  <p>Hesabı kolaylaştırmak için bütün izdüşümler birim matris olsun: \(W_Q = W_K = W_V = W_O = I_4\). O zaman \(Q = K = V = X\). Başlık 1, 1-2. sütunları; başlık 2, 3-4. sütunları kullanır. \(d_k = 2\), \(\sqrt{d_k} = 1{,}4142\).</p>
+  \[ X = \begin{bmatrix} 1 & 0 & 0 & 1 \\ 0 & 1 & 1 & 0 \\ 1 & 1 & 0 & 0 \end{bmatrix} \]
+  <table>
+    <tr><th>Token</th><th>başlık 1: \(q = k = v\)</th><th>başlık 2: \(q = k = v\)</th></tr>
+    <tr><td>1</td><td>\((1, 0)\)</td><td>\((0, 1)\)</td></tr>
+    <tr><td>2</td><td>\((0, 1)\)</td><td>\((1, 0)\)</td></tr>
+    <tr><td>3</td><td>\((1, 1)\)</td><td>\((0, 0)\)</td></tr>
+  </table>
+
+  <h3>Başlık 1</h3>
+  <ol class="adim">
+    <li><strong>İç çarpımlar (izinli olanlar, \(j\le i\)).</strong> \(q_1\cdot k_1 = 1\). \(q_2\cdot k_1 = 0\), \(q_2\cdot k_2 = 1\). \(q_3\cdot k_1 = 1\), \(q_3\cdot k_2 = 1\), \(q_3\cdot k_3 = 2\).</li>
+    <li><strong>Ölçek.</strong> \(\sqrt 2\)'ye böl: \(1/\sqrt2 = 0{,}7071\), \(2/\sqrt2 = 1{,}4142\). Maskeli hali:
+    \[ S_1 + \Lambda = \begin{bmatrix} 0{,}7071 & -\infty & -\infty \\ 0 & 0{,}7071 & -\infty \\ 0{,}7071 & 0{,}7071 & 1{,}4142 \end{bmatrix} \]</li>
+    <li><strong>Satır 1.</strong> Tek izinli giriş: \(a_{11} = 1\).</li>
+    <li><strong>Satır 2.</strong> \(e^{0} = 1\), \(e^{0{,}7071} = 2{,}0281\). Toplam \(3{,}0281\). \(a_{21} = 1/3{,}0281 = 0{,}3302\), \(a_{22} = 2{,}0281/3{,}0281 = 0{,}6698\).</li>
+    <li><strong>Satır 3.</strong> \(e^{0{,}7071} = 2{,}0281\) (iki kez), \(e^{1{,}4142} = 4{,}1133\). Toplam \(8{,}1695\). \(a_{31} = a_{32} = 0{,}2483\), \(a_{33} = 4{,}1133/8{,}1695 = 0{,}5035\).</li>
+    <li><strong>Çıktı.</strong> \(\mathrm{head}_1\):
+      satır 1 \(= v_1 = (1, 0)\);
+      satır 2 \(= 0{,}3302\,(1,0) + 0{,}6698\,(0,1) = (0{,}3302,\ 0{,}6698)\);
+      satır 3 \(= 0{,}2483\,(1,0) + 0{,}2483\,(0,1) + 0{,}5035\,(1,1) = (0{,}7517,\ 0{,}7517)\).
+      (Yuvarlanmamış: \(0{,}24826 + 0{,}50349 = 0{,}75174\).)</li>
+  </ol>
+
+  <h3>Başlık 2</h3>
+  <ol class="adim">
+    <li><strong>İç çarpımlar.</strong> \(q_1\cdot k_1 = 1\). \(q_2\cdot k_1 = 0\), \(q_2\cdot k_2 = 1\). \(q_3 = (0,0)\): \(q_3\cdot k_j = 0\) her \(j\) için.</li>
+    <li><strong>Satır 1 ve 2.</strong> Başlık 1 ile aynı skorlar: \(a_{11} = 1\); \(a_{21} = 0{,}3302\), \(a_{22} = 0{,}6698\).</li>
+    <li><strong>Satır 3.</strong> Skorlar \((0, 0, 0)\). Softmax düzgün dağılım verir: \(1/3 = 0{,}3333\) her biri.</li>
+    <li><strong>Çıktı.</strong> satır 1 \(= (0, 1)\); satır 2 \(= 0{,}3302\,(0,1) + 0{,}6698\,(1,0) = (0{,}6698,\ 0{,}3302)\); satır 3 \(= \tfrac13[(0,1) + (1,0) + (0,0)] = (0{,}3333,\ 0{,}3333)\).</li>
+  </ol>
+
+  <h3>Birleştirme ve \(W_O\)</h3>
+  <p>İki başlığı yan yana koy; \(W_O = I\) olduğu için çıktı budur:</p>
+  \[ Y = \begin{bmatrix} 1 & 0 & 0 & 1 \\ 0{,}3302 & 0{,}6698 & 0{,}6698 & 0{,}3302 \\ 0{,}7517 & 0{,}7517 & 0{,}3333 & 0{,}3333 \end{bmatrix} \]
+
+  <h3>Karşılaştırma: tek başlık (\(h = 1\), \(d_k = 4\))</h3>
+  <ol class="adim">
+    <li><strong>İç çarpımlar (4 boyut).</strong> \(x_1\cdot x_1 = 2\). \(x_2\cdot x_1 = 0\), \(x_2\cdot x_2 = 2\). \(x_3\cdot x_1 = 1\), \(x_3\cdot x_2 = 1\), \(x_3\cdot x_3 = 2\). \(\sqrt4 = 2\)'ye böl.</li>
+    <li><strong>Satır 2.</strong> Skorlar \((0, 1)\): \(1/(1+e) = 0{,}2689\), \(e/(1+e) = 0{,}7311\).</li>
+    <li><strong>Satır 3.</strong> Skorlar \((0{,}5,\ 0{,}5,\ 1)\): \(e^{0{,}5} = 1{,}6487\), \(e^{1} = 2{,}7183\). Toplam \(6{,}0157\). Ağırlıklar \(0{,}2741,\ 0{,}2741,\ 0{,}4519\).</li>
+    <li><strong>Çıktı satır 3.</strong> \(0{,}2741\,x_1 + 0{,}2741\,x_2 + 0{,}4519\,x_3 = (0{,}7259,\ 0{,}7259,\ 0{,}2741,\ 0{,}2741)\).</li>
+  </ol>
+  <p><strong>Yorum.</strong> İki başlıkta 3. token iki farklı dağılım kullanır: 1-2. boyutlarda kendine ağırlık verir (\(0{,}5035\)); 3-4. boyutlarda kendi sorgusu sıfır olduğu için eşit dağılır (\(0{,}3333\)). Tek başlıkta dört boyutun hepsi aynı dağılımdan gelir (\(0{,}2741,\ 0{,}2741,\ 0{,}4519\)). 1. bölümdeki sınır tam budur. Bütün sayılar kodun 1. bölümünde doğrulanır (çıktıda nokta ondalık ayırıcıdır).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0004_cok_basli_dikkat.py</code>. Çalıştırma: <code>asama-7\.venv-gpu\Scripts\python.exe asama-7\kod\0004_cok_basli_dikkat.py</code>. Yalnız CPU; bu makinede yaklaşık 15 saniye (çoğu içe aktarma). Tohumlar sabit (<code>torch.manual_seed</code> 0, 1, 2, 3). Ortam: Python 3.12.10, PyTorch 2.15.0, NumPy 2.5.4, Matplotlib 3.11.2. Bütün hesap float64'tür; karşılaştırma eşiği \(10^{-12}\).</p>
+
+  <h3>Hazırlık ve yardımcılar</h3>
+<pre><code>"""Ders 0004: çok başlı dikkat ve maskeleme.
+
+MultiHeadAttention sınıfı (sıfırdan), nedensel, dolgu ve belge sınırı maskeleri,
+sızıntı testi, NaN sorunu ve nn.MultiheadAttention ile sayısal karşılaştırma.
+Yalnız CPU; float64; tohum sabit. Çalıştırma:
+  asama-7/.venv-gpu/Scripts/python.exe asama-7/kod/0004_cok_basli_dikkat.py
+"""
+import math
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_default_dtype(torch.float64)
+torch.manual_seed(0)
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+EPS = 1e-12  # float64 karşılaştırma eşiği
+
+
+def baslik(s):
+    print(f"\n=== {s} ===")
+
+
+def maxfark(a, b):
+    return (a - b).abs().max().item()</code></pre>
+  <ul>
+    <li><code>matplotlib.use("Agg")</code>: ekransız çizim; şekiller dosyaya yazılır.</li>
+    <li><code>torch.set_default_dtype(torch.float64)</code>: yeni tensörler ve <code>nn.Linear</code> ağırlıkları float64 olur. Böylece iki uygulama arasındaki fark yuvarlama düzeyinde (\(10^{-16}\)) kalır ve \(10^{-12}\) eşiği anlamlıdır.</li>
+    <li><code>CIKTI</code>: betiğin yanındaki <code>cikti/</code> klasörü; PNG'ler oraya yazılır.</li>
+    <li><code>baslik</code>: bölüm başlığını basar. <code>maxfark</code>: iki tensörün en büyük mutlak farkı (\(\max|a-b|\)) Python sayısı olarak.</li>
+  </ul>
+
+  <h3>Maskeler</h3>
+<pre><code># ---------------------------------------------------------------- maskeler
+# Kural: maske bool; True = "bu sorgu bu anahtara bakabilir".
+def nedensel_maske(T):
+    return torch.tril(torch.ones(T, T, dtype=torch.bool))          # (T, T)
+
+
+def dolgu_maske(uzunluklar, T, sol=False):
+    """Anahtar maskesi (B, 1, 1, T). sol=True: dolgu dizinin başında."""
+    j = torch.arange(T)[None, :]                                    # (1, T)
+    L = torch.tensor(uzunluklar)[:, None]                           # (B, 1)
+    gercek = j &gt;= (T - L) if sol else j &lt; L                         # (B, T)
+    return gercek[:, None, None, :]
+
+
+def belge_maske(belge_no):
+    """Paketlenmiş dizi: aynı belge VE nedensel. belge_no (B, T) -&gt; (B, 1, T, T)."""
+    ayni = belge_no[:, :, None] == belge_no[:, None, :]             # (B, T, T)
+    T = belge_no.shape[1]
+    return (ayni &amp; nedensel_maske(T))[:, None]</code></pre>
+  <ul>
+    <li>Kural: maske bool'dur ve <code>True</code> "bakabilir" demektir. Bu, <code>F.scaled_dot_product_attention</code>'ın bool kuralıyla aynı, <code>nn.MultiheadAttention</code>'ınkinin tersidir (Hata 3).</li>
+    <li><code>nedensel_maske</code>: birlerden oluşan \(T\times T\) matrisin alt üçgeni (<code>tril</code>, köşegen dahil). \((i, j)\) girişi \(j \le i\) ise <code>True</code>.</li>
+    <li><code>dolgu_maske</code>: <code>j</code> konum indisleri \((1, T)\), <code>L</code> uzunluklar \((B, 1)\). Karşılaştırma yayınlanır ve \((B, T)\) verir. Sağ dolguda gerçek konumlar \(j \lt n_b\); sol dolguda \(j \ge T - n_b\). Sonra <code>[:, None, None, :]</code> ile \((B, 1, 1, T)\) yapılır: başlık ve sorgu eksenlerinde yayınlanır.</li>
+    <li><code>belge_maske</code>: <code>belge_no[:, :, None] == belge_no[:, None, :]</code> her \((i, j)\) çifti için "aynı belge mi" sorusunu \((B, T, T)\) olarak cevaplar. Nedensel maskeyle VE'lenir; <code>[:, None]</code> başlık eksenini ekler: \((B, 1, T, T)\).</li>
+  </ul>
+
+  <h3><code>MultiHeadAttention</code> sınıfı</h3>
+<pre><code># ---------------------------------------------------------------- sınıf
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d, h, dropout=0.0, bias=False):
+        super().__init__()
+        assert d % h == 0, "d, h'ye bölünmeli"
+        self.d, self.h, self.dk = d, h, d // h
+        self.W_q = nn.Linear(d, d, bias=bias)   # h başlığın W_Q^i'leri yan yana
+        self.W_k = nn.Linear(d, d, bias=bias)
+        self.W_v = nn.Linear(d, d, bias=bias)
+        self.W_o = nn.Linear(d, d, bias=bias)
+        self.dropout = nn.Dropout(dropout)       # dikkat dropout'u (A üzerinde)
+
+    def bolu(self, x):
+        """(B, T, d) -&gt; (B, h, T, dk)"""
+        B, T, _ = x.shape
+        return x.view(B, T, self.h, self.dk).transpose(1, 2)
+
+    def forward(self, x_q, x_kv=None, maske=None, guvenli=True):
+        x_kv = x_q if x_kv is None else x_kv     # None: öz-dikkat; değilse çapraz dikkat
+        B, Tq, _ = x_q.shape
+        q = self.bolu(self.W_q(x_q))             # (B, h, Tq, dk)
+        k = self.bolu(self.W_k(x_kv))            # (B, h, Tk, dk)
+        v = self.bolu(self.W_v(x_kv))            # (B, h, Tk, dk)
+        S = q @ k.transpose(-2, -1) / math.sqrt(self.dk)   # (B, h, Tq, Tk)
+        if maske is not None:
+            S = S.masked_fill(~maske, float("-inf"))
+        A = torch.softmax(S, dim=-1)
+        if maske is not None and guvenli:
+            # Tümü maskeli satırda softmax 0/0 = NaN verir; o satırı sıfırla.
+            bos = ~maske.any(dim=-1, keepdim=True)
+            A = A.masked_fill(bos, 0.0)
+        self.son_A = A                           # inceleme için (dropout öncesi)
+        A = self.dropout(A)
+        O = A @ v                                # (B, h, Tq, dk)
+        O = O.transpose(1, 2).contiguous().view(B, Tq, self.d)  # başlıkları birleştir
+        return self.W_o(O)</code></pre>
+  <ul>
+    <li><code>assert d % h == 0</code>: \(d_k = d/h\) tamsayı olmalı.</li>
+    <li><code>W_q, W_k, W_v</code>: her biri <code>nn.Linear(d, d)</code>; 3. bölümdeki \([W_Q^1 \cdots W_Q^h]\) matrisidir. <code>nn.Linear</code> \(xW^\top + b\) hesaplar; saklanan <code>weight</code> bu yüzden \(W^\top\)'dır (\(d_{\text{out}}\times d_{\text{in}}\)).</li>
+    <li><code>W_o</code>: çıkış izdüşümü. <code>bias=False</code> varsayılanı parametre sayısını tam \(4d^2\) yapar.</li>
+    <li><code>self.dropout</code>: dikkat dropout'u; <code>A</code> üzerinde uygulanır (12. bölüm).</li>
+    <li><code>bolu</code>: \((B, T, d)\) → <code>view</code> \((B, T, h, d_k)\) → <code>transpose(1, 2)</code> \((B, h, T, d_k)\). Veri kopyalanmaz.</li>
+    <li><code>x_kv = x_q if x_kv is None else x_kv</code>: tek satırda öz-dikkat ile çapraz dikkat ayrımı. Anahtar ve değer <code>x_kv</code>'den, sorgu <code>x_q</code>'dan gelir.</li>
+    <li><code>S = q @ k.transpose(-2, -1) / math.sqrt(self.dk)</code>: \((B,h,T_q,d_k)(B,h,d_k,T_k) = (B,h,T_q,T_k)\); ölçek \(\sqrt{d_k}\), \(\sqrt{d}\) değil.</li>
+    <li><code>masked_fill(~maske, -inf)</code>: izinsiz girişlere \(-\infty\) yazar. Maske \((T,T)\), \((B,1,1,T)\) ya da \((B,1,T,T)\) olabilir; yayınlanır.</li>
+    <li><code>torch.softmax(S, dim=-1)</code>: anahtar ekseninde (satır bazında) softmax.</li>
+    <li><code>guvenli</code> bloğu: <code>maske.any(dim=-1, keepdim=True)</code> her satırda en az bir izinli anahtar var mı diye bakar. Yoksa (<code>bos</code>) o satırı 0 yapar: 8. bölümün Çözüm 1'i. <code>guvenli=False</code> NaN'ı göstermek için vardır.</li>
+    <li><code>self.son_A</code>: dropout öncesi \(A\); karşılaştırma ve inceleme için saklanır.</li>
+    <li><code>O = A @ v</code>: \((B,h,T_q,T_k)(B,h,T_k,d_k) = (B,h,T_q,d_k)\).</li>
+    <li><code>transpose(1, 2).contiguous().view(B, Tq, self.d)</code>: başlıkları birleştirir (Concat). <code>contiguous</code> olmadan <code>view</code> hata verir.</li>
+    <li><code>self.W_o(O)</code>: \(\sum_i \mathrm{head}_i W_O^i\).</li>
+  </ul>
+
+  <h3>Bölüm 1: elle örnek</h3>
+<pre><code># ================================================================ 1
+baslik("1. Elle örnek: T=3, d=4, h=2, d_k=2, bütün W = I, nedensel maske")
+X = torch.tensor([[1., 0., 0., 1.],
+                  [0., 1., 1., 0.],
+                  [1., 1., 0., 0.]])[None]       # (1, 3, 4)
+m2 = MultiHeadAttention(4, 2)
+m1 = MultiHeadAttention(4, 1)
+for m in (m1, m2):
+    for lin in (m.W_q, m.W_k, m.W_v, m.W_o):
+        nn.init.eye_(lin.weight)
+M3 = nedensel_maske(3)
+with torch.no_grad():
+    Y2 = m2(X, maske=M3)
+    A2 = m2.son_A[0]
+    Y1 = m1(X, maske=M3)
+    A1 = m1.son_A[0]
+torch.set_printoptions(precision=4, sci_mode=False)
+print("başlık 1 dikkat matrisi:\n", A2[0])
+print("başlık 2 dikkat matrisi:\n", A2[1])
+print("iki başlık çıktısı Y (W_O = I):\n", Y2[0])
+print("tek başlık (d_k=4) dikkat matrisi:\n", A1[0])
+print("tek başlık çıktısı:\n", Y1[0])</code></pre>
+  <p>Girdi \((1, 3, 4)\). İki model kurulur: \(h = 2\) ve \(h = 1\). <code>nn.init.eye_</code> her ağırlığı birim matris yapar. <code>m2.son_A[0]</code> ilk (tek) dizinin \((h, T, T)\) dikkatidir; <code>A2[0]</code> başlık 1, <code>A2[1]</code> başlık 2. <code>set_printoptions(precision=4)</code> elle örnekle aynı basamakta basar.</p>
+<pre class="cikti"><code>=== 1. Elle örnek: T=3, d=4, h=2, d_k=2, bütün W = I, nedensel maske ===
+başlık 1 dikkat matrisi:
+ tensor([[1.0000, 0.0000, 0.0000],
+        [0.3302, 0.6698, 0.0000],
+        [0.2483, 0.2483, 0.5035]])
+başlık 2 dikkat matrisi:
+ tensor([[1.0000, 0.0000, 0.0000],
+        [0.3302, 0.6698, 0.0000],
+        [0.3333, 0.3333, 0.3333]])
+iki başlık çıktısı Y (W_O = I):
+ tensor([[1.0000, 0.0000, 0.0000, 1.0000],
+        [0.3302, 0.6698, 0.6698, 0.3302],
+        [0.7517, 0.7517, 0.3333, 0.3333]])
+tek başlık (d_k=4) dikkat matrisi:
+ tensor([[1.0000, 0.0000, 0.0000],
+        [0.2689, 0.7311, 0.0000],
+        [0.2741, 0.2741, 0.4519]])
+tek başlık çıktısı:
+ tensor([[1.0000, 0.0000, 0.0000, 1.0000],
+        [0.2689, 0.7311, 0.7311, 0.2689],
+        [0.7259, 0.7259, 0.2741, 0.2741]])</code></pre>
+  <p>Bütün sayılar elle örnekle aynıdır. Başlık 1'in 3. satır çıktısı \(0{,}7517\) çıkar: yuvarlanmamış ağırlıklarla \(0{,}75174\).</p>
+
+  <h3>Bölüm 2: şekil dönüşümü ve başlık başlık döngü</h3>
+<pre><code># ================================================================ 2
+baslik("2. Şekil dönüşümü: view/transpose ile tek çarpım = başlık başlık döngü")
+B, T, d, h = 2, 5, 12, 3
+dk = d // h
+mha = MultiHeadAttention(d, h)
+x = torch.randn(B, T, d)
+with torch.no_grad():
+    q = mha.W_q(x)
+    print("x:", tuple(x.shape), "-&gt; W_q(x):", tuple(q.shape),
+          "-&gt; view:", tuple(q.view(B, T, h, dk).shape),
+          "-&gt; transpose(1,2):", tuple(mha.bolu(q).shape))
+    S = mha.bolu(q) @ mha.bolu(mha.W_k(x)).transpose(-2, -1)
+    print("skor S:", tuple(S.shape))
+    y = mha(x)
+    # Döngü: i. başlık W_Q'nun i. sütun bloğunu (dk sütun) kullanır.
+    Wq, Wk, Wv, Wo = (l.weight.T for l in (mha.W_q, mha.W_k, mha.W_v, mha.W_o))
+    bas = []
+    for i in range(h):
+        s = slice(i * dk, (i + 1) * dk)
+        Qi, Ki, Vi = x @ Wq[:, s], x @ Wk[:, s], x @ Wv[:, s]
+        bas.append(torch.softmax(Qi @ Ki.transpose(-2, -1) / math.sqrt(dk), -1) @ Vi)
+    y_dongu = torch.cat(bas, dim=-1) @ Wo
+print(f"en büyük fark (döngü - toplu): {maxfark(y, y_dongu):.2e}  "
+      f"eşik {EPS:.0e}: {'GEÇTİ' if maxfark(y, y_dongu) &lt; EPS else 'KALDI'}")
+print("transpose sonrası contiguous mi?", mha.bolu(q).is_contiguous(),
+      "| transpose+contiguous sonrası:", mha.bolu(q).transpose(1, 2).contiguous().is_contiguous())</code></pre>
+  <ul>
+    <li>\(B = 2\), \(T = 5\), \(d = 12\), \(h = 3\), \(d_k = 4\). Her adımın şekli basılır.</li>
+    <li>Döngü 3. bölümün blok ispatını kod olarak yazar. <code>l.weight.T</code> gerçek \(W\)'dir (\(d_{\text{in}}\times d_{\text{out}}\)). <code>Wq[:, s]</code>, \(i\). başlığın \(d_k\) sütunudur: \(W_Q^i\). Başlık çıktıları <code>torch.cat(..., dim=-1)</code> ile yan yana konur, sonra <code>@ Wo</code>.</li>
+    <li>Son satır <code>transpose</code> sonucunun bitişik olmadığını, <code>contiguous</code>'tan sonra bitişik olduğunu gösterir.</li>
+  </ul>
+<pre class="cikti"><code>=== 2. Şekil dönüşümü: view/transpose ile tek çarpım = başlık başlık döngü ===
+x: (2, 5, 12) -&gt; W_q(x): (2, 5, 12) -&gt; view: (2, 5, 3, 4) -&gt; transpose(1,2): (2, 3, 5, 4)
+skor S: (2, 3, 5, 5)
+en büyük fark (döngü - toplu): 1.39e-16  eşik 1e-12: GEÇTİ
+transpose sonrası contiguous mi? False | transpose+contiguous sonrası: True</code></pre>
+  <p>Toplu hesap ile döngü \(1{,}39\times10^{-16}\) farkla aynıdır: <code>view</code> + <code>transpose</code> tam olarak sütun bloklarına bölmedir.</p>
+
+  <h3>Bölüm 3: parametre sayısı</h3>
+<pre><code># ================================================================ 3
+baslik("3. Parametre sayısı: 4d^2, h'den bağımsız")
+d = 64
+for h in (1, 2, 4, 8, 16):
+    n0 = sum(p.numel() for p in MultiHeadAttention(d, h).parameters())
+    n1 = sum(p.numel() for p in MultiHeadAttention(d, h, bias=True).parameters())
+    print(f"d={d} h={h:2d} d_k={d // h:2d}: sapmasız {n0} (4d^2={4 * d * d}), "
+          f"sapmalı {n1} (4d^2+4d={4 * d * d + 4 * d})")</code></pre>
+  <p><code>p.numel()</code> her tensörün eleman sayısıdır; <code>parameters()</code> üzerinden toplanır. \(d = 64\) sabit, \(h\) 1'den 16'ya değişir.</p>
+<pre class="cikti"><code>=== 3. Parametre sayısı: 4d^2, h'den bağımsız ===
+d=64 h= 1 d_k=64: sapmasız 16384 (4d^2=16384), sapmalı 16640 (4d^2+4d=16640)
+d=64 h= 2 d_k=32: sapmasız 16384 (4d^2=16384), sapmalı 16640 (4d^2+4d=16640)
+d=64 h= 4 d_k=16: sapmasız 16384 (4d^2=16384), sapmalı 16640 (4d^2+4d=16640)
+d=64 h= 8 d_k= 8: sapmasız 16384 (4d^2=16384), sapmalı 16640 (4d^2+4d=16640)
+d=64 h=16 d_k= 4: sapmasız 16384 (4d^2=16384), sapmalı 16640 (4d^2+4d=16640)</code></pre>
+  <p>Beş satır da \(4d^2 = 16\,384\) ve \(4d^2 + 4d = 16\,640\) verir: sayı \(h\)'den bağımsızdır.</p>
+
+  <h3>Bölüm 4: nedensel maske ve softmax</h3>
+<pre><code># ================================================================ 4
+baslik("4. Nedensel maske: üst üçgen -inf, softmax'ta tam sıfır")
+S = torch.randn(4, 4)
+Sm = S.masked_fill(~nedensel_maske(4), float("-inf"))
+print("maskeli skor:\n", Sm)
+P = torch.softmax(Sm, -1)
+print("softmax:\n", P)
+print("üst üçgen tam olarak 0 mı?", bool((P.triu(1) == 0).all()),
+      "| satır toplamları:", P.sum(-1))</code></pre>
+  <p>Rastgele \(4\times4\) skorun üst üçgenine \(-\infty\) yazılır. <code>P.triu(1) == 0</code> köşegenin üstündeki her girişin <em>tam</em> sıfır olduğunu denetler; satır toplamları 1 olmalıdır.</p>
+<pre class="cikti"><code>=== 4. Nedensel maske: üst üçgen -inf, softmax'ta tam sıfır ===
+maskeli skor:
+ tensor([[-0.2805,    -inf,    -inf,    -inf],
+        [ 0.4885, -0.4063,    -inf,    -inf],
+        [-0.7078,  1.2237,  1.1237,    -inf],
+        [ 0.4236,  0.2397,  1.5844,  0.3393]])
+softmax:
+ tensor([[1.0000, 0.0000, 0.0000, 0.0000],
+        [0.7099, 0.2901, 0.0000, 0.0000],
+        [0.0707, 0.4878, 0.4415, 0.0000],
+        [0.1682, 0.1400, 0.5371, 0.1546]])
+üst üçgen tam olarak 0 mı? True | satır toplamları: tensor([1.0000, 1.0000, 1.0000, 1.0000])</code></pre>
+  <p>İlk satırda tek izinli giriş vardır; ağırlığı 1'dir. Üst üçgen tam sıfırdır (yaklaşık değil).</p>
+
+  <h3>Bölüm 5: sızıntı testi</h3>
+<pre><code># ================================================================ 5
+baslik("5. Sızıntı testi: gelecek token değişince geçmiş çıktılar değişmez")
+torch.manual_seed(1)
+B, T, d, h = 2, 8, 32, 4
+mha = MultiHeadAttention(d, h).eval()
+x = torch.randn(B, T, d)
+t0 = 5
+x2 = x.clone()
+x2[:, t0:] = torch.randn(B, T - t0, d)          # t0 ve sonrası değişti
+with torch.no_grad():
+    yN, yN2 = mha(x, maske=nedensel_maske(T)), mha(x2, maske=nedensel_maske(T))
+    yC, yC2 = mha(x), mha(x2)                    # maskesiz (çift yönlü)
+gN = maxfark(yN[:, :t0], yN2[:, :t0])
+gC = maxfark(yC[:, :t0], yC2[:, :t0])
+print(f"nedensel: konum &lt; {t0} en büyük fark = {gN:.2e}  "
+      f"eşik {EPS:.0e}: {'GEÇTİ' if gN &lt; EPS else 'KALDI'}")
+print(f"nedensel: konum &gt;= {t0} en büyük fark = {maxfark(yN[:, t0:], yN2[:, t0:]):.2e} (değişmesi beklenir)")
+print(f"maskesiz: konum &lt; {t0} en büyük fark = {gC:.2e} (sızıntı var)")
+
+
+def bagimlilik(mha, x, maske):
+    """D[t, s] = ||d y_t / d x_s||_F (B=1). Nedenselde s &gt; t için 0 olmalı."""
+    T = x.shape[1]
+    J = torch.autograd.functional.jacobian(lambda z: mha(z, maske=maske)[0], x)[:, :, 0]
+    return J.pow(2).sum(dim=(1, 3)).sqrt()      # (T, T)
+
+
+x1 = x[:1].clone()
+D_n = bagimlilik(mha, x1, nedensel_maske(T))
+D_c = bagimlilik(mha, x1, None)
+ust = D_n.triu(1)
+print(f"Jacobian: nedensel üst üçgen en büyük = {ust.max().item():.2e}, "
+      f"alt üçgen (köşegen dahil) en küçük = {D_n[nedensel_maske(T)].min().item():.2e}; "
+      f"maskesiz üst üçgen en küçük = {D_c.triu(1)[D_c.triu(1) &gt; 0].min().item():.2e}")</code></pre>
+  <ul>
+    <li>\(B = 2\), \(T = 8\), \(d = 32\), \(h = 4\). <code>x2</code>, <code>x</code>'in kopyasıdır; yalnız <code>t0 = 5</code> ve sonrası yeni rastgele değer alır.</li>
+    <li>Nedensel maskeyle: konum \(\lt 5\) çıktıları değişmemeli. Maskesiz: değişir (sızıntı).</li>
+    <li><code>bagimlilik</code>: <code>torch.autograd.functional.jacobian</code> çıktının \((T, d)\) her elemanının girdinin \((1, T, d)\) her elemanına türevini verir: şekil \((T, d, 1, T, d)\). <code>[:, :, 0]</code> batch eksenini atar. <code>pow(2).sum(dim=(1, 3)).sqrt()</code> her \((t, s)\) için \(d\times d\) bloğun Frobenius normudur: \(\|\partial y_t/\partial x_s\|_F\).</li>
+    <li>Üç sayı basılır: nedensel matrisin üst üçgeninin en büyüğü (0 olmalı), alt üçgenin en küçüğü (sıfırdan büyük olmalı: maske gerçek bağımlılığı silmemeli), maskesiz matrisin üst üçgeninin en küçüğü.</li>
+  </ul>
+<pre class="cikti"><code>=== 5. Sızıntı testi: gelecek token değişince geçmiş çıktılar değişmez ===
+nedensel: konum &lt; 5 en büyük fark = 0.00e+00  eşik 1e-12: GEÇTİ
+nedensel: konum &gt;= 5 en büyük fark = 3.62e-01 (değişmesi beklenir)
+maskesiz: konum &lt; 5 en büyük fark = 2.97e-01 (sızıntı var)
+Jacobian: nedensel üst üçgen en büyük = 0.00e+00, alt üçgen (köşegen dahil) en küçük = 2.14e-01; maskesiz üst üçgen en küçük = 1.81e-01</code></pre>
+  <p>Geçmiş çıktılardaki fark tam \(0\)'dır: maskeli ağırlıklar tam sıfır, \(0\cdot v = 0\). Gelecek konumlar beklendiği gibi değişir (\(0{,}362\)). Maskesiz modelde geçmiş de değişir (\(0{,}297\)): bu bir sızıntıdır. Jacobian'ın üst üçgeni tam sıfır, alt üçgeni en az \(0{,}214\)'tür.</p>
+<figure>
+<img src="../kod/cikti/0004_sizinti.png" alt="Nedensel ve maskesiz dikkat için çıktı konumu-girdi konumu Jacobian normu ısı haritası" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. \(\|\partial y_t/\partial x_s\|_F\). Solda nedensel maske: üst üçgen sıfırdır (koyu mor); \(t\). çıktı yalnız \(s \le t\) girdilerine bağlıdır. Sağda maskesiz: her çıktı her girdiye bağlıdır. Sol üst köşe ve ilk satırlar parlaktır: erken konumlar daha az token'a bölünür, ağırlıkları büyüktür.</figcaption>
+</figure>
+
+  <h3>Bölüm 6: öğretmen zorlamasının paralel hesabı</h3>
+<pre><code># ================================================================ 6
+baslik("6. Öğretmen zorlaması: tek geçişte T tahmin = T ayrı önek geçişi")
+with torch.no_grad():
+    y_tum = mha(x1, maske=nedensel_maske(T))     # bir geçiş, T konum
+    y_tek = torch.stack([mha(x1[:, :t + 1], maske=nedensel_maske(t + 1))[0, t]
+                         for t in range(T)])     # T geçiş, her biri son konum
+g = maxfark(y_tum[0], y_tek)
+print(f"en büyük fark = {g:.2e}  eşik {EPS:.0e}: {'GEÇTİ' if g &lt; EPS else 'KALDI'}")
+print("toplam skor sayısı: paralel", T * T, "| önek geçişleri", sum((t + 1) ** 2 for t in range(T)))</code></pre>
+  <p><code>y_tum</code>: tek geçiş, 8 konum. <code>y_tek</code>: \(t = 0..7\) için yalnız önek <code>x1[:, :t + 1]</code> ile ayrı geçiş; her birinin son konumu (<code>[0, t]</code>) alınır ve <code>torch.stack</code> ile dizilir. İki sonuç 6. bölümün eşdeğerlik iddiasına göre aynı olmalıdır.</p>
+<pre class="cikti"><code>=== 6. Öğretmen zorlaması: tek geçişte T tahmin = T ayrı önek geçişi ===
+en büyük fark = 4.44e-16  eşik 1e-12: GEÇTİ
+toplam skor sayısı: paralel 64 | önek geçişleri 204</code></pre>
+  <p>Fark \(4{,}44\times10^{-16}\). Tek geçiş 64 skor hesaplar; ayrı geçişler 204. Fark \(T\) büyüdükçe \(T/3\) katına yaklaşır.</p>
+
+  <h3>Bölüm 7: dolgu maskesi ve birleştirme</h3>
+<pre><code># ================================================================ 7
+baslik("7. Dolgu maskesi ve nedensel maskeyle birleştirme (sağ dolgu)")
+uz = [8, 5]
+xp = x.clone()
+xp[1, 5:] = 1e3                                   # dolgu konumlarına çöp değer
+Mpad = dolgu_maske(uz, T)                         # (2, 1, 1, 8)
+Mbir = nedensel_maske(T) &amp; Mpad                   # broadcast -&gt; (2, 1, 8, 8)
+print("şekiller: nedensel", tuple(nedensel_maske(T).shape), "dolgu", tuple(Mpad.shape),
+      "birleşik", tuple(Mbir.shape))
+print("dizi 2 birleşik maske (1 = bakabilir):\n", Mbir[1, 0].int())
+with torch.no_grad():
+    yb = mha(xp, maske=Mbir)
+    ytek = mha(xp[1:, :5], maske=nedensel_maske(5))
+g = maxfark(yb[1, :5], ytek[0])
+print(f"dizi 2 gerçek konumlar: batch içi - tek başına = {g:.2e}  "
+      f"eşik {EPS:.0e}: {'GEÇTİ' if g &lt; EPS else 'KALDI'}")
+with torch.no_grad():
+    yn = mha(xp, maske=nedensel_maske(T))
+print(f"yalnız nedensel maske (dolgu maskesi yok): fark = {maxfark(yn[1, :5], ytek[0]):.2e}")
+print("not: sağ dolguda nedensel maske gerçek konumları zaten korur; "
+      "dolgu satırları kayıpta atılır.")
+with torch.no_grad():
+    yb_cift = mha(xp, maske=Mpad)                 # çift yönlü + dolgu maskesi
+    ytek_cift = mha(xp[1:, :5])                   # çift yönlü, dizi tek başına
+    yb_cift_maskesiz = mha(xp)                    # çift yönlü, maske yok
+g = maxfark(yb_cift[1, :5], ytek_cift[0])
+print(f"çift yönlü + dolgu maskesi: fark = {g:.2e}  eşik {EPS:.0e}: {'GEÇTİ' if g &lt; EPS else 'KALDI'}")
+print(f"çift yönlü, dolgu maskesi yok: fark = {maxfark(yb_cift_maskesiz[1, :5], ytek_cift[0]):.2e}")</code></pre>
+  <ul>
+    <li>Uzunluklar \([8, 5]\). 2. dizinin dolgu konumlarına (5-7) bilerek \(10^3\) yazılır: maske kaçarsa fark büyük çıksın.</li>
+    <li><code>nedensel_maske(T) &amp; Mpad</code>: \((8,8)\) ile \((2,1,1,8)\) yayınlanır, \((2,1,8,8)\) olur.</li>
+    <li>Doğrulama: batch içinde 2. dizinin ilk 5 çıktısı, aynı diziyi tek başına (\(T = 5\)) çalıştırmakla aynı olmalı.</li>
+    <li>Ek: aynı karşılaştırma yalnız nedensel maskeyle ve çift yönlü (maskesiz) modelde, dolgu maskesiyle ve onsuz.</li>
+  </ul>
+<pre class="cikti"><code>=== 7. Dolgu maskesi ve nedensel maskeyle birleştirme (sağ dolgu) ===
+şekiller: nedensel (8, 8) dolgu (2, 1, 1, 8) birleşik (2, 1, 8, 8)
+dizi 2 birleşik maske (1 = bakabilir):
+ tensor([[1, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 0, 0, 0, 0, 0],
+        [1, 1, 1, 1, 0, 0, 0, 0],
+        [1, 1, 1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 1, 1, 0, 0, 0],
+        [1, 1, 1, 1, 1, 0, 0, 0]], dtype=torch.int32)
+dizi 2 gerçek konumlar: batch içi - tek başına = 1.11e-16  eşik 1e-12: GEÇTİ
+yalnız nedensel maske (dolgu maskesi yok): fark = 1.11e-16
+not: sağ dolguda nedensel maske gerçek konumları zaten korur; dolgu satırları kayıpta atılır.
+çift yönlü + dolgu maskesi: fark = 1.11e-16  eşik 1e-12: GEÇTİ
+çift yönlü, dolgu maskesi yok: fark = 8.13e+02</code></pre>
+  <p>Sağ dolgu + nedensel durumda dolgu maskesi gerçek konumları değiştirmez (iki fark da \(1{,}11\times10^{-16}\)). Çift yönlüde dolgu maskesi zorunludur: onsuz fark \(813\)'tür, çünkü gerçek token'lar \(10^3\)'lük dolgu değerlerini ortalamaya katar.</p>
+
+  <h3>Bölüm 8: tümü \(-\infty\) satır ve NaN</h3>
+<pre><code># ================================================================ 8
+baslik("8. Tümü -inf satır: NaN ve çözümü (sol dolgu)")
+uz = [8, 5]
+Msol = nedensel_maske(T) &amp; dolgu_maske(uz, T, sol=True)
+print("dizi 2 sol dolgu birleşik maske:\n", Msol[1, 0].int())
+print("boş satır sayısı (dizi 2):", int((~Msol[1, 0].any(-1)).sum()))
+with torch.no_grad():
+    y_nan = mha(x, maske=Msol, guvenli=False)
+    print("guvenli=False: NaN içeren konum sayısı (dizi 2):",
+          int(torch.isnan(y_nan[1]).any(-1).sum()), "/", T)
+    # İkinci katman: dolgu satırları anahtar olarak maskeli, ama 0 * NaN = NaN
+    y_nan2 = mha(y_nan, maske=Msol, guvenli=False)
+    print("ikinci katmandan sonra NaN içeren konum (dizi 2):",
+          int(torch.isnan(y_nan2[1]).any(-1).sum()), "/", T,
+          "| dizi 1:", int(torch.isnan(y_nan2[0]).any(-1).sum()), "/", T)
+    y_ok = mha(mha(x, maske=Msol), maske=Msol)
+    print("guvenli=True, iki katman: NaN sayısı =", int(torch.isnan(y_ok).sum()))
+    # Çözüm 2: -inf yerine dtype'ın en küçük sonlu değeri
+    q_, k_, v_ = mha.bolu(mha.W_q(x)), mha.bolu(mha.W_k(x)), mha.bolu(mha.W_v(x))
+    S_ = (q_ @ k_.transpose(-2, -1) / math.sqrt(mha.dk)).masked_fill(~Msol, torch.finfo(x.dtype).min)
+    A_ = torch.softmax(S_, -1)
+    print("finfo.min ile: NaN =", int(torch.isnan(A_).sum()),
+          "| boş satırın ağırlıkları:", A_[1, 0, 0].numpy().round(4))
+    o_sdpa = F.scaled_dot_product_attention(q_, k_, v_, attn_mask=Msol)
+    print("F.scaled_dot_product_attention (bool maske, True=bak): NaN =",
+          int(torch.isnan(o_sdpa).sum()),
+          "| boş satırların çıktısı en büyük |değer| =", o_sdpa[1, :, :3].abs().max().item())</code></pre>
+  <ul>
+    <li><code>sol=True</code>: 2. dizinin gerçek token'ları 3-7. konumlardadır. Nedensel maskeyle VE'lenince ilk 3 satır boş kalır.</li>
+    <li><code>guvenli=False</code> ile tek katman: boş satırlar NaN olur. Aynı çıktıyı ikinci kez katmandan geçirmek iki katmanlı modeli taklit eder.</li>
+    <li><code>guvenli=True</code> ile iki katman: Çözüm 1.</li>
+    <li><code>finfo.min</code> satırları: Çözüm 2. Skorlar elle hesaplanır, izinsiz girişlere \(-\infty\) yerine float64'ün en küçük sonlu değeri yazılır.</li>
+    <li>Son satır <code>F.scaled_dot_product_attention</code>'ın aynı maskede ne yaptığını ölçer.</li>
+  </ul>
+<pre class="cikti"><code>=== 8. Tümü -inf satır: NaN ve çözümü (sol dolgu) ===
+dizi 2 sol dolgu birleşik maske:
+ tensor([[0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 1, 1, 0, 0, 0],
+        [0, 0, 0, 1, 1, 1, 0, 0],
+        [0, 0, 0, 1, 1, 1, 1, 0],
+        [0, 0, 0, 1, 1, 1, 1, 1]], dtype=torch.int32)
+boş satır sayısı (dizi 2): 3
+guvenli=False: NaN içeren konum sayısı (dizi 2): 3 / 8
+ikinci katmandan sonra NaN içeren konum (dizi 2): 8 / 8 | dizi 1: 0 / 8
+guvenli=True, iki katman: NaN sayısı = 0
+finfo.min ile: NaN = 0 | boş satırın ağırlıkları: [0.125 0.125 0.125 0.125 0.125 0.125 0.125 0.125]
+F.scaled_dot_product_attention (bool maske, True=bak): NaN = 0 | boş satırların çıktısı en büyük |değer| = 0.0</code></pre>
+  <p>Tek katmanda 3 konum NaN'dır. İkinci katmanda 2. dizinin 8 konumunun hepsi NaN olur; 1. dizi (boş satırı yok) etkilenmez. Çözüm 1 ile NaN yoktur. Çözüm 2 boş satırda düzgün dağılım (\(1/8 = 0{,}125\)) verir. Bu sürümde SDPA boş satırlarda 0 döndürür.</p>
+<figure>
+<img src="../kod/cikti/0004_maskeler.png" alt="Dört maske türü: nedensel, sağ dolgulu, sol dolgulu ve belge sınırı" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Kodun kurduğu dört maske (koyu: bakabilir). Sağ dolguda dolgu sütunları kapanır. Sol dolguda ilk üç satır tamamen boştur: NaN satırları. Belge sınırı maskesi blok köşegen ve her blok alt üçgendir.</figcaption>
+</figure>
+
+  <h3>Bölüm 9: belge sınırı maskesi</h3>
+<pre><code># ================================================================ 9
+baslik("9. Paketlenmiş dizi: belge sınırı maskesi")
+belge = torch.tensor([[0, 0, 0, 1, 1, 2, 2, 2]])
+Mb = belge_maske(belge)
+print("belge maskesi (1 = bakabilir):\n", Mb[0, 0].int())
+with torch.no_grad():
+    yp = mha(x1, maske=Mb)
+    parca = [mha(x1[:, belge[0] == b], maske=nedensel_maske(int((belge[0] == b).sum())))[0]
+             for b in belge[0].unique()]
+    yp_ayri = torch.cat(parca)
+    yp_yalniz_nedensel = mha(x1, maske=nedensel_maske(T))
+g = maxfark(yp[0], yp_ayri)
+print(f"paket + belge maskesi - belgeler ayrı ayrı = {g:.2e}  "
+      f"eşik {EPS:.0e}: {'GEÇTİ' if g &lt; EPS else 'KALDI'}")
+print(f"yalnız nedensel maske (belge sınırı yok): fark = {maxfark(yp_yalniz_nedensel[0], yp_ayri):.2e}")</code></pre>
+  <p>Paket: 3 + 2 + 3 token'lık üç belge. <code>parca</code> her belgeyi (<code>belge[0] == b</code> ile seçilen konumlar) kendi nedensel maskesiyle ayrı çalıştırır; <code>torch.cat</code> sonuçları sıraya dizer. Paket çıktısıyla karşılaştırılır.</p>
+<pre class="cikti"><code>=== 9. Paketlenmiş dizi: belge sınırı maskesi ===
+belge maskesi (1 = bakabilir):
+ tensor([[1, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 1, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 0, 0, 1, 1, 0],
+        [0, 0, 0, 0, 0, 1, 1, 1]], dtype=torch.int32)
+paket + belge maskesi - belgeler ayrı ayrı = 4.44e-16  eşik 1e-12: GEÇTİ
+yalnız nedensel maske (belge sınırı yok): fark = 7.70e-01</code></pre>
+  <p>Belge maskesiyle fark \(4{,}44\times10^{-16}\): paket, belgeleri ayrı çalıştırmaya eşittir. Yalnız nedensel maskeyle fark \(0{,}770\): sonraki belgeler önceki belgeye bakmıştır.</p>
+
+  <h3>Bölüm 10: çapraz dikkat</h3>
+<pre><code># ================================================================ 10
+baslik("10. Öz-dikkat ve çapraz dikkat")
+torch.manual_seed(2)
+xq = torch.randn(2, 4, 32)          # kod çözücü: Tq = 4
+bellek = torch.randn(2, 6, 32)      # kodlayıcı çıktısı: Tk = 6
+with torch.no_grad():
+    yc = mha(xq, bellek)
+print("çapraz dikkat: sorgu", tuple(xq.shape), "bellek", tuple(bellek.shape),
+      "-&gt; çıktı", tuple(yc.shape), "| A", tuple(mha.son_A.shape))</code></pre>
+  <p>Sorgu \(T_q = 4\), bellek \(T_k = 6\). Aynı sınıf, ikinci argüman verilince çapraz dikkat yapar.</p>
+<pre class="cikti"><code>=== 10. Öz-dikkat ve çapraz dikkat ===
+çapraz dikkat: sorgu (2, 4, 32) bellek (2, 6, 32) -&gt; çıktı (2, 4, 32) | A (2, 4, 4, 6)</code></pre>
+  <p>Dikkat matrisi \((B, h, T_q, T_k) = (2, 4, 4, 6)\): dikdörtgendir. Çıktı sorgu uzunluğundadır.</p>
+
+  <h3>Bölüm 11: <code>nn.MultiheadAttention</code> ve SDPA ile karşılaştırma</h3>
+<pre><code># ================================================================ 11
+baslik("11. nn.MultiheadAttention ile sayısal karşılaştırma")
+B, T, d, h = 2, 8, 32, 4
+ref = nn.MultiheadAttention(d, h, bias=False, batch_first=True).eval()
+with torch.no_grad():
+    ref.in_proj_weight.copy_(torch.cat([mha.W_q.weight, mha.W_k.weight, mha.W_v.weight]))
+    ref.out_proj.weight.copy_(mha.W_o.weight)
+uz = [8, 5]
+Mbir = nedensel_maske(T) &amp; dolgu_maske(uz, T)
+with torch.no_grad():
+    y_biz = mha(x, maske=Mbir)
+    A_biz = mha.son_A
+    # PyTorch kuralı TERS: attn_mask ve key_padding_mask'te True = "BAKMA".
+    y_ref, A_ref = ref(x, x, x, attn_mask=~nedensel_maske(T),
+                       key_padding_mask=~dolgu_maske(uz, T)[:, 0, 0],
+                       need_weights=True, average_attn_weights=False)
+gy = maxfark(y_biz, y_ref)
+gA = maxfark(A_biz, A_ref)
+print(f"öz-dikkat (nedensel + dolgu): çıktı farkı {gy:.2e}, dikkat farkı {gA:.2e}  "
+      f"eşik {EPS:.0e}: {'GEÇTİ' if max(gy, gA) &lt; EPS else 'KALDI'}")
+with torch.no_grad():
+    yc_ref, _ = ref(xq, bellek, bellek, need_weights=False)
+g = maxfark(yc, yc_ref)
+print(f"çapraz dikkat: çıktı farkı {g:.2e}  eşik {EPS:.0e}: {'GEÇTİ' if g &lt; EPS else 'KALDI'}")
+with torch.no_grad():
+    q_, k_, v_ = mha.bolu(mha.W_q(x)), mha.bolu(mha.W_k(x)), mha.bolu(mha.W_v(x))
+    o = F.scaled_dot_product_attention(q_, k_, v_, attn_mask=Mbir)
+    y_sdpa = mha.W_o(o.transpose(1, 2).reshape(B, T, d))
+    o2 = F.scaled_dot_product_attention(q_, k_, v_, is_causal=True)
+    y_sdpa2 = mha.W_o(o2.transpose(1, 2).reshape(B, T, d))
+g1 = maxfark(y_biz, y_sdpa)
+g2 = maxfark(mha(x, maske=nedensel_maske(T)), y_sdpa2)
+print(f"F.scaled_dot_product_attention (bool, True=bak): fark {g1:.2e}; "
+      f"is_causal=True: fark {g2:.2e}  eşik {EPS:.0e}: "
+      f"{'GEÇTİ' if max(g1, g2) &lt; EPS else 'KALDI'}")</code></pre>
+  <ul>
+    <li><code>nn.MultiheadAttention(d, h, bias=False, batch_first=True)</code>: girdiler \((B, T, d)\) düzeninde, sapmasız.</li>
+    <li><code>in_proj_weight</code>: \(3d\times d\); üç izdüşüm alt alta saklanır. <code>torch.cat</code> ile bizim üç ağırlığımızı aynı sırayla (Q, K, V) kopyalarız. <code>out_proj.weight</code> \(W_O\)'dur.</li>
+    <li><strong>Ters kural:</strong> <code>attn_mask</code> ve <code>key_padding_mask</code> bool olduğunda <code>True</code> "bakma" demektir. Bu yüzden maskelerimizin tersi (<code>~</code>) verilir. <code>key_padding_mask</code> \((B, T)\) ister: <code>[:, 0, 0]</code> ile ara eksenler atılır.</li>
+    <li><code>average_attn_weights=False</code>: başlık başına \((B, h, T, T)\) ağırlık döner; bizim <code>son_A</code> ile doğrudan karşılaştırılır.</li>
+    <li>SDPA: bool maskede <code>True</code> "bak" demektir (bizim kuralımız); maske ters çevrilmez. <code>is_causal=True</code> maskeyi kendisi kurar.</li>
+  </ul>
+<pre class="cikti"><code>=== 11. nn.MultiheadAttention ile sayısal karşılaştırma ===
+öz-dikkat (nedensel + dolgu): çıktı farkı 2.78e-16, dikkat farkı 1.67e-16  eşik 1e-12: GEÇTİ
+çapraz dikkat: çıktı farkı 1.67e-16  eşik 1e-12: GEÇTİ
+F.scaled_dot_product_attention (bool, True=bak): fark 1.67e-16; is_causal=True: fark 1.67e-16  eşik 1e-12: GEÇTİ</code></pre>
+  <p>Beş karşılaştırmanın hepsi \(3\times10^{-16}\) altındadır; eşik \(10^{-12}\). Sınıfımız, ağırlıkları aynı olduğunda PyTorch'un iki uygulamasıyla aynı sayıyı verir.</p>
+
+  <h3>Bölüm 12: dikkat dropout'u</h3>
+<pre><code># ================================================================ 12
+baslik("12. Dikkat dropout'u")
+torch.manual_seed(3)
+mdo = MultiHeadAttention(d, h, dropout=0.1)
+with torch.no_grad():
+    for lin, kaynak in zip((mdo.W_q, mdo.W_k, mdo.W_v, mdo.W_o),
+                           (mha.W_q, mha.W_k, mha.W_v, mha.W_o)):
+        lin.weight.copy_(kaynak.weight)
+    mdo.train()
+    S_ = torch.softmax(torch.randn(1, h, T, T), -1)
+    Ad = mdo.dropout(S_)
+    print("eğitim modu, p=0.1: sıfırlanan oran =", round((Ad == 0).double().mean().item(), 4),
+          "| tutulanların ölçeği =", round((Ad[Ad &gt; 0] / S_[Ad &gt; 0]).mean().item(), 4),
+          "(1/q =", round(1 / 0.9, 4), ")")
+    print("tek örnekte satır toplamları (1'den sapar):", Ad[0, 0].sum(-1).numpy().round(3))
+    cok = torch.stack([mdo.dropout(S_) for _ in range(20000)]).mean(0)
+    print(f"20000 örnek ortalaması - A en büyük fark: {maxfark(cok, S_):.4f} (beklenen değer A)")
+    mdo.eval()
+    e1, e2 = mdo(x, maske=nedensel_maske(T)), mdo(x, maske=nedensel_maske(T))
+    print(f"değerlendirme modu: iki çağrı farkı {maxfark(e1, e2):.2e}, "
+          f"dropoutsuz modelle fark {maxfark(e1, mha(x, maske=nedensel_maske(T))):.2e}")</code></pre>
+  <ul>
+    <li><code>mdo</code>: aynı ağırlıklar, <code>dropout=0.1</code> (\(q_{\text{drop}} = 0{,}9\)).</li>
+    <li><code>S_</code>: rastgele bir dikkat matrisi \((1, 4, 8, 8)\) (satırları toplamı 1). <code>mdo.dropout(S_)</code> eğitim modunda uygulanır.</li>
+    <li>Ölçülenler: sıfırlanan oran (beklenen \(0{,}1\)); tutulan girişlerin \(\tilde a/a\) oranı (beklenen \(1/0{,}9 = 1{,}1111\)); tek örnekte satır toplamları; 20 000 örneğin ortalamasının \(A\)'dan farkı.</li>
+    <li><code>mdo.eval()</code>: iki çağrı aynı olmalı ve dropoutsuz modele eşit olmalı.</li>
+  </ul>
+<pre class="cikti"><code>=== 12. Dikkat dropout'u ===
+eğitim modu, p=0.1: sıfırlanan oran = 0.1133 | tutulanların ölçeği = 1.1111 (1/q = 1.1111 )
+tek örnekte satır toplamları (1'den sapar): [0.69  0.487 0.972 1.111 0.574 0.855 0.985 0.989]
+20000 örnek ortalaması - A en büyük fark: 0.0021 (beklenen değer A)
+değerlendirme modu: iki çağrı farkı 0.00e+00, dropoutsuz modelle fark 0.00e+00
+
+şekiller: cikti/0004_maskeler.png cikti/0004_sizinti.png
+sürümler: torch 2.15.0+cu132</code></pre>
+  <p>256 girişte sıfırlanan oran \(0{,}1133\) (beklenen \(0{,}1\); örnek az). Tutulanlar tam \(1{,}1111\) ile ölçeklenir. Tek örnekte satır toplamları \(0{,}487\) ile \(1{,}111\) arasındadır. Ortalama \(A\)'ya \(0{,}0021\) yakınlıkta yakınsar. Değerlendirme modunda dropout yoktur.</p>
+
+  <h3>Şekiller</h3>
+<pre><code># ================================================================ şekiller
+fig, ax = plt.subplots(1, 4, figsize=(14, 3.8))
+paneller = [
+    (nedensel_maske(8), "Nedensel (T=8)"),
+    (Mbir[1, 0], "Nedensel + sağ dolgu (uzunluk 5)"),
+    (Msol[1, 0], "Nedensel + sol dolgu (uzunluk 5)"),
+    (Mb[0, 0], "Belge sınırı (3 + 2 + 3)"),
+]
+for a, (m, t) in zip(ax, paneller):
+    a.imshow(m.int().numpy(), cmap="Blues", vmin=-0.3, vmax=1.2)
+    a.set_title(t, fontsize=10)
+    a.set_xlabel("anahtar j")
+    a.set_ylabel("sorgu i")
+    a.set_xticks(range(8))
+    a.set_yticks(range(8))
+bos = (~Msol[1, 0].any(-1)).nonzero().flatten()
+for i in bos:
+    ax[2].text(7.6, int(i), "NaN", color="crimson", fontsize=8, va="center")
+fig.suptitle("Maske türleri (koyu = bakabilir, açık = -inf)", fontsize=11)
+fig.tight_layout()
+fig.savefig(CIKTI / "0004_maskeler.png", dpi=110)
+
+fig, ax = plt.subplots(1, 2, figsize=(9, 4))
+for a, (D, t) in zip(ax, [(D_n, "Nedensel maske"), (D_c, "Maskesiz (çift yönlü)")]):
+    im = a.imshow(D.numpy(), cmap="viridis")
+    a.set_title(t + r": $\|\partial y_t/\partial x_s\|_F$", fontsize=10)
+    a.set_xlabel("girdi konumu s")
+    a.set_ylabel("çıktı konumu t")
+    fig.colorbar(im, ax=a, fraction=0.046)
+fig.tight_layout()
+fig.savefig(CIKTI / "0004_sizinti.png", dpi=110)
+print("\nşekiller:", "cikti/0004_maskeler.png", "cikti/0004_sizinti.png")
+print("sürümler: torch", torch.__version__)</code></pre>
+  <p>Birinci şekil dört maskeyi <code>imshow</code> ile çizer (Şekil 5); boş satırların yanına "NaN" yazar. İkinci şekil Jacobian normlarını çizer (Şekil 4).</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: contiguous olmadan view</span>Belirti: <code>RuntimeError: view size is not compatible with input tensor's size and stride</code>. Neden: <code>transpose</code> bitişik olmayan bir görünüm verir; <code>view</code> bitişik bellek ister. Düzeltme: <code>transpose(1, 2).contiguous().view(B, T, d)</code> ya da <code>reshape(B, T, d)</code>. Daha sinsi biçimi: <code>transpose</code> yapmadan doğrudan <code>view(B, T, d)</code> yazmak. Şekil doğru çıkar, hata vermez, ama başlıklar ve konumlar karışır. Kod bölüm 2'deki döngü karşılaştırması bunu yakalar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: ölçeği \(\sqrt{d}\) ile yapmak</span>Belirti: dikkat çok düzgün dağılır, model yavaş öğrenir. Neden: her başlığın iç çarpımı \(d_k\) boyutludur; varyansı \(d_k\)'dır (Ders 03). \(\sqrt{d}\)'ye bölmek skorları \(\sqrt h\) kat küçültür. Düzeltme: <code>math.sqrt(self.dk)</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: bool maske kuralını karıştırmak</span>Belirti: model yalnız geleceğe bakar ya da dolguya bakar; kayıp şüpheli biçimde hızlı düşer veya hiç düşmez. Neden: <code>nn.MultiheadAttention</code>'da <code>True</code> "bakma", <code>F.scaled_dot_product_attention</code>'da <code>True</code> "bak" demektir. Düzeltme: projede tek kural seç; kütüphane sınırında açıkça çevir (<code>~maske</code>). Sızıntı testini birim testi olarak tut.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: sol dolgu ile NaN</span>Belirti: ilk adımdan sonra kayıp <code>nan</code>; yalnız bazı batch'lerde. Neden: sol dolgu + nedensel maske boş satır üretir, NaN \(0\cdot\mathrm{NaN}\) ile bütün diziye yayılır (kod: 3/8'den 8/8'e). Düzeltme: boş satırı softmax'tan sonra sıfırla ya da \(-\infty\) yerine <code>torch.finfo(dtype).min</code> kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: \(-10^{9}\) ile maskelemek ve yarım duyarlıkta taşma</span>Belirti: float16 skorda <code>masked_fill(mask, -1e9)</code> hata verir (bu makinede PyTorch 2.15: <code>value cannot be converted to type c10::Half without overflow</code>); toplamsal maske olarak eklenen \(-10^9\) ise float16'ya çevrilince \(-\infty\) olur ve boş satır yine NaN üretir. Neden: float16'nın en küçük sonlu değeri \(-65\,504\)'tür. Düzeltme: sabit sayı yazma; <code>torch.finfo(S.dtype).min</code> ya da \(-\infty\) + boş satır koruması kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: paketlemede belge sınırını unutmak</span>Belirti: doğrulama kaybı paketli ve paketsiz değerlendirmede farklı çıkar. Neden: token'lar önceki ilgisiz belgeye bakar (kod: fark \(0{,}770\)). Düzeltme: belge sınırı maskesi ya da en azından belge ayırıcı token'ı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: hedefi kaydırmamak</span>Belirti: kayıp hızla sıfıra iner, üretilen metin anlamsızdır. Neden: \(t\). çıktı \(x_t\)'yi tahmin eder; \(x_t\) zaten girdide, köşegen izinlidir. Düzeltme: girdi \(x_{1..T}\), hedef \(x_{2..T+1}\) (Ders 08).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. \(d = 768\), \(h = 12\), sapmasız çok başlı dikkat. \(d_k\) ve parametre sayısı nedir?</p>
+    <button>\(d_k = 768\), \(12\cdot 4\cdot 768^2\) parametre</button>
+    <button>\(d_k = 64\), \(4\cdot 768^2 = 2\,359\,296\) parametre</button>
+    <button>\(d_k = 64\), \(4\cdot 64^2\cdot 12 = 196\,608\) parametre</button>
+    <button>\(d_k = 64\), \(3\cdot 768^2 = 1\,769\,472\) parametre</button>
+    <p class="aciklama">Doğru: \(d_k = 768/12 = 64\). Q, K, V izdüşümleri \(h\cdot d\cdot d_k = d^2\)'şer, \(W_O\) \(d^2\): toplam \(4d^2 = 2\,359\,296\). Başlık sayısı sadeleşir. \(3d^2\) çıkış izdüşümünü unutur; \(4\cdot 64^2\cdot 12\) her başlığın \(d_k\times d_k\) olduğunu sanır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Bir katmanda yalnız 3 satırı tamamen maskelenmiş bir dizi NaN verdi. Bir sonraki katmanda neden dizinin bütün konumları NaN olur?</p>
+    <button>Softmax'ın paydası bütün satırlar için ortaktır</button>
+    <button>NaN olan konumlar nedensel maskeyi bozar</button>
+    <button>NaN satırları değer vektörü olur; ağırlık 0 olsa da \(0\cdot\mathrm{NaN} = \mathrm{NaN}\)</button>
+    <button>\(W_O\) bütün konumları birbirine karıştırır</button>
+    <p class="aciklama">Doğru: dolgu konumu anahtar olarak maskelidir, ağırlığı tam 0'dır. Ama IEEE 754'te \(0\cdot\mathrm{NaN} = \mathrm{NaN}\); \(\sum_j a_{ij}v_j\) NaN olur. Softmax paydası satır bazındadır, ortak değildir. \(W_O\) konum bazlıdır; konumları karıştırmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. <code>nn.MultiheadAttention</code>'a bool <code>attn_mask</code> olarak <code>torch.tril(torch.ones(T, T, dtype=torch.bool))</code> verirsen ne olur?</p>
+    <button>Her konum yalnız geleceğine bakar (kendisi de dahil değil); son satır tamamen boş kalır</button>
+    <button>Doğru nedensel maske uygulanır</button>
+    <button>Maske yok sayılır, çift yönlü dikkat yapılır</button>
+    <button>PyTorch tür hatası verir</button>
+    <p class="aciklama">Doğru: bu sınıfta <code>True</code> "bakma" demektir. Alt üçgen (köşegen dahil) yasaklanır, yalnız \(j \gt i\) izinli kalır. Son satırda (\(i = T\)) izinli anahtar yoktur: boş satır. Doğrusu <code>~tril</code> ya da <code>triu(..., diagonal=1)</code>.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Nedensel maskeli bir dil modeli \(T = 1024\) uzunlukta tek bir dizi üzerinde bir ileri geçiş yapıyor. Öğretmen zorlamasıyla kaç sonraki-token tahmini kayba katılır?</p>
+    <button>1: yalnız son konum</button>
+    <button>512: maskenin alt yarısı kadar</button>
+    <button>\(1024\cdot 1025/2\): izinli giriş sayısı kadar</button>
+    <button>1024: her konum kendi sonraki token'ını tahmin eder</button>
+    <p class="aciklama">Doğru: her \(t\) konumu \(x_{t+1}\)'i tahmin eder (hedef bir kaydırılmıştır; son konumun hedefi bir sonraki token'dır). Maske her tahminin yalnız kendi önekini görmesini sağlar. \(T(T+1)/2\) izinli dikkat girişi sayısıdır, tahmin sayısı değil.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Çapraz dikkatte sorgu dizisi \(T_q = 20\), kodlayıcı dizisi \(T_k = 50\), \(h = 8\), \(B = 4\). Dikkat matrisi \(A\)'nın şekli ve gereken maske nedir?</p>
+    <button>\((4, 8, 50, 50)\); nedensel maske</button>
+    <button>\((4, 8, 20, 50)\); yalnız kodlayıcı dolgusu için anahtar maskesi</button>
+    <button>\((4, 8, 20, 20)\); nedensel + dolgu maskesi</button>
+    <button>\((4, 8, 50, 20)\); maske gerekmez</button>
+    <p class="aciklama">Doğru: satırlar sorgular (\(T_q = 20\)), sütunlar anahtarlar (\(T_k = 50\)). Kaynak cümlenin tamamı bilindiği için nedensel maske yoktur; yalnız kodlayıcı tarafındaki dolgu anahtarları gizlenir. Nedensel maske kod çözücünün öz-dikkatindedir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle hesap.</strong> Elle örnekte \(x_3\)'ü \((0, 0, 1, 1)\) yap; öteki her şey aynı. 3. konumun iki başlık çıktısını hesapla. Kodun 1. bölümündeki <code>X</code>'i değiştirip doğrula.
+      <details><summary>Cevap</summary>
+      <p>Başlık 1: \(q_3 = (0, 0)\); bütün skorlar 0; ağırlıklar \(1/3\). Değerler \((1,0), (0,1), (0,0)\): çıktı \((0{,}3333,\ 0{,}3333)\). Başlık 2: \(q_3 = (1, 1)\), anahtarlar \((0,1), (1,0), (1,1)\); iç çarpımlar \(1, 1, 2\). Bu, eski örnekteki başlık 1'in 3. satırıyla aynı skorlardır: ağırlıklar \(0{,}2483,\ 0{,}2483,\ 0{,}5035\). Çıktı \(0{,}2483\,(0,1) + 0{,}2483\,(1,0) + 0{,}5035\,(1,1) = (0{,}7517,\ 0{,}7517)\). Birleşik: \((0{,}3333,\ 0{,}3333,\ 0{,}7517,\ 0{,}7517)\). İki başlık rol değiştirdi.</p>
+      </details></li>
+    <li><strong>Birleşik izdüşüm.</strong> Sınıfı tek <code>nn.Linear(d, 3 * d)</code> ile yeniden yaz: <code>qkv = self.W_qkv(x)</code>, sonra <code>q, k, v = qkv.split(d, dim=-1)</code>. Bu dersin sınıfından ağırlık kopyalayıp çıktıların \(10^{-12}\) içinde eşit olduğunu göster. Hangi hesap paylaşılır, neden hızlıdır?
+      <details><summary>Cevap</summary>
+      <p>Ağırlık: <code>W_qkv.weight.copy_(torch.cat([W_q.weight, W_k.weight, W_v.weight]))</code>; bu, <code>nn.MultiheadAttention.in_proj_weight</code>'in düzenidir (kod bölüm 11). <code>split</code> son ekseni \(d\)'lik üç parçaya böler; her parça \(xW_Q^\top\) vb. ile aynıdır, çünkü \([W_Q; W_K; W_V]\) satır blokları ayrı ayrı çarpılır (3. bölümün blok kuralı). Fark yuvarlama düzeyinde (\(10^{-16}\) civarı) çıkar. Hızlıdır: üç küçük çarpım yerine tek büyük çarpım yapılır, girdi bir kez okunur. Yalnız öz-dikkatte uygulanabilir; çapraz dikkatte K ve V başka girdiden gelir.</p>
+      </details></li>
+    <li><strong>NaN'ı gradyanda yakala.</strong> Kod bölüm 8'deki sol dolgulu batch'le iki katmanlı bir model kur (<code>guvenli=False</code>). Yalnız gerçek konumlarda (<code>Msol</code>'un dolu satırları) çıktının karesinin ortalamasını kayıp yap; <code>backward()</code> çağır. Ağırlık gradyanlarında NaN var mı? Sonra <code>guvenli=True</code> ile tekrarla.
+      <details><summary>Cevap</summary>
+      <p>Beklenen: <code>guvenli=False</code> ile ikinci katmanın bütün konumları NaN olduğu için (bölüm 8: 8/8) gerçek konumları seçmek kaybı kurtarmaz; kayıp NaN olur, gradyan NaN olur. Tek katmanda kayıp gerçek konumları <em>indeksleme</em> ile seçerse ileri değer sonlu kalır, ama gradyan kurtulmaz: \(W_V\) ve \(W_O\) gradyanı \(0\cdot\mathrm{NaN}\) ile NaN olur (geri geçişte NaN satırlar matris çarpımına girer). Kaybı <em>maske ile çarpma</em> (\(0\cdot\mathrm{NaN}\)) ile hesaplamak ileri değeri de NaN yapar. <code>guvenli=True</code> ile NaN yoktur (bölüm 8: NaN sayısı 0). Sonucunu kendi çalıştırmanla doğrula; bu ders bu deneyin çıktısını vermez.</p>
+      </details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Dil modeli neden geleceği göremez? Maskelerin dört hali". Üç şekil: (1) Şekil 2 gibi nedensel maske ve kaydırılmış hedef, (2) Şekil 5'teki dört maske, (3) Şekil 4'teki Jacobian ısı haritası ile sızıntı testinin "0 ve 0,297" sonucu.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1706.03762">Vaswani ve ark. — Attention Is All You Need (2017)</a>. §3.1 (kod çözücü maskesi ve bir konum kaydırılmış çıktı gömmeleri, s. 3); §3.2.1, denklem (1) (ölçekli nokta çarpımı dikkat, s. 4); §3.2.2 (çok başlı dikkat, MultiHead tanımı, \(W_Q^i, W_K^i, W_V^i, W_O\) şekilleri, \(h = 8\), \(d_k = d_v = 64\), tek başlıkta ortalamanın sınırı, hesap maliyetinin tek başlıkla benzerliği, s. 4-5); §3.2.3 (dikkatin üç kullanımı; kod çözücüde \(-\infty\) ile maskeleme, s. 5); §5.4 (artık dropout, \(P_{drop} = 0{,}1\), s. 8); §6.2 Tablo 3, (A) satırları (başlık sayısı deneyi, s. 9); §6.3 (dikkat ve artık dropout'u, s. 9).</li>
+    <li><a href="https://web.stanford.edu/~jurafsky/slp3/">Jurafsky, Martin — Speech and Language Processing, 3. baskı taslağı</a> (19 Ağustos 2026 taslağı). §7.1, denklem (7.15)-(7.20) (çok başlı dikkat, s. 183-184); §7.3, denklem (7.33)-(7.38) (tek matrisle paralel hesap, nedensel maske \(M_{ij} = -\infty,\ j \gt i\), çok başlı dikkatin paralel hali, s. 189-191); §7.7, denklem (7.54) ve "teacher forcing" (s. 201); §9.2, denklem (9.1) (çift yönlü kodlayıcı: maskenin kaldırılması, s. 228-230); §13.3, denklem (13.11)-(13.12) (çapraz dikkat, s. 285).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 04, şu adımı anlamadım". Her ispatı kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0003-gomme-ve-olcekli-nokta-carpimi-dikkat.html">← Gömme ve ölçekli nokta çarpımı dikkat</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0005-konum-kodlama-mutlak-ve-rope.html">Konum kodlama: mutlak ve RoPE →</a>
+</nav>
+
+</main>
+</body>
+</html>
