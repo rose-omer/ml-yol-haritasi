@@ -1,6 +1,6 @@
 # Aşama 4, Modül 5 — kaynak notu (Ders 0021-0025)
 
-Ortak kaynaklar: `ortak.md`. SZ §8.1, §8.4 (optik akış), §7.4 (demet ayarı, §7.4.1 seyreklik ve Schur), §6.2 (poz, PnP); BM (Lucas-Kanade 20 yıl: §2 LK türetmesi, Gauss-Newton yorumu; §3 ileri toplamsal); HS (Horn-Schunck: kısıt denklemi, düzgünlük, yineleme); TRIGGS (§2-3 problem ve parametreleştirme, §6 ağ ve seyreklik, §6.1 Schur tümleyeni, §9 ayar serbestliği); COLMAP (§2 artımlı SfM, §4 katkılar: sahne grafı, sonraki en iyi görüntü, sağlam üçgenleme, BA); ORBS3 (§3 sistem özeti, §4 kamera modeli, §5 görsel-ataletsel, §6 harita birleştirme, §7 deneyler).
+Ortak kaynaklar: `ortak.md`. SZ §8.1, §8.4 (optik akış), §7.4 (demet ayarı, §7.4.1 seyreklik ve Schur), §6.2 (poz, PnP); BM (Lucas-Kanade 20 yıl: §2 LK türetmesi, Gauss-Newton yorumu; §3 ileri toplamsal); HS (Horn-Schunck: kısıt denklemi, düzgünlük, yineleme); TRIGGS (§2-3 problem ve parametreleştirme, §5 ağ yapısı ve seyreklik, §6.1 Schur tümleyeni, §9 ayar serbestliği); COLMAP (§2 artımlı SfM, §4 katkılar: sahne grafı, sonraki en iyi görüntü, sağlam üçgenleme, BA); ORBS3 (§3 sistem özeti, §4 kamera modeli, §5 görsel-ataletsel, §6 harita birleştirme, §7 deneyler).
 
 ## Dikkat
 - Horn-Schunck Jacobi: \(u^{k+1} = \bar u^k - I_x(I_x\bar u^k + I_y\bar v^k + I_t)/(\alpha^2 + I_x^2 + I_y^2)\) (HS'deki biçimi ve \(\alpha\) ölçeğini metinden doğrula).
