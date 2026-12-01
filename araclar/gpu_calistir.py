@@ -40,8 +40,8 @@ def main():
                 msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
                 break
             except OSError:
-                if time.time() - bekleme > 3600:
-                    print("GPU kilidi 60 dakikada alınamadı.", file=sys.stderr)
+                if time.time() - bekleme > 7200:
+                    print("GPU kilidi 120 dakikada alınamadı.", file=sys.stderr)
                     return 3
                 time.sleep(5)
         try:
