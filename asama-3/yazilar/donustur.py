@@ -108,6 +108,12 @@ def find_all(n, tag=None, cls=None):
     return out
 
 
+def blok_ayrinti(n):
+    """Düğüm <details>/<li> ise ya da <details> içeriyorsa ve içinde <pre>/<table> varsa doğru (alıştırma "Cevap"ı; satır içi düzleşmez)."""
+    if n.tag == "li" and (find_all(n, "pre") or find_all(n, "table")): return True      # madde içindeki pre/tablo da düzleşmez
+    return any(find_all(d, "pre") or find_all(d, "table") for d in ([n] if n.tag == "details" else []) + find_all(n, "details"))
+
+
 def hatirla_say(dom):
     """"Önce hatırla" bölümündeki <details> sayısı (alıştırma içindeki "Cevap" ayrıntıları sayılmaz)."""
     return sum(len(find_all(x, "details")) for x in find_all(dom, "section") if x.a.get("id") == "hatirla")
@@ -764,6 +770,13 @@ class Ders:
             flush()
             if tg == "h3":
                 out.append({"k": "h3", "t": strip_ends(inl(k.kids)), "raw": ser(k.kids)})
+            elif tg == "details" and blok_ayrinti(k):
+                # "Cevap" ayrıntısında pre/tablo var: kalın başlık, sonra içerik ayrı bloklar (dışarıdakilerle aynı yol)
+                sm = [x for x in k.kids if isinstance(x, Node) and x.tag == "summary"]
+                if sm:
+                    bs = strip_ends(inl(sm[0].kids)) + [("t", ":")]
+                    out.append({"k": "p", "t": [("b", bs)], "raw": "<strong>" + ser(sm[0].kids).strip() + ":</strong>"})
+                out += self.bloklar([x for x in k.kids if not (sm and x is sm[0])])
             elif tg == "p":
                 if re.match(r"\s*Takıldığın yeri Claude", text_of(k)):
                     out.append({"k": "p", "t": [("t", KAPANIS)], "raw": KAPANIS})   # Medium'da "Claude" yok
@@ -771,13 +784,13 @@ class Ders:
                     out += self.bloklar(k.kids)
             elif tg in ("ul", "ol"):
                 items = [x for x in k.kids if isinstance(x, Node) and x.tag == "li"]
-                if "adim" in k.cls():
+                if "adim" in k.cls() and not any(blok_ayrinti(x) for x in items):
                     steps = [{"t": strip_ends(inl(x.kids)), "raw": ser(x.kids)} for x in items]
                     out.append({"k": "adim", "steps": steps, "mat": any("\\(" in s["raw"] or "\\[" in s["raw"] for s in steps)})
                 else:
                     grup = []
                     for x in items:
-                        if "\\[" not in ser(x.kids):
+                        if "\\[" not in ser(x.kids) and not blok_ayrinti(x):
                             grup.append(strip_ends(inl(x.kids))); continue
                         # maddenin içindeki ayrı satır formül: madde metni, formül görseli, devam paragrafı
                         bl = self.bloklar(x.kids)
@@ -1943,6 +1956,23 @@ def konu_bloklari(d, kaynak_dahil=False):
     return [b for sid, h2, bl in d.bolumler if kaynak_dahil or sid != "kaynak" for b in bl]
 
 
+def kod_dizisi(bl):
+    """Kod metinleri belge sırasıyla; yan yana iki kısa blok yazıda tek satır dizisi olur, birleştirilir."""
+    NL = chr(10)
+    out = []; onceki_kisa = False
+    for b in bl:
+        if b["k"] == "kutu": out += kod_dizisi(b["bloklar"]); onceki_kisa = False; continue
+        if b["k"] != "kod": onceki_kisa = False; continue
+        x = b["t"].strip(NL)
+        if kisa_pre(x):
+            x = NL.join(l.rstrip() for l in x.split(NL) if l.strip())
+            if onceki_kisa: out[-1] += NL + x
+            else: out.append(x)
+            onceki_kisa = True
+        else: out.append(x); onceki_kisa = False
+    return out
+
+
 def modul_yazi(an, mo, me, konular):
     kod = f"{an}.{mo['no']}"
     tum = [b for d in konular for b in konu_bloklari(d)]
@@ -2123,7 +2153,7 @@ def modul_denetle(kod):
             ks = (k.tag == "p" and len(k.kids) == 1 and isinstance(k.kids[0], Node) and k.kids[0].tag == "code")
             if not ks and tampon: pre.append("\n".join(tampon)); tampon = []
             if ks: tampon.append(text_of(k).rstrip()); continue
-            if k.tag == "h3": bolum = text_of(k).strip(); h3.append(bolum); continue
+            if k.tag == "h3": bolum = text_of(k).strip(); h3.append(bolum); say.update(sayilar(bolum)); continue
             if k.tag == "h4": h4.append(text_of(k).strip()); say.update(sayilar(text_of(k))); continue
             tt = text_of(k).strip()
             if k.tag == "p" and (tt.startswith("GIST:") or tt in g_url):
@@ -2151,8 +2181,7 @@ def modul_denetle(kod):
         # ders tarafı
         ders_h2 = [t_plain(h2) for sid, h2, bl in d.bolumler if sid != "kaynak"]
         ders_h3 = [t_plain(b["t"]) for b in konu_bloklari(d) if b["k"] == "h3"]
-        ders_pre = [x.strip("\n") for x in (text_of(nd) for nd in find_all(d.dom, "pre"))]
-        ders_pre = ["\n".join(l.rstrip() for l in x.split("\n") if l.strip()) if kisa_pre(x) else x for x in ders_pre]
+        ders_pre = kod_dizisi(konu_bloklari(d))
         sec = {x.a.get("id"): x for x in find_all(d.dom, "section")}
         n_quiz = len(find_all(d.dom, "div", "quiz")); n_hat = hatirla_say(d.dom)
         n_ali = len(find_all(sec["alistirma"], "li")) if "alistirma" in sec else 0
