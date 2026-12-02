@@ -1,0 +1,1486 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 13 — Öz-damıtma: DINO, DINOv2, DINOv3</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0012-maskeli-otokodlayici-mae.html">← Maskeli otokodlayıcı: MAE</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0014-tespit-degerlendirme-iou-nms-map.html">Tespit değerlendirmesi: IoU, NMS, mAP →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 4 · Ders 13 / 41</p>
+  <h1>Öz-damıtma: DINO, DINOv2, DINOv3</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> öz-damıtmayı (self-distillation) öğrenci, EMA öğretmen ve negatif örneksiz bir kayıp olarak kurarsın; DINO kaybını çoklu kırpımla (multi-crop) sıfırdan yazar, gradyanının \((P_s - P_t)/\tau_s\) olduğunu türetir ve kodla doğrularsın; çöküşün iki türünü (tek boyut, düzgün dağılım) \(H = h + D_{\mathrm{KL}}\) ayrışımıyla açıklar, merkezleme (centering) ve keskinleştirmenin (sharpening) neden ikisinin birden gerektiğini kendi eğitiminde ölçersin; DINOv2'nin iBOT yama kaybını, Sinkhorn-Knopp merkezlemesini, KoLeo düzenlileştiricisini, veri düzenleme hattını ve kayıt belirteçlerini (register tokens) elle örneklerle işlersin; DINOv3'te uzun eğitimin yoğun öznitelikleri neden bozduğunu ve Gram anchoring'in bunu neden döndürmeye değişmez bir kayıpla onardığını gösterirsin; dondurulmuş DINO, DINOv2 ve DINOv3 öznitelikleriyle kendi görüntülerinde yama benzerlik haritası, PCA renklendirme ve doğrusal yoklama (linear probe) çalıştırır; hangi görevde omurgayı dondurup hangisinde ince ayar yapacağına karar verirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: <a href="0011-kontrastif-ogrenme-simclr.html">Ders 0011</a> (momentum kodlayıcı, negatifler), <a href="0012-maskeli-otokodlayici-mae.html">Ders 0012</a> (yama düzeyinde maskeleme), <a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a> (ViT, CLS belirteci), <a href="../../asama-1/lessons/0006-bilgi-kurami-entropi-kl.html">Aşama 1, Ders 0006</a> (entropi, KL sapması) ve <a href="../../asama-3/lessons/0007-softmax-capraz-entropi-gradyani.html">Aşama 3, Ders 0007</a> (softmax-çapraz entropi gradyanı). Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 3, Ders 0007): \(z\) logit vektörü, \(p = \mathrm{softmax}(z)\), \(q\) sabit bir hedef dağılımı. \(H(q, p) = -\sum_i q_i \ln p_i\) için \(\partial H / \partial z_j\) nedir?</summary>
+  <p>\(p_j - q_j\). Türetme: \(H = -\sum_i q_i z_i + \ln\sum_k e^{z_k}\) (çünkü \(\sum_i q_i = 1\)); \(\partial/\partial z_j\) verir \(-q_j + p_j\). Bu derste \(z = g_s/\tau_s\) olacak ve gradyan \((P_s - P_t)/\tau_s\) çıkacak (Bölüm 1).</p></details>
+  <details><summary>Soru 2 (Aşama 1, Ders 0006): \(H(q, p) = h(q) + D_{\mathrm{KL}}(q \,\|\, p)\) ayrışımını yaz. Hangi terim \(p\)'ye bağlıdır? \(D_{\mathrm{KL}} = 0\) ne demektir?</summary>
+  <p>\(-\sum q\ln p = -\sum q\ln q + \sum q\ln(q/p)\). Yalnız KL terimi \(p\)'ye bağlıdır. \(D_{\mathrm{KL}} = 0\) iff \(p = q\): öğrenci öğretmeni birebir kopyalıyor, kayıp \(h(q)\)'ya eşit ve öğrenecek bir şey kalmamış. Bölüm 4'te çöküşü bu terimlerin davranışıyla tanımlayacağız.</p></details>
+  <details><summary>Soru 3 (<a href="0011-kontrastif-ogrenme-simclr.html">Ders 0011</a>, Bölüm 9): MoCo'da momentum kodlayıcı neden gradyanla değil, üstel hareketli ortalamayla (EMA) güncellenir? SimCLR'ın DINO'ya göre ek maliyeti nedir?</summary>
+  <p>Kuyruktaki anahtarların aynı kalmaya yakın bir kodlayıcıdan gelmesi gerekir; EMA kodlayıcıyı yavaş değiştirir. SimCLR çok büyük batch ister, çünkü negatifler batch'ten gelir (\(2N-2\) negatif). DINO negatif örnek kullanmaz; çöküşü merkezleme ve keskinleştirmeyle önler (Bölüm 4).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <ul>
+    <li><strong>Etiketsiz veriden hazır omurga.</strong> DINOv2 ve DINOv3 dondurulmuş omurga olarak kullanılır: öznitelik çıkar, üstüne doğrusal katman ya da k-NN koy. Bu derste 5000 CIFAR-10 görüntüsüyle ViT-S/14 doğrusal yoklamada 0,963 doğruluk verir (Bölüm 11).</li>
+    <li><strong>Yoğun öznitelikler.</strong> Bölütleme, derinlik, eşleme ve izleme yama öznitelikleri ister. DINO ailesi sınıflandırma için eğitilmedi; yine de yama düzeyi kayıpla (iBOT) ve DINOv3'te Gram anchoring ile yoğun görevlerde önde olacak şekilde ayarlandı. Mozaik bölütleme deneyimizde denetimli ViT-S 0,415 mIoU verirken DINOv2 ViT-S 0,612 verir.</li>
+    <li><strong>Sonraki derslerin temeli.</strong> RF-DETR (Ders 0020) omurgasını DINOv2 ağırlıklarıyla ilklendirir; Depth Anything (Ders 0038) DINOv2 ile eğitilmiş kodlayıcılar kullanır. (Grounding DINO'nun "DINO"su başka bir yöntemdir: DETR'in gürültü giderme çeşidi; öz-damıtmayla ilgisi yok.) Bu omurgaların neden ince ayar istemediğini ve nerede bozulduğunu bu ders açıklar.</li>
+    <li><strong>Çöküş bir mühendislik hatasıdır.</strong> Kayıp 0'a iner, eğitim "başarılı" görünür, öznitelikler sabittir. Kendi öz-denetimli eğitiminde bunu kayıptan değil, \(h(P_t)\) ve \(D_{\mathrm{KL}}\) izinden anlarsın (Bölüm 3, 4).</li>
+  </ul>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>İki kişi aynı fotoğrafın farklı parçalarına bakıyor. Öğretmen fotoğrafın büyük, geniş görünümlerini görür. Öğrenci hem geniş görünümleri hem küçük yamaları görür. Öğrenciden istenen: küçük bir yamadan bakıp "öğretmen bu fotoğraf için ne diyecekti?" sorusunu cevaplamak. "Ne diyecekti" dediğimiz şey etiket değil, \(K\) boyutlu bir olasılık dağılımıdır. Öğretmen etiket bilmez; kendisi de öğrencinin geçmiş hâlidir.</p>
+  <p>Bu kurgunun bariz bir hilesi var: iki ağ da her girdiye aynı cevabı verirse (ör. her zaman "boyut 7"), uyum mükemmeldir ve kayıp sıfırdır. Kontrastif yöntemler bunu negatif örneklerle yasaklar. DINO negatif kullanmaz. Öğretmenin çıkışına iki müdahale yapar. Birincisi çıkıştan batch ortalamasını çıkarır: hiçbir boyut her girdide üstün olamaz. İkincisi dağılımı sıcaklıkla keskinleştirir: öğretmen "hepsi aynı olasılıkta" diyemez. İki müdahale birbirine ters yönde çeker; denge çöküşü önler.</p>
+  <p>Bu yöntem eğitim sonunda beklenmedik bir şey verir. Öğrencinin dikkat haritaları nesnelerin biçimini izler (Şekil 4). Etiket yok, bölütleme kaybı yok; yalnız "aynı görüntünün farklı parçaları aynı dağılımı versin" kuralı var. Nesneyi tanımadan o kuralı sağlamak zordur.</p>
+  <p>DINOv2 üç şey ekler: yama düzeyinde de aynı oyun (iBOT), çıkışları dağıtan bir düzenlileştirici (KoLeo) ve rastgele web yerine otomatik düzenlenmiş veri. DINOv3 ölçeği 7 milyar parametreye çıkarır ve yeni bir sorunla karşılaşır: eğitim uzadıkça sınıflandırma iyileşir, yama öznitelikleri bozulur. Çözüm "öznitelikler değişse de yamalar arası benzerlik yapısı değişmesin" kuralıdır.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Görüntü \(x\). Ağ \(g = h \circ f\): \(f\) omurga (ViT ya da CNN), \(h\) izdüşüm başı (projection head). Özniteliği \(f\)'nin çıkışı oluşturur; \(h\) yalnız eğitimde kullanılır. \(K\) başın çıkış boyutudur (prototip sayısı). Öğrenci ağırlıkları \(\theta_s\), öğretmen ağırlıkları \(\theta_t\); iki ağın mimarisi aynıdır. \(P_s(x), P_t(x) \in \Delta^{K-1}\) olasılık dağılımları, \(\tau_s, \tau_t > 0\) sıcaklıklar. \(c \in \mathbb{R}^K\) merkez (center). \(B\) batch boyu. Bir görüntüden \(V\) görünüm üretilir: iki küresel (global) \(x^g_1, x^g_2\) ve \(V-2\) yerel (local) kırpım. \(H(a, b) = -\sum_i a_i \ln b_i\) çapraz entropi; \(h(a) = H(a, a)\) entropi; \(D_{\mathrm{KL}}(a\|b) = \sum_i a_i\ln(a_i/b_i)\). Kaynak: DINO §3.1 (Denklem 1-4), §5.3 (Denklem 5); DINOv2 §4; DINOv3 §3.2 ve §4.</p>
+
+  <h3>1. Öz-damıtma: öğrenci öğretmenin dağılımını taklit eder</h3>
+  <p>Bilgi damıtmada (knowledge distillation) hazır bir öğretmen \(g_{\theta_t}\) vardır; öğrenci onun çıkışını taklit eder (Hinton ve ark.; DINO §2). DINO'da öğretmen önceden verilmez; öğrencinin geçmiş hâlinden kurulur. Bu yüzden "öz-damıtma". Her iki ağ çıkışını softmax ile dağılıma çevirir (DINO Denklem 1):</p>
+  \[ P_s(x)^{(i)} = \frac{\exp\big(g_{\theta_s}(x)^{(i)}/\tau_s\big)}{\sum_{k=1}^{K}\exp\big(g_{\theta_s}(x)^{(k)}/\tau_s\big)}, \qquad P_t \text{ için aynı biçim, } \tau_t. \]
+  <p>Sabit bir öğretmen için hedef (DINO Denklem 2):</p>
+  \[ \min_{\theta_s} H\big(P_t(x), P_s(x)\big). \]
+  <p><strong>Gradyan.</strong> \(z = g_{\theta_s}(x)/\tau_s\) olsun. \(P_t\) sabittir (durdurulmuş gradyan, <em>stop-gradient</em>). \(H = -\sum_i P_t^{(i)} z_i + \ln\sum_k e^{z_k}\), çünkü \(\sum_i P_t^{(i)} = 1\). Türev:</p>
+  \[ \frac{\partial H}{\partial z_j} = -P_t^{(j)} + \frac{e^{z_j}}{\sum_k e^{z_k}} = P_s^{(j)} - P_t^{(j)}, \qquad \frac{\partial H}{\partial g_{\theta_s}^{(j)}} = \frac{1}{\tau_s}\big(P_s^{(j)} - P_t^{(j)}\big). \]
+  <p>Gradyan öğrencinin dağılımını öğretmeninkine doğru çeker; \(P_s = P_t\) olunca sıfırdır. Kod bu formülü otomatik türevle karşılaştırır (Bölüm 2: fark \(8{,}3\times10^{-17}\)). Öğretmenin gradyanı yoktur: koddaki <code>t.detach()</code>. Öğretmen de gradyan alırsa iki ağ birlikte kayabilir; öğretmeni EMA ile yavaş değiştirmek bunu önler.</p>
+
+  <h3>2. Çoklu kırpım: yerelden küresele</h3>
+  <p>Bir görüntüden \(V\) görünüm üretilir. Küresel görünümler görüntünün büyük bölümünü kapsar (DINO: alanın %50'sinden fazlası, 224×224); yerel görünümler küçük bölümü (alanın %50'sinden azı, 96×96). Hepsi öğrenciden geçer; yalnız küresel görünümler öğretmenden geçer. Kayıp (DINO Denklem 3):</p>
+  \[ \mathcal{L}_{\mathrm{DINO}} = \sum_{x \in \{x^g_1, x^g_2\}}\ \sum_{\substack{x' \in \text{tüm görünümler}\\ x' \ne x}} H\big(P_t(x),\, P_s(x')\big). \]
+  <p>İç toplamda \(x' \neq x\) koşulu şudur: öğretmenin gördüğü küresel görünüm kendisiyle eşleştirilmez. Her küresel görünüm için \(V-1\) çift vardır; toplam \(2(V-1)\) çift. Algoritma 1 ve kod çiftlerin <em>ortalamasını</em> alır (\(1/(2(V-1))\) ile); toplamla ortalama yalnız sabit bir çarpan farkıdır, öğrenme oranına karışır. \(V = 2\) için Algoritma 1'deki \(H(t_1, s_2)/2 + H(t_2, s_1)/2\) çıkar.</p>
+  <p>Neden "yerelden küresele"? Öğrenci küçük bir yamadan görüntünün bütününe ait dağılımı tahmin etmek zorundadır; bunun için yamanın hangi nesnenin parçası olduğunu çıkarır. Maliyet: ViT-S/16'da 224×224 görünüm 196 yama, 96×96 görünüm 36 yama verir. DINO Tablo 8 (ViT-S/16, 100 epoch): \(2\times224^2\) ile %67,8 (15,3 saat); \(2\times224^2 + 6\times96^2\) ile %73,8 (20,3 saat, bellek 9,3 GB'tan 12,9 GB'a). Alıştırma 3 bu sayılarla yama sayısı ve süre oranını karşılaştırır.</p>
+  <figure>
+  <svg viewBox="0 0 680 290" role="img" aria-label="DINO akışı: bir görüntüden iki küresel ve birkaç yerel kırpım; öğrenci hepsini, öğretmen yalnız küresel kırpımları işler; öğretmen çıkışı merkezlenir ve keskinleştirilir; çapraz entropi yalnız öğrenciye gradyan verir; öğretmen öğrencinin EMA'sıdır">
+    <defs><marker id="ok13a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+    <rect class="kutu" x="10" y="125" width="64" height="50"/><text x="42" y="155" text-anchor="middle">görüntü</text>
+    <rect class="zemin3" x="110" y="28" width="90" height="34"/><text class="kucuk" x="155" y="49" text-anchor="middle">küresel 1</text>
+    <rect class="zemin3" x="110" y="72" width="90" height="34"/><text class="kucuk" x="155" y="93" text-anchor="middle">küresel 2</text>
+    <rect class="zemin2" x="110" y="190" width="90" height="34"/><text class="kucuk" x="155" y="211" text-anchor="middle">yerel × (V−2)</text>
+    <path class="cizgi" d="M76,138 L108,52" marker-end="url(#ok13a)"/>
+    <path class="cizgi" d="M76,148 L108,90" marker-end="url(#ok13a)"/>
+    <path class="cizgi" d="M76,165 L108,205" marker-end="url(#ok13a)"/>
+    <rect class="zemin3" x="250" y="28" width="120" height="80"/>
+    <text x="310" y="60" text-anchor="middle">öğretmen</text>
+    <text class="kucuk" x="310" y="78" text-anchor="middle">yalnız küresel</text>
+    <text class="kucuk soluk" x="310" y="95" text-anchor="middle">gradyan yok (sg)</text>
+    <rect class="zemin1" x="250" y="150" width="120" height="104"/>
+    <text x="310" y="186" text-anchor="middle">öğrenci</text>
+    <text class="kucuk" x="310" y="204" text-anchor="middle">bütün görünümler</text>
+    <text class="kucuk soluk" x="310" y="221" text-anchor="middle">gradyan alır</text>
+    <path class="cizgi" d="M202,54 L248,40" marker-end="url(#ok13a)"/>
+    <path class="cizgi" d="M202,92 L248,88" marker-end="url(#ok13a)"/>
+    <path class="ince" d="M202,60 L248,168" marker-end="url(#ok13a)"/>
+    <path class="ince" d="M202,98 L248,182" marker-end="url(#ok13a)"/>
+    <path class="cizgi" d="M202,207 L248,207" marker-end="url(#ok13a)"/>
+    <path class="cizgi" stroke-dasharray="5 4" d="M310,148 L310,111" marker-end="url(#ok13a)"/>
+    <text class="kucuk" x="318" y="134">EMA</text>
+    <path class="cizgi" d="M372,68 L418,68" marker-end="url(#ok13a)"/>
+    <rect class="kutu" x="420" y="38" width="130" height="60"/>
+    <text class="kucuk" x="485" y="62" text-anchor="middle">− c, ÷ τt, softmax</text>
+    <text x="485" y="82" text-anchor="middle">Pt</text>
+    <text class="kucuk soluk" x="485" y="115" text-anchor="middle">c: batch ortalamasının EMA'sı</text>
+    <path class="cizgi" d="M372,202 L418,202" marker-end="url(#ok13a)"/>
+    <rect class="kutu" x="420" y="172" width="130" height="60"/>
+    <text class="kucuk" x="485" y="196" text-anchor="middle">÷ τs, softmax</text>
+    <text x="485" y="216" text-anchor="middle">Ps</text>
+    <path class="cizgi" d="M552,70 L590,112" marker-end="url(#ok13a)"/>
+    <path class="cizgi" d="M552,200 L590,160" marker-end="url(#ok13a)"/>
+    <rect class="zemin2" x="592" y="105" width="80" height="62"/>
+    <text x="632" y="132" text-anchor="middle">H(Pt, Ps)</text>
+    <text class="kucuk" x="632" y="150" text-anchor="middle">x ≠ x'</text>
+    <path class="cizgi" stroke-dasharray="5 4" d="M632,169 L632,272 L310,272 L310,256" marker-end="url(#ok13a)"/>
+    <text class="kucuk soluk" x="470" y="266" text-anchor="middle">gradyan yalnız öğrenciye akar</text>
+  </svg>
+  <figcaption>Şekil 1. DINO akışı (DINO Şekil 2 ve Denklem 3). Yeşil: öğretmen yolu; mavi: öğrenci yolu. Öğretmen yalnız küresel kırpımları görür; öğrenci hepsini görür. Kayıp \(x \neq x'\) çiftlerinin ortalamasıdır: \(V\) görünümde \(2(V-1)\) çift. Kesikli ok: öğretmen ağırlıkları öğrencinin EMA'sıdır, gradyanla değişmez. Merkez \(c\) öğretmen çıkışlarının batch ortalamasıyla güncellenir ve öğretmen logit'inden çıkarılır.</figcaption>
+  </figure>
+
+
+  <h3>3. EMA öğretmen</h3>
+  <p>Öğretmen öğrencinin üstel hareketli ortalamasıdır (DINO §3.1, "Teacher network"):</p>
+  \[ \theta_t \leftarrow \lambda\,\theta_t + (1-\lambda)\,\theta_s, \qquad \lambda:\ 0{,}996 \to 1 \ (\text{kosinüs çizelgesi}). \]
+  <p>Açarsak: sabit \(\lambda\) için \(\theta_t^{(n)} = (1-\lambda)\sum_{j\ge0}\lambda^j\,\theta_s^{(n-j)}\) (+ başlangıç terimi \(\lambda^{n}\theta_t^{(0)}\)). Ağırlıklar toplamı \((1-\lambda)\sum_j \lambda^j = 1\); son \(\approx 1/(1-\lambda)\) adımın ortalamasıdır: \(\lambda = 0{,}996\) için yaklaşık 250 adım. Makale bunu Polyak-Ruppert ortalamasına benzetir ve öğretmenin eğitim boyunca öğrenciden iyi çıktığını söyler. Öğretmeni öğrencinin kopyasına eşitlemek (\(\lambda = 0\)) yakınsamaz (DINO §5.2). Bu kurgu MoCo'nun momentum kodlayıcısıyla aynı denklemdir (<a href="0011-kontrastif-ogrenme-simclr.html">Ders 0011</a>, Bölüm 9); fark, DINO'da kuyruk ve kontrastif kayıp olmamasıdır.</p>
+
+  <h3>4. Çöküş, merkezleme ve keskinleştirme</h3>
+  <p>Kayıp \(\mathcal{L}_{\mathrm{DINO}}\) basit bir çözüm kabul eder: iki ağ da girdiden bağımsız sabit bir çıkış verir. İki tür sabit çıkış vardır: (a) <em>tek boyut baskın</em>: her girdide \(P_t\) bir \(k\) noktasında tepe yapar (one-hot), (b) <em>düzgün dağılım</em>: \(P_t = (1/K, \dots, 1/K)\). İkisinde de öğrenci öğretmeni kusursuz taklit eder, \(D_{\mathrm{KL}} = 0\).</p>
+  <p><strong>Merkezleme.</strong> Öğretmenin logit'ine bir sapma terimi \(c\) eklenir; \(c\) öğretmen çıkışlarının batch ortalamasının EMA'sıdır (DINO Denklem 4):</p>
+  \[ P_t(x) = \mathrm{softmax}\!\Big(\frac{g_{\theta_t}(x) - c}{\tau_t}\Big), \qquad c \leftarrow m\,c + (1-m)\,\frac{1}{B}\sum_{i=1}^{B} g_{\theta_t}(x_i). \]
+  <p>Kararlı durumda \(c \approx \mathbb{E}_x[g_{\theta_t}(x)]\); yani \(\mathbb{E}_x[g_{\theta_t}(x) - c] \approx 0\) boyut boyut. Bir boyut her girdide yüksekse \(c\) o boyutta yükselir ve fark sıfıra iner: hiçbir boyut sürekli üstün kalamaz. (a) önlenir. Yan etkisi: çıkış girdiden bağımsız sabit olursa \(g_{\theta_t}(x) - c \to 0\) ve softmax düzgün olur. Merkezleme (b)'ye iter. Yalnız birinci dereceden batch istatistiğine dayanır (DINO §3.1); küçük batch'te de çalışır (DINO Tablo 9: batch 128 ile k-NN %57,9; 1024 ile %59,9).</p>
+  <p><strong>Keskinleştirme.</strong> \(\tau_t\) küçük seçilir (DINO: 0,04'ten 0,07'ye, ilk 30 epoch'ta doğrusal ısınma; \(\tau_s = 0{,}1\)). \(\beta = 1/\tau\) ve \(p_i = e^{\beta z_i}/Z\) için \(h = -\beta\,\mathbb{E}[z] + \ln Z\). \(d\ln Z/d\beta = \mathbb{E}[z]\) ve \(d\,\mathbb{E}[z]/d\beta = \mathrm{Var}_p(z)\) olduğundan</p>
+  \[ \frac{dh}{d\beta} = -\mathbb{E}[z] - \beta\,\mathrm{Var}_p(z) + \mathbb{E}[z] = -\beta\,\mathrm{Var}_p(z) \le 0. \]
+  <p>\(\tau_t\) küçüldükçe (\(\beta\) büyüdükçe) entropi azalır; dağılım keskinleşir. Keskinleştirme (b)'yi önler, (a)'ya iter. İki işlem ters yöne çeker; birlikte denge sağlar (DINO §3.1, "Avoiding collapse").</p>
+  <p><strong>Ölçü: \(H = h + D_{\mathrm{KL}}\).</strong> DINO §5.3 çapraz entropiyi ayrıştırır (Denklem 5):</p>
+  \[ H(P_t, P_s) = h(P_t) + D_{\mathrm{KL}}(P_t \,\|\, P_s). \]
+  <p>Çöküşte KL sıfıra gider. Entropi ise türe göre farklı değere gider: merkezleme yoksa \(h \to 0\) (tek boyut), keskinleştirme yoksa \(h \to \ln K\) (düzgün). Makale Şekil 7 bunu çizer. Bölüm 3 aynı grafiği kendi küçük ağımızda üretir. Kayıp tek başına çöküşü göstermez: iki çöküşte de kayıp \(h\)'ya eşittir ve ya 0 ya \(\ln K\) olur. İzlenecekler: \(h(P_t)\), \(D_{\mathrm{KL}}\) ve \(\max_k \overline{P_t}^{(k)}\) (batch ortalama dağılımında en büyük boyut payı).</p>
+  <figure>
+  <svg viewBox="0 0 680 262" role="img" aria-label="Çöküşün iki türü ve denge: yalnız keskinleştirme tek boyuta, yalnız merkezleme düzgün dağılıma çöker; ikisi birlikte dengeli bir dağılım verir">
+    <text class="kucuk soluk" x="340" y="14" text-anchor="middle">öğretmen dağılımı Pt, şema: K = 6 boyut; sayılar Bölüm 3'te K = 1024 ile ölçüldü (epoch 30)</text>
+    <g>
+      <text x="115" y="40" text-anchor="middle">yalnız keskinleştirme</text>
+      <path class="eksen" d="M20,170 L210,170"/>
+      <rect class="d2" x="22" y="168" width="22" height="2"/>
+      <rect class="d2" x="52" y="168" width="22" height="2"/>
+      <rect class="d2" x="82" y="60" width="22" height="110"/>
+      <rect class="d2" x="112" y="168" width="22" height="2"/>
+      <rect class="d2" x="142" y="168" width="22" height="2"/>
+      <rect class="d2" x="172" y="168" width="22" height="2"/>
+      <text class="kucuk" x="115" y="192" text-anchor="middle">tek boyut çöküşü</text>
+      <text class="kucuk soluk" x="115" y="210" text-anchor="middle">h = 0,000 · KL = 0,000</text>
+      <text class="kucuk soluk" x="115" y="226" text-anchor="middle">en büyük pay = 1,000</text>
+    </g>
+    <g>
+      <text x="340" y="40" text-anchor="middle">yalnız merkezleme</text>
+      <path class="eksen" d="M245,170 L435,170"/>
+      <rect class="d1" x="247" y="152" width="22" height="18"/>
+      <rect class="d1" x="277" y="152" width="22" height="18"/>
+      <rect class="d1" x="307" y="152" width="22" height="18"/>
+      <rect class="d1" x="337" y="152" width="22" height="18"/>
+      <rect class="d1" x="367" y="152" width="22" height="18"/>
+      <rect class="d1" x="397" y="152" width="22" height="18"/>
+      <text class="kucuk" x="340" y="192" text-anchor="middle">düzgün dağılım çöküşü</text>
+      <text class="kucuk soluk" x="340" y="210" text-anchor="middle">h = 6,931 = ln K · KL = 0,000</text>
+      <text class="kucuk soluk" x="340" y="226" text-anchor="middle">en büyük pay = 1/K</text>
+    </g>
+    <g>
+      <text x="565" y="40" text-anchor="middle">ikisi birden</text>
+      <path class="eksen" d="M470,170 L660,170"/>
+      <rect class="d3" x="472" y="164" width="22" height="6"/>
+      <rect class="d3" x="502" y="126" width="22" height="44"/>
+      <rect class="d3" x="532" y="142" width="22" height="28"/>
+      <rect class="d3" x="562" y="156" width="22" height="14"/>
+      <rect class="d3" x="592" y="158" width="22" height="12"/>
+      <rect class="d3" x="622" y="160" width="22" height="10"/>
+      <text class="kucuk" x="565" y="192" text-anchor="middle">dengeli: tepe var, yayılım var</text>
+      <text class="kucuk soluk" x="565" y="210" text-anchor="middle">h = 6,403 · KL = 0,109</text>
+      <text class="kucuk soluk" x="565" y="226" text-anchor="middle">en büyük pay = 0,008</text>
+    </g>
+    <path class="ince" d="M20,245 L660,245"/>
+    <text class="kucuk soluk" x="340" y="258" text-anchor="middle">merkezleme tek boyutu bastırır ama düzgüne iter; keskinleştirme tersini yapar</text>
+  </svg>
+  <figcaption>Şekil 2. Çöküşün iki türü (DINO §5.3, Şekil 7). Barlar \(P_t\)'nin boyutlara dağılımı (şematik). Alttaki sayılar bu dersin kodunun gerçek ölçümüdür: \(h(P_t)\) entropi, KL \(D_{\mathrm{KL}}(P_t\|P_s)\), "en büyük pay" batch ortalama dağılımında en büyük boyutun payı. İki çöküşte de KL sıfırdır ve kayıp \(h\)'ya eşittir (0 ya da \(\ln K\)); kayıp tek başına çöküşü göstermez.</figcaption>
+  </figure>
+
+
+  <h3>5. İzdüşüm başı ve öğrenme kuralı</h3>
+  <p>DINO başı: 3 katmanlı MLP (gizli boyut 2048), ardından \(\ell_2\) normalizasyon ve ağırlığı normalize edilmiş doğrusal katman (\(K\) çıkış) (DINO §3.1, "Network architecture"). ViT için BN yoktur; sistem BN'siz kalır. Kodumuz aynı yapıyı küçük boyutla kurar (64 darboğaz, \(K = 1024\)); orada girdi ve son katman ağırlığı \(\ell_2\) normalize edildiği için her logit bir kosinüstür, \([-1, 1]\) aralığındadır ve \(\tau\) küçük seçilmek zorundadır (0,04-0,1). Bu normalizasyonun ayrıntısı makalede değil, bu dersin kodundadır. Eniyileyici AdamW, öğrenme oranı \(0{,}0005 \cdot B/256\), 10 epoch doğrusal ısınma ve kosinüs sönümü; ağırlık sönümü 0,04'ten 0,4'e kosinüs (DINO §3.2).</p>
+
+  <h3>6. DINOv2: DINO + iBOT + Sinkhorn-Knopp + KoLeo</h3>
+  <p>DINOv2 (§4) "DINO ve iBOT kayıplarını SwAV'ın merkezlemesiyle birleştirir; öznitelikleri yaymak için düzenlileştirici ve kısa bir yüksek çözünürlük aşaması ekler". Kayıp bileşenleri:</p>
+  <ul>
+    <li><strong>Görüntü düzeyi \(\mathcal{L}_{\mathrm{DINO}}\)</strong>: öğrenci ve öğretmen CLS belirteçlerinin DINO başı çıkışları arasında çapraz entropi (yukarıdaki kayıp).</li>
+    <li><strong>Yama düzeyi \(\mathcal{L}_{\mathrm{iBOT}}\)</strong>: öğrenciye girmeden önce bazı yamalar maskelenir; öğretmen maskesiz görüntüyü görür. Öğrencinin <em>maskeli</em> yama belirteçleri iBOT başından geçer; hedef, öğretmenin aynı konumdaki (görünür) yama belirteçlerinin dağılımıdır:
+      \[ \mathcal{L}_{\mathrm{iBOT}} = -\sum_{i \in \mathcal{M}} P_{t,i}\,\ln P_{s,i}, \]
+      \(\mathcal{M}\) maskeli yama indeksleri. Bu, Ders 0012'deki MAE'nin piksel yerine öğretmen dağılımını tahmin eden biçimidir.</li>
+    <li><strong>Başların ayrılması.</strong> DINO ve iBOT kendi MLP başını kullanır. iBOT makalesi paylaşımın daha iyi olduğunu göstermişti; DINOv2 ölçekte tersini gözler ve başları ayırır (§4, "Untying head weights").</li>
+    <li><strong>Sinkhorn-Knopp merkezleme.</strong> Öğretmenin softmax+merkezleme adımı yerine SwAV'ın Sinkhorn-Knopp (SK) batch normalizasyonu konur; 3 yineleme. Öğrenci için softmax kalır.</li>
+    <li><strong>KoLeo düzenlileştiricisi</strong> ağırlık 0,1 ile (Ek B.1: ilk küresel kırpımın CLS belirteçleri, GPU içindeki örnekler arasında).</li>
+  </ul>
+  <p>Toplam kayıp: \(\mathcal{L} = \mathcal{L}_{\mathrm{DINO}} + \mathcal{L}_{\mathrm{iBOT}} + 0{,}1\,\mathcal{L}_{\mathrm{koleo}}\) (DINOv3 Denklem 1 aynı biçimdedir).</p>
+
+  <p><strong>Sinkhorn-Knopp.</strong> \(B\) örnek, \(K\) prototip. Öğretmen skorlarından \(Q_{kb} = \exp(s_{bk}/\tau)\) (\(K \times B\)) kurulur. Amaç, satır ve sütun toplamları belirli bir matris bulmaktır: her prototip toplamda \(1/K\) pay alır, her örnek toplamda \(1/B\) pay alır. Algoritma, matrisi sırayla normalleştirir:</p>
+  \[ Q \leftarrow Q / \textstyle\sum_{kb} Q_{kb};\quad \text{tekrarla: } Q_{kb} \leftarrow \dfrac{Q_{kb}}{K\sum_{b'} Q_{kb'}},\quad Q_{kb} \leftarrow \dfrac{Q_{kb}}{B\sum_{k'} Q_{k'b}}. \]
+  <p>Sonunda \(P_t(x_b) = B \cdot Q_{\cdot b}\) olur (sütun toplamı 1). Son adım sütun normalleştirmesi olduğu için her örneğin dağılımı kesin bir olasılıktır; prototip payları yinelemeyle eşitlenir. Softmax'ta böyle bir garanti yoktur: bir prototip bütün örneklerde baskınsa (a) türü çöküş vardır. SK bunu <em>batch genelinde eşit kullanım</em> kuralıyla önler; merkezleme ise bunu EMA ile gevşek önler. SK sert bir kuraldır ve batch'e bağımlıdır; DINOv2 Tablo 1'de batch 3k ile çalışır. DINOv3 de iki kayıpta SK kullanır (DINOv3 §3.2). Elle örnek 2 ve kod bölüm 1-2 SK'yı doğrular.</p>
+
+  <p><strong>KoLeo.</strong> Kozachenko-Leonenko diferansiyel entropi tahmincisinden türetilir; batch içinde noktaları düzgün yaymayı amaçlar. \(n\) vektör \(x_1, \dots, x_n\) önce \(\ell_2\) normalize edilir, sonra</p>
+  \[ \mathcal{L}_{\mathrm{koleo}} = -\frac{1}{n}\sum_{i=1}^{n}\ln d_{n,i}, \qquad d_{n,i} = \min_{j \ne i}\|x_i - x_j\|. \]
+  <p>Gradyan: \(\nabla_{x_i}(-\ln\|x_i - x_j\|) = -(x_i - x_j)/\|x_i - x_j\|^2\). Gradyanın negatifi \(+(x_i - x_j)/d^2\) yönündedir: \(x_i\) en yakın komşusundan <em>uzaklaşır</em>. Yakın komşusu olan nokta daha çok itilir (\(1/d^2\)). Kayıp yalnız en yakın komşuya bakar; bu, kümelenmeyi ucuzca cezalandırır. DINOv2 Tablo 3a: KoLeo ile örnek getirme (Oxford-M mAP) 55,6'dan 63,9'a çıkar; ImageNet doğrusal yoklama ve segmentasyon bozulmaz (85,3 → 85,8; ADE20k 47,2 → 47,1). Tablo 1: KoLeo, k-NN'i 76,6'dan 78,9'a çıkarır.</p>
+
+  <h3>7. DINOv2: veri düzenleme, ölçek ve damıtma</h3>
+  <p><strong>Veri düzenleme hattı (§3).</strong> Etiket, metin ya da meta veri kullanılmaz; yalnız görüntü benzerliği.</p>
+  <ol class="adim">
+    <li>Ham havuz: taranmış web sayfalarından 1,2 milyar benzersiz görüntü (güvenli olmayanlar elenir, yüzler bulanıklaştırılır).</li>
+    <li>Yinelenenleri kaldır (kopya algılama hattı); test ve doğrulama kümelerindekilerle yakın yinelenenler de çıkarılır.</li>
+    <li>ImageNet-22k üzerinde öz-denetimli eğitilmiş ViT-H/16 ile her görüntünün gömmesini hesapla; benzerlik ölçüsü kosinüs.</li>
+    <li>Havuzu k-means ile kümele. Büyük bir düzenli sorgu kümesi için her sorgu görüntüsünün \(N = 4\) en yakın komşusunu çek; küçük küme için sorgunun kümesinden \(M\) görüntü örnekle. \(N\) büyükse çarpışma (bir görüntünün birden fazla sorguya komşu olması) artar; \(N = 4\) denge noktasıdır.</li>
+    <li>Sonuç LVD-142M: 142 109 386 görüntü. 20 düğüm × 8 V100-32GB ile iki günden kısa sürer.</li>
+  </ol>
+  <p>Ablasyon: ViT-g büyüdükçe LVD-142M, ImageNet-22k'dan daha yararlı hâle gelir; düzenlenmemiş rastgele 142 milyon görüntüyle LVD-142M karşılaştırılır (DINOv2 §6.2). Ana model ViT-g/14: 1,1 milyar parametre, boyut 1536, 24 baş (baş başına 64). Küçük modeller sıfırdan eğitilmez; ViT-g'den damıtılır: dondurulmuş büyük model öğretmen, öğrencinin EMA'sı son model, maskeleme ve stokastik derinlik kapalı, iBOT iki küresel kırpıma uygulanır. Damıtılmış ViT-L/14, sıfırdan eğitilene üstün gelir (§5, §6.5). Eğitimin sonunda kısa bir evre 518×518 çözünürlükle çalışır (§4).</p>
+  <p><strong>Tablo 1 (ViT-L, ImageNet-22k, k-NN) — ilgili adımlar.</strong> iBOT 72,9; kendi yeniden üretimleri 74,5; +KoLeo 78,9; +Sinkhorn-Knopp 81,7 (değişim yok: =); başları ayır = DINOv2 82,0. Makale, k-NN için eniyilediklerini ve SK'nın tek başına doğruluk artışı vermediğini yazar; SK'yı DINOv2 ve DINOv3 yine de seçer (DINOv2 §4: Ruan ve ark. 2023 önerisi).</p>
+  <p><strong>MIM terimi (Tablo 3b).</strong> iBOT yama kaybı kaldırılırsa ADE20k bölütleme 47,1'den 44,2'ye düşer (~3 mIoU); ImageNet doğrusal yoklama 85,8'den 85,3'e. Yama kaybı yoğun görevler içindir.</p>
+  <p><strong>Kayıt belirteçleri (register tokens).</strong> Büyük ViT'lerde bazı yama çıkışları aşırı yüksek norm alır ve dikkat haritasında tek başına parlar; bunlar Darcet ve ark.'nın (2024) tanımladığı aykırı değerlerdir (DINOv3 §4.1'de anılır). Çözüm: diziye \(R\) fazladan öğrenilen belirteç ekle (<em>kayıt</em>), çıkışta at. DINOv3 Tablo 2'ye göre ViT-g ve ViT-7B 4 kayıt kullanır; kayıtlarla "yama normları eğitim boyunca kararlı kalır" (§4.1). Kod, <code>timm</code>'in 4 kayıtlı DINOv2 ViT-S/14 sürümünü (<code>reg4</code>) kullanır; <code>num_prefix_tokens</code> CLS'yi ve kayıtları (5 belirteç) yamalardan ayırır. Son LayerNorm'dan önceki yama normlarını Bölüm 5'te ölçeriz.</p>
+
+  <h3>8. DINOv3: ölçek, yoğun öznitelik bozulması, Gram anchoring</h3>
+  <p><strong>Ölçek.</strong> Öğretmen ViT-7B: 6,7 milyar parametre, 40 blok, boyut 4096, yama 16, RoPE konum kodlaması (RoPE-box jittering: koordinat kutusu \([-1, 1]\) rastgele \([-s, s]\), \(s \in [0{,}5;\ 2]\)), 4 kayıt, SwiGLU (Tablo 2). Veri LVD-1689M: yaklaşık 17 milyar Instagram görüntüsünden hiyerarşik k-means (5 düzey: 200M, 8M, 800k, 100k, 25k küme) ile dengeli örneklenmiş 1689 milyon görüntü; buna DINOv2'ye benzer bir getirme tabanlı küme ve ImageNet-1k/22k ile Mapillary eklenir (§3.1). Eğitim: batch 4096 (256 GPU), görüntü başına 2 küresel (256) + 8 yerel (112) kırpım; öğrenme oranı, ağırlık sönümü ve EMA momentumu <em>sabit</em> (çizelgesiz; yalnız öğrenme oranı ve öğretmen sıcaklığı için doğrusal ısınma var), böylece iyileşme sürdükçe eğitim uzatılabilir (§3.2).</p>
+  <p><strong>Sorun: uzun eğitimde yoğun bozulma (§4.1).</strong> Küresel metrikler (ImageNet CLS doğrusal yoklama) eğitim boyunca iyileşir. Bölütleme (Pascal VOC, doğrusal yama yoklaması) yaklaşık 200 bin yinelemeden sonra düşer; ViT-7B'de erken değerlerinin altına iner. Nedeni yama düzeyi tutarsızlıktır: referans yamanın benzerlik haritası 200k'de pürüzsüz ve yerel, 600k'dan sonra alakasız yamalar da yüksek benzerlik alır (DINOv3 Şekil 6). Aykırı yüksek norm yamalar değildir (kayıtlar bunu çözmüştür); değişen şey CLS belirteciyle yama çıkışları arasındaki kosinüstür: eğitimle artar, yani yamalar yereli bırakıp küresel bilgiyi taşımaya başlar (Şekil 5a).</p>
+  <p><strong>Gram anchoring (§4.2).</strong> Bir görüntü \(P\) yama içerir, ağ \(d\) boyutta çalışır. \(X_S\) (\(P \times d\)) öğrencinin, \(X_G\) (\(P \times d\)) <em>Gram öğretmeninin</em> \(\ell_2\) normalize yama öznitelikleridir. Gram öğretmeni, yoğun özellikleri hâlâ iyi olan erken bir EMA öğretmen yinelemesidir. Gram matrisi \(X X^\top \in \mathbb{R}^{P\times P}\), yamalar arası bütün kosinüs benzerliklerini toplar. Kayıp (DINOv3 Denklem 2):</p>
+  \[ \mathcal{L}_{\mathrm{Gram}} = \big\| X_S X_S^\top - X_G X_G^\top \big\|_F^2 . \]
+  <p><strong>Döndürmeye değişmezlik.</strong> \(Q \in \mathbb{R}^{d\times d}\) dikgen (\(QQ^\top = I\)) ise \((X_S Q)(X_S Q)^\top = X_S Q Q^\top X_S^\top = X_S X_S^\top\). Yani \(\mathcal{L}_{\mathrm{Gram}}\) özniteliğin kendisini değil, yamalar arası benzerlik <em>yapısını</em> sabitler. Öznitelikler dönebilir, kayabilir, yeni bilgi öğrenebilir; yamaların birbirine göre konumu aynı kalmalıdır. Makale bunu şöyle söyler: "yerel öznitelikler, benzerlik yapısı aynı kaldıkça serbesttir." Kod bölüm 2: \(\|XQ - X\|_F = 395\) iken \(\mathcal{L}_{\mathrm{Gram}}(XQ, X) = 4{,}8\times10^{-28}\).</p>
+  <figure>
+  <svg viewBox="0 0 680 262" role="img" aria-label="Gram anchoring: erken bir Gram öğretmeni iki kat çözünürlükte öznitelik üretir, harita küçültülür, yama benzerlik matrisi hesaplanır; öğrencinin yama benzerlik matrisi bu matrise Frobenius normuyla yaklaştırılır">
+    <defs><marker id="ok13c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+    <rect class="zemin3" x="14" y="24" width="130" height="62"/>
+    <text x="79" y="50" text-anchor="middle">Gram öğretmeni</text>
+    <text class="kucuk" x="79" y="68" text-anchor="middle">erken EMA yinelemesi</text>
+    <path class="cizgi" d="M146,55 L176,55" marker-end="url(#ok13c)"/>
+    <rect class="kutu" x="180" y="24" width="140" height="62"/>
+    <text class="kucuk" x="250" y="48" text-anchor="middle">girdi 2× çözünürlük,</text>
+    <text class="kucuk" x="250" y="64" text-anchor="middle">harita 2× küçült (bikübik)</text>
+    <path class="cizgi" d="M322,55 L352,55" marker-end="url(#ok13c)"/>
+    <rect class="kutu" x="356" y="24" width="100" height="62"/>
+    <text x="406" y="50" text-anchor="middle">XG</text>
+    <text class="kucuk" x="406" y="68" text-anchor="middle">P × d, ℓ2 normalize</text>
+    <rect class="zemin1" x="14" y="170" width="130" height="62"/>
+    <text x="79" y="196" text-anchor="middle">öğrenci</text>
+    <text class="kucuk" x="79" y="214" text-anchor="middle">normal çözünürlük</text>
+    <path class="cizgi" d="M146,201 L352,201" marker-end="url(#ok13c)"/>
+    <rect class="kutu" x="356" y="170" width="100" height="62"/>
+    <text x="406" y="196" text-anchor="middle">XS</text>
+    <text class="kucuk" x="406" y="214" text-anchor="middle">P × d, ℓ2 normalize</text>
+    <path class="cizgi" d="M458,55 L500,55" marker-end="url(#ok13c)"/>
+    <path class="cizgi" d="M458,201 L500,201" marker-end="url(#ok13c)"/>
+    <g>
+      <rect class="zemin3" x="504" y="22" width="64" height="64"/>
+      <path class="ince" d="M520,22 L520,86 M536,22 L536,86 M552,22 L552,86 M504,38 L568,38 M504,54 L568,54 M504,70 L568,70"/>
+      <rect class="d3" fill-opacity="0.45" x="504" y="22" width="16" height="16"/><rect class="d3" fill-opacity="0.45" x="520" y="38" width="16" height="16"/>
+      <rect class="d3" fill-opacity="0.45" x="536" y="54" width="16" height="16"/><rect class="d3" fill-opacity="0.45" x="552" y="70" width="16" height="16"/>
+      <rect class="d3" fill-opacity="0.2" x="520" y="22" width="16" height="16"/><rect class="d3" fill-opacity="0.2" x="504" y="38" width="16" height="16"/>
+      <text class="kucuk" x="536" y="102" text-anchor="middle">XG XGᵀ (P × P)</text>
+    </g>
+    <g>
+      <rect class="zemin1" x="504" y="168" width="64" height="64"/>
+      <path class="ince" d="M520,168 L520,232 M536,168 L536,232 M552,168 L552,232 M504,184 L568,184 M504,200 L568,200 M504,216 L568,216"/>
+      <rect class="d1" fill-opacity="0.45" x="504" y="168" width="16" height="16"/><rect class="d1" fill-opacity="0.45" x="520" y="184" width="16" height="16"/>
+      <rect class="d1" fill-opacity="0.45" x="536" y="200" width="16" height="16"/><rect class="d1" fill-opacity="0.45" x="552" y="216" width="16" height="16"/>
+      <rect class="d1" fill-opacity="0.2" x="520" y="168" width="16" height="16"/><rect class="d1" fill-opacity="0.2" x="504" y="184" width="16" height="16"/>
+      <text class="kucuk" x="536" y="248" text-anchor="middle">XS XSᵀ (P × P)</text>
+    </g>
+    <path class="cizgi" d="M570,55 L606,110" marker-end="url(#ok13c)"/>
+    <path class="cizgi" d="M570,201 L606,146" marker-end="url(#ok13c)"/>
+    <rect class="zemin2" x="590" y="108" width="84" height="40"/>
+    <text class="kucuk" x="632" y="124" text-anchor="middle">LGram</text>
+    <text class="kucuk" x="632" y="140" text-anchor="middle">‖ fark ‖F²</text>
+    <text class="kucuk soluk" x="310" y="128" text-anchor="middle">öznitelik döner ya da kayarsa kayıp değişmez;</text>
+    <text class="kucuk soluk" x="310" y="144" text-anchor="middle">yamalar arası benzerlik yapısı değişirse artar</text>
+  </svg>
+  <figcaption>Şekil 3. Gram anchoring (DINOv3 §4.2-4.3, Denklem 2). Gram öğretmeni erken bir EMA öğretmen yinelemesidir; yüksek çözünürlük ve küçültmeyle yamalar arası benzerlik matrisi daha pürüzsüz olur. Öğrenci, öznitelikleri değil, \(P \times P\) benzerlik matrisini bu hedefe yaklaştırır. Kayıp yalnız küresel kırpımlarda hesaplanır.</figcaption>
+  </figure>
+
+  <p>Ayrıntılar: kayıp yalnız küresel kırpımlarda hesaplanır; verimlilik için 1 milyon yinelemeden sonra başlar (yine de "bozulmuş yerel öznitelikleri onarır"); Gram öğretmeni her 10 bin yinelemede ana EMA öğretmenle eşitlenir. Bu ikinci evre <em>iyileştirme adımıdır</em> (refinement):</p>
+  \[ \mathcal{L}_{\mathrm{Ref}} = w_D\,\mathcal{L}_{\mathrm{DINO}} + \mathcal{L}_{\mathrm{iBOT}} + w_{DK}\,\mathcal{L}_{\mathrm{koleo}} + w_{\mathrm{Gram}}\,\mathcal{L}_{\mathrm{Gram}} \]
+  <p>(DINOv3 Denklem 3; \(w_D, w_{DK}, w_{\mathrm{Gram}}\) ağırlıklarının değerleri için makalenin ekine ve kod yayınına bak; bu derste verilmedi.) Etki: Gram kaybı iBOT kaybını daha hızlı düşürür; DINO kaybını belirgin etkilemez. İlk 10 bin yinelemede yoğun görevlerde belirgin kazanç gelir (Şekil 8).</p>
+  <p><strong>Yüksek çözünürlüklü Gram (§4.3).</strong> \(X_G\)'yi daha iyi yapmak için Gram öğretmenine <em>iki kat çözünürlükte</em> görüntü verilir; çıkan öznitelik haritası bikübik ara değerlemeyle 2 kat küçültülür. Yüksek çözünürlük ince ayrıntı, küçültme ise aykırı yamaları yumuşatma etkisi verir. Bu \(X_G\) ile eğitilen amaç \(\mathcal{L}_{\mathrm{HRef}}\)'dir; ADE20k'ta ek +2 mIoU getirir. Çok geç bir Gram öğretmeni (1M yineleme) zararlıdır: onun yama tutarlılığı zaten bozuktur. 100k ya da 200k seçmek fark etmez.</p>
+  <p><strong>Yüksek çözünürlük uyarlaması (§5.1).</strong> Küresel kırpım boyutları \(\{512, 768\}\), yerel \(\{112, 168, 224, 336\}\); 10 bin ek yineleme; Gram anchoring açık, Gram öğretmeni 7B. Gram olmadan yoğun görev başarımı belirgin düşer. Uyarlanmış model eğitim çözünürlüğünün (768) ötesinde, 4k üstünde bile kararlı öznitelik haritası verir.</p>
+  <p><strong>Küçük modellere damıtma (§5.2).</strong> 7B model, EMA yerine doğrudan sabit öğretmen olarak ViT-S (21M), ViT-S+ (29M, özel), ViT-B (86M), ViT-L (0,3B), ViT-H+ (0,8B, özel) öğrencilerine damıtılır. Aynı eğitim hedefi kullanılır; Gram anchoring uygulanmaz, çünkü öğrencilerde yama tutarlılığı sorunu gözlenmez. Çoklu öğrenci damıtma: öğretmen çıkarımı bütün GPU'lar arasında bir kez hesaplanıp (all-gather) birçok öğrenci grubuyla paylaşılır; öğrenci eklemek öğretmen maliyetini artırmaz (§5.2, Şekil 12). Bölüm 5'teki DINOv3 ViT-S/16 bu damıtılmış ViT-S'dir (timm kartı: <code>lvd1689m</code>).</p>
+
+  <h3>9. Üç yöntem yan yana</h3>
+  <table>
+    <tr><th></th><th>DINO (2021)</th><th>DINOv2 (2023)</th><th>DINOv3 (2025)</th></tr>
+    <tr><td>Veri</td><td>ImageNet-1k, etiketsiz</td><td>LVD-142M (1,2 milyar havuzdan getirme)</td><td>LVD-1689M (≈17 milyar havuzdan k-means) + ek veri</td></tr>
+    <tr><td>En büyük öğretmen</td><td>ViT-B (en iyisi ViT-B/8)</td><td>ViT-g/14, 1,1 milyar (DINOv3 Tablo 2: 4 kayıt)</td><td>ViT-7B/16, 6,7 milyar, RoPE, 4 kayıt</td></tr>
+    <tr><td>Kayıp</td><td>\(\mathcal{L}_{\mathrm{DINO}}\) (CLS)</td><td>DINO + iBOT + 0,1 KoLeo</td><td>DINO + iBOT + 0,1 KoLeo, sonra + Gram</td></tr>
+    <tr><td>Çöküşü önleme</td><td>merkezleme + keskinleştirme</td><td>Sinkhorn-Knopp (3 yineleme)</td><td>Sinkhorn-Knopp</td></tr>
+    <tr><td>Çizelge</td><td>kosinüs (\(\lambda\), lr, ağırlık sönümü)</td><td>kosinüs</td><td>sabit (çizelgesiz)</td></tr>
+    <tr><td>Yüksek çözünürlük</td><td>yok</td><td>son kısa evre, 518×518</td><td>10 bin yineleme, 512-768, Gram açık</td></tr>
+    <tr><td>Küçük modeller</td><td>ayrı eğitim</td><td>ViT-g'den damıtma</td><td>ViT-7B'den çoklu öğrenci damıtma</td></tr>
+  </table>
+
+  <h3>10. Yoğun öznitelik kalitesini ölçmek</h3>
+  <p>Sınıflandırma doğruluğu yoğun kaliteyi söylemez (DINOv3 Şekil 5: iki ölçü zıt yönde gidebilir). Dört ölçü:</p>
+  <ol>
+    <li><strong>Doğrusal bölütleme yoklaması.</strong> Omurga dondurulur; yama belirteçlerine tek bir doğrusal katman uygulanıp sınıf logit haritası üretilir, tam çözünürlüğe büyütülür (DINOv2 Ek, "Dense Recognition Tasks": yama 16'da 32×32 harita, 512×512'ye büyütme). Kodda bunun küçültülmüş hâli: 2×2 CIFAR mozaiği, yama başına doğrusal sınıflandırıcı, mIoU.</li>
+    <li><strong>Yama benzerlik haritası.</strong> Bir referans yama \(r\) için \(\cos(y_r, y_j)\), \(j = 1..P\). Pürüzsüz, nesneye hizalı harita iyi; gürültülü ya da alakasız yamaları parlatan harita kötü (DINOv3 Şekil 6, 9).</li>
+    <li><strong>CLS-yama kosinüsü.</strong> \(\overline{\cos}(\text{CLS}, y_j)\) ortalaması. DINOv3 §4.1'e göre bu değer arttıkça yoğun başarım düşer.</li>
+    <li><strong>Komşu fazlası (bu dersin ölçüsü).</strong> Izgaradaki 4-komşu yama çiftlerinin ortalama kosinüsü eksi bütün çiftlerin ortalama kosinüsü: \(\Delta = \overline{\cos}_{\text{komşu}} - \overline{\cos}_{\text{tümü}}\). Yerellik yüksekse \(\Delta\) büyüktür. Makalede yoktur; kendi tanımımızdır ve yalnız göreli karşılaştırma içindir.</li>
+  </ol>
+  <p><strong>PCA renklendirme (DINOv2 Ek, "PCA of patch features").</strong> Yama öznitelikleri merkezlenir, SVD ile ilk bileşen bulunur; ilk bileşen puanı pozitif olan yamalar ön plan sayılır (işaret belirsizdir; kodda kenarın çoğunluğu arka plan kabul edilir). Ön plandaki yamalara ikinci bir PCA uygulanıp ilk üç bileşen RGB'ye eşlenir. Makale bunu, eğitimde nesne parçası etiketi olmamasına rağmen parçaların kategoriler arasında eşleştiğini göstermek için kullanır.</p>
+
+  <h3>11. Dondurulmuş omurga ya da ince ayar</h3>
+  <p>Kural bu dersin ve kaynakların kanıtlarıyla kurulur (ders içi öneri, makale hükmü değil):</p>
+  <ul>
+    <li><strong>Dondur</strong> (öznitelik + doğrusal ya da k-NN): sınıflandırma, örnek getirme, az etiketli bölütleme. Kanıt: DINOv2'de ImageNet ince ayarı doğrusal yoklamaya göre yalnız mütevazı kazanç verir ("öznitelikler kutudan çıktığı gibi iyi"; Tablo 5). Bu derste dondurulmuş DINOv2 ViT-S 5000 CIFAR-10 örneğiyle 0,963 verir.</li>
+    <li><strong>Dondur + güçlü başlık</strong>: DINOv2 §7 omurgayı dondurup ViT-Adapter ve Mask2Former başlığını eğitir (ağırlıkların %66'sı dondurulu) ve en iyi sonuçlara yaklaşır. Veri azsa ilk deneme budur.</li>
+    <li><strong>İnce ayar</strong>: alan kayması büyükse (ör. tıbbi, uydu, bu dersin ölçeğinden çok farklı çözünürlük), ya da başlığın ihtiyaç duyduğu yoğun hassasiyeti dondurulmuş özniteliklerin vermediği ölçülmüşse. Önce dondurulmuş sonucu ölç; ince ayarın kazancını onunla karşılaştır. MAE (Ders 0012) bunun tersidir: doğrusal yoklamada zayıf, ince ayarda güçlü.</li>
+  </ul>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Dört örnek. Her ara sayı yazıldı; sayıların hepsi kodun Bölüm 1 çıktısıyla (float64) aynıdır.</p>
+
+  <h3>Örnek 1: \(K = 3\) için DINO kaybı, gradyan, sıcaklık ve merkez güncellemesi</h3>
+  <p>Öğretmen çıkışı \(g_t = (1;\ 0{,}5;\ 0)\), merkez \(c = (0{,}5;\ 0;\ 0)\), \(\tau_t = 0{,}25\). Öğrenci çıkışı \(g_s = (0{,}5;\ 0;\ 0{,}5)\), \(\tau_s = 0{,}5\).</p>
+  <ol class="adim">
+    <li><strong>Merkezle ve keskinleştir.</strong> \(g_t - c = (0{,}5;\ 0{,}5;\ 0)\). \(\tau_t\)'ye böl: \(z = (2;\ 2;\ 0)\). \(e^z = (7{,}3891;\ 7{,}3891;\ 1)\), toplam \(15{,}7781\). \(P_t = (0{,}4683;\ 0{,}4683;\ 0{,}0634)\).</li>
+    <li><strong>Öğrenci dağılımı.</strong> \(g_s/\tau_s = (1;\ 0;\ 1)\). \(e^{(\cdot)} = (2{,}7183;\ 1;\ 2{,}7183)\), toplam \(6{,}4366\). \(P_s = (0{,}4223;\ 0{,}1554;\ 0{,}4223)\). \(\ln P_s = (-0{,}8620;\ -1{,}8620;\ -0{,}8620)\).</li>
+    <li><strong>Çapraz entropi.</strong> \(H = 0{,}4683\cdot0{,}8620 + 0{,}4683\cdot1{,}8620 + 0{,}0634\cdot0{,}8620 = 0{,}4037 + 0{,}8720 + 0{,}0547 = 1{,}3304\). Kod: \(1{,}3303\) (yuvarlama).</li>
+    <li><strong>Ayrışım.</strong> \(h(P_t) = 2\cdot0{,}4683\cdot0{,}7587 + 0{,}0634\cdot2{,}7585 = 0{,}8854\) (\(\ln 0{,}4683 = -0{,}7587\), \(\ln 0{,}0634 = -2{,}7585\)). \(D_{\mathrm{KL}} = H - h = 0{,}4449\). Kod: \(h + D_{\mathrm{KL}} = 1{,}3303\).</li>
+    <li><strong>Gradyan.</strong> \((P_s - P_t)/\tau_s = \big((0{,}4223-0{,}4683)/0{,}5;\ (0{,}1554-0{,}4683)/0{,}5;\ (0{,}4223-0{,}0634)/0{,}5\big) = (-0{,}0920;\ -0{,}6259;\ 0{,}7179)\). Toplamı 0'dır (softmax girdiye sabit eklenmesine duyarsız). Otomatik türev aynı sayıları verir. Gradyan inişi \(g_s\)'nin 2. boyutunu artırır (öğretmen orada \(0{,}4683\) veriyor, öğrenci \(0{,}1554\)), 3. boyutunu azaltır.</li>
+    <li><strong>Sıcaklık ve merkezleme.</strong> Aynı \(g_t\) ve \(c\) ile \(\tau_t\)'yi değiştir:
+      <table>
+        <tr><th>durum</th><th>\(P_t\)</th><th>\(h(P_t)\)</th></tr>
+        <tr><td>merkezli, \(\tau_t = 1\)</td><td>\((0{,}3837;\ 0{,}3837;\ 0{,}2327)\)</td><td>1,0744</td></tr>
+        <tr><td>merkezli, \(\tau_t = 0{,}25\)</td><td>\((0{,}4683;\ 0{,}4683;\ 0{,}0634)\)</td><td>0,8854</td></tr>
+        <tr><td>merkezli, \(\tau_t = 0{,}04\)</td><td>\((0{,}5000;\ 0{,}5000;\ 0{,}0000)\)</td><td>0,6932 (\(=\ln 2\))</td></tr>
+        <tr><td>merkezsiz, \(\tau_t = 0{,}25\)</td><td>\((0{,}8668;\ 0{,}1173;\ 0{,}0159)\)</td><td>0,4411</td></tr>
+      </table>
+      \(\tau_t\) küçüldükçe entropi azalır (Bölüm 4'ün \(dh/d\beta \le 0\) sonucu). Merkezsiz durumda boyut 1 (\(g_t^{(1)} = 1\)) baskındır (\(0{,}8668\)); merkezleme boyut 1'in üstünlüğünü azaltır. En büyük entropi \(\ln 3 = 1{,}0986\) düzgün dağılımdır.</li>
+    <li><strong>Merkez güncellemesi.</strong> Batch'te iki örnek var; öğretmen çıkışları \((1;\ 0{,}5;\ 0)\) ve \((0;\ 1{,}5;\ 0{,}5)\). Ortalama \((0{,}5;\ 1;\ 0{,}25)\). \(m = 0{,}9\): \(c_{\text{yeni}} = 0{,}9\,(0{,}5;\ 0;\ 0) + 0{,}1\,(0{,}5;\ 1;\ 0{,}25) = (0{,}5;\ 0{,}1;\ 0{,}025)\).</li>
+  </ol>
+
+  <h3>Örnek 2: Sinkhorn-Knopp, 3 örnek ve 2 prototip</h3>
+  <p>\(\exp(\text{skor}/\tau)\) matrisi (satır: örnek, sütun: prototip) \(M = \begin{pmatrix}4&1\\3&1\\1&2\end{pmatrix}\) olsun. Düz softmax: her satırı kendi toplamına böl: \((0{,}8;\ 0{,}2),\ (0{,}75;\ 0{,}25),\ (0{,}3333;\ 0{,}6667)\). Prototip payları (sütun ortalamaları): \((0{,}6278;\ 0{,}3722)\). Prototip 1 baskındır.</p>
+  <ol class="adim">
+    <li>\(Q = M^\top / 12\) (\(K\times B\), toplam 12): \(Q = \tfrac{1}{12}\begin{pmatrix}4&3&1\\1&1&2\end{pmatrix}\). Satır toplamları \(8/12\) ve \(4/12\).</li>
+    <li><strong>Yineleme 1, satır adımı.</strong> Her satırı kendi toplamına böl, \(K = 2\)'ye böl: satır 1 \((4,3,1)/8/2 = (0{,}25;\ 0{,}1875;\ 0{,}0625)\); satır 2 \((1,1,2)/4/2 = (0{,}125;\ 0{,}125;\ 0{,}25)\).</li>
+    <li><strong>Sütun adımı.</strong> Sütun toplamları \((0{,}375;\ 0{,}3125;\ 0{,}3125)\). Her sütunu kendi toplamına böl (ve \(B = 3\)'e böl, sonra \(\times B\)): örnek 1 \((0{,}25;\ 0{,}125)/0{,}375 = (0{,}6667;\ 0{,}3333)\); örnek 2 \((0{,}1875;\ 0{,}125)/0{,}3125 = (0{,}6;\ 0{,}4)\); örnek 3 \((0{,}0625;\ 0{,}25)/0{,}3125 = (0{,}2;\ 0{,}8)\). Prototip payları \((0{,}6667+0{,}6+0{,}2)/3 = 0{,}4889\) ve \(0{,}5111\).</li>
+    <li><strong>Yineleme 2 ve 3</strong> (kod):
+      <table>
+        <tr><th>yineleme</th><th>\(P\) (örnek 1 | 2 | 3)</th><th>prototip payları</th></tr>
+        <tr><td>softmax</td><td>(0,8000; 0,2000) | (0,7500; 0,2500) | (0,3333; 0,6667)</td><td>(0,6278; 0,3722)</td></tr>
+        <tr><td>1</td><td>(0,6667; 0,3333) | (0,6000; 0,4000) | (0,2000; 0,8000)</td><td>(0,4889; 0,5111)</td></tr>
+        <tr><td>2</td><td>(0,6765; 0,3235) | (0,6106; 0,3894) | (0,2072; 0,7928)</td><td>(0,4981; 0,5019)</td></tr>
+        <tr><td>3</td><td>(0,6781; 0,3219) | (0,6124; 0,3876) | (0,2085; 0,7915)</td><td>(0,4997; 0,5003)</td></tr>
+      </table>
+      Her satır toplamı 1'dir; prototip payları 0,5'e yaklaşır. SK, örneklerin sıralamasını korur (örnek 3 hep 2. prototipi tercih eder) ama kullanım dengesini zorlar.</li>
+  </ol>
+
+  <h3>Örnek 3: KoLeo, birim çember üzerinde 3 nokta</h3>
+  <p>İki yerleşim: açılar \(0^\circ, 90^\circ, 180^\circ\) ve \(0^\circ, 45^\circ, 180^\circ\). Birim çemberde \(\Delta\theta\) açısı için kiriş uzunluğu \(2\sin(\Delta\theta/2)\).</p>
+  <ol class="adim">
+    <li><strong>Yerleşim A.</strong> En yakın komşu uzaklıkları: \(0^\circ\to90^\circ\): \(2\sin45^\circ = 1{,}4142\); \(90^\circ\): komşusu \(0^\circ\) ya da \(180^\circ\), yine \(1{,}4142\); \(180^\circ\to90^\circ\): \(1{,}4142\). \(\mathcal{L}_{\mathrm{koleo}} = -\ln 1{,}4142 = -0{,}3466\).</li>
+    <li><strong>Yerleşim B.</strong> \(0^\circ\) ve \(45^\circ\) birbirine yakın: \(2\sin22{,}5^\circ = 0{,}7654\) (iki nokta için). \(180^\circ\)'nin en yakın komşusu \(45^\circ\): \(135^\circ\) fark, \(2\sin67{,}5^\circ = 1{,}8478\). \(\mathcal{L}_{\mathrm{koleo}} = -(\ln0{,}7654 + \ln0{,}7654 + \ln1{,}8478)/3 = -(-0{,}2674 - 0{,}2674 + 0{,}6140)/3 = -0{,}0264\) (kod).</li>
+    <li><strong>Yorum.</strong> A'da noktalar daha düzgün yayılmış ve kayıp daha düşüktür (\(-0{,}3466 < -0{,}0264\)). KoLeo yakın çifti cezalandırır; bu örnekte \(0^\circ\) ve \(45^\circ\) çifti kaybı yükseltir.</li>
+  </ol>
+
+  <h3>Örnek 4: Gram kaybı, 2 yama ve 2 boyut</h3>
+  <p>Öğrenci \(X_S = \begin{pmatrix}1&0\\0{,}6&0{,}8\end{pmatrix}\) (satırlar birim norm), Gram öğretmeni \(X_G = \begin{pmatrix}1&0\\0&1\end{pmatrix}\).</p>
+  <ol class="adim">
+    <li>\(X_S X_S^\top = \begin{pmatrix}1&0{,}6\\0{,}6&1\end{pmatrix}\): iki yama kosinüsü \(0{,}6\). \(X_G X_G^\top = \begin{pmatrix}1&0\\0&1\end{pmatrix}\): öğretmende yamalar dik.</li>
+    <li>Fark \(\begin{pmatrix}0&0{,}6\\0{,}6&0\end{pmatrix}\); \(\mathcal{L}_{\mathrm{Gram}} = 0{,}6^2 + 0{,}6^2 = 0{,}72\). Kod: \(0{,}7200\). Köşegen hep 0'dır (birim normlu satırlar); yalnız yamalar arası ilişki cezalanır.</li>
+    <li><strong>Döndürmeye değişmezlik.</strong> \(R = \begin{pmatrix}0&-1\\1&0\end{pmatrix}\) (90°). \(X_S R\) satırları \((0;\ -1)\) ve \((0{,}8;\ -0{,}6)\) olur. \(\|X_S R - X_S\|_F = \sqrt{2 + (0{,}04+1{,}96)} = 2\) (kod: \(2{,}0000\)), öznitelikler çok değişti. Ama \(\mathcal{L}_{\mathrm{Gram}}(X_S R,\ X_S) = 0\) ve \(\mathcal{L}_{\mathrm{Gram}}(X_S R,\ X_G) = 0{,}72\) (döndürmeden önceki değerle aynı).</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0013_dino_oz_damitma.py</code>. Çalıştırma (GPU kilidi ve bellek kapısıyla): <code>asama-5\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe asama-5\kod\0013_dino_oz_damitma.py</code>. Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, timm 1.0.31, <code>transformers</code>, OpenCV, NumPy, Matplotlib; GPU RTX 5070 Ti. Tohum sabit; üç ayrı çalıştırma aynı sayıları verdi. Tepe GPU belleği 3,40 GiB. Veri: CIFAR-10 (<code>asama-5/veri</code>, torchvision) ve <code>asama-4/veri/opencv/</code> görüntüleri (<code>fruits</code>, <code>messi5</code>, <code>baboon</code>, <code>building</code>).</p>
+  <p><strong>Ağırlıklar.</strong> Hepsi <code>timm</code>'in Hugging Face üzerindeki yeniden paketlemeleridir. DINOv2 için resmî <code>facebook/dinov2-small</code> ile eşdeğerlik Bölüm 5'in ilk adımında sınanır.</p>
+  <ul>
+    <li><code>vit_small_patch16_224.dino</code>: DINO ViT-S/16 (ImageNet-1k, etiketsiz).</li>
+    <li><code>vit_small_patch14_dinov2.lvd142m</code> ve <code>vit_small_patch14_reg4_dinov2.lvd142m</code>: DINOv2 ViT-S/14, 4 kayıtsız ve 4 kayıtlı. DINOv2 kodu ve ağırlıkları Apache 2.0 (DINOv2 §5, dipnot 1).</li>
+    <li><code>vit_small_patch16_dinov3.lvd1689m</code>: DINOv3 ViT-S/16, 7B öğretmenden damıtılmış. DINOv3 ağırlıkları Meta'nın DINOv3 lisansıyla dağıtılır; Hugging Face'te erişim onayı istenebilir. Bu makinede <code>timm</code> deposundan onaysız indi ve çalıştı. Kullanım koşulları için model kartını oku.</li>
+    <li><code>vit_small_patch16_224.augreg_in21k_ft_in1k</code>: karşılaştırma için denetimli ViT-S/16.</li>
+  </ul>
+  <p><strong>Fonksiyonlar ve sınıflar.</strong></p>
+  <ul>
+    <li><code>DINOKaybi</code>: Bölüm 2'nin Denklem 3 ve 4'ü. Öğrenci çıkışı \((V\cdot B, K)\), öğretmen \((2B, K)\); <code>t.detach()</code> durdurulmuş gradyan, <code>j == i</code> atlanır, merkez <code>register_buffer</code>, sıcaklık <code>tau_t</code> her adımda dışarıdan gelir. <code>merkez=False</code> merkezlemeyi kapatır.</li>
+    <li><code>ibot_kaybi</code>: Bölüm 6. Yalnız maskeli yamalarda çapraz entropi, maskeli yama sayısına bölünür (Ders 0012 Hata 3'teki kural).</li>
+    <li><code>sinkhorn_knopp</code>: Bölüm 6. \(Q\) \((K\times B)\), satır adımı \(1/K\), sütun adımı \(1/B\); sonuç \(\times B\).</li>
+    <li><code>koleo</code>: \(\ell_2\) normalize, <code>cdist</code>, köşegen \(+\infty\), \(-\ln\min\) ortalaması. <code>gram_kaybi</code>: Frobenius norm karesi (<code>sum</code>), satırlar \(\ell_2\) normalize.</li>
+    <li><code>kirp</code>: GPU'da örnek başına rastgele boyutlu kırpma (<code>roi_align</code> ile, Ders 0015'te açıklanacak), yatay çevirme, parlaklık-karşıtlık-doygunluk, %20 gri. <code>Omurga</code> (GroupNorm'lu küçük CNN: batch'e bağlı normalizasyon yok, çöküşü yalnız merkezleme ve keskinleştirme önler), <code>Bas</code> (3 katmanlı MLP, 64 darboğaz, \(\ell_2\), ağırlığı normalize doğrusal katman, \(K = 1024\)), <code>DinoAg</code>.</li>
+    <li><code>dino_egit</code>: AdamW (lr \(10^{-3}\), ısınma %10, kosinüs), \(\lambda\) kosinüsle \(0{,}99 \to 1\) (kısa eğitim için DINO'nun \(0{,}996\)'sı yerine), \(\tau_s = 0{,}1\), \(\tau_t\): \(0{,}04 \to 0{,}07\) (ilk %30'da doğrusal), 2 küresel 32×32 (alan 0,4-1) + 4 yerel 16×16 (alan 0,1-0,4) kırpım, bf16 otomatik karışık duyarlık. Her epoch \(h(P_t)\), \(D_{\mathrm{KL}}\) ve \(\max_k \overline{P_t}^{(k)}\) kaydedilir.</li>
+    <li><code>knn</code> (DINO'nun ağırlıklı k-NN'i: \(k = 20\), \(T = 0{,}07\)), <code>kutle_maskesi</code> (dikkat kütlesinin %60'ını tutan en küçük yama kümesi; DINO Şekil 4), <code>ozellik_vit</code> (CLS ve yamalar; kayıt belirteçleri atılır), <code>komsu_fazlasi</code>, <code>dogrusal_yoklama</code>, <code>miou</code>.</li>
+  </ul>
+  <p><strong>Bölümler ve eşikler.</strong></p>
+  <ol>
+    <li>Elle örnekler: Örnek 1-4'ün sayıları.</li>
+    <li>DINO kaybı: vektörel ve üç iç içe döngülü tanım farkı \(&lt; 10^{-12}\); analitik gradyan ile otomatik türev farkı \(&lt; 10^{-12}\); öğretmen gradyanı <code>None</code>; merkez güncellemesi farkı \(&lt; 10^{-12}\); iBOT vektörel ile döngülü aynı; SK 3 yinelemede prototip payı \(\times K\) aralığı softmax'tan dar; Gram döndürmeye değişmez (\(&lt; 10^{-20}\)); KoLeo adımı en yakın çiftin uzaklığını artırır.</li>
+    <li>CIFAR-10'da DINO eğitimi (10 000 görüntü, 30 epoch, üç varyant): çöküş türlerinin izi.</li>
+    <li>Dikkat haritaları: DINO ve denetimli ViT-S/16, 448×448, son blok CLS satırı.</li>
+    <li>Dondurulmuş öznitelikler: timm ile HF eşdeğerliği, yama benzerlik haritası, PCA, CLS-yama kosinüsü, yama normu (kayıt etkisi), yüksek çözünürlüklü Gram.</li>
+    <li>Doğrusal yoklama: 5000 CIFAR-10 eğitim, 2000 test; mozaik bölütleme (2×2 CIFAR, 224×224).</li>
+  </ol>
+<pre><code>"""Ders 0013 — Öz-damıtma: DINO, DINOv2, DINOv3.
+
+Bölümler:
+  1. Elle örnekler: DINO kaybı (K=3), merkez güncellemesi, H = h + KL,
+     Sinkhorn-Knopp (3 örnek, 2 prototip), KoLeo (3 nokta), Gram kaybı (2 yama)
+  2. DINO kaybı sıfırdan (çoklu kırpım, merkezleme, sıcaklık): döngülü tanımla
+     karşılaştırma, analitik gradyan, durdurulmuş gradyan; iBOT kaybı,
+     Sinkhorn-Knopp ve Gram kaybının döndürmeye değişmezliği
+  3. CIFAR-10'da kısa DINO eğitimi: merkezleme ve keskinleştirmenin çöküşe etkisi
+  4. DINO ViT-S/16 ve denetimli ViT-S/16: son katman CLS dikkat haritaları
+  5. DINOv2 ve DINOv3 dondurulmuş yama öznitelikleri: benzerlik haritası,
+     PCA renklendirme, CLS-yama kosinüsü, yüksek çözünürlüklü Gram
+  6. Doğrusal yoklama: CIFAR-10 sınıflandırma (CLS) ve mozaik bölütleme (yama)
+GPU, gpu_calistir.py ile çalıştırılır. Tohum sabit. Ağırlıklar asama-5/agirlik altına iner.
+"""
+import copy
+import sys
+import math
+import os
+import time
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+KOK = Path(__file__).resolve().parents[2]                 # ml-yol-haritasi
+os.environ.setdefault("TORCH_HOME", str(KOK / "asama-5/agirlik/torch"))
+os.environ.setdefault("HF_HOME", str(KOK / "asama-5/agirlik/hf"))
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+import cv2
+import matplotlib
+matplotlib.use("Agg")                                     # ekran açmadan PNG yaz
+import matplotlib.pyplot as plt
+import numpy as np
+import timm
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchvision
+from torchvision.ops import roi_align
+
+t_bas = time.time()
+CIKTI = KOK / "asama-5/kod/cikti"
+CIKTI.mkdir(exist_ok=True)
+GORUNTU = KOK / "asama-4/veri/opencv"
+dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
+
+
+def tohum(s=0):
+    torch.manual_seed(s)
+    np.random.seed(s)
+
+
+def baslik(s):
+    print(f"\n=== {s} ===")
+
+
+def v(t, n=4):                                            # tensörü kısa yaz
+    return "(" + ", ".join(f"{x:.{n}f}" for x in t.flatten().tolist()) + ")"
+
+
+print(f"torch {torch.__version__}, torchvision {torchvision.__version__}, timm {timm.__version__}, "
+      f"GPU: {torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'yok'}")
+tohum(0)
+
+# ---------------------------------------------------------------------------
+# Ortak kayıp fonksiyonları (Bölüm 2'de denetlenir, Bölüm 3'te kullanılır)
+# ---------------------------------------------------------------------------
+
+
+class DINOKaybi(nn.Module):
+    """DINO denklem (3): öğretmen yalnız küresel kırpımları, öğrenci hepsini görür."""
+
+    def __init__(self, K, tau_s=0.1, m=0.9, merkez=True):
+        super().__init__()
+        self.tau_s, self.m, self.merkez = tau_s, m, merkez
+        self.register_buffer("c", torch.zeros(1, K))      # merkez c (denklem 4)
+
+    def forward(self, s_cikti, t_cikti, tau_t, n_kuresel=2):
+        # s_cikti: (V*B, K) öğrenci çıkışı; önce 2 küresel, sonra yerel kırpımlar
+        # t_cikti: (2*B, K) öğretmen çıkışı; yalnız küresel kırpımlar
+        B = t_cikti.shape[0] // n_kuresel
+        V = s_cikti.shape[0] // B
+        s_log = F.log_softmax(s_cikti / self.tau_s, dim=-1).chunk(V)
+        t = t_cikti.detach()                              # durdurulmuş gradyan
+        Pt = F.softmax((t - self.c) / tau_t, dim=-1).chunk(n_kuresel)  # merkezle + keskinleştir
+        toplam, n = 0.0, 0
+        for i, pt in enumerate(Pt):
+            for j, ls in enumerate(s_log):
+                if j == i:                                # aynı görünüm çifti atlanır (x' != x)
+                    continue
+                toplam = toplam + (-(pt * ls).sum(-1)).mean()
+                n += 1
+        if self.merkez:
+            self.merkezi_guncelle(t)
+        return toplam / n
+
+    @torch.no_grad()
+    def merkezi_guncelle(self, t):
+        self.c.mul_(self.m).add_((1 - self.m) * t.mean(0, keepdim=True))
+
+
+def ibot_kaybi(s_yama, t_yama, maske, tau_s, tau_t, c):
+    """iBOT: yalnız öğrencide maskeli yamalarda öğretmen dağılımı ile çapraz entropi."""
+    pt = F.softmax((t_yama.detach() - c) / tau_t, dim=-1)
+    ls = F.log_softmax(s_yama / tau_s, dim=-1)
+    k = -(pt * ls).sum(-1)                                # (B, P)
+    m = maske.float()
+    return ((k * m).sum(-1) / m.sum(-1).clamp(min=1)).mean()
+
+
+@torch.no_grad()
+def sinkhorn_knopp(skor, tau, n_yineleme=3, iz=None):
+    """DINOv2 açık kodundaki biçim: Q (K x B); prototip satırı 1/K, örnek sütunu 1/B."""
+    Q = torch.exp(skor / tau).t()                         # (K, B)
+    K, B = Q.shape
+    Q = Q / Q.sum()
+    for _ in range(n_yineleme):
+        Q = Q / Q.sum(dim=1, keepdim=True) / K            # her prototipin toplam payı 1/K
+        Q = Q / Q.sum(dim=0, keepdim=True) / B            # her örneğin toplamı 1/B
+        if iz is not None:
+            iz.append((Q * B).t().clone())
+    return (Q * B).t()                                    # (B, K), her satır toplamı 1
+
+
+def koleo(x, eps=1e-8):
+    """KoLeo: -(1/n) sum_i ln(min_{j != i} ||x_i - x_j||), x önce L2-normalize."""
+    x = F.normalize(x, dim=-1)
+    d = torch.cdist(x, x)
+    d = d + torch.diag(torch.full((len(x),), float("inf"), dtype=x.dtype, device=x.device))
+    return -torch.log(d.min(dim=1).values + eps).mean()
+
+
+def gram_kaybi(Xs, Xg):
+    """DINOv3 denklem (2): || Xs Xs^T - Xg Xg^T ||_F^2, satırlar L2-normalize."""
+    Xs, Xg = F.normalize(Xs, dim=-1), F.normalize(Xg, dim=-1)
+    return ((Xs @ Xs.T - Xg @ Xg.T) ** 2).sum()
+
+
+# ---------------------------------------------------------------------------
+baslik("1. Elle örnekler (float64)")
+d64 = torch.float64
+gt = torch.tensor([1.0, 0.5, 0.0], dtype=d64)            # öğretmen çıkışı g_t(x)
+c = torch.tensor([0.5, 0.0, 0.0], dtype=d64)             # merkez
+gs = torch.tensor([0.5, 0.0, 0.5], dtype=d64, requires_grad=True)  # öğrenci çıkışı
+tau_t, tau_s = 0.25, 0.5
+z = (gt - c) / tau_t
+Pt = F.softmax(z, dim=0)
+Ps = F.softmax(gs / tau_s, dim=0)
+H = -(Pt * Ps.log()).sum()
+H.backward()
+h = -(Pt * Pt.log()).sum()
+KL = (Pt * (Pt.log() - Ps.log())).sum()
+print(f"(g_t - c)/tau_t = {v(z)}   P_t = {v(Pt)}")
+print(f"g_s/tau_s = {v(gs.detach() / tau_s)}   P_s = {v(Ps.detach())}")
+print(f"H(P_t, P_s) = {H.item():.4f}   h(P_t) = {h.item():.4f}   KL(P_t||P_s) = {KL.item():.4f}   h + KL = {(h + KL).item():.4f}")
+print(f"analitik gradyan (P_s - P_t)/tau_s = {v((Ps - Pt).detach() / tau_s)}   autograd = {v(gs.grad)}")
+for tt in [1.0, 0.25, 0.04]:
+    p = F.softmax((gt - c) / tt, dim=0)
+    print(f"merkezli, tau_t = {tt:&lt;4}: P_t = {v(p)}  entropi {-(p * p.clamp_min(1e-300).log()).sum().item():.4f}")
+p = F.softmax(gt / tau_t, dim=0)
+print(f"merkezsiz, tau_t = 0.25: P_t = {v(p)}  entropi {-(p * p.log()).sum().item():.4f}   (ln 3 = {math.log(3):.4f})")
+T = torch.tensor([[1.0, 0.5, 0.0], [0.0, 1.5, 0.5]], dtype=d64)
+c_yeni = 0.9 * c + 0.1 * T.mean(0)
+print(f"merkez güncellemesi m = 0.9: batch ortalaması {v(T.mean(0))} -&gt; c = {v(c_yeni)}")
+
+M = torch.tensor([[4.0, 1.0], [3.0, 1.0], [1.0, 2.0]], dtype=d64)  # exp(skor/tau), tau = 1
+iz = []
+P_sk = sinkhorn_knopp(M.log(), 1.0, 3, iz)
+print(f"softmax (satır normalleştirme): {v(M / M.sum(1, keepdim=True))}  prototip payları {v((M / M.sum(1, keepdim=True)).mean(0))}")
+for i, P in enumerate(iz, 1):
+    print(f"SK yineleme {i}: P = {v(P)}  prototip payları {v(P.mean(0))}  satır toplamları {v(P.sum(1), 2)}")
+
+for ad, aci in [("0, 90, 180 derece", [0, 90, 180]), ("0, 45, 180 derece", [0, 45, 180])]:
+    a = torch.tensor(aci, dtype=d64) * math.pi / 180
+    X = torch.stack([a.cos(), a.sin()], 1)
+    dd = torch.cdist(X, X) + torch.diag(torch.full((3,), float("inf"), dtype=d64))
+    print(f"KoLeo {ad}: en yakın uzaklıklar {v(dd.min(1).values)}  L_koleo = {koleo(X).item():.4f}")
+
+Xs = torch.tensor([[1.0, 0.0], [0.6, 0.8]], dtype=d64)
+Xg = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=d64)
+R = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=d64)   # 90 derece döndürme
+print(f"Gram: Xs Xs^T = {v(Xs @ Xs.T)}  Xg Xg^T = {v(Xg @ Xg.T)}  L_Gram = {gram_kaybi(Xs, Xg).item():.4f}")
+print(f"Gram: Xs R ile L_Gram(Xs R, Xg) = {gram_kaybi(Xs @ R, Xg).item():.4f}  L_Gram(Xs R, Xs) = {gram_kaybi(Xs @ R, Xs).item():.4f}  ||Xs R - Xs||_F = {(Xs @ R - Xs).norm().item():.4f}")
+
+# ---------------------------------------------------------------------------
+baslik("2. DINO kaybı sıfırdan ve denetimler")
+tohum(0)
+B, K, V = 8, 64, 6                                        # 2 küresel + 4 yerel kırpım
+s_cikti = torch.randn(V * B, K, dtype=d64, requires_grad=True)
+t_cikti = torch.randn(2 * B, K, dtype=d64, requires_grad=True)
+kayip_fn = DINOKaybi(K, tau_s=0.1, m=0.9).double()
+kayip_fn.c.copy_(0.3 * torch.randn(1, K, dtype=d64))
+c0 = kayip_fn.c.clone()
+L = kayip_fn(s_cikti, t_cikti, tau_t=0.04)
+L.backward()
+# döngülü tanım: denklem (3), her örnek ve her (x, x') çifti ayrı
+toplam, n_cift = 0.0, 0
+for b in range(B):
+    for i in range(2):
+        pt = F.softmax((t_cikti[i * B + b].detach() - c0[0]) / 0.04, 0)
+        for j in range(V):
+            if j == i:
+                continue
+            toplam += -(pt * F.log_softmax(s_cikti[j * B + b].detach() / 0.1, 0)).sum().item()
+            n_cift += 1
+L_dongu = toplam / n_cift
+print(f"çift sayısı 2*(V-1) = {n_cift // B}; vektörel {L.item():.10f}  döngülü {L_dongu:.10f}  fark {abs(L.item() - L_dongu):.1e}")
+# analitik gradyan: dL/dg_s(x') = sum_{i != j} (P_s - P_t,i) / (tau_s * n_cift)
+Ps_all = F.softmax(s_cikti.detach() / 0.1, -1).view(V, B, K)
+Pt_all = F.softmax((t_cikti.detach() - c0) / 0.04, -1).view(2, B, K)
+g = torch.zeros(V, B, K, dtype=d64)
+for j in range(V):
+    for i in range(2):
+        if i != j:
+            g[j] += (Ps_all[j] - Pt_all[i]) / (0.1 * 2 * (V - 1) * B)
+print(f"analitik gradyan ile autograd max fark: {(g.view(V * B, K) - s_cikti.grad).abs().max().item():.1e}")
+print(f"öğretmen çıkışının gradyanı: {t_cikti.grad}  (durdurulmuş gradyan)")
+print(f"merkez: güncelleme sonrası c - (0.9 c0 + 0.1 ort(t)) max fark "
+      f"{(kayip_fn.c - (0.9 * c0 + 0.1 * t_cikti.detach().mean(0, keepdim=True))).abs().max().item():.1e}")
+
+P_ = 10
+s_y = torch.randn(B, P_, K, dtype=d64)
+t_y = torch.randn(B, P_, K, dtype=d64)
+maske = torch.rand(B, P_) &lt; 0.4
+Li = ibot_kaybi(s_y, t_y, maske, 0.1, 0.04, c0)
+top = []
+for b in range(B):
+    terimler = [-(F.softmax((t_y[b, p] - c0[0]) / 0.04, 0) * F.log_softmax(s_y[b, p] / 0.1, 0)).sum().item()
+                for p in range(P_) if maske[b, p]]
+    top.append(sum(terimler) / max(len(terimler), 1))
+print(f"iBOT kaybı: vektörel {Li.item():.10f}  döngülü {sum(top) / B:.10f}  maskeli yama oranı {maske.float().mean().item():.3f}")
+
+tohum(0)
+skor = torch.randn(256, 512) * 0.2 + torch.linspace(0, 0.5, 512)  # bazı prototipler sistematik yüksek
+for n_it in [0, 1, 3]:
+    if n_it == 0:
+        P = F.softmax(skor / 0.05, -1)
+        ad = "softmax"
+    else:
+        P = sinkhorn_knopp(skor, 0.05, n_it)
+        ad = f"SK {n_it} yineleme"
+    pay = P.mean(0) * 512
+    print(f"{ad:&lt;14}: satır toplamı sapması {(P.sum(1) - 1).abs().max().item():.1e}; "
+          f"prototip payı x K: en küçük {pay.min().item():.3f}, en büyük {pay.max().item():.3f}")
+
+tohum(0)
+X = torch.randn(196, 384, dtype=d64)
+Q, _ = torch.linalg.qr(torch.randn(384, 384, dtype=d64))
+print(f"Gram değişmezliği (P=196, d=384): ||XQ - X||_F = {(X @ Q - X).norm().item():.2f}, "
+      f"L_Gram(XQ, X) = {gram_kaybi(X @ Q, X).item():.1e}")
+Xk = F.normalize(torch.randn(64, 32, dtype=d64), dim=-1)
+Xk.requires_grad_(True)
+lk = koleo(Xk)
+lk.backward()
+dd = torch.cdist(Xk.detach(), Xk.detach()) + torch.diag(torch.full((64,), float("inf"), dtype=d64))
+i = dd.min(1).values.argmin().item()
+j = dd[i].argmin().item()
+adim = Xk.detach() - 0.01 * Xk.grad
+print(f"KoLeo: en yakın çift ({i}, {j}) uzaklık {dd[i, j].item():.4f}; -0.01*gradyan adımından sonra "
+      f"{(F.normalize(adim[i], dim=0) - F.normalize(adim[j], dim=0)).norm().item():.4f}")
+
+# ---------------------------------------------------------------------------
+baslik("3. CIFAR-10'da kısa DINO eğitimi: çöküş deneyi")
+egitim = torchvision.datasets.CIFAR10(root=str(KOK / "asama-5/veri"), train=True, download=False)
+test = torchvision.datasets.CIFAR10(root=str(KOK / "asama-5/veri"), train=False, download=False)
+g_np = np.random.default_rng(0)
+i_egt = g_np.choice(50000, 10000, replace=False)
+i_tst = g_np.choice(10000, 2000, replace=False)
+Xtr = torch.tensor(egitim.data[i_egt]).permute(0, 3, 1, 2).float().div(255).to(dev)
+ytr = torch.tensor(np.array(egitim.targets)[i_egt]).to(dev)
+Xte = torch.tensor(test.data[i_tst]).permute(0, 3, 1, 2).float().div(255).to(dev)
+yte = torch.tensor(np.array(test.targets)[i_tst]).to(dev)
+C_ORT = torch.tensor([0.4914, 0.4822, 0.4465], device=dev).view(1, 3, 1, 1)
+C_STD = torch.tensor([0.2470, 0.2435, 0.2616], device=dev).view(1, 3, 1, 1)
+
+
+def kirp(x, boy, olcek):
+    """Rastgele boyutlu kırpım + yatay çevirme + renk bozma + gri; hepsi örnek başına."""
+    n = x.shape[0]
+    s = torch.empty(n, device=dev).uniform_(*olcek)                     # alan oranı
+    r = torch.exp(torch.empty(n, device=dev).uniform_(math.log(3 / 4), math.log(4 / 3)))
+    w = (32 * torch.sqrt(s * r)).clamp(max=32)
+    hh = (32 * torch.sqrt(s / r)).clamp(max=32)
+    x0 = torch.rand(n, device=dev) * (32 - w)
+    y0 = torch.rand(n, device=dev) * (32 - hh)
+    kutu = torch.stack([torch.arange(n, device=dev).float(), x0, y0, x0 + w, y0 + hh], 1)
+    y = roi_align(x, kutu, output_size=boy, spatial_scale=1.0, sampling_ratio=2, aligned=True)
+    cev = torch.rand(n, 1, 1, 1, device=dev) &lt; 0.5
+    y = torch.where(cev, y.flip(-1), y)
+    renk = torch.rand(n, 1, 1, 1, device=dev) &lt; 0.8
+    par = torch.empty(n, 1, 1, 1, device=dev).uniform_(0.6, 1.4)
+    kar = torch.empty(n, 1, 1, 1, device=dev).uniform_(0.6, 1.4)
+    doy = torch.empty(n, 1, 1, 1, device=dev).uniform_(0.6, 1.4)
+    gri = (0.299 * y[:, :1] + 0.587 * y[:, 1:2] + 0.114 * y[:, 2:])
+    z = y * par
+    z = (z - z.mean((1, 2, 3), keepdim=True)) * kar + z.mean((1, 2, 3), keepdim=True)
+    gz = 0.299 * z[:, :1] + 0.587 * z[:, 1:2] + 0.114 * z[:, 2:]
+    z = (z - gz) * doy + gz
+    y = torch.where(renk, z.clamp(0, 1), y)
+    y = torch.where(torch.rand(n, 1, 1, 1, device=dev) &lt; 0.2, gri.expand_as(y), y)
+    return (y - C_ORT) / C_STD
+
+
+class Omurga(nn.Module):
+    """Küçük CNN; GroupNorm: batch'e bağlı normalizasyon yok, çöküşü yalnız merkezleme ve keskinleştirme önler."""
+
+    def __init__(self):
+        super().__init__()
+        def blok(a, b, s):
+            return [nn.Conv2d(a, b, 3, s, 1, bias=False), nn.GroupNorm(8, b), nn.GELU()]
+        self.net = nn.Sequential(*blok(3, 64, 1), *blok(64, 128, 2), *blok(128, 128, 1),
+                                 *blok(128, 256, 2), *blok(256, 256, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class Bas(nn.Module):
+    """İzdüşüm başı: 3 katmanlı MLP, d = 64 darboğaz, L2 normalize, ağırlığı normalize doğrusal katman (K)."""
+
+    def __init__(self, D=256, K=1024):
+        super().__init__()
+        self.mlp = nn.Sequential(nn.Linear(D, 512), nn.GELU(), nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 64))
+        self.son = nn.Parameter(torch.randn(K, 64) * 0.02)
+
+    def forward(self, f):
+        z = F.normalize(self.mlp(f), dim=-1)
+        return z @ F.normalize(self.son, dim=-1).T          # her logit bir kosinüs: [-1, 1]
+
+
+class DinoAg(nn.Module):
+    def __init__(self, K=1024):
+        super().__init__()
+        self.f, self.h = Omurga(), Bas(256, K)
+
+    def forward(self, x):
+        return self.h(self.f(x))
+
+
+@torch.no_grad()
+def ozellik_cnn(f, X, n=1000):
+    f.eval()
+    return torch.cat([f((X[i:i + n] - C_ORT) / C_STD).float() for i in range(0, len(X), n)])
+
+
+@torch.no_grad()
+def knn(ftr, ytr_, fte, yte_, k=20, T=0.07):
+    """DINO'nun k-NN değerlendirmesi: kosinüs benzerliği, exp(s/T) ağırlıklı oy."""
+    ftr, fte = F.normalize(ftr, dim=1), F.normalize(fte, dim=1)
+    s, i = (fte @ ftr.T).topk(k, dim=1)
+    oy = torch.zeros(len(fte), 10, device=fte.device).scatter_add_(1, ytr_[i], (s / T).exp())
+    return (oy.argmax(1) == yte_).float().mean().item()
+
+
+K_CIK, BATCH, EPOCH, N_YEREL = 1024, 256, 30, 4
+ADIM = len(Xtr) // BATCH
+
+
+def dino_egit(merkez, tau_t_fn):
+    tohum(0)
+    ogr = DinoAg(K_CIK).to(dev)
+    ogrt = copy.deepcopy(ogr)
+    ogrt.requires_grad_(False)
+    kf = DINOKaybi(K_CIK, tau_s=0.1, m=0.9, merkez=merkez).to(dev)
+    opt = torch.optim.AdamW(ogr.parameters(), lr=1e-3, weight_decay=0.04)
+    top = EPOCH * ADIM
+    gecmis = []
+    for ep in range(EPOCH):
+        perm = torch.randperm(len(Xtr), device=dev)
+        top_h = top_kl = top_bas = top_L = 0.0
+        ogr.train()
+        for j in range(ADIM):
+            k = ep * ADIM + j
+            lr = 1e-3 * min(1.0, (k + 1) / (0.1 * top)) * 0.5 * (1 + math.cos(math.pi * k / top))
+            for gp in opt.param_groups:
+                gp["lr"] = lr
+            beta = 1 - (1 - 0.99) * (math.cos(math.pi * k / top) + 1) / 2   # 0.99 -&gt; 1, kosinüs
+            tau_t = tau_t_fn(k / top)
+            xb = Xtr[perm[j * BATCH:(j + 1) * BATCH]]
+            kur = torch.cat([kirp(xb, 32, (0.4, 1.0)) for _ in range(2)])
+            yer = torch.cat([kirp(xb, 16, (0.1, 0.4)) for _ in range(N_YEREL)])
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                s = torch.cat([ogr(kur), ogr(yer)]).float()
+                with torch.no_grad():
+                    t = ogrt(kur).float()
+            with torch.no_grad():                         # ölçüler: merkez güncellenmeden önce
+                pt = F.softmax((t[:BATCH] - kf.c) / tau_t, -1)
+                lps = F.log_softmax(s[BATCH:2 * BATCH] / 0.1, -1)
+                top_h += torch.special.entr(pt).sum(-1).mean().item()
+                top_kl += (torch.special.xlogy(pt, pt) - pt * lps).sum(-1).mean().item()
+                top_bas += pt.mean(0).max().item()
+            L = kf(s, t, tau_t)
+            opt.zero_grad(set_to_none=True)
+            L.backward()
+            nn.utils.clip_grad_norm_(ogr.parameters(), 3.0)
+            opt.step()
+            top_L += L.item()
+            with torch.no_grad():                         # öğretmen = öğrencinin EMA'sı
+                for po, pg in zip(ogrt.parameters(), ogr.parameters()):
+                    po.mul_(beta).add_(pg.detach(), alpha=1 - beta)
+        gecmis.append((top_h / ADIM, top_kl / ADIM, top_bas / ADIM, top_L / ADIM))
+    return ogr, ogrt, gecmis
+
+
+tohum(0)
+f_rast = Omurga().to(dev)
+knn_rast = knn(ozellik_cnn(f_rast, Xtr), ytr, ozellik_cnn(f_rast, Xte), yte)
+print(f"veri: 10000 eğitim, 2000 test; batch {BATCH}, {EPOCH} epoch ({EPOCH * ADIM} adım), "
+      f"2 küresel 32x32 + {N_YEREL} yerel 16x16 kırpım, K = {K_CIK}, tau_s = 0.1")
+print(f"rastgele ilklendirilmiş omurga k-NN (k=20): {knn_rast:.3f}")
+VARYANT = {
+    "merkezleme + keskinleştirme": (True, lambda u: 0.04 + 0.03 * min(1.0, u / 0.3)),
+    "yalnız keskinleştirme":       (False, lambda u: 0.04 + 0.03 * min(1.0, u / 0.3)),
+    "yalnız merkezleme":           (True, lambda u: 0.1),
+}
+SONUC3 = {}
+for ad, (mz, fn) in VARYANT.items():
+    t0 = time.time()
+    ogr, ogrt, gec = dino_egit(mz, fn)
+    a_t = knn(ozellik_cnn(ogrt.f, Xtr), ytr, ozellik_cnn(ogrt.f, Xte), yte)
+    a_s = knn(ozellik_cnn(ogr.f, Xtr), ytr, ozellik_cnn(ogr.f, Xte), yte)
+    SONUC3[ad] = (gec, ogrt)
+    print(f"[{ad}] süre {time.time() - t0:.0f} s; k-NN öğretmen {a_t:.3f}, öğrenci {a_s:.3f}")
+    for ep in [0, 4, 9, 19, EPOCH - 1]:
+        hh, kl, bs, LL = gec[ep]
+        print(f"   epoch {ep + 1:&gt;2}: kayıp {LL:.3f}  h(P_t) {hh:.3f}  KL {kl:.3f}  max_k ort(P_t) {bs:.3f}")
+print(f"ln K = {math.log(K_CIK):.3f}; düzgün dağılımda max_k ort(P_t) = 1/K = {1 / K_CIK:.4f}")
+
+fig, ax = plt.subplots(1, 3, figsize=(13, 3.6))
+for ad, (gec, _) in SONUC3.items():
+    e = np.arange(1, EPOCH + 1)
+    ax[0].plot(e, [g[0] for g in gec], label=ad)
+    ax[1].plot(e, [g[1] for g in gec], label=ad)
+    ax[2].plot(e, [g[2] for g in gec], label=ad)
+ax[0].axhline(math.log(K_CIK), ls="--", c="gray", lw=0.8)
+ax[0].text(22, math.log(K_CIK) + 0.12, "ln K", color="gray", fontsize=8)
+ax[0].set_title("öğretmen entropisi h(P_t)")
+ax[1].set_title("KL(P_t || P_s)")
+ax[2].set_title("en baskın boyutun payı max_k ort(P_t)")
+ax[2].set_yscale("log")
+for a in ax:
+    a.set_xlabel("epoch")
+ax[0].legend(fontsize=8)
+fig.tight_layout()
+fig.savefig(CIKTI / "0013_cokus.png", dpi=110)
+plt.close(fig)
+TOY_OGRT = SONUC3["merkezleme + keskinleştirme"][1]
+del SONUC3
+torch.cuda.empty_cache()
+
+# ---------------------------------------------------------------------------
+baslik("4. DINO dikkat haritaları: CLS sorgusu, son katman")
+MODELLER = {
+    "denetimli ViT-S/16": "vit_small_patch16_224.augreg_in21k_ft_in1k",
+    "DINO ViT-S/16": "vit_small_patch16_224.dino",
+    "DINOv2 ViT-S/14": "vit_small_patch14_dinov2.lvd142m",
+    "DINOv2 ViT-S/14 reg4": "vit_small_patch14_reg4_dinov2.lvd142m",
+    "DINOv3 ViT-S/16": "vit_small_patch16_dinov3.lvd1689m",
+}
+
+
+def model_yukle(ad):
+    m = timm.create_model(MODELLER[ad], pretrained=True, num_classes=0, dynamic_img_size=True).to(dev).eval()
+    m.requires_grad_(False)
+    ort = torch.tensor(m.pretrained_cfg["mean"], device=dev).view(1, 3, 1, 1)
+    std = torch.tensor(m.pretrained_cfg["std"], device=dev).view(1, 3, 1, 1)
+    return m, ort, std
+
+
+def goruntu(ad, boy):
+    im = cv2.cvtColor(cv2.imread(str(GORUNTU / ad)), cv2.COLOR_BGR2RGB)
+    im = cv2.resize(im, (boy, boy), interpolation=cv2.INTER_AREA)
+    return im, torch.tensor(im).permute(2, 0, 1).float().div(255).unsqueeze(0).to(dev)
+
+
+def kutle_maskesi(a, oran=0.6):
+    """Dikkat kütlesinin en az %60'ını tutan en küçük yama kümesi (DINO Şekil 4)."""
+    s, i = a.sort(descending=True)
+    tut = (s.cumsum(0) - s) &lt; oran                        # bu yama eklenmeden önce kütle &lt; oran
+    m = torch.zeros_like(a, dtype=torch.bool)
+    m[i[tut]] = True
+    return m
+
+
+RESIMLER = ["fruits.jpg", "messi5.jpg", "baboon.jpg", "building.jpg"]
+DIKKAT = {}
+for ad in ["DINO ViT-S/16", "denetimli ViT-S/16"]:
+    m, ort, std = model_yukle(ad)
+    son = m.blocks[-1].attn
+    son.fused_attn = False
+    kayit = {}
+    kanca = son.attn_drop.register_forward_hook(lambda mod, i, o: kayit.__setitem__("A", o))
+    for r in RESIMLER:
+        im, x = goruntu(r, 448)
+        with torch.no_grad():
+            m.forward_features((x - ort) / std)
+        A = kayit["A"][0, :, 0, 1:].float()               # (6 baş, 784): CLS satırı, yalnız yamalar
+        A = A / A.sum(-1, keepdim=True)                   # CLS'nin kendine giden payı atıldı
+        maskeler = [kutle_maskesi(A[hd]) for hd in range(A.shape[0])]
+        alan = np.mean([mk.float().mean().item() for mk in maskeler])
+        ent = (torch.special.entr(A).sum(-1) / math.log(A.shape[1])).mean().item()
+        kutle = np.mean([A[hd][maskeler[hd]].sum().item() for hd in range(A.shape[0])])
+        DIKKAT[(ad, r)] = (im, A.view(-1, 28, 28).cpu().numpy())
+        print(f"{ad:&lt;19} {r:&lt;13} %60 kütle maskesi: alan payı (baş ort.) {alan:.3f}, tutulan kütle {kutle:.3f}; "
+              f"normalize entropi {ent:.3f}")
+    kanca.remove()
+    del m
+fig, ax = plt.subplots(4, 7, figsize=(14, 8.4))
+for r_i, (r, ad) in enumerate([(r, a) for r in ["fruits.jpg", "messi5.jpg"] for a in ["DINO ViT-S/16", "denetimli ViT-S/16"]]):
+    im, A = DIKKAT[(ad, r)]
+    ax[r_i, 0].imshow(im)
+    ax[r_i, 0].set_ylabel(ad, fontsize=9)
+    for hd in range(6):
+        ax[r_i, hd + 1].imshow(A[hd], cmap="inferno")
+        if r_i == 0:
+            ax[r_i, hd + 1].set_title(f"baş {hd + 1}", fontsize=9)
+    for a in ax[r_i]:
+        a.set_xticks([])
+        a.set_yticks([])
+fig.suptitle("Son katman, CLS sorgusunun yamalara dikkati (448x448, 28x28 yama)", fontsize=10)
+fig.tight_layout()
+fig.savefig(CIKTI / "0013_dino_dikkat.png", dpi=100)
+plt.close(fig)
+
+# ---------------------------------------------------------------------------
+baslik("5. Dondurulmuş yama öznitelikleri: benzerlik, PCA, CLS-yama kosinüsü, Gram")
+
+
+@torch.no_grad()
+def ozellik_vit(m, ort, std, x):
+    o = m.forward_features((x - ort) / std).float()
+    return o[:, 0], o[:, m.num_prefix_tokens:]           # CLS, yamalar (kayıtlar atıldı)
+
+
+def komsu_fazlasi(Y, g):
+    """4-komşu kosinüs ortalaması - bütün çiftlerin kosinüs ortalaması (yerellik)."""
+    Yn = F.normalize(Y, dim=-1).view(g, g, -1)
+    kom = torch.cat([(Yn[1:] * Yn[:-1]).sum(-1).flatten(), (Yn[:, 1:] * Yn[:, :-1]).sum(-1).flatten()]).mean()
+    Yf = Yn.view(g * g, -1)
+    hep = (Yf @ Yf.T).mean()
+    return kom.item(), hep.item()
+
+
+# timm DINOv2 yeniden paketlemesi ile resmî Hugging Face facebook/dinov2-small aynı ağırlık mı? (konum gömmesi yerel ızgarada)
+from transformers import AutoModel
+m_tm, ort_tm, std_tm = model_yukle("DINOv2 ViT-S/14")
+m_hf = AutoModel.from_pretrained("facebook/dinov2-small").to(dev).eval()
+for boy_hf in [518, 224]:                                 # 518 = eğitim ızgarası (37x37); 224 = ara değerleme gerekir
+    _, x_hf = goruntu("fruits.jpg", boy_hf)
+    with torch.no_grad():
+        a_tm = m_tm.forward_features((x_hf - ort_tm) / std_tm).float()
+        a_hf = m_hf(pixel_values=(x_hf - ort_tm) / std_tm).last_hidden_state.float()
+    cos_hf = F.cosine_similarity(a_tm[0, 1:], a_hf[0, 1:], dim=-1)
+    print(f"timm ve HF facebook/dinov2-small, girdi {boy_hf}x{boy_hf}: en büyük mutlak fark {(a_tm - a_hf).abs().max().item():.2e}; "
+          f"yama başına en küçük kosinüs {cos_hf.min().item():.4f}")
+del m_tm, m_hf
+torch.cuda.empty_cache()
+
+REF = {"fruits.jpg": [(0.62, 0.35), (0.78, 0.82)], "messi5.jpg": [(0.44, 0.45), (0.91, 0.66)]}
+BENZ, PCA_SON = {}, {}
+for ad in MODELLER:
+    m, ort, std = model_yukle(ad)
+    yama = m.patch_embed.patch_size[0]
+    boy = 32 * yama                                       # her modelde 32x32 yama ızgarası
+    satir = []
+    kayit_n = {}
+    kanca_n = m.blocks[-1].register_forward_hook(lambda mod, i, o: kayit_n.__setitem__("o", o))  # son LayerNorm öncesi
+    for r in RESIMLER:
+        im, x = goruntu(r, boy)
+        cls, Y = ozellik_vit(m, ort, std, x)
+        Y = Y[0]
+        cos_cls = F.cosine_similarity(cls, Y, dim=-1).mean().item()
+        kom, hep = komsu_fazlasi(Y, 32)
+        nr = kayit_n["o"][0, m.num_prefix_tokens:].float().norm(dim=-1)   # son LayerNorm öncesi yama normları (Darcet ve ark.)
+        satir.append((cos_cls, kom, hep, (nr.max() / nr.median()).item(), (nr &gt; 2 * nr.median()).sum().item()))
+        if r in REF:
+            Yn = F.normalize(Y, dim=-1)
+            for (py, px) in REF[r]:
+                k = int(py * 32) * 32 + int(px * 32)
+                BENZ[(ad, r, (py, px))] = (im, (Yn @ Yn[k]).view(32, 32).cpu().numpy())
+        # PCA (DINOv2 Şekil 1 ve 9): 1. bileşen ön plan, kalanlarda 3 bileşen -&gt; RGB
+        Yc = Y - Y.mean(0)
+        _, _, Vt = torch.linalg.svd(Yc, full_matrices=False)
+        p1 = (Yc @ Vt[0]).view(32, 32)
+        kenar = torch.cat([p1[0], p1[-1], p1[:, 0], p1[:, -1]])
+        if (kenar &gt; 0).float().mean() &gt; 0.5:              # işaret belirsiz: kenarın çoğu arka plan sayılır
+            p1 = -p1
+        on = (p1 &gt; 0).flatten()
+        Yo = Y[on] - Y[on].mean(0)
+        _, _, V2 = torch.linalg.svd(Yo, full_matrices=False)
+        rgb = torch.zeros(32 * 32, 3, device=dev)
+        P3 = Yo @ V2[:3].T
+        P3 = (P3 - P3.min(0).values) / (P3.max(0).values - P3.min(0).values)
+        rgb[on] = P3
+        PCA_SON[(ad, r)] = (im, rgb.view(32, 32, 3).cpu().numpy(), on.float().mean().item())
+    cc = np.mean([s[0] for s in satir])
+    kf_ = np.mean([s[1] - s[2] for s in satir])
+    kanca_n.remove()
+    nr_oran = np.mean([s_[3] for s_ in satir])
+    nr_say = [int(s_[4]) for s_ in satir]
+    on_pay = " ".join(f"{PCA_SON[(ad, r)][2]:.2f}" for r in RESIMLER)
+    print(f"{ad:&lt;21} girdi {boy}x{boy}: ort. cos(CLS, yama) {cc:.3f}; komşu fazlası {kf_:.3f}; "
+          f"ön plan payı (4 görüntü) {on_pay}")
+    print(f"{'':&lt;21} yama normu: en büyük / medyan (4 görüntü ort.) {nr_oran:.2f}; medyanın 2 katını aşan yama sayısı {nr_say}")
+    if ad in ["DINOv2 ViT-S/14 reg4", "DINOv3 ViT-S/16"]:
+        # DINOv3 §4.3: Gram öğretmeni 2x çözünürlükte çalışır, öznitelik haritası 2x küçültülür (bikübik)
+        for r in ["fruits.jpg", "messi5.jpg"]:
+            _, x1 = goruntu(r, boy)
+            _, x2 = goruntu(r, 2 * boy)
+            _, Y1 = ozellik_vit(m, ort, std, x1)
+            _, Y2 = ozellik_vit(m, ort, std, x2)
+            Y2k = F.interpolate(Y2[0].T.reshape(1, -1, 64, 64), size=(32, 32), mode="bicubic",
+                                align_corners=False)[0].reshape(Y2.shape[-1], -1).T
+            Lg = gram_kaybi(Y1[0], Y2k).item() / (32 * 32) ** 2
+            kom1, hep1 = komsu_fazlasi(Y1[0], 32)
+            kom2, hep2 = komsu_fazlasi(Y2k, 32)
+            print(f"   {r:&lt;12} Gram: L_Gram / P^2 (normal ile 2x+küçültme) {Lg:.4f}; komşu fazlası "
+                  f"normal {kom1 - hep1:.3f}, 2x+küçültme {kom2 - hep2:.3f}")
+            if r == "fruits.jpg" and ad == "DINOv3 ViT-S/16":
+                Yn = F.normalize(Y2k, dim=-1)
+                k = int(0.62 * 32) * 32 + int(0.35 * 32)
+                BENZ[("DINOv3 2x+küçültme", r, (0.62, 0.35))] = (None, (Yn @ Yn[k]).view(32, 32).cpu().numpy())
+    del m
+    torch.cuda.empty_cache()
+
+sutun = list(MODELLER) + ["DINOv3 2x+küçültme"]
+satirlar = [("fruits.jpg", (0.62, 0.35)), ("fruits.jpg", (0.78, 0.82)), ("messi5.jpg", (0.44, 0.45)),
+            ("messi5.jpg", (0.91, 0.66))]
+fig, ax = plt.subplots(4, 7, figsize=(15, 8.8))
+for ri, (r, (py, px)) in enumerate(satirlar):
+    im = BENZ[("DINO ViT-S/16", r, (py, px))][0]
+    ax[ri, 0].imshow(im)
+    ax[ri, 0].plot(px * im.shape[1], py * im.shape[0], "c+", ms=14, mew=2.5)
+    for ci, ad in enumerate(sutun):
+        anahtar = (ad, r, (py, px))
+        if anahtar in BENZ:
+            ax[ri, ci + 1].imshow(BENZ[anahtar][1], cmap="viridis", vmin=-0.2, vmax=1)
+            ax[ri, ci + 1].plot(px * 32 - 0.5, py * 32 - 0.5, "r+", ms=10, mew=2)
+        else:
+            ax[ri, ci + 1].axis("off")
+        if ri == 0:
+            ax[ri, ci + 1].set_title(ad, fontsize=8)
+    for a in ax[ri]:
+        a.set_xticks([])
+        a.set_yticks([])
+fig.suptitle("Referans yamanın (+) bütün yamalarla kosinüs benzerliği, 32x32 ızgara", fontsize=10)
+fig.tight_layout()
+fig.savefig(CIKTI / "0013_benzerlik.png", dpi=95)
+plt.close(fig)
+
+pca_mod = ["DINO ViT-S/16", "DINOv2 ViT-S/14 reg4", "DINOv3 ViT-S/16", "denetimli ViT-S/16"]
+fig, ax = plt.subplots(5, 4, figsize=(10, 12.5))
+for ci, r in enumerate(RESIMLER):
+    ax[0, ci].imshow(PCA_SON[(pca_mod[0], r)][0])
+    ax[0, ci].set_title(r, fontsize=9)
+    for ri, ad in enumerate(pca_mod, 1):
+        ax[ri, ci].imshow(PCA_SON[(ad, r)][1], interpolation="nearest")
+        if ci == 0:
+            ax[ri, ci].set_ylabel(ad, fontsize=9)
+for a in ax.flat:
+    a.set_xticks([])
+    a.set_yticks([])
+fig.suptitle("PCA renklendirme: 1. bileşen &gt; 0 ön plan; ön planda 3 bileşen -&gt; RGB", fontsize=10)
+fig.tight_layout()
+fig.savefig(CIKTI / "0013_pca.png", dpi=90)
+plt.close(fig)
+
+# ---------------------------------------------------------------------------
+baslik("6. Doğrusal yoklama: CIFAR-10 sınıflandırma ve mozaik bölütleme")
+g_np = np.random.default_rng(1)
+i_y_egt = g_np.choice(50000, 5000, replace=False)
+i_y_tst = g_np.choice(10000, 2000, replace=False)
+Ytr_img = torch.tensor(egitim.data[i_y_egt]).permute(0, 3, 1, 2)
+Yte_img = torch.tensor(test.data[i_y_tst]).permute(0, 3, 1, 2)
+y_y_tr = torch.tensor(np.array(egitim.targets)[i_y_egt]).to(dev)
+y_y_te = torch.tensor(np.array(test.targets)[i_y_tst]).to(dev)
+# mozaik: 4 CIFAR görüntüsü 2x2, her biri 112x112 -&gt; 224x224; yama etiketi = çeyreğin sınıfı
+N_MOZ_EGT, N_MOZ_TST = 2000, 500
+i_m_egt = g_np.choice(50000, 4 * N_MOZ_EGT, replace=False)
+i_m_tst = g_np.choice(10000, 4 * N_MOZ_TST, replace=False)
+
+
+def mozaik(veri, hedef, idx):
+    x = torch.tensor(veri[idx]).permute(0, 3, 1, 2).view(-1, 4, 3, 32, 32)
+    y = torch.tensor(np.array(hedef)[idx]).view(-1, 4)
+    return x, y
+
+
+Mtr_img, Mtr_y = mozaik(egitim.data, egitim.targets, i_m_egt)
+Mte_img, Mte_y = mozaik(test.data, test.targets, i_m_tst)
+
+
+def buyut(x8, boy):                                       # uint8 (n,3,32,32) -&gt; [0,1] (n,3,boy,boy)
+    return F.interpolate(x8.to(dev).float().div(255), size=(boy, boy), mode="bicubic",
+                         align_corners=False).clamp(0, 1)
+
+
+@torch.no_grad()
+def cls_ozellik(m, ort, std, X8, n=250):
+    a, b = [], []
+    for i in range(0, len(X8), n):
+        cls, Y = ozellik_vit(m, ort, std, buyut(X8[i:i + n], 224))
+        a.append(cls)
+        b.append(torch.cat([cls, Y.mean(1)], 1))
+    return torch.cat(a), torch.cat(b)
+
+
+@torch.no_grad()
+def mozaik_ozellik(m, ort, std, M8, n=100):
+    out = []
+    for i in range(0, len(M8), n):
+        q = M8[i:i + n]
+        k = q.shape[0]
+        parca = buyut(q.reshape(-1, 3, 32, 32), 112).view(k, 4, 3, 112, 112)
+        ust = torch.cat([parca[:, 0], parca[:, 1]], dim=3)
+        alt = torch.cat([parca[:, 2], parca[:, 3]], dim=3)
+        _, Y = ozellik_vit(m, ort, std, torch.cat([ust, alt], dim=2))
+        out.append(Y.half())
+    return torch.cat(out)                                 # (n, g*g, D)
+
+
+def mozaik_etiket(y4, g):
+    h = g // 2
+    ust = torch.cat([y4[:, 0, None, None].expand(-1, h, h), y4[:, 1, None, None].expand(-1, h, h)], 2)
+    alt = torch.cat([y4[:, 2, None, None].expand(-1, h, h), y4[:, 3, None, None].expand(-1, h, h)], 2)
+    return torch.cat([ust, alt], 1).reshape(len(y4), g * g).to(dev)
+
+
+def dogrusal_yoklama(Xa, ya, Xb, yb, adim=500, lr=1e-2, wd=1e-3, batch=None, epoch=None):
+    tohum(0)
+    mu, sd = Xa.float().mean(0), Xa.float().std(0) + 1e-6
+    lin = nn.Linear(Xa.shape[1], 10).to(dev)
+    opt = torch.optim.AdamW(lin.parameters(), lr=lr, weight_decay=wd)
+    if batch is None:
+        Xn = (Xa.float() - mu) / sd
+        for _ in range(adim):
+            L = F.cross_entropy(lin(Xn), ya)
+            opt.zero_grad()
+            L.backward()
+            opt.step()
+    else:
+        for _ in range(epoch):
+            perm = torch.randperm(len(Xa), device=dev)
+            for i in range(0, len(Xa), batch):
+                q = perm[i:i + batch]
+                L = F.cross_entropy(lin((Xa[q].float() - mu) / sd), ya[q])
+                opt.zero_grad()
+                L.backward()
+                opt.step()
+    with torch.no_grad():
+        tah = torch.cat([lin((Xb[i:i + 65536].float() - mu) / sd).argmax(1) for i in range(0, len(Xb), 65536)])
+    return tah
+
+
+def miou(tah, y):
+    iou = []
+    for c_ in range(10):
+        a, b = tah == c_, y == c_
+        iou.append((a &amp; b).sum().item() / max((a | b).sum().item(), 1))
+    return float(np.mean(iou))
+
+
+TABLO = []
+f_toy_tr = ozellik_cnn(TOY_OGRT.f, Ytr_img.to(dev).float().div(255))
+f_toy_te = ozellik_cnn(TOY_OGRT.f, Yte_img.to(dev).float().div(255))
+tah = dogrusal_yoklama(f_toy_tr, y_y_tr, f_toy_te, y_y_te)
+TABLO.append(("küçük DINO CNN (Bölüm 3)", (tah == y_y_te).float().mean().item(), float("nan"),
+              knn(f_toy_tr, y_y_tr, f_toy_te, y_y_te), float("nan"), float("nan")))
+for ad in MODELLER:
+    t0 = time.time()
+    m, ort, std = model_yukle(ad)
+    ctr, btr = cls_ozellik(m, ort, std, Ytr_img)
+    cte, bte = cls_ozellik(m, ort, std, Yte_img)
+    a_cls = (dogrusal_yoklama(ctr, y_y_tr, cte, y_y_te) == y_y_te).float().mean().item()
+    a_bir = (dogrusal_yoklama(btr, y_y_tr, bte, y_y_te) == y_y_te).float().mean().item()
+    a_knn = knn(ctr, y_y_tr, cte, y_y_te)
+    Ztr = mozaik_ozellik(m, ort, std, Mtr_img)
+    Zte = mozaik_ozellik(m, ort, std, Mte_img)
+    g = int(round(Ztr.shape[1] ** 0.5))
+    Ltr, Lte = mozaik_etiket(Mtr_y, g), mozaik_etiket(Mte_y, g)
+    tah = dogrusal_yoklama(Ztr.reshape(-1, Ztr.shape[-1]), Ltr.flatten(), Zte.reshape(-1, Zte.shape[-1]),
+                           Lte.flatten(), batch=4096, epoch=5, lr=3e-3)
+    TABLO.append((ad, a_cls, a_bir, a_knn, (tah == Lte.flatten()).float().mean().item(), miou(tah, Lte.flatten())))
+    print(f"{ad:&lt;21} yama ızgarası {g}x{g}; süre {time.time() - t0:.0f} s")
+    del m, Ztr, Zte
+    torch.cuda.empty_cache()
+print(f"\n{'model':&lt;26}{'CLS doğ.':&gt;9}{'CLS+ort.':&gt;9}{'k-NN':&gt;7}{'mozaik yama doğ.':&gt;18}{'mozaik mIoU':&gt;13}")
+for ad, a, b, k_, pa, mi in TABLO:
+    print(f"{ad:&lt;26}{a:&gt;9.3f}{b:&gt;9.3f}{k_:&gt;7.3f}{pa:&gt;18.3f}{mi:&gt;13.3f}")
+print("şans düzeyi: doğruluk 0.100")
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 3.6))
+adlar = [t[0] for t in TABLO[1:]]
+yy = np.arange(len(adlar))
+ax[0].barh(yy - 0.2, [t[1] for t in TABLO[1:]], 0.4, label="CLS doğrusal")
+ax[0].barh(yy + 0.2, [t[3] for t in TABLO[1:]], 0.4, label="CLS k-NN")
+ax[0].set_title("CIFAR-10 (5000 eğitim, 2000 test), dondurulmuş")
+ax[1].barh(yy, [t[5] for t in TABLO[1:]], 0.5, color="C2")
+ax[1].set_title("mozaik bölütleme, yama başına doğrusal: mIoU")
+for a in ax:
+    a.set_yticks(yy)
+    a.set_yticklabels(adlar, fontsize=8)
+    a.set_xlim(0, 1)
+    a.invert_yaxis()
+ax[0].legend(fontsize=8, loc="lower right")
+fig.tight_layout()
+fig.savefig(CIKTI / "0013_yoklama.png", dpi=110)
+plt.close(fig)
+
+if dev.type == "cuda":
+    print(f"\ntepe GPU belleği {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+print(f"toplam süre {time.time() - t_bas:.0f} s")</code></pre>
+  <p><strong>Çıktı</strong> (bu makinede, GPU kilidi beklemesi hariç yaklaşık 4,5 dakika; <code>cikti/0013_cikti.txt</code> dosyasından birebir):</p>
+<pre class="cikti">torch 2.15.0+cu132, torchvision 0.29.2+cu132, timm 1.0.31, GPU: NVIDIA GeForce RTX 5070 Ti
+
+=== 1. Elle örnekler (float64) ===
+(g_t - c)/tau_t = (2.0000, 2.0000, 0.0000)   P_t = (0.4683, 0.4683, 0.0634)
+g_s/tau_s = (1.0000, 0.0000, 1.0000)   P_s = (0.4223, 0.1554, 0.4223)
+H(P_t, P_s) = 1.3303   h(P_t) = 0.8854   KL(P_t||P_s) = 0.4449   h + KL = 1.3303
+analitik gradyan (P_s - P_t)/tau_s = (-0.0920, -0.6259, 0.7179)   autograd = (-0.0920, -0.6259, 0.7179)
+merkezli, tau_t = 1.0 : P_t = (0.3837, 0.3837, 0.2327)  entropi 1.0744
+merkezli, tau_t = 0.25: P_t = (0.4683, 0.4683, 0.0634)  entropi 0.8854
+merkezli, tau_t = 0.04: P_t = (0.5000, 0.5000, 0.0000)  entropi 0.6932
+merkezsiz, tau_t = 0.25: P_t = (0.8668, 0.1173, 0.0159)  entropi 0.4411   (ln 3 = 1.0986)
+merkez güncellemesi m = 0.9: batch ortalaması (0.5000, 1.0000, 0.2500) -&gt; c = (0.5000, 0.1000, 0.0250)
+softmax (satır normalleştirme): (0.8000, 0.2000, 0.7500, 0.2500, 0.3333, 0.6667)  prototip payları (0.6278, 0.3722)
+SK yineleme 1: P = (0.6667, 0.3333, 0.6000, 0.4000, 0.2000, 0.8000)  prototip payları (0.4889, 0.5111)  satır toplamları (1.00, 1.00, 1.00)
+SK yineleme 2: P = (0.6765, 0.3235, 0.6106, 0.3894, 0.2072, 0.7928)  prototip payları (0.4981, 0.5019)  satır toplamları (1.00, 1.00, 1.00)
+SK yineleme 3: P = (0.6781, 0.3219, 0.6124, 0.3876, 0.2085, 0.7915)  prototip payları (0.4997, 0.5003)  satır toplamları (1.00, 1.00, 1.00)
+KoLeo 0, 90, 180 derece: en yakın uzaklıklar (1.4142, 1.4142, 1.4142)  L_koleo = -0.3466
+KoLeo 0, 45, 180 derece: en yakın uzaklıklar (0.7654, 0.7654, 1.8478)  L_koleo = -0.0264
+Gram: Xs Xs^T = (1.0000, 0.6000, 0.6000, 1.0000)  Xg Xg^T = (1.0000, 0.0000, 0.0000, 1.0000)  L_Gram = 0.7200
+Gram: Xs R ile L_Gram(Xs R, Xg) = 0.7200  L_Gram(Xs R, Xs) = 0.0000  ||Xs R - Xs||_F = 2.0000
+
+=== 2. DINO kaybı sıfırdan ve denetimler ===
+çift sayısı 2*(V-1) = 10; vektörel 23.9600764547  döngülü 23.9600764547  fark 1.1e-14
+analitik gradyan ile autograd max fark: 8.3e-17
+öğretmen çıkışının gradyanı: None  (durdurulmuş gradyan)
+merkez: güncelleme sonrası c - (0.9 c0 + 0.1 ort(t)) max fark 5.6e-17
+iBOT kaybı: vektörel 26.6732652053  döngülü 26.6732652053  maskeli yama oranı 0.412
+softmax       : satır toplamı sapması 4.2e-07; prototip payı x K: en küçük 0.000, en büyük 9.964
+SK 1 yineleme : satır toplamı sapması 2.4e-07; prototip payı x K: en küçük 0.410, en büyük 1.589
+SK 3 yineleme : satır toplamı sapması 3.0e-07; prototip payı x K: en küçük 0.643, en büyük 1.084
+Gram değişmezliği (P=196, d=384): ||XQ - X||_F = 394.98, L_Gram(XQ, X) = 4.8e-28
+KoLeo: en yakın çift (39, 42) uzaklık 0.9891; -0.01*gradyan adımından sonra 0.9896
+
+=== 3. CIFAR-10'da kısa DINO eğitimi: çöküş deneyi ===
+veri: 10000 eğitim, 2000 test; batch 256, 30 epoch (1170 adım), 2 küresel 32x32 + 4 yerel 16x16 kırpım, K = 1024, tau_s = 0.1
+rastgele ilklendirilmiş omurga k-NN (k=20): 0.344
+[merkezleme + keskinleştirme] süre 63 s; k-NN öğretmen 0.347, öğrenci 0.378
+   epoch  1: kayıp 6.560  h(P_t) 6.318  KL 0.234  max_k ort(P_t) 0.013
+   epoch  5: kayıp 6.785  h(P_t) 6.638  KL 0.127  max_k ort(P_t) 0.006
+   epoch 10: kayıp 6.742  h(P_t) 6.624  KL 0.091  max_k ort(P_t) 0.006
+   epoch 20: kayıp 6.604  h(P_t) 6.449  KL 0.112  max_k ort(P_t) 0.008
+   epoch 30: kayıp 6.562  h(P_t) 6.403  KL 0.109  max_k ort(P_t) 0.008
+[yalnız keskinleştirme] süre 56 s; k-NN öğretmen 0.369, öğrenci 0.374
+   epoch  1: kayıp 3.706  h(P_t) 3.395  KL 0.306  max_k ort(P_t) 0.210
+   epoch  5: kayıp 0.019  h(P_t) 0.016  KL 0.002  max_k ort(P_t) 0.997
+   epoch 10: kayıp 0.001  h(P_t) 0.000  KL 0.000  max_k ort(P_t) 1.000
+   epoch 20: kayıp 0.000  h(P_t) 0.000  KL 0.000  max_k ort(P_t) 1.000
+   epoch 30: kayıp 0.000  h(P_t) 0.000  KL 0.000  max_k ort(P_t) 1.000
+[yalnız merkezleme] süre 77 s; k-NN öğretmen 0.354, öğrenci 0.352
+   epoch  1: kayıp 6.905  h(P_t) 6.817  KL 0.086  max_k ort(P_t) 0.003
+   epoch  5: kayıp 6.930  h(P_t) 6.928  KL 0.002  max_k ort(P_t) 0.001
+   epoch 10: kayıp 6.931  h(P_t) 6.930  KL 0.000  max_k ort(P_t) 0.001
+   epoch 20: kayıp 6.931  h(P_t) 6.931  KL 0.000  max_k ort(P_t) 0.001
+   epoch 30: kayıp 6.931  h(P_t) 6.931  KL 0.000  max_k ort(P_t) 0.001
+ln K = 6.931; düzgün dağılımda max_k ort(P_t) = 1/K = 0.0010
+
+=== 4. DINO dikkat haritaları: CLS sorgusu, son katman ===
+DINO ViT-S/16       fruits.jpg    %60 kütle maskesi: alan payı (baş ort.) 0.254, tutulan kütle 0.601; normalize entropi 0.937
+DINO ViT-S/16       messi5.jpg    %60 kütle maskesi: alan payı (baş ort.) 0.229, tutulan kütle 0.601; normalize entropi 0.921
+DINO ViT-S/16       baboon.jpg    %60 kütle maskesi: alan payı (baş ort.) 0.288, tutulan kütle 0.601; normalize entropi 0.950
+DINO ViT-S/16       building.jpg  %60 kütle maskesi: alan payı (baş ort.) 0.338, tutulan kütle 0.601; normalize entropi 0.966
+denetimli ViT-S/16  fruits.jpg    %60 kütle maskesi: alan payı (baş ort.) 0.142, tutulan kütle 0.605; normalize entropi 0.833
+denetimli ViT-S/16  messi5.jpg    %60 kütle maskesi: alan payı (baş ort.) 0.040, tutulan kütle 0.604; normalize entropi 0.718
+denetimli ViT-S/16  baboon.jpg    %60 kütle maskesi: alan payı (baş ort.) 0.066, tutulan kütle 0.617; normalize entropi 0.680
+denetimli ViT-S/16  building.jpg  %60 kütle maskesi: alan payı (baş ort.) 0.095, tutulan kütle 0.611; normalize entropi 0.749
+
+=== 5. Dondurulmuş yama öznitelikleri: benzerlik, PCA, CLS-yama kosinüsü, Gram ===
+timm ve HF facebook/dinov2-small, girdi 518x518: en büyük mutlak fark 0.00e+00; yama başına en küçük kosinüs 1.0000
+timm ve HF facebook/dinov2-small, girdi 224x224: en büyük mutlak fark 3.21e+00; yama başına en küçük kosinüs 0.9289
+denetimli ViT-S/16    girdi 512x512: ort. cos(CLS, yama) 0.549; komşu fazlası 0.195; ön plan payı (4 görüntü) 0.51 0.49 0.51 0.59
+                      yama normu: en büyük / medyan (4 görüntü ort.) 4.41; medyanın 2 katını aşan yama sayısı [13, 17, 12, 10]
+DINO ViT-S/16         girdi 512x512: ort. cos(CLS, yama) 0.008; komşu fazlası 0.503; ön plan payı (4 görüntü) 0.48 0.44 0.45 0.55
+                      yama normu: en büyük / medyan (4 görüntü ort.) 1.57; medyanın 2 katını aşan yama sayısı [0, 0, 0, 0]
+DINOv2 ViT-S/14       girdi 448x448: ort. cos(CLS, yama) 0.346; komşu fazlası 0.443; ön plan payı (4 görüntü) 0.53 0.46 0.50 0.50
+                      yama normu: en büyük / medyan (4 görüntü ort.) 1.24; medyanın 2 katını aşan yama sayısı [0, 0, 0, 0]
+DINOv2 ViT-S/14 reg4  girdi 448x448: ort. cos(CLS, yama) 0.419; komşu fazlası 0.396; ön plan payı (4 görüntü) 0.55 0.45 0.48 0.48
+                      yama normu: en büyük / medyan (4 görüntü ort.) 1.23; medyanın 2 katını aşan yama sayısı [0, 0, 0, 0]
+   fruits.jpg   Gram: L_Gram / P^2 (normal ile 2x+küçültme) 0.0074; komşu fazlası normal 0.390, 2x+küçültme 0.383
+   messi5.jpg   Gram: L_Gram / P^2 (normal ile 2x+küçültme) 0.0094; komşu fazlası normal 0.393, 2x+küçültme 0.412
+DINOv3 ViT-S/16       girdi 512x512: ort. cos(CLS, yama) 0.315; komşu fazlası 0.401; ön plan payı (4 görüntü) 0.55 0.37 0.44 0.48
+                      yama normu: en büyük / medyan (4 görüntü ort.) 1.13; medyanın 2 katını aşan yama sayısı [0, 0, 0, 0]
+   fruits.jpg   Gram: L_Gram / P^2 (normal ile 2x+küçültme) 0.0027; komşu fazlası normal 0.406, 2x+küçültme 0.402
+   messi5.jpg   Gram: L_Gram / P^2 (normal ile 2x+küçültme) 0.0013; komşu fazlası normal 0.369, 2x+küçültme 0.373
+
+=== 6. Doğrusal yoklama: CIFAR-10 sınıflandırma ve mozaik bölütleme ===
+denetimli ViT-S/16    yama ızgarası 14x14; süre 9 s
+DINO ViT-S/16         yama ızgarası 14x14; süre 9 s
+DINOv2 ViT-S/14       yama ızgarası 16x16; süre 11 s
+DINOv2 ViT-S/14 reg4  yama ızgarası 16x16; süre 11 s
+DINOv3 ViT-S/16       yama ızgarası 14x14; süre 11 s
+
+model                      CLS doğ. CLS+ort.   k-NN  mozaik yama doğ.  mozaik mIoU
+küçük DINO CNN (Bölüm 3)      0.523      nan  0.354               nan          nan
+denetimli ViT-S/16            0.948    0.953  0.956             0.584        0.415
+DINO ViT-S/16                 0.916    0.920  0.916             0.550        0.382
+DINOv2 ViT-S/14               0.963    0.959  0.960             0.758        0.612
+DINOv2 ViT-S/14 reg4          0.959    0.964  0.961             0.773        0.633
+DINOv3 ViT-S/16               0.944    0.944  0.951             0.758        0.615
+şans düzeyi: doğruluk 0.100
+
+tepe GPU belleği 3.40 GiB
+toplam süre 260 s</pre>
+
+  <h3>Çıktıyı okumak</h3>
+  <ul>
+    <li><strong>Bölüm 1-2: türetmeler tutuyor.</strong> Elle sayılar çıktıyla aynı. Vektörel DINO kaybı \(23{,}9600764547\), döngülü tanım aynı (fark \(10^{-14}\)). Analitik gradyan \((P_s - P_t)/\tau_s\) ile otomatik türev farkı \(8{,}3\times10^{-17}\). SK: softmax'ta bir prototip beklenen payın \(9{,}964\) katını alır, 0,000 katına inenler vardır; SK 3 yinelemede aralık \(0{,}643\)-\(1{,}084\). \(d = 384\) boyutta \(\|XQ - X\|_F = 394{,}98\) iken \(\mathcal{L}_{\mathrm{Gram}} = 4{,}8\times10^{-28}\). KoLeo gradyan adımı en yakın çiftin uzaklığını \(0{,}9891\)'den \(0{,}9896\)'ya çıkarır (küçük ama doğru yönde).</li>
+    <li><strong>Bölüm 3: çöküş türleri yeniden üretildi (Şekil 2, 4).</strong> Merkezleme ve keskinleştirme birlikte: \(h(P_t) = 6{,}403\) (\(\ln K = 6{,}931\) altında), \(D_{\mathrm{KL}} = 0{,}109\), en büyük pay \(0{,}008\). Yalnız keskinleştirme: epoch 5'te \(h = 0{,}016\), en büyük pay \(0{,}997\); epoch 10'dan sonra kayıp 0,000. Yalnız merkezleme: \(h \to 6{,}931 = \ln K\), KL \(\to 0\). Makalenin Şekil 7'siyle aynı iki sonuç (\(h \to 0\) ve \(h \to \ln K\)). <strong>Sınır:</strong> bu küçük eğitim temsil kalitesini göstermez. Rastgele ilklendirilmiş omurga k-NN doğruluğu \(0{,}344\); sağlıklı DINO öğretmeni \(0{,}347\), çöken varyantlar \(0{,}369\) ve \(0{,}354\). Farklar tek tohumlu ve 0,03 içinde; yorumlama. (Doğrusal yoklamada sağlıklı model \(0{,}523\).) Deney çöküşün ölçüsünü ve nedenini doğrular; 10 000 görüntü ve 30 epoch DINO'nun \(77{,}0\)'lık ImageNet sonucuna yaklaşmaz.</li>
+    <li><strong>Bölüm 3: öğretmen öğrenciden iyi mi?</strong> DINO makalesinde EMA öğretmen eğitim boyunca öğrenciden iyidir. Bizde sağlıklı varyantta k-NN öğrenci \(0{,}378\), öğretmen \(0{,}347\): kısa eğitimde öğretmen geride kalır. Olası neden: \(\lambda = 0{,}99\)'da öğretmen son yaklaşık 100 adımın ortalamasıdır ve eğitim yalnız 1170 adımdır; öğretmen eski, daha az eğitilmiş ağırlıkları taşır. Bu açıklamayı ayrıca sınamadık.</li>
+  </ul>
+
+  <figure>
+  <img src="../kod/cikti/0013_cokus.png" alt="Üç varyant için epoch'a göre öğretmen entropisi, KL ve en baskın boyut payı" style="max-width:100%;height:auto">
+  <figcaption>Şekil 4. CIFAR-10'da küçük DINO, üç varyant (30 epoch). Sol: öğretmen entropisi \(h(P_t)\); yalnız keskinleştirme 0'a (tek boyut), yalnız merkezleme \(\ln K\)'ye (düzgün) iner; ikisi birlikte aralarında kalır. Orta: \(D_{\mathrm{KL}}(P_t\|P_s)\); çöken iki varyantta sıfıra gider. Sağ: batch ortalama dağılımında en büyük boyutun payı (log ölçek); tek boyut çöküşünde 1'e çıkar.</figcaption>
+  </figure>
+
+  <ul>
+    <li><strong>Bölüm 4: dikkat (Şekil 5).</strong> DINO ViT-S/16'da CLS dikkati \(\%60\) kütle maskesi için görüntü alanının \(0{,}229\)-\(0{,}338\)'ini kaplar; denetimli ViT-S/16'da \(0{,}040\)-\(0{,}142\). Sayı dikkatin ne kadar dağınık olduğunu söyler, kalitesini söylemez. Şekle bakınca: <code>messi5.jpg</code>'de DINO başları oyuncunun silüetini, bacakları ve topu izler (baş 5 gövde ve uzuvlar, baş 4 uzanmış uzuv). Denetimli modelde dikkat birkaç yalıtılmış parlak yamaya toplanır: bunlar büyük olasılıkla aykırı yüksek norm yamalardır (Bölüm 5'te ölçülür). <code>fruits.jpg</code>'de DINO başlarının çoğu portakal ya da limon yerine sol kenara (kivi ve görüntü kenarı) yönelir: makalenin Şekil 3-4'ündeki temiz nesne haritaları bu görüntüde ve bu çözünürlükte çıkmadı. Dikkat haritasından nesne bölütlemesi elde edilebilir ama garanti değildir.</li>
+  </ul>
+
+  <figure>
+  <img src="../kod/cikti/0013_dino_dikkat.png" alt="DINO ve denetimli ViT-S/16'nın son blokta CLS belirtecinin yamalara dikkati, fruits ve messi5 görüntülerinde, altı baş" style="max-width:100%;height:auto">
+  <figcaption>Şekil 5. Son blok, CLS sorgusunun 28×28 yamaya dikkati (448×448 girdi), baş başına. Satırlar: DINO ve denetimli ViT-S/16, iki görüntü. Denetimli modelde yalıtılmış parlak yamalar görülür; bunlar nesne dışı aykırı belirteçlerdir. DINO'da <code>messi5</code>'te dikkat silüeti izler; <code>fruits</code>'ta sol kenara kayar.</figcaption>
+  </figure>
+
+  <ul>
+    <li><strong>Bölüm 5: HF denetimi ve yama normu.</strong> Eğitim ızgarası 518×518'de timm ve resmî Hugging Face <code>facebook/dinov2-small</code> çıktıları birebir aynıdır (en büyük mutlak fark 0, yama başına en küçük kosinüs 1,0000). 224×224'te fark vardır (en büyük mutlak fark 3,21; en küçük kosinüs 0,9289): konum gömmesinin ara değerlemesi iki kütüphanede farklıdır. Ağırlık aynıdır; fark çözünürlükten gelir (Hata 7).</li>
+    <li><strong>Bölüm 5: yama normu (kayıt belirteçleri).</strong> Son LayerNorm'dan önce yama normunun en büyüğü ÷ medyanı (4 görüntü ortalaması, 512×512): denetimli \(4{,}41\) (medyanın 2 katını aşan yama sayısı 13, 17, 12, 10; yani 1024 yamanın yaklaşık %1-2'si), DINO \(1{,}57\) (0), DINOv2 \(1{,}24\) (0), DINOv2 reg4 \(1{,}23\) (0), DINOv3 \(1{,}13\) (0). Aykırı yüksek norm yamalar denetimli ViT-S'de açıkça vardır ve Şekil 5'teki yalıtılmış parlak yamalarla uyumludur. DINOv2 ViT-S/14'te kayıtlı (\(1{,}23\)) ve kayıtsız (\(1{,}24\)) sürüm aynıdır: kayıtların etkisini bu küçük modelde ölçemedik. DINOv3 makalesi kayıtların yama normlarını kararlı tuttuğunu büyük modellerde bildirir (§4.1).</li>
+    <li><strong>Bölüm 5: CLS-yama kosinüsü ve yerellik.</strong> Ortalama \(\cos(\text{CLS}, \text{yama})\): denetimli \(0{,}549\), DINO \(0{,}008\), DINOv2 \(0{,}346\), DINOv2 reg4 \(0{,}419\), DINOv3 \(0{,}315\). DINOv3 makalesinde bu değerin <em>aynı eğitimin içinde</em> artması yoğun başarımın düştüğünü gösterir (§4.1). Modeller arası karşılaştırmada böyle bir sıralama kurma: farklı veri, farklı tarif. Nitekim DINO'nun değeri en düşüktür ama mozaik mIoU'su en yüksek değildir (\(0{,}382\)). \(\Delta\) "komşu fazlası": denetimli \(0{,}195\), DINO \(0{,}503\), DINOv2 \(0{,}443\), reg4 \(0{,}396\), DINOv3 \(0{,}401\). Bu ölçü DINO'yu öne koyar, çünkü DINO'nun tüm çiftlerdeki ortalama benzerliği düşüktür; Şekil 6'daki görsel sıralamayla (DINOv3 ve DINOv2 daha pürüzsüz) örtüşmez. Ölçünün sınırı budur; tek başına kullanma.</li>
+    <li><strong>Bölüm 5: yüksek çözünürlüklü Gram.</strong> Görüntüyü 2 kat büyütüp öznitelik haritasını bikübik 2 kat küçültünce yamalar arası benzerlik yapısı ne kadar değişiyor? \(\mathcal{L}_{\mathrm{Gram}}/P^2\) (\(P = 1024\)): DINOv2 reg4 için \(0{,}0074\) (<code>fruits</code>) ve \(0{,}0094\) (<code>messi5</code>); DINOv3 için \(0{,}0027\) ve \(0{,}0013\). DINOv3'te benzerlik yapısı çözünürlük değişiminde \(2{,}7\)-\(7{,}2\) kat daha kararlı. DINOv3 Gram anchoring'iyle bu kararlılığı hedefler (§4.3). Sınır: iki görüntü, tek tohum; ViT-S DINOv3, 7B öğretmenden damıtılmıştır ve damıtmada Gram uygulanmaz (§5.2); kararlılık öğretmenden gelir.</li>
+  </ul>
+
+  <figure>
+  <img src="../kod/cikti/0013_benzerlik.png" alt="Referans yamanın bütün yamalarla kosinüs benzerliği: denetimli, DINO, DINOv2, DINOv2 reg4, DINOv3 ve DINOv3 iki kat çözünürlük sonrası küçültülmüş, fruits ve messi5 görüntülerinde" style="max-width:100%;height:auto">
+  <figcaption>Şekil 6. Referans yamanın (+) 32×32 ızgaradaki bütün yamalarla kosinüs benzerliği. Denetimli model gürültülü ve nesne dışı yamaları da parlatır. DINO keskin, DINOv2 ve DINOv3 pürüzsüz ve nesneye hizalıdır. Sağ üst: DINOv3 için 2× çözünürlük ve bikübik küçültmeyle (Gram öğretmeninin yolu) hesaplanan harita; çıplak haritayla neredeyse aynı.</figcaption>
+  </figure>
+
+  <figure>
+  <img src="../kod/cikti/0013_pca.png" alt="PCA renklendirme: dört görüntü, dört model; ilk bileşen pozitif olan yamalarda üç bileşen RGB" style="max-width:100%;height:auto">
+  <figcaption>Şekil 7. PCA renklendirme (DINOv2 Ek, "PCA of patch features"). İlk bileşen \(&gt; 0\) olan yamalar ön plan sayılır (işaret kenarın çoğunluğuna göre seçildi; bu yüzden her modelde ön plan payı yaklaşık 0,5'tir ve kalite göstergesi değildir). Ön planda ikinci PCA'nın ilk üç bileşeni RGB'dir. Denetimli modelde gürültülü yamalar ve aykırı renkli noktalar vardır; DINOv2 ve DINOv3'te ön plan nesne biçimini izler ve renkler nesnenin bölgelerine göre pürüzsüz bölünür (DINOv3'te en pürüzsüz).</figcaption>
+  </figure>
+
+  <ul>
+    <li><strong>Bölüm 6: doğrusal yoklama (Şekil 8).</strong> CIFAR-10 (5000 eğitim, 2000 test; görüntüler 224'e bikübik büyütüldü), CLS doğrusal doğruluğu: denetimli \(0{,}948\), DINO \(0{,}916\), DINOv2 \(0{,}963\), DINOv2 reg4 \(0{,}959\), DINOv3 \(0{,}944\); k-NN neredeyse aynı sırada. Mozaik bölütleme (yama başına doğrusal sınıflandırıcı, 4 CIFAR görüntüsü 2×2) mIoU: denetimli \(0{,}415\), DINO \(0{,}382\), DINOv2 \(0{,}612\), reg4 \(0{,}633\), DINOv3 \(0{,}615\). <strong>Okuma:</strong> CLS doğruluğu denetimli ve DINOv2 için yakındır (\(0{,}948\) ve \(0{,}963\)); mozaikte fark \(0{,}415\) ve \(0{,}612\). Sınıflandırma doğruluğu yoğun kaliteyi öngörmez. Denetimli model ImageNet-21k etiketleriyle eğitildiği için CIFAR sınıflarına zaten yakındır; DINO'nun \(0{,}916\)'sı ImageNet-1k, DINOv2'nin \(0{,}963\)'ü çok daha büyük ve düzenli veriyle açıklanabilir ama bu deney veri ve tarifi ayırmaz. Küçük DINO CNN'imiz (Bölüm 3) CLS yoklamada \(0{,}523\) verir; bu rakam çöküşsüz ama kısa eğitimin işaretidir, kıyas değildir.</li>
+  </ul>
+
+  <figure>
+  <img src="../kod/cikti/0013_yoklama.png" alt="Sol: CIFAR-10 doğrusal ve k-NN doğruluğu, sağ: mozaik bölütleme mIoU, beş dondurulmuş model" style="max-width:100%;height:auto">
+  <figcaption>Şekil 8. Dondurulmuş ViT-S omurgalarıyla doğrusal yoklama. Sol: CIFAR-10 (5000 eğitim, 2000 test) CLS doğrusal ve k-NN. Sağ: 2×2 CIFAR mozaiğinde yama başına doğrusal bölütleme, mIoU. Sınıflandırmada modeller yakındır; yoğun görevde DINOv2 ve DINOv3 öne geçer. Tek tohum, tek bölünme; 0,01-0,02 farklar anlamlı sayılmaz.</figcaption>
+  </figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Kayıp 0'a indi diye eğitimin iyi gittiğini sanmak</span>Belirti: kayıp birkaç epoch'ta 0,000 olur, öznitelikler her girdide aynıdır, k-NN şansa yakındır. Neden: tek boyut çöküşünde \(P_t\) one-hot, \(P_s\) onu kusursuz taklit eder; kayıp \(h(P_t) = 0\)'a eşittir (Bölüm 3: yalnız keskinleştirme, epoch 10'da 0,001). Düzeltme: her epoch \(h(P_t)\), \(D_{\mathrm{KL}}\) ve \(\max_k \overline{P_t}^{(k)}\) kaydet; \(h \approx 0\) ya da \(h \approx \ln K\) ve KL \(\approx 0\) görürsen dur. Kaybın kendisi çöküşte "mükemmel" görünür.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Öğretmene gradyan akıtmak ya da öğretmeni her adımda öğrenciyle eşitlemek</span>Belirti: eğitim yakınsamaz ya da çabuk çöker. Neden: öğretmen de gradyan alırsa iki ağ aynı sabit çıkışa birlikte kayabilir; \(\lambda = 0\) (kopya) DINO §5.2'de yakınsamaz. Düzeltme: <code>t = t_cikti.detach()</code>, <code>ogretmen.requires_grad_(False)</code>, \(\theta_t \leftarrow \lambda\theta_t + (1-\lambda)\theta_s\) ve \(\lambda \to 1\). Test: bu dersin kodu \(\partial\mathcal{L}/\partial g_t\)'nin <code>None</code> olduğunu doğrular.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Aynı görünüm çiftini kayba katmak ya da yerel kırpımı öğretmene vermek</span>Belirti: kayıp ilk adımlarda çok düşük; öğrenci kopyalıyor. Ya da: eğitim yavaşlar ve "yerelden küresele" etkisi kaybolur. Neden: Denklem 3'te \(x' \neq x\) koşulu vardır; aynı görünümün öğretmen ve öğrenci çıkışları arasında kayıp artırılacak bir bilgi yoktur. Öğretmen yerel kırpımı da görürse hem maliyet artar hem öğrencinin görevi (küçük yamadan bütünü tahmin) ortadan kalkar. Düzeltme: <code>if j == i: continue</code>; öğretmene yalnız iki küresel kırpım ver.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Tek bir dikkat haritasını "nesneyi bulur" kanıtı saymak</span>Belirti: denetimli ViT'de de parlak yamalar görürsün ya da DINO haritası bir görüntüde kenara kayar (Şekil 5, <code>fruits.jpg</code>). Neden: denetimli ViT-S'de son LayerNorm'dan önce yama normunun en büyüğü medyanın \(4{,}41\) katıdır ve 10-17 yama medyanın 2 katını aşar; dikkat bu aykırı yamalara toplanır, nesneye değil. "Kütle maskesi alan payı" nesne doğruluğunu ölçmez. Düzeltme: birçok görüntüde, gerçek maskeyle Jaccard benzerliği ölç (DINO Şekil 4, PASCAL VOC); kayıt belirteçli bir model dene.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Yama özniteliğinde ön ek belirteçlerini yama saymak, ya da girdi boyutunu yama kenarının katına ayarlamamak</span>Belirti: <code>reshape</code> hatası (DINOv2 reg4 için \(256 + 5\) belirteç, \(16\times16\) ızgara beklenir), ya da harita bir yama kayık çıkar. Neden: ViT çıkışının başında CLS ve kayıtlar vardır. DINOv2'de yama 14'tür; 450 piksel girdi 32 yama değil 32,14 yama demektir. Düzeltme: <code>o[:, model.num_prefix_tokens:]</code>; boyutu \(14 \times g\) (448, 518) ya da \(16 \times g\) (512) seç; ortalama ve standart sapmayı <code>pretrained_cfg</code>'den al (bu dersteki dört model aynı normalleştirmeyi kullanmaz).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Sınıflandırma doğruluğundan yoğun kaliteyi çıkarmak</span>Belirti: CLS doğrusal yoklaması iyi olan model bölütlemede kötüdür. Neden: CLS bütün görüntüyü özetler; yama belirteçlerinin yerel tutarlılığı ayrı bir özelliktir. Bu derste denetimli ViT-S CLS'te \(0{,}948\), mozaik bölütlemede \(0{,}415\) mIoU verir; DINOv2 \(0{,}963\) ve \(0{,}612\). DINOv3'te aynı eğitim içinde CLS iyileşirken bölütleme düşer (§4.1). Düzeltme: görevin kendisinin ölçüsünü kullan: yama başına doğrusal yoklama, benzerlik haritası.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: HF ve timm ağırlıklarını farklı çözünürlükte karşılaştırıp "ağırlıklar farklı" sanmak</span>Belirti: aynı DINOv2 ağırlığı iki kütüphanede farklı çıktı verir. Neden: konum gömmesi 518 girdide yerel ızgaradır (\(37\times37\)); başka çözünürlükte ara değerlenir ve kütüphaneler ara değerlemeyi farklı yapar. Bu derste 518×518'de fark 0 (kosinüs 1,0000), 224×224'te 3,21 (en küçük yama kosinüsü 0,9289) (Bölüm 5). Düzeltme: eşdeğerliği eğitim ızgarasında sına; sonra çözünürlüğü ve ara değerleme kipini tek bir kütüphanede sabitle.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. DINO'da merkezlemeyi bırakıp yalnız keskinleştirmeyi çıkarırsan (yani \(\tau_t\) büyük, merkez var) çöküş nasıl görünür?</p>
+    <button>\(h(P_t) \to 0\), tek boyut baskın, en büyük pay 1'e gider</button>
+    <button>\(h(P_t) \to \ln K\), \(D_{\mathrm{KL}} \to 0\), düzgün dağılım</button>
+    <button>Çöküş olmaz; keskinleştirme gereksizdir</button>
+    <button>Gradyan patlar, kayıp NaN olur</button>
+    <p class="aciklama">Doğru: merkezleme tek boyutun üstünlüğünü bastırır ama çıkışı düzgüne iter; keskinleştirme olmadığı için bunu dengeleyen kuvvet yoktur. Bölüm 3'te "yalnız merkezleme" varyantı \(h = 6{,}931 = \ln 1024\), KL \(= 0{,}000\) verir (Şekil 2, 4; DINO §5.3). Birinci seçenek tersi durumdur (merkezleme yok, keskinleştirme var).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Bir görüntüden 2 küresel ve 6 yerel kırpım üretildi (\(V = 8\)). Öğretmen yalnız küresel kırpımları görür. DINO kaybında kaç \((x, x')\) çifti toplanır?</p>
+    <button>8</button>
+    <button>12</button>
+    <button>14</button>
+    <button>16</button>
+    <p class="aciklama">Doğru: her küresel \(x\) için \(x' \neq x\) olan \(V - 1 = 7\) görünüm vardır; iki küresel için \(2 \times 7 = 14\) (Bölüm 2). 16, \(x' = x\) çiftlerini de sayardı; 12 yalnız yerel görünümleri sayardı (6 × 2).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Sinkhorn-Knopp merkezlemesi (DINOv2) bitince hangi garanti vardır?</p>
+    <button>Her örnek ayrı bir prototipe atanır</button>
+    <button>Öğretmen dağılımının entropisi \(\ln K\) olur</button>
+    <button>\(D_{\mathrm{KL}}(P_t\|P_s) = 0\) olur</button>
+    <button>Her örneğin dağılımı olasılıktır (toplam 1) ve prototiplerin batch toplam payları eşitlenmeye yaklaşır</button>
+    <p class="aciklama">Doğru: son adım sütun normalleştirmesidir (her örneğin dağılımı toplam 1), prototip payları 3 yinelemede \(1/K\)'ya yakınsar (Örnek 2: \((0{,}4997;\ 0{,}5003)\)). Örnekler yine farklı dağılımlar alabilir (seçenek 1 değil); entropi \(\ln K\) olmaz; KL öğrenciyle ilgilidir ve SK öğretmeni normalize eder.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Öğrencinin bütün yama özniteliklerini dikgen bir \(Q\) ile döndürdün: \(X_S \to X_S Q\). Gram kaybı \(\mathcal{L}_{\mathrm{Gram}}(X_S, X_G)\) ne olur?</p>
+    <button>Değişmez: \((X_SQ)(X_SQ)^\top = X_S X_S^\top\)</button>
+    <button>Sıfır olur</button>
+    <button>Artar, çünkü öznitelikler öğretmenden uzaklaştı</button>
+    <button>Q'nun determinantına bağlıdır</button>
+    <p class="aciklama">Doğru: \(X_S Q Q^\top X_S^\top = X_S X_S^\top\). Kayıp öznitelikleri değil, yamalar arası benzerlik yapısını ölçer; döndürme bu yapıyı değiştirmez. Sıfır olmaz (Örnek 4: \(0{,}72\) kalır); sıfır olması için yapının hedefle aynı olması gerekir. Kod bölüm 2: \(\|XQ - X\|_F = 395\) iken \(\mathcal{L}_{\mathrm{Gram}}(XQ, X) = 4{,}8\times10^{-28}\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. DINOv3'ün ViT-7B eğitiminde CLS ile ImageNet doğrusal yoklama eğitim boyunca artıyor, ama doğrusal bölütleme yaklaşık 200 bin yinelemeden sonra düşüyor. DINOv3'ün tanısı ve çözümü hangisidir?</p>
+    <button>Aykırı yüksek norm yamalar; çözüm kayıt belirteci eklemek</button>
+    <button>Yama düzeyi tutarsızlık (CLS-yama kosinüsü artar, benzerlik haritaları bozulur); çözüm yama benzerlik yapısını erken bir Gram öğretmenine bağlamak</button>
+    <button>Aşırı öğrenme; çözüm ağırlık sönümünü artırmak</button>
+    <button>KoLeo ağırlığı küçük; çözüm 0,1'i 1'e çıkarmak</button>
+    <p class="aciklama">Doğru (DINOv3 §4.1-4.2). Makale yama bozulmalarının Darcet ve ark.'nın yüksek norm aykırı yamalarından farklı olduğunu söyler: kayıtlar zaten vardır ve yama normları kararlıdır. Bozulan şey CLS belirteciyle yama çıkışları arasındaki kosinüsün artması ve benzerlik haritalarının gürültülenmesidir. Çözüm \(\mathcal{L}_{\mathrm{Gram}}\) ve 10 bin yinelemede bir güncellenen erken Gram öğretmenidir. Seçenek 3 ve 4 makalede önerilen çözümler değildir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle DINO kaybı.</strong> \(K = 3\), \(g_t = (0{,}6;\ 0{,}2;\ 0)\), \(c = (0{,}2;\ 0;\ 0)\), \(\tau_t = 0{,}2\). Öğrenci için \(g_s/\tau_s = (0;\ 1;\ 0)\), \(\tau_s = 0{,}5\). \(P_t\), \(P_s\), \(H\), \(h(P_t)\), \(D_{\mathrm{KL}}\) ve \(g_s\)'ye göre gradyanı elle bul; kodla doğrula.
+      <details><summary>Cevap</summary>
+      <p>\((g_t - c)/\tau_t = (2;\ 1;\ 0)\); \(e^{(\cdot)} = (7{,}3891;\ 2{,}7183;\ 1)\), toplam \(11{,}1074\); \(P_t = (0{,}6652;\ 0{,}2447;\ 0{,}0900)\). \(e^{g_s/\tau_s} = (1;\ 2{,}7183;\ 1)\), toplam \(4{,}7183\); \(P_s = (0{,}2119;\ 0{,}5761;\ 0{,}2119)\); \(\ln P_s = (-1{,}5514;\ -0{,}5514;\ -1{,}5514)\). \(H = 0{,}6652\cdot1{,}5514 + 0{,}2447\cdot0{,}5514 + 0{,}0900\cdot1{,}5514 = 1{,}3065\) (kod \(1{,}3067\), yuvarlama). \(h(P_t) = 0{,}8324\); \(D_{\mathrm{KL}} = 0{,}4743\). Gradyan \((P_s - P_t)/0{,}5 = (-0{,}9066;\ 0{,}6628;\ 0{,}2438)\); toplamı 0.</p>
+<pre><code>import torch, torch.nn.functional as F
+gt, c = torch.tensor([0.6, 0.2, 0.0]).double(), torch.tensor([0.2, 0.0, 0.0]).double()
+Pt = F.softmax((gt - c) / 0.2, 0)
+gs = torch.tensor([0.0, 0.5, 0.0]).double().requires_grad_(True)   # gs / 0.5 = (0, 1, 0)
+Ps = F.softmax(gs / 0.5, 0)
+H = -(Pt * Ps.log()).sum(); H.backward()
+h = -(Pt * Pt.log()).sum()
+print(Pt, Ps, H.item(), h.item(), (H - h).item(), gs.grad)
+# H = 1.3067, h = 0.8324, KL = 0.4743, grad = (-0.9066, 0.6628, 0.2438)</code></pre></details></li>
+    <li><strong>KoLeo ile yayılım.</strong> Birim çemberde dört nokta: A açıları \(0^\circ, 90^\circ, 180^\circ, 270^\circ\); B açıları \(0^\circ, 90^\circ, 180^\circ, 200^\circ\); C açıları \(0^\circ, 10^\circ, 180^\circ, 190^\circ\). Her biri için \(\mathcal{L}_{\mathrm{koleo}}\) değerini elle bul ve sırala. Kaybı en düşük yapan şey nedir?
+      <details><summary>Cevap</summary>
+      <p>A: dört en yakın uzaklık \(\sqrt2 = 1{,}4142\); \(\mathcal{L} = -\ln1{,}4142 = -0{,}3466\). B: \(0^\circ\) ve \(90^\circ\) için \(1{,}4142\); \(180^\circ\) ve \(200^\circ\) birbirine \(2\sin10^\circ = 0{,}3473\); \(\mathcal{L} = -(2\ln1{,}4142 + 2\ln0{,}3473)/4 = -(0{,}6931 - 2{,}1150)/4 = 0{,}3555\). C: iki çift de \(2\sin5^\circ = 0{,}1743\) uzaklıkta; hepsi \(0{,}1743\); \(\mathcal{L} = -\ln0{,}1743 = 1{,}7469\). Sıra A \(&lt;\) B \(&lt;\) C. En düşük kayıp, her noktanın en yakın komşusunun en uzak olduğu düzgün yerleşimdedir; KoLeo yalnız en yakın komşuya baktığı için iki sıkışık çift (C) en çok cezalanır.</p>
+<pre><code>import math, torch, torch.nn.functional as F
+def koleo(aci):
+    a = torch.tensor(aci).double() * math.pi / 180
+    X = F.normalize(torch.stack([a.cos(), a.sin()], 1), dim=-1)
+    D = torch.cdist(X, X) + torch.diag(torch.full((len(X),), float("inf")).double())
+    return -D.min(1).values.log().mean().item()
+print([round(koleo(a), 4) for a in ([0, 90, 180, 270], [0, 90, 180, 200], [0, 10, 180, 190])])
+# [-0.3466, 0.3555, 1.7469]</code></pre></details></li>
+    <li><strong>Çoklu kırpımın maliyeti.</strong> ViT-S/16'da 224×224 görünüm 196, 96×96 görünüm 36 yama verir. (a) \(2\times224^2\) ile \(2\times224^2 + 6\times96^2\) için öğrenci belirteç sayısı oranını bul. (b) Öğretmen yalnız 2 küresel kırpımı görür ve ileri geçiş yapar; öğrenci ileri+geri geçiş yapar (öğrenci maliyetini belirteç başına 3 birim, öğretmeni 1 birim al). Toplam maliyet oranını bul ve DINO Tablo 8'deki ölçülen süre (15,3 → 20,3 saat) ve bellek (9,3 → 12,9 GB) oranlarıyla karşılaştır. (c) Doğruluk kazancı nedir?
+      <details><summary>Cevap</summary>
+      <p>(a) \(392\) ve \(2\cdot196 + 6\cdot36 = 608\) belirteç; oran \(1{,}55\). (b) Taban: \(392\cdot3 + 392 = 1568\); çoklu kırpım: \(608\cdot3 + 392 = 2216\); oran \(1{,}41\). Ölçülen süre oranı \(20{,}3/15{,}3 = 1{,}33\), bellek oranı \(12{,}9/9{,}3 = 1{,}39\). Birinci derece model süreyi biraz fazla, belleği yaklaşık doğru tahmin eder; GPU'da küçük diziler verimsizdir ve kırpımlar paralel işlenir. (c) \(\%67{,}8 \to \%73{,}8\): \(+6{,}0\) puan; yaklaşık %33 daha uzun süreye karşılık. Makale ayrıca \(2\times224^2\) ile 300 epoch'un 46 saatte \(\%72{,}5\) verdiğini, \(2\times224^2 + 10\times96^2\) ile \(\%74{,}6\)'nın 24 saatte (100 epoch) geldiğini yazar: yerel kırpım daha uzun eğitimden ucuzdur (DINO §5.4).</p>
+<pre><code>a = 2 * 196; b = 2 * 196 + 6 * 36
+print(a, b, b / a, (3 * b + 392) / (3 * a + 392), 20.3 / 15.3, 12.9 / 9.3)
+# 392 608 1.551 1.413 1.327 1.387</code></pre></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2104.14294">Caron ve ark. 2021 — Emerging Properties in Self-Supervised Vision Transformers</a> (arXiv 2104.14294). §3.1 öz-damıtma, Denklem 1-4, Şekil 2, Algoritma 1 (s. 3-4); "Teacher network", "Network architecture", "Avoiding collapse" (s. 4); §3.2 uygulama (s. 5); §4.2.2 öz-dikkat haritaları, Şekil 3-4 (s. 7-8); Tablo 2 (doğrusal ve k-NN); Tablo 6 (aktarım ince ayarı); §5.3 çöküş, Denklem 5, Şekil 7 (s. 9); §5.4 Tablo 8 (çoklu kırpım maliyeti); §5.5 Tablo 9 (batch boyu).</li>
+    <li><a href="https://arxiv.org/abs/2304.07193">Oquab ve ark. 2024 — DINOv2: Learning Robust Visual Features without Supervision</a> (arXiv 2304.07193). §3 veri işleme (LVD-142M); §4 ayırıcı öz-denetimli ön eğitim: DINO, iBOT, başların ayrılması, Sinkhorn-Knopp, KoLeo, çözünürlük uyarlaması (s. 5-6); §5 verimli uygulama ve damıtma (s. 6-7); §6.1 Tablo 1; §6.4 Tablo 3 (KoLeo ve MIM); §6.5 damıtma; Tablo 5 (ImageNet ince ayarı); Ek: "Dense Recognition Tasks" (s. 15), "PCA of patch features" (s. 17), B.1 (s. 29), Tablo 15 (LVD-142M bileşimi).</li>
+    <li><a href="https://arxiv.org/abs/2508.10104">Siméoni ve ark. 2025 — DINOv3</a> (arXiv 2508.10104). §3.1 veri, §3.2 öğrenme hedefi ve eniyileme, Denklem 1, Tablo 2 (s. 8-10); §4.1 yama tutarlılığı kaybı, Şekil 5-6 (s. 11); §4.2 Gram anchoring, Denklem 2-3, Şekil 7-8 (s. 12-13); §4.3 yüksek çözünürlüklü öznitelik, Şekil 9-10 (s. 13-14); §5.1 yüksek çözünürlük uyarlaması; §5.2 damıtma, çoklu öğrenci damıtma, Şekil 12.</li>
+    <li><a href="https://udlbook.github.io/udlbook/">Prince — Understanding Deep Learning</a> (MIT Press 2023; PDF sürümü 2026-09-02). Öz-denetimli öğrenme ve kontrastif ile üretken ayrımı: Ders 0012'deki gönderme (§9.3.7).</li>
+    <li>Adla anılan, bu aşamaya indirilmeyen çalışmalar: Hinton ve ark. (bilgi damıtma); Caron ve ark. 2020 (SwAV, Sinkhorn-Knopp); Zhou ve ark. 2022 (iBOT); Sablayrolles ve ark. 2019 (KoLeo); Darcet ve ark. 2024 (kayıt belirteçleri); Su ve ark. 2024 (RoPE); Vo ve ark. 2024 (hiyerarşik k-means düzenleme). Sayfa ve denklem numarası verilmedi; ilgili ayrıntılar DINOv2 ve DINOv3 makalelerinden aktarıldı.</li>
+    <li>Model kartları: <code>timm/vit_small_patch16_224.dino</code>, <code>timm/vit_small_patch14_dinov2.lvd142m</code>, <code>timm/vit_small_patch14_reg4_dinov2.lvd142m</code>, <code>timm/vit_small_patch16_dinov3.lvd1689m</code>, <code>facebook/dinov2-small</code> (Hugging Face). <code>timm</code> 1.0.31: <code>VisionTransformer.num_prefix_tokens</code>, <code>forward_features</code>.</li>
+  </ul>
+  <p class="kutu"><strong>Yazı fikri.</strong> "Kayıp sıfıra indi ama model hiçbir şey öğrenmedi": DINO'nun çöküşünü üç satırlık bir grafikle (Şekil 4) anlat. İstersen kendi iki görüntünde dondurulmuş DINOv2 ile PCA haritası çıkar. Takıldığın adımı not al ve sor: "Ders 13, şu adımı anlamadım". Bölüm 4'ün \(dh/d\beta = -\beta\mathrm{Var}(z)\) türetmesini ve Bölüm 8'in döndürmeye değişmezlik adımını kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0012-maskeli-otokodlayici-mae.html">← Maskeli otokodlayıcı: MAE</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0014-tespit-degerlendirme-iou-nms-map.html">Tespit değerlendirmesi: IoU, NMS, mAP →</a>
+</nav>
+
+</main>
+</body>
+</html>

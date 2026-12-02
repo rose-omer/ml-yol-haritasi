@@ -1,0 +1,1273 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 12 — Maskeli otokodlayıcı: MAE</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0011-kontrastif-ogrenme-simclr.html">← Kontrastif öğrenme: SimCLR ve MoCo</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0013-dino-dinov2-dinov3.html">Öz-damıtma: DINO, DINOv2, DINOv3 →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 4 · Ders 12 / 41</p>
+  <h1>Maskeli otokodlayıcı: MAE</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> maskeli görüntü modellemenin dildeki maskeli modellemeden neden farklı kurulduğunu artıklık üzerinden açıklarsın; rastgele maskelemeyi <code>argsort</code> hilesiyle sıfırdan yazar, ters permütasyonun neden <code>argsort(ids_shuffle)</code> olduğunu ispatlarsın; asimetrik kodlayıcı-çözücüyü kurar, çözücüde konum gömmesi olmazsa bütün maske belirteçlerinin aynı tahmini verdiğini gösterirsin; kaybı yalnız maskeli yamalarda ve yama başına normalleştirilmiş piksel hedefiyle hesaplarsın; hesap tasarrufunu belirteç sayısından türetip ViT-L için makalenin 3,3 katını bulursun; maske oranı deneyini ve doğrusal yoklama ile ince ayar farkını kendi küçük MAE'nde ölçersin; MAE'nin SAM'de kodlayıcı olarak ve videoda tüp maskelemeyle nasıl kullanıldığını bilirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: <a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a> (ViT, konum gömmesi, blok FLOP'u), <a href="0011-kontrastif-ogrenme-simclr.html">Ders 0011</a> (kontrastif öğrenme) ve <a href="../../asama-1/lessons/0003-pca-ozdeger-ve-varyans.html">Aşama 1, Ders 0003</a> (PCA). Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>): Bir ViT bloğunun ileri geçiş FLOP'u \(n\) belirteç ve \(D\) genişlikte nedir? Hangi terim belirteç sayısıyla karesel büyür?</summary>
+  <p>\(24nD^2 + 4n^2D\). İlk terim izdüşümler ve MLP'dir (\(qkv\): \(6nD^2\), çıkış izdüşümü \(2nD^2\), MLP \(16nD^2\)); \(n\) ile doğrusal büyür. İkinci terim \(QK^\top\) ve \(AV\) çarpımlarıdır; \(n^2\) ile büyür. Bu derste kodlayıcıya giren belirteç sayısını 4'te birine indireceğiz: ilk terim 4, ikinci terim 16 kat küçülür (Bölüm 8).</p></details>
+  <details><summary>Soru 2 (<a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>, Bölüm 3): Konum gömmesi olmayan bir transformer bloğuna \(Y\) dizisini ve onun satırları permüte edilmiş \(PY\) hâlini verirsen çıkışlar arasında ne ilişki olur?</summary>
+  <p>\(f(PY) = Pf(Y)\): blok sıra değişimine eşdeğişkendir (permutation equivariant). Satır satır işlemler (LayerNorm, MLP, izdüşümler) permütasyonla değişir; dikkat \(\mathrm{softmax}(PQK^\top P^\top)PV = P\,\mathrm{softmax}(QK^\top)V\) verir. Bölüm 6'da bu önermeyi çözücüdeki maske belirteçlerine uygulayacağız.</p></details>
+  <details><summary>Soru 3 (<a href="0011-kontrastif-ogrenme-simclr.html">Ders 0011</a>): SimCLR'ın öğrenme sinyali nereden gelir? Veri artırma kaldırılırsa ne olur?</summary>
+  <p>Aynı görüntünün iki artırılmış görünümü pozitif çift, batch'teki öteki görüntüler negatiftir; NT-Xent pozitif çiftin benzerliğini artırır. Artırma yoksa iki görünüm aynıdır; model pozitifi kopyalamakla tanır ve anlamlı öznitelik öğrenmesi gerekmez. SimCLR bu yüzden artırma bileşimine çok duyarlıdır. MAE'nin bu bağımlılığı yoktur (Bölüm 11).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <ul>
+    <li><strong>Etiketsiz veriden güçlü omurga.</strong> Elinde etiketsiz milyonlarca kamera karesi, birkaç bin etiketli örnek varsa MAE ile ön eğitim yapılır; sonra az etiketle ince ayar yapılır. ViT-L'de bu, sıfırdan eğitime göre ImageNet'te 82,5'ten 84,9'a çıkar (MAE §4, temel çizgi).</li>
+    <li><strong>Hızlı ön eğitim.</strong> Kodlayıcı yalnız görünen yamaları işler. %75 maskeyle hesap 3,3 kat, duvar saati 2,8-4,1 kat azalır (MAE Tablo 1c, Tablo 2). Aynı GPU bütçesiyle daha büyük model eğitilir.</li>
+    <li><strong>Hazır modellerin içini anlamak.</strong> SAM'in görüntü kodlayıcısı MAE ile ön eğitilmiş ViT-H'dir; SAM 2'nin Hiera kodlayıcısı da MAE ile ön eğitilmiştir (Ders 0027). VideoMAE (Ders 0035) aynı fikri videoya taşır. Bu modellerin neden ince ayarda iyi, doğrusal yoklamada zayıf olduğunu bu ders açıklar.</li>
+    <li><strong>Değerlendirme tuzağı.</strong> Bir öz-denetimli modeli yalnız doğrusal yoklamayla değerlendirirsen MAE'yi yanlışlıkla zayıf bulursun. MAE ViT-L doğrusal yoklamada MoCo v3'ün gerisindedir, bir blok ince ayarla öne geçer (MAE Şekil 9). Hangi protokolle ölçtüğünü bilmen gerekir.</li>
+  </ul>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir fotoğrafın yamalarının dörtte üçünü sil. Geriye dağınık 49 yama kalır. Bir insan yine de "bu bir köpek, kafası sağ üstte, gövdesi aşağıda" der ve eksik yerleri kabaca doldurur. Bunu yapmak için nesnenin bütününü (gestalt) bilmek gerekir; komşu pikselleri uzatmak yetmez. MAE bu oyunu bir ağa oynatır.</p>
+  <p>Dil ile görüntü burada ayrılır. Bir cümleden %15 kelime silersen eksik kelimeyi bulmak zordur: her kelime çok bilgi taşır. Bir görüntüden %15 yama silersen eksik yamayı komşulardan ara değerlemeyle (interpolation) neredeyse bulursun: görüntü artıklıklıdır (redundant). Görev kolay olursa ağ anlam öğrenmez. MAE'nin cevabı basittir: çok yüksek oranda, %75 maskele.</p>
+  <p>Yüksek oranın ikinci bir kazancı vardır. Kodlayıcı silinen yamaları hiç görmez; yalnız görünen %25'i işler. Silinen yamaların yerini, kodlayıcıdan <em>sonra</em>, küçük bir çözücü doldurur. Büyük kodlayıcı dörtte bir belirteçle çalışır; bütün belirteçleri hafif çözücü işler. Ön eğitim bittiğinde çözücü atılır; kodlayıcı tam görüntüye uygulanır (MAE Şekil 1).</p>
+  <p>MAE iki aileye köprüdür. UDL öz-denetimli öğrenmeyi ikiye ayırır: verinin bir kısmını gizleyip tahmin ettiren <em>üretken</em> (generative) yöntemler ve örnek çiftlerini karşılaştıran <em>kontrastif</em> yöntemler (UDL §9.3.7, Şekil 9.12c). Ders 0011 ikinci aileydi; MAE birincidir. Ders 0013'teki DINO ikisinin arasında durur.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Görüntü \(x \in \mathbb{R}^{C\times H\times W}\), yama kenarı \(P\), yama sayısı \(N = HW/P^2\). \(i\). yamanın düzleştirilmiş pikselleri \(x_i \in \mathbb{R}^{P^2C}\). Maske oranı \(r\), görünür yama sayısı \(n_v = \lfloor N(1-r)\rfloor\), maskeli küme \(\mathcal{M}\), \(|\mathcal{M}| = N - n_v\); görünür küme \(\mathcal{V}\). Maske vektörü \(m \in \{0,1\}^N\), \(m_i = 1 \iff i \in \mathcal{M}\). Kodlayıcı genişliği \(D\), blok sayısı \(M\); çözücü genişliği \(D_d\), blok sayısı \(M_d\). Belirteçler satırdır (Ders 0008 ile aynı düzen). \(L\) kayıptır. CIFAR-10 kodunda \(C = 3\), \(P = 4\), \(N = 64\), \(r = 0{,}75\), \(n_v = 16\).</p>
+
+  <h3>1. Otokodlayıcı, gürültü giderici otokodlayıcı ve PCA</h3>
+  <p>Otokodlayıcı (autoencoder) iki fonksiyondur: kodlayıcı (encoder) \(z = g_\phi(x)\) girdiyi gizil bir temsile, çözücü (decoder) \(\hat x = h_\psi(z)\) temsili girdiye geri götürür. Kayıp yeniden yapılandırma hatasıdır:</p>
+  \[ L(\phi, \psi) = \frac{1}{N_{\text{örnek}}}\sum_{k} \big\lVert x^{(k)} - h_\psi\big(g_\phi(x^{(k)})\big)\big\rVert_2^2 . \]
+  <ol class="adim">
+    <li><strong>Darboğaz olmadan görev anlamsızdır.</strong> \(g\) ve \(h\) birim fonksiyon olursa kayıp 0'dır ve hiçbir şey öğrenilmez. Klasik çözüm \(z\)'yi dar tutmaktır (darboğaz, bottleneck).</li>
+    <li><strong>Doğrusal otokodlayıcı PCA'dır.</strong> \(g\) ve \(h\) doğrusal, \(z \in \mathbb{R}^k\) ise en iyi çözüm verinin ilk \(k\) temel bileşeninin gerdiği alt uzaya izdüşümdür (UDL §17 notlar, "Relation to other models", s. 345; PCA'nın türetmesi <a href="../../asama-1/lessons/0003-pca-ozdeger-ve-varyans.html">Aşama 1, Ders 0003</a>). Doğrusal olmayan otokodlayıcı PCA'nın genellemesidir.</li>
+    <li><strong>Gürültü giderici otokodlayıcı (denoising autoencoder, DAE).</strong> Girdiyi bozup \(\tilde x = c(x)\), özgün \(x\)'i hedefler: \(L = \lVert x - h(g(\tilde x))\rVert^2\). Darboğaz gerekmez; bozulma birim fonksiyonu yasaklar. MAE bir DAE'dir: bozulma "yamaları sil"dir (MAE §2, "Autoencoding").</li>
+    <li><strong>MAE'nin klasik DAE'den üç farkı.</strong> (a) Bozulma piksel gürültüsü değil, yama silmedir. (b) Kodlayıcı bozulmuş girdinin tamamını değil, yalnız görünen kısmını görür (asimetri, Bölüm 5). (c) Kayıp yalnız silinen kısımda hesaplanır (Bölüm 7). Klasik DAE kaybı bütün piksellerde hesaplar (MAE §3, dipnot 1).</li>
+  </ol>
+
+  <h3>2. Maskeli modelleme: dilde ve görüntüde</h3>
+  <p>BERT'in maskeli dil modellemesi (masked language modeling, MLM) konumların bir alt kümesini \(\mathcal{M}\) seçer (tipik \(p = \%15\)), bu konumlardaki belirteçleri özel bir <code>&lt;mask&gt;</code> belirteciyle değiştirir ve yalnız o konumlarda çapraz entropi hesaplar (D2L §11.4.2.2, denklem 11.10; UDL §12.6.1, Şekil 12.10):</p>
+  \[ L_{\text{MLM}}(\theta) = -\frac{1}{|\mathcal{M}|}\sum_{i\in\mathcal{M}} \ln P_\theta(x_i \mid \tilde x). \]
+  <p>Görüntüde aynı kalıp, sınıf olasılığı yerine piksel regresyonuyla yazılır (MAE §3, "Reconstruction target"):</p>
+  \[ L_{\text{MAE}} = \frac{1}{|\mathcal{M}|}\sum_{i\in\mathcal{M}} \frac{1}{P^2C}\,\big\lVert \hat x_i - t_i\big\rVert_2^2 , \]
+  <p>\(t_i\) hedeftir: ham piksel \(x_i\) ya da yama başına normalleştirilmiş \(x_i\) (Bölüm 7). Kalıp aynıdır; MAE §1 üç farkı sayar:</p>
+  <ol class="adim">
+    <li><strong>Mimari.</strong> Evrişim ağı düzenli ızgarada çalışır; "bu konum maskeli" belirtecini ya da konum gömmesini evrişime eklemek doğal değildir. ViT ile bu engel kalkar: yama bir belirteçtir, silinebilir (MAE §1 (i)).</li>
+    <li><strong>Bilgi yoğunluğu.</strong> Dil insan üretimi, anlamca yoğun bir sinyaldir; birkaç kelimeyi tahmin etmek dil anlayışı gerektirir. Görüntü doğal bir sinyaldir, uzamsal artıklığı yüksektir: eksik bir yama komşularından yüksek düzey anlayış olmadan kurtarılabilir (MAE §1 (ii)). Bu yüzden oran \(\%15\) değil \(\%75\)'tir (Bölüm 9).</li>
+    <li><strong>Çözücünün anlamsal düzeyi.</strong> BERT'in çözücüsü anlamca zengin kelimeleri tahmin eder; bir MLP yeter. MAE'nin çözücüsü pikselleri tahmin eder; çıktı tanıma görevinden daha düşük anlamsal düzeydedir. Çözücü tasarımı, gizil temsilin anlamsal düzeyini belirler (MAE §1 (iii), Tablo 1a).</li>
+    <li><strong>Veri verimliliği.</strong> UDL Şekil 12.10'un notu: BERT 7 belirteci işleyip kayba yalnız 2 terim ekler. MAE kodlayıcıda bu israfı yapmaz: maskeli belirteçleri kodlayıcıya hiç sokmaz (Bölüm 5).</li>
+  </ol>
+
+  <h3>3. Rastgele maskeleme ve <code>argsort</code> hilesi</h3>
+  <p>MAE yamaları yerine koymadan (without replacement), düzgün dağılımla seçer: her \(n_v\)-elemanlı alt küme eşit olasılıklıdır (MAE §3, "Masking"). Uygulama seyrek işlem gerektirmez; gürültüyü sıralar (MAE §3, "Simple implementation"; Dikkat notu: <code>ids_shuffle = argsort(noise)</code>, <code>ids_restore = argsort(ids_shuffle)</code>).</p>
+  <ol class="adim">
+    <li><strong>Gürültü.</strong> \(u_1, \dots, u_N \overset{\text{iid}}{\sim} \mathrm{U}(0,1)\). Sürekli dağılımda iki değerin eşit olma olasılığı 0'dır; sıralama tektir.</li>
+    <li><strong>Karıştırma.</strong> \(\sigma = \mathrm{argsort}(u)\): \(u_{\sigma(1)} &lt; u_{\sigma(2)} &lt; \dots &lt; u_{\sigma(N)}\). \(\sigma\) kodda <code>ids_shuffle</code>'dır.</li>
+    <li><strong>\(\sigma\) düzgün bir permütasyondur.</strong> Kural: iid değişkenler değiştirilebilirdir (exchangeable); \((u_{\pi(1)}, \dots, u_{\pi(N)})\) her \(\pi\) için \((u_1, \dots, u_N)\) ile aynı dağılımdadır. \(\sigma = \tau\) olayı "\(u_{\tau(1)} &lt; \dots &lt; u_{\tau(N)}\)" olayıdır. Değiştirilebilirlikle bu olasılık \(\tau\)'ya bağlı değildir. \(N!\) olay ayrık ve toplamları 1 olduğuna göre her biri \(1/N!\)'dir.</li>
+    <li><strong>İlk \(n_v\) eleman düzgün bir alt kümedir.</strong> Görünür küme \(\mathcal{V} = \{\sigma(1), \dots, \sigma(n_v)\}\). Belirli bir \(S\) (\(|S| = n_v\)) kümesini veren permütasyon sayısı \(n_v!\,(N-n_v)!\)'dir (\(S\)'nin elemanları ilk \(n_v\) yerde, kalanlar sonda, her biri kendi içinde herhangi sırada). Olasılık \(n_v!(N-n_v)!/N! = 1/\binom{N}{n_v}\). Bu tam olarak yerine koymadan düzgün örneklemedir.</li>
+    <li><strong>Her yamanın maskelenme olasılığı \(r\)'dir; merkez önyargısı yoktur.</strong> Simetriyle her yama \(\mathcal{V}\)'ye eşit olasılıkla girer: \(\Pr[i\in\mathcal{V}] = n_v/N\). Yani \(\Pr[m_i = 1] = (N-n_v)/N\); \(N = 64\), \(n_v = 16\) için tam \(0{,}75\). Konuma bağlı değildir. Makale bunu "merkezde daha çok maske" önyargısının olmaması diye vurgular (MAE §3). Kod bölüm 2 bunu 4096 örnekte ölçer.</li>
+    <li><strong>Neden <code>randperm</code> değil?</strong> Batch'te her örnek ayrı maske ister. <code>torch.rand(B, N).argsort(dim=1)</code> tek çağrıda \(B\) bağımsız permütasyon üretir; GPU'da döngü gerekmez.</li>
+  </ol>
+
+  <h3>4. Ters permütasyon ve geri sıralama</h3>
+  <p>Kodlayıcı belirteçleri karışık sırada işler. Çözücüye vermeden önce özgün sıraya dönmek gerekir. Önerme: \(\rho = \mathrm{argsort}(\sigma)\) ise \(\rho = \sigma^{-1}\), yani \(\sigma(\rho(i)) = i\) ve \(\rho(\sigma(j)) = j\).</p>
+  <ol class="adim">
+    <li><strong>\(\mathrm{argsort}\)'un tanımı.</strong> \(\rho = \mathrm{argsort}(\sigma)\), \(\sigma_{\rho(1)} &lt; \sigma_{\rho(2)} &lt; \dots\) olacak biçimde dizinlerdir. \(\sigma\)'nın değerleri tam olarak \(\{1, \dots, N\}\)'dir (permütasyon). Artan sıradaki \(i\). değer \(i\)'dir. Demek ki \(\sigma_{\rho(i)} = i\).</li>
+    <li><strong>Tersin tekliği.</strong> \(\sigma\circ\rho = \mathrm{id}\) ve \(\sigma\) birebir olduğuna göre \(\rho = \sigma^{-1}\); sonlu kümede sağ ters sol terstir: \(\rho\circ\sigma = \mathrm{id}\).</li>
+    <li><strong>Okunuşu.</strong> \(\rho(i)\) = "\(i\). yama karışık dizide kaçıncı sırada?" Karışık dizinin \(j\). elemanı \(\sigma(j)\). yamadır; \(i\). yamayı bulmak için \(j = \rho(i)\) konumuna bakılır.</li>
+    <li><strong>Geri sıralama.</strong> Kodlayıcı çıkışı karışık sıradaki ilk \(n_v\) belirteçtir: \(e_j\), \(j = 1..n_v\) (\(\sigma(j)\). yamanın temsili). Arkasına \(N - n_v\) kopya maske belirteci \(\mathbf{m}\) eklenir: \(\tilde y_j = e_j\) (\(j \le n_v\)), \(\tilde y_j = \mathbf{m}\) (\(j &gt; n_v\)). Bu dizi karışık sıradadır; \(j &gt; n_v\) konumları tam maskeli yamalara karşılık gelir. Özgün sıra: \(y_i = \tilde y_{\rho(i)}\). Kodda <code>torch.gather(z, 1, ids_restore)</code>. \(i \in \mathcal{V}\) ise \(\rho(i) \le n_v\) ve \(y_i = e_{\rho(i)}\), \(\sigma(\rho(i)) = i\). yamanın temsilidir: doğru yerdedir.</li>
+    <li><strong>Maske de aynı yolla.</strong> Karışık sırada \(\tilde m = (0, \dots, 0, 1, \dots, 1)\) (\(n_v\) sıfır). \(m_i = \tilde m_{\rho(i)}\) özgün sıradaki maskedir. Kodda <code>maske = gather(maske, 1, ids_restore)</code>.</li>
+  </ol>
+
+  <h3>5. Asimetrik kodlayıcı: yalnız görünen yamalar</h3>
+  <p>MAE kodlayıcısı standart bir ViT'dir (Ders 0008); farkı yalnız görünen yamalara uygulanmasıdır (MAE §3, "MAE encoder"):</p>
+  \[ h_i = x_iE + p_i \quad (i = 1..N), \qquad Z^{(0)} = \big[\,c + p_0;\ h_{\sigma(1)};\ \dots;\ h_{\sigma(n_v)}\,\big], \]
+  \[ Z^{(l)} = \mathrm{Blok}_l\big(Z^{(l-1)}\big),\ l = 1..M, \qquad Z = \mathrm{LN}\big(Z^{(M)}\big) \in \mathbb{R}^{(1+n_v)\times D}. \]
+  <ol class="adim">
+    <li><strong>Gömme önce, maske sonra.</strong> \(E \in \mathbb{R}^{P^2C\times D}\) yama gömmesi (\(P\times P\) adım \(P\) evrişim, Ders 0008 Bölüm 7), \(p_i\) konum gömmesi. Konum, seçimden <em>önce</em> eklenir. Böylece her görünür belirteç kendi konumunu taşır; karıştırma bilgiyi bozmaz (blok sıra değişimine eşdeğişkendir, Önce hatırla Soru 2).</li>
+    <li><strong>Sabit 2B sinüs-kosinüs konum gömmesi.</strong> MAE öğrenilen değil, sabit sinüs-kosinüs gömmesi kullanır (MAE Ek A.1). Bu derste \(D/2\) kanal yamanın satırını \(a\), \(D/2\) kanal sütununu \(b\) kodlar. Her yarıda \(\omega_k = 10000^{-k/(D/4)}\), \(k = 0..D/4-1\) ve \([\sin(a\omega_k), \cos(a\omega_k)]\). Kodda <code>sincos_2b</code>.</li>
+    <li><strong>Sınıf belirteci.</strong> MAE kodlayıcı girdisine yardımcı bir "kukla" belirteç ekler; yoklamada ve ince ayarda sınıf belirteci gibi kullanılır. Bu belirteç olmadan ortalama havuzlama da benzer çalışır (MAE Ek A.1). Bu ders CLS'i taşır, sınıflandırmada yama belirteçlerinin ortalamasını kullanır.</li>
+    <li><strong>Maske belirteci kodlayıcıda yoktur.</strong> Kodlayıcı hiçbir zaman "boş" belirteç görmez. Bunun iki kazancı var. (a) Hesap: \(1 + n_v\) belirteç (Bölüm 8). (b) Ön eğitim ile kullanım arasında boşluk kalmaz: kullanımda kodlayıcı hep gerçek yama görür. Maske belirteçlerini kodlayıcıya koymak doğrusal yoklamayı 73,5'ten 59,6'ya düşürür (MAE Tablo 1c, §4.1 "Mask token").</li>
+    <li><strong>Kullanımda maske yok.</strong> Ön eğitimden sonra kodlayıcı bütün \(N\) yamaya uygulanır (MAE Şekil 1 açıklaması). Kodda <code>kodla(x, oran=0)</code>; bu durumda karıştırma da yapılmaz.</li>
+  </ol>
+
+  <h3>6. Çözücü: maske belirteci ve konum gömmesi</h3>
+  <p>Çözücü girdisi bütün kümedir: kodlanmış görünür belirteçler ve maske belirteçleri (MAE §3, "MAE decoder"):</p>
+  \[ \tilde Z = ZW_d + \mathbf{1}b_d^\top \in \mathbb{R}^{(1+n_v)\times D_d}, \qquad Y^{(0)}_i = \begin{cases} \tilde Z_{1+\rho(i)} + q_i, &amp; i\in\mathcal{V} \\ \mathbf{m} + q_i, &amp; i\in\mathcal{M}\end{cases} \]
+  \[ Y = \mathrm{LN}\big(\mathrm{Blok}^d_{M_d}\circ\dots\circ\mathrm{Blok}^d_1\big(Y^{(0)}\big)\big), \qquad \hat x_i = Y_iW_p + b_p \in \mathbb{R}^{P^2C}. \]
+  <ol class="adim">
+    <li><strong>Genişlik uyumu.</strong> \(W_d \in \mathbb{R}^{D\times D_d}\) kodlayıcı genişliğini çözücü genişliğine indirir (MAE Ek A.1). CLS satırı da çözücüye girer, sonunda atılır.</li>
+    <li><strong>Maske belirteci.</strong> \(\mathbf{m} \in \mathbb{R}^{D_d}\) tek, paylaşılan, öğrenilen bir vektördür; "burada tahmin edilecek eksik bir yama var" der (MAE §3).</li>
+    <li><strong>Çözücü konum gömmesi \(q_i\) bütün belirteçlere eklenir.</strong> Bu olmadan maske belirteçleri resmin neresinde olduklarını bilemez (MAE §3). Bunu ispatlayalım.</li>
+    <li><strong>Önerme.</strong> \(q_i = 0\) ise bütün maskeli konumların çıkışları eşittir: \(\hat x_i = \hat x_j\), \(\forall i, j \in \mathcal{M}\). <em>İspat.</em> \(i, j \in \mathcal{M}\) için \(Y^{(0)}_i = Y^{(0)}_j = \mathbf{m}\). \(T\) bu iki satırı değiştiren permütasyon matrisi olsun; satırlar eşit olduğundan \(TY^{(0)} = Y^{(0)}\). Çözücünün her bloğu, LN ve satır satır doğrusal katman sıra değişimine eşdeğişkendir (Ders 0008 Bölüm 3); bileşkesi \(f\) de öyledir. \(f(Y^{(0)}) = f(TY^{(0)}) = Tf(Y^{(0)})\). Yani \(f(Y^{(0)})\)'ın \(i\). ve \(j\). satırı eşittir. \(\square\)</li>
+    <li><strong>Sonuç.</strong> Konumsuz çözücü 48 maskeli yamaya aynı yamayı çizer; kayıp en iyi ihtimalle "ortalama yama"ya iner. Kod bölüm 4 bunu ölçer: fark tam 0. Kodlayıcıdaki konum, görünür belirteçlerin içinde taşınır; maske belirteçlerinin konumunu yalnız \(q_i\) verir.</li>
+    <li><strong>Hafif çözücü.</strong> Çözücü yalnız ön eğitimde kullanılır; tasarımı kodlayıcıdan bağımsızdır. MAE'nin varsayılan çözücüsü 8 blok, 512 genişliktir; belirteç başına hesabı ViT-L kodlayıcının %9'udur (MAE §3 ve §4.1, Tablo 1a-b). Tek bloklu çözücü de ince ayarda 84,8 verir: bir blok, görünür belirteçlerden maske belirteçlerine bilgi taşımak için gereken en azdır (MAE §4.1).</li>
+  </ol>
+
+  <h3>7. Kayıp: yalnız maskeli yamalar ve normalleştirilmiş piksel hedefi</h3>
+  <p>Hedef yama başına normalleştirilir (MAE §3, "Reconstruction target"; Tablo 1d):</p>
+  \[ \mu_i = \frac{1}{P^2C}\sum_{k=1}^{P^2C} x_{ik}, \qquad s_i^2 = \frac{1}{P^2C-1}\sum_{k=1}^{P^2C}(x_{ik}-\mu_i)^2, \qquad t_i = \frac{x_i - \mu_i\mathbf{1}}{\sqrt{s_i^2 + \epsilon}}, \]
+  \[ L = \frac{\sum_{i=1}^{N} m_i\,\ell_i}{\sum_{i=1}^{N} m_i}, \qquad \ell_i = \frac{1}{P^2C}\lVert \hat x_i - t_i\rVert_2^2 . \]
+  <ol class="adim">
+    <li><strong>Payda maskeli sayısıdır.</strong> \(\sum_i m_i = |\mathcal{M}|\); \(L\) maskeli yamaların ortalama MSE'sidir. Batch'te pay ve payda bütün örnekler üzerinden toplanır; her örnekte \(|\mathcal{M}|\) aynı olduğundan bu, örnek ortalamalarının ortalamasına eşittir.</li>
+    <li><strong>Görünür yamaya gradyan 0'dır.</strong> Zincir kuralıyla \(\partial L/\partial \hat x_{ik} = m_i\cdot 2(\hat x_{ik} - t_{ik})/(P^2C\,|\mathcal{M}|)\). \(m_i = 0\) ise sıfır. Görünür konumların çıktısı eğitilmez; bu yüzden makalenin görsellerinde görünür yamalardaki çıktı daha kötüdür (MAE Şekil 2 dipnotu).</li>
+    <li><strong>Neden yalnız maskeli?</strong> Bütün piksellerde kayıp doğruluğu yaklaşık %0,5 düşürür; seçim sonuca dayanır (MAE §3, dipnot 1). Sezgi: görünür yamayı geri vermek kopyalamadır, bir şey öğretmez; kapasiteyi oraya harcamak gereksizdir.</li>
+    <li><strong>Normalleştirme yerel karşıtlığı artırır.</strong> \(t_i\) yamanın parlaklığından (\(\mu_i\)) ve karşıtlığından (\(s_i\)) bağımsızdır; yalnız desenini taşır. Koyu bir yama ile parlak bir yama aynı desene sahipse hedefleri aynıdır (Örnek 3). Makale: normalleştirilmiş hedef ince ayarı 84,9'dan 85,4'e, yoklamayı 73,5'ten 73,9'a çıkarır; PCA katsayılarına geçmek (yüksek frekansı atmak) düşürür. Sonuç: yüksek frekanslı bileşenler yararlıdır (MAE §4.1, Tablo 1d).</li>
+    <li><strong>\(\epsilon\) ve düz yama.</strong> Tek renkli yamada \(s_i^2 = 0\); \(\epsilon = 10^{-6}\) sıfıra bölmeyi önler ve hedef \(0\) olur. Bu derste varyans yansızdır (\(n-1\) paydalı, PyTorch <code>var</code> varsayılanı); bu yüzden normalleştirilmiş yamanın yansız varyansı 1, yanlı varyansı \((P^2C-1)/P^2C\)'dir.</li>
+    <li><strong>Görselleştirme.</strong> Çıktı \(t_i\) ölçeğindedir. Görüntüye çevirmek için \(\hat x_i\sqrt{s_i^2+\epsilon} + \mu_i\) gerekir; \(\mu_i, s_i\) maskeli yamanın gerçek istatistikleridir. Bu bir sızıntıdır: görseldeki parlaklık ve karşıtlık modelden değil, gerçek görüntüden gelir (Hata 4).</li>
+  </ol>
+
+  <h3>8. Hesap tasarrufunun belirteç sayısıyla hesaplanması</h3>
+  <p>Ders 0008'in blok formülü \(F_{\text{blok}}(n, D) = 24nD^2 + 4n^2D\)'dir (yalnız matris çarpımları, ileri geçiş). MAE'nin bir ileri geçişi beş parçadır:</p>
+  \[ F(r) = \underbrace{2N\,P^2C\,D}_{\text{yama gömme}} + \underbrace{M\,F_{\text{blok}}(n_e, D)}_{\text{kodlayıcı}} + \underbrace{2n_eDD_d}_{W_d} + \underbrace{M_d\,F_{\text{blok}}(N+1, D_d)}_{\text{çözücü}} + \underbrace{2N D_d P^2C}_{\text{tahmin başı}}, \]
+  <p>\(n_e = 1 + n_v\) (MAE) ya da \(n_e = 1 + N\) (maske belirteci kodlayıcıda). Yama gömme bütün \(N\) yamaya uygulanır, çünkü maskeleme gömmeden sonra yapılır.</p>
+  <ol class="adim">
+    <li><strong>Kodlayıcının iki terimi farklı küçülür.</strong> \(n_e \approx (1-r)N\) ile doğrusal terim \((1-r)\), karesel terim \((1-r)^2\) çarpanı alır. \(r = 0{,}75\): doğrusal 4 kat, karesel 16 kat küçülür.</li>
+    <li><strong>ViT-L/16, 224 piksel.</strong> \(N = 196\), \(D = 1024\), \(M = 24\); çözücü \(D_d = 512\), \(M_d = 8\) (MAE Tablo 1 varsayılanı). [M] kodlayıcıda: \(n_e = 197\). Bir blok \(24\cdot197\cdot1024^2 + 4\cdot197^2\cdot1024 = 4\,957\,667\,328 + 158\,961\,664 = 5\,116\,628\,992\); 24 blok \(122{,}80\) GFLOP.</li>
+    <li><strong>MAE: \(n_e = 1 + 49 = 50\).</strong> Bir blok \(24\cdot50\cdot1024^2 + 4\cdot50^2\cdot1024 = 1\,258\,291\,200 + 10\,240\,000 = 1\,268\,531\,200\); 24 blok \(30{,}44\) GFLOP.</li>
+    <li><strong>Çözücü iki durumda aynı.</strong> Bir blok \(24\cdot197\cdot512^2 + 4\cdot197^2\cdot512 = 1\,239\,416\,832 + 79\,480\,832 = 1\,318\,897\,664\); 8 blok \(10{,}55\) GFLOP. Belirteç başına çözücü/kodlayıcı oranı \(10{,}55/122{,}80 = 0{,}086\): makalenin "%9"u (MAE §4.1).</li>
+    <li><strong>Küçük parçalar.</strong> Yama gömme \(2\cdot196\cdot768\cdot1024 = 0{,}308\) GFLOP; \(W_d\): \(2\cdot197\cdot1024\cdot512 = 0{,}207\) (MAE'de \(n_e = 50\) ile \(0{,}052\)); tahmin başı \(2\cdot196\cdot512\cdot768 = 0{,}154\) GFLOP.</li>
+    <li><strong>Oran.</strong> \(F_{[M]} = 0{,}308 + 122{,}80 + 0{,}207 + 10{,}55 + 0{,}154 = 134{,}02\) GFLOP; \(F_{\text{MAE}} = 0{,}308 + 30{,}44 + 0{,}052 + 10{,}55 + 0{,}154 = 41{,}51\) GFLOP. \(134{,}02/41{,}51 = 3{,}23\). Makale Tablo 1c: \(3{,}3\times\). Fark yuvarlamadan ve formülün LayerNorm, softmax gibi küçük işlemleri saymamasından gelebilir.</li>
+    <li><strong>Oranın maske oranına bağlılığı.</strong> Aynı formülle \(r = 0{,}5\): \(1{,}86\times\); \(r = 0{,}9\): \(5{,}79\times\). Çözücü sabit kaldığı için tasarruf \(1/(1-r)\)'ye ulaşmaz.</li>
+    <li><strong>Duvar saati.</strong> FLOP oranı 3,3 iken ölçülen hızlanma 2,8'dir (ViT-L, 8 bloklu çözücü); tek bloklu çözücüyle 3,7, ViT-H ile 3,5-4,1 olur (MAE Tablo 2). Bellek de azalır; kaydedilen aktivasyonlar belirteç sayısıyla büyür.</li>
+  </ol>
+
+  <h3>9. Maske oranı deneyi ve yüksek oranın gerekçesi</h3>
+  <p>MAE Şekil 5, ViT-L'de oranı %10'dan %90'a tarar. Doğrusal yoklama %75'e kadar düzenli artar, sonra düşer: %10'da 54,6, %75'te 73,5, %90'da 66,1. İnce ayar daha az duyarlıdır: %40-80 arası 84,5-85,0. Bütün ince ayar sonuçları sıfırdan eğitimden (82,5) iyidir (MAE §4.1, "Masking ratio"). BERT'in tipik oranı %15'tir; görüde önceki çalışmalar %20-50 kullanır.</p>
+  <p>Gerekçeyi sayıyla görelim. Bir maskeli yama komşularından kurtarılabiliyorsa görev "ara değerle"ye iner. Bir iç yamanın dört komşusunun (yukarı, aşağı, sol, sağ) da maskeli olma olasılığını hesaplayalım.</p>
+  <ol class="adim">
+    <li><strong>Koşullu evren.</strong> \(i\) maskeli verilsin. Kalan \(N-1\) yamadan görünür \(n_v\) tanesi düzgün seçilmiştir (Bölüm 3, adım 4; \(i\) görünür değildir, bu yüzden \(n_v\) görünür yama diğer \(N-1\) arasından gelir).</li>
+    <li><strong>Sayma.</strong> \(k\) belirli komşunun hepsi maskeli ⇔ \(n_v\) görünür yamanın hepsi kalan \(N-1-k\) yamadan seçilmiş.
+    \[ \Pr[\text{k komşu maskeli} \mid i\in\mathcal{M}] = \frac{\binom{N-1-k}{n_v}}{\binom{N-1}{n_v}} = \prod_{j=0}^{k-1}\frac{N-1-n_v-j}{N-1-j}. \]
+    İkinci eşitlik faktöriyelleri açınca gelir: \(\frac{(N-1-k)!}{n_v!(N-1-k-n_v)!}\cdot\frac{n_v!(N-1-n_v)!}{(N-1)!}\); \(n_v!\) sadeleşir, kalan iki oran \(k\) terimli çarpımdır.</li>
+    <li><strong>Yaklaşık.</strong> \(N\) büyükken her çarpan \(\approx (N-n_v)/N = r\); olasılık \(\approx r^k\).</li>
+    <li><strong>Sayılar (\(N = 64\), \(k = 4\)).</strong> \(r = 0{,}15\): \(0{,}0002\); \(r = 0{,}75\): \(0{,}2994\); \(r = 0{,}9\): \(0{,}6631\) (Örnek 2, kod bölüm 3). %15'te maskeli yamaların neredeyse hepsinin görünür bir komşusu vardır. %75'te üçte birinin hiç komşusu yoktur; bu yamayı doldurmak için nesnenin geri kalanını anlamak gerekir.</li>
+    <li><strong>Üst sınır.</strong> Oran çok artınca kodlayıcıya çok az bilgi kalır: %90'da ViT-L 19 yama görür; yoklama 66,1'e düşer. %75 iki etkinin dengesidir. MAE'nin önceden %75'le eğitilmiş modeli %85 ve %95'te de makul tahmin üretir (MAE Şekil 4).</li>
+    <li><strong>Maske biçimi.</strong> Blok maskeleme (büyük bloklar) %75'te görevi aşırı zorlaştırır (yoklama 63,9); ızgara maskeleme (dört yamadan biri görünür) görevi kolaylaştırır (66,0). Rastgele örnekleme en iyisidir (73,5) ve yüksek orana izin verir (MAE Tablo 1f, Şekil 6). Şekil 3 üç biçimi gösterir.</li>
+  </ol>
+
+  <h3>10. Doğrusal yoklamada zayıf, ince ayarda güçlü</h3>
+  <ol class="adim">
+    <li><strong>İki protokol.</strong> Doğrusal yoklama (linear probing): kodlayıcı dondurulur, üstüne yalnız doğrusal sınıflandırıcı eğitilir. Ölçtüğü şey özniteliklerin doğrusal ayrılabilirliğidir. MAE yoklamada özniteliğin önüne afinsiz bir BatchNorm koyar; eğitimden sonra doğrusal katmana katlanabilir, yani doğrusal kalır (MAE Ek A.1). İnce ayar (fine-tuning): bütün ağ eğitilir.</li>
+    <li><strong>MAE'nin özellikleri az doğrusal ayrılabilir.</strong> ViT-L'de MAE doğrusal yoklamada 73,5 (1600 epoch'ta 75,8), MoCo v3 77,6'dır (MAE Ek B, Şekil 9). Ama yalnız son bloğu ayarlamak MAE'yi 73,5'ten 81,0'a çıkarır; son bloğun yalnız MLP yarısı bile 79,1 verir. Bir ya da daha çok blok ayarlanınca MAE her durumda MoCo v3'ten iyidir; dört blokta fark 2,6 puandır (MAE §4.3, Şekil 9).</li>
+    <li><strong>Neden?</strong> MAE'nin öğrendiği öznitelikler güçlü ama <em>doğrusal olmayan</em> özniteliklerdir. Kontrastif kayıp (Ders 0011) sınıf benzeri bir benzerlik yapısını doğrudan son katmana yazar. MAE'nin amacı piksel üretmektir; son katmanların bir kısmı yeniden yapılandırmaya özelleşir.</li>
+    <li><strong>Çözücü derinliğinin etkisi.</strong> Çözücü derinleşince yeniden yapılandırmaya özelleşme çözücüye kayar; kodlayıcının son katmanları daha soyut kalır. 1 bloklu çözücüyle yoklama 65,5, 8 bloklu çözücüyle 73,5'tir; ince ayar 84,8 ve 84,9 ile neredeyse aynıdır (MAE Tablo 1a). İnce ayarda kodlayıcının son katmanları zaten yeniden uyarlanır.</li>
+    <li><strong>Değerlendirme dersi.</strong> Doğrusal yoklama ile ince ayar büyük ölçüde ilişkisizdir; doğrusal ayrılabilirlik temsil kalitesinin tek ölçüsü değildir. Yoklama, tespit gibi aktarım görevleriyle de iyi ilişkili değildir (MAE §4.3 sonu).</li>
+  </ol>
+
+  <h3>11. Kontrastif yöntemlerle karşılaştırma</h3>
+  <table>
+    <tr><th>Ölçüt</th><th>Kontrastif (SimCLR, MoCo; Ders 0011)</th><th>MAE</th></tr>
+    <tr><td>Öğrenme sinyali</td><td>İki görünümün benzerliği, negatiflerden ayrılma</td><td>Silinen yamaların pikselleri</td></tr>
+    <tr><td>Veri artırmaya bağımlılık</td><td>Yüksek. Yalnız kırpmayla BYOL %13, SimCLR %28 kaybeder (MAE §4.1, [21]'e atıf)</td><td>Düşük. Artırmasız 84,0; kırpmayla 84,9; renk titremesi zarar verir: 84,3 (MAE Tablo 1e)</td></tr>
+    <tr><td>Artırmanın rolü</td><td>Görevin kendisi: görünümler aynıysa çözüm basittir</td><td>Rastgele maske her adımda yeni örnek üretir; artırmanın rolünü maske üstlenir</td></tr>
+    <tr><td>Kodlayıcının gördüğü yama (epoch başına)</td><td>%200 (iki kırpım) ya da daha çok</td><td>%25</td></tr>
+    <tr><td>Uzun eğitim</td><td>MoCo v3 ViT-L'de 300 epoch'ta doyar</td><td>1600 epoch'ta bile yoklama doymaz (MAE §4.1, Şekil 7)</td></tr>
+    <tr><td>Doğrusal yoklama / kısmi ince ayar</td><td>Yoklamada güçlü (MoCo v3 77,6)</td><td>Yoklamada zayıf, 1+ blok ayarla güçlü (Bölüm 10)</td></tr>
+    <tr><td>Tam ince ayar, ViT-L, IN1K</td><td>MoCo v3 84,1</td><td>85,9 (Tablo 3)</td></tr>
+    <tr><td>COCO Mask R-CNN, ViT-L, AP<sub>box</sub></td><td>MoCo v3 49,3 (denetimli ile aynı)</td><td>53,3 (Tablo 4)</td></tr>
+  </table>
+  <p>Ek olarak MAE negatif örnek, büyük batch ya da momentum kodlayıcı gerektirmez. Bedeli: çıktı piksellerdir; öznitelikler doğrudan "benzerlik araması" için hazır değildir. DINO ailesi (Ders 0013) bu iki dünyayı birleştirir: DINOv2'nin iBOT kaybı maskeli yama tahminini öz-damıtma ile yapar.</p>
+
+  <h3>12. MAE ile ön eğitilmiş ViT: SAM ve yoğun görevler</h3>
+  <ol class="adim">
+    <li><strong>SAM.</strong> SAM'in görüntü kodlayıcısı MAE ile ön eğitilmiş bir ViT'dir; yüksek çözünürlüğe en az değişiklikle uyarlanır (SAM §3, "Image encoder"). Ayrıntı: ViT-H/16, \(14\times14\) pencereli dikkat ve eşit aralıklı dört küresel dikkat bloğu; çıkış girdinin 16 kat küçültülmüş gömmesidir (SAM Ek A). Gerekçe olarak ölçeklenebilirlik ve güçlü ön eğitim gösterilir. SAM 2'nin akış kodlayıcısı da MAE ile ön eğitilmiş hiyerarşik Hiera'dır (SAM 2 §4, "Image encoder"). Ayrıntılar Ders 0027'dedir.</li>
+    <li><strong>Neden yoğun görevlerde iyi?</strong> MAE kaybı her maskeli yamada bir piksel hedefi verir; model her konumda yerel ayrıntıyı ve bağlamı birlikte tutmak zorundadır. Kontrastif kayıp ise görüntü düzeyinde tek bir vektöre bakar. Sonuç ölçümde görülür: COCO tespitte MAE ViT-L 53,3 AP<sub>box</sub>, denetimli 49,3; ADE20K bölütlemede 53,6 mIoU, denetimli 49,9 (MAE Tablo 4-5).</li>
+    <li><strong>Ölçeklenme.</strong> MAE'nin denetimli ön eğitime göre kazancı modelle büyür: ViT-B'de tespitte +2,4, ViT-L'de +4,0 puan (MAE §5). Bu, büyük kodlayıcıları ön eğitmek için MAE'yi çekici kılar; SAM'in ViT-H seçimi bununla uyumludur.</li>
+  </ol>
+
+  <h3>13. Videoya genişleme: tüp maskeleme</h3>
+  <ol class="adim">
+    <li><strong>Zamansal artıklık.</strong> Ardışık kareler çok benzerdir; video görüntüden de artıklıklıdır. VideoMAE bu yüzden %90-95 maske oranı kullanır (VideoMAE §3.3, "Tube masking with extremely high ratios").</li>
+    <li><strong>Sızıntı.</strong> Her karede bağımsız rastgele maske, bir yamanın komşu karedeki aynı konumunu çoğu zaman görünür bırakır. Model hareketsiz bölgeyi yan kareden kopyalar; görev yine kolaylaşır.</li>
+    <li><strong>Tüp maskeleme.</strong> Maske haritası bütün karelerde aynıdır: \(\mathbb{I}[p_{x,y,\cdot} \in \Omega] \sim \mathrm{Bernoulli}(\rho_{\text{mask}})\) ve farklı \(t\)'ler aynı değeri paylaşır (VideoMAE §3.3). Bir konum maskeliyse bütün zaman ekseninde maskelidir. Bu derste kod değişikliği tek satırdır: gürültüyü \((B, N_{xy})\) üretip zaman eksenine yaymak (Alıştırma 3). Video modellemesi Ders 0035'tedir.</li>
+  </ol>
+
+<figure>
+<svg viewBox="0 0 680 300" role="img" aria-label="MAE akışı: yamalar, maskeleme, kodlayıcı yalnız görünen yamalarda, geri sıralama ve maske belirteçleri, hafif çözücü, maskeli yamalarda kayıp">
+<defs><marker id="ok12a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk soluk" x="60" y="22" text-anchor="middle">girdi, N = 16 yama</text>
+<rect class="kutu" x="20" y="30" width="80" height="80"/>
+<path class="ince" d="M40,30 L40,110 M60,30 L60,110 M80,30 L80,110 M20,50 L100,50 M20,70 L100,70 M20,90 L100,90"/>
+<rect class="zemin3" x="40" y="30" width="20" height="20"/>
+<rect class="zemin3" x="80" y="50" width="20" height="20"/>
+<rect class="zemin3" x="20" y="70" width="20" height="20"/>
+<rect class="zemin3" x="60" y="90" width="20" height="20"/>
+<text class="kucuk" x="60" y="128" text-anchor="middle">yeşil: görünür (%25)</text>
+<text class="kucuk" x="60" y="143" text-anchor="middle">beyaz: maskeli (%75)</text>
+<path class="cizgi" d="M102,70 L132,70" marker-end="url(#ok12a)"/>
+<text class="kucuk soluk" x="117" y="62" text-anchor="middle">gömme</text>
+<text class="kucuk soluk" x="117" y="88" text-anchor="middle">+ konum</text>
+<rect class="zemin3" x="136" y="40" width="22" height="22"/><text class="kucuk" x="147" y="55" text-anchor="middle">2</text>
+<rect class="zemin3" x="136" y="64" width="22" height="22"/><text class="kucuk" x="147" y="79" text-anchor="middle">8</text>
+<rect class="zemin3" x="136" y="88" width="22" height="22"/><text class="kucuk" x="147" y="103" text-anchor="middle">9</text>
+<rect class="zemin3" x="136" y="112" width="22" height="22"/><text class="kucuk" x="147" y="127" text-anchor="middle">14</text>
+<text class="kucuk soluk" x="147" y="150" text-anchor="middle">ids_keep</text>
+<path class="cizgi" d="M160,87 L186,87" marker-end="url(#ok12a)"/>
+<rect class="zemin1" x="190" y="35" width="110" height="104"/>
+<text x="245" y="70" text-anchor="middle">kodlayıcı</text>
+<text class="kucuk" x="245" y="88" text-anchor="middle">büyük ViT, M blok</text>
+<text class="kucuk" x="245" y="104" text-anchor="middle">1 + n_v belirteç</text>
+<text class="kucuk soluk" x="245" y="125" text-anchor="middle">[M] yok</text>
+<path class="cizgi" d="M302,87 L328,87" marker-end="url(#ok12a)"/>
+<rect class="zemin3" x="332" y="20" width="22" height="16"/>
+<rect class="zemin3" x="332" y="38" width="22" height="16"/>
+<rect class="zemin3" x="332" y="56" width="22" height="16"/>
+<rect class="zemin3" x="332" y="74" width="22" height="16"/>
+<rect class="zemin2" x="332" y="92" width="22" height="16"/><text class="kucuk" x="343" y="104" text-anchor="middle">m</text>
+<rect class="zemin2" x="332" y="110" width="22" height="16"/><text class="kucuk" x="343" y="122" text-anchor="middle">m</text>
+<rect class="zemin2" x="332" y="128" width="22" height="16"/><text class="kucuk" x="343" y="140" text-anchor="middle">m</text>
+<text class="kucuk soluk" x="343" y="160" text-anchor="middle">⋮ ×12</text>
+<text class="kucuk soluk" x="343" y="176" text-anchor="middle">karışık sıra</text>
+<path class="cizgi" d="M356,87 L384,87" marker-end="url(#ok12a)"/>
+<text class="kucuk soluk" x="370" y="78" text-anchor="middle">gather</text>
+<rect class="kutu" x="388" y="50" width="70" height="74"/>
+<text class="kucuk" x="423" y="78" text-anchor="middle">ids_restore</text>
+<text class="kucuk" x="423" y="94" text-anchor="middle">özgün sıra</text>
+<text class="kucuk" x="423" y="110" text-anchor="middle">+ konum q</text>
+<path class="cizgi" d="M460,87 L486,87" marker-end="url(#ok12a)"/>
+<rect class="zemin2" x="490" y="50" width="88" height="74"/>
+<text x="534" y="80" text-anchor="middle">çözücü</text>
+<text class="kucuk" x="534" y="98" text-anchor="middle">hafif, M_d blok</text>
+<text class="kucuk" x="534" y="114" text-anchor="middle">N + 1 belirteç</text>
+<path class="cizgi" d="M580,87 L604,87" marker-end="url(#ok12a)"/>
+<rect class="kutu" x="606" y="47" width="64" height="64"/>
+<path class="ince" d="M622,47 L622,111 M638,47 L638,111 M654,47 L654,111 M606,63 L670,63 M606,79 L670,79 M606,95 L670,95"/>
+<text class="kucuk" x="638" y="128" text-anchor="middle">x̂: N yama</text>
+<text class="kucuk soluk" x="20" y="210">Kayıp: yalnız maskeli yamalarda, yama başına normalleştirilmiş piksel hedefiyle MSE (Bölüm 7).</text>
+<text class="kucuk soluk" x="20" y="228">Ön eğitimden sonra çözücü atılır; kodlayıcı maskesiz, bütün N yamaya uygulanır.</text>
+<text class="kucuk soluk" x="20" y="246">ViT-L/16, 224 piksel: kodlayıcı 50 belirteç işler (197 yerine); FLOP 134,0 → 41,5 GFLOP (Bölüm 8).</text>
+<text class="kucuk soluk" x="20" y="264">Maske belirteci m tek, paylaşılan, öğrenilen bir vektördür; konumunu yalnız q verir (Bölüm 6).</text>
+</svg>
+<figcaption>Şekil 1. MAE'nin asimetrik kodlayıcı-çözücüsü (MAE Şekil 1'in şematik hâli). 16 yamalı bir girdide 4 yama görünür kalır. Kodlayıcı yalnız bu 4 yamayı (ve CLS'i) işler. Maske belirteçleri kodlayıcıdan sonra eklenir; <code>ids_restore</code> ile özgün sıraya dizilir ve çözücü konum gömmesini alır.</figcaption>
+</figure>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Örnek 1: 8 yamada <code>argsort</code> hilesi</h3>
+  <p>\(N = 8\), \(r = 0{,}75\). \(n_v = \lfloor 8\cdot0{,}25\rfloor = 2\). Gürültü:</p>
+  \[ u = (0{,}42;\ 0{,}91;\ 0{,}07;\ 0{,}66;\ 0{,}23;\ 0{,}85;\ 0{,}54;\ 0{,}12). \]
+  <ol class="adim">
+    <li><strong>Sırala.</strong> Küçükten büyüğe: \(0{,}07\) (dizin 2), \(0{,}12\) (7), \(0{,}23\) (4), \(0{,}42\) (0), \(0{,}54\) (6), \(0{,}66\) (3), \(0{,}85\) (5), \(0{,}91\) (1). Dizinler 0'dan başlar (kodla aynı). \(\sigma = \texttt{ids\_shuffle} = (2, 7, 4, 0, 6, 3, 5, 1)\).</li>
+    <li><strong>Tut.</strong> İlk iki: \(\texttt{ids\_keep} = (2, 7)\). Görünür yamalar 2 ve 7.</li>
+    <li><strong>Ters permütasyon.</strong> Her \(i\) için \(\sigma\)'da \(i\)'nin yerini bul. 0 dördüncü sırada (konum 3), 1 sonda (7), 2 başta (0), 3 konum 5, 4 konum 2, 5 konum 6, 6 konum 4, 7 konum 1. \(\rho = \texttt{ids\_restore} = (3, 7, 0, 5, 2, 6, 4, 1)\). Denetim: \(\sigma(\rho(0)) = \sigma(3) = 0\), \(\sigma(\rho(1)) = \sigma(7) = 1\), …, hepsi birim.</li>
+    <li><strong>Maske.</strong> Karışık sırada \(\tilde m = (0, 0, 1, 1, 1, 1, 1, 1)\). \(m_i = \tilde m_{\rho(i)}\): \(m_0 = \tilde m_3 = 1\), \(m_1 = \tilde m_7 = 1\), \(m_2 = \tilde m_0 = 0\), \(m_3 = \tilde m_5 = 1\), \(m_4 = \tilde m_2 = 1\), \(m_5 = \tilde m_6 = 1\), \(m_6 = \tilde m_4 = 1\), \(m_7 = \tilde m_1 = 0\). \(m = (1, 1, 0, 1, 1, 1, 1, 0)\): yalnız 2 ve 7 görünür. Tutarlı.</li>
+    <li><strong>Belirteçler.</strong> Tek boyutlu belirteç \(x_i = 10i\): \((0, 10, \dots, 70)\). Görünür: \((x_2, x_7) = (20, 70)\). Oyuncak "kodlayıcı" 1 ekler: \((21, 71)\).</li>
+    <li><strong>Geri sırala.</strong> Maske belirteci \(-1\). Karışık dizi \(\tilde y = (21, 71, -1, -1, -1, -1, -1, -1)\). \(y_i = \tilde y_{\rho(i)}\): \(y_0 = \tilde y_3 = -1\), \(y_1 = \tilde y_7 = -1\), \(y_2 = \tilde y_0 = 21\), \(y_3 = \tilde y_5 = -1\), \(y_4 = \tilde y_2 = -1\), \(y_5 = \tilde y_6 = -1\), \(y_6 = \tilde y_4 = -1\), \(y_7 = \tilde y_1 = 71\). Sonuç \((-1, -1, 21, -1, -1, -1, -1, 71)\): 21 yama 2'nin, 71 yama 7'nin yerinde.</li>
+  </ol>
+  <p>Kod bölüm 1 bu ara sonuçların hepsini yazdırır (Şekil 2 aynı örneği gösterir).</p>
+
+<figure>
+<svg viewBox="0 0 680 260" role="img" aria-label="Örnek 1: gürültü, ids_shuffle, ids_restore ve geri sıralama">
+<defs><marker id="ok12b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk soluk" x="10" y="30">konum i</text>
+<text class="kucuk soluk" x="10" y="62">gürültü u</text>
+<text class="kucuk soluk" x="10" y="94">maske m</text>
+<text class="kucuk soluk" x="10" y="126">ids_restore ρ</text>
+<text class="kucuk soluk" x="10" y="198">karışık j</text>
+<text class="kucuk soluk" x="10" y="230">ids_shuffle σ</text>
+<g>
+<text class="kucuk" x="135" y="30" text-anchor="middle">0</text><text class="kucuk" x="185" y="30" text-anchor="middle">1</text><text class="kucuk" x="235" y="30" text-anchor="middle">2</text><text class="kucuk" x="285" y="30" text-anchor="middle">3</text><text class="kucuk" x="335" y="30" text-anchor="middle">4</text><text class="kucuk" x="385" y="30" text-anchor="middle">5</text><text class="kucuk" x="435" y="30" text-anchor="middle">6</text><text class="kucuk" x="485" y="30" text-anchor="middle">7</text>
+<rect class="kutu" x="112" y="44" width="46" height="26"/><rect class="kutu" x="162" y="44" width="46" height="26"/><rect class="zemin3" x="212" y="44" width="46" height="26"/><rect class="kutu" x="262" y="44" width="46" height="26"/><rect class="kutu" x="312" y="44" width="46" height="26"/><rect class="kutu" x="362" y="44" width="46" height="26"/><rect class="kutu" x="412" y="44" width="46" height="26"/><rect class="zemin3" x="462" y="44" width="46" height="26"/>
+<text class="kucuk" x="135" y="62" text-anchor="middle">0,42</text><text class="kucuk" x="185" y="62" text-anchor="middle">0,91</text><text class="kucuk" x="235" y="62" text-anchor="middle">0,07</text><text class="kucuk" x="285" y="62" text-anchor="middle">0,66</text><text class="kucuk" x="335" y="62" text-anchor="middle">0,23</text><text class="kucuk" x="385" y="62" text-anchor="middle">0,85</text><text class="kucuk" x="435" y="62" text-anchor="middle">0,54</text><text class="kucuk" x="485" y="62" text-anchor="middle">0,12</text>
+<text class="kucuk" x="135" y="94" text-anchor="middle">1</text><text class="kucuk" x="185" y="94" text-anchor="middle">1</text><text class="kucuk" x="235" y="94" text-anchor="middle">0</text><text class="kucuk" x="285" y="94" text-anchor="middle">1</text><text class="kucuk" x="335" y="94" text-anchor="middle">1</text><text class="kucuk" x="385" y="94" text-anchor="middle">1</text><text class="kucuk" x="435" y="94" text-anchor="middle">1</text><text class="kucuk" x="485" y="94" text-anchor="middle">0</text>
+<text class="kucuk" x="135" y="126" text-anchor="middle">3</text><text class="kucuk" x="185" y="126" text-anchor="middle">7</text><text class="kucuk" x="235" y="126" text-anchor="middle">0</text><text class="kucuk" x="285" y="126" text-anchor="middle">5</text><text class="kucuk" x="335" y="126" text-anchor="middle">2</text><text class="kucuk" x="385" y="126" text-anchor="middle">6</text><text class="kucuk" x="435" y="126" text-anchor="middle">4</text><text class="kucuk" x="485" y="126" text-anchor="middle">1</text>
+<text class="kucuk" x="135" y="198" text-anchor="middle">0</text><text class="kucuk" x="185" y="198" text-anchor="middle">1</text><text class="kucuk" x="235" y="198" text-anchor="middle">2</text><text class="kucuk" x="285" y="198" text-anchor="middle">3</text><text class="kucuk" x="335" y="198" text-anchor="middle">4</text><text class="kucuk" x="385" y="198" text-anchor="middle">5</text><text class="kucuk" x="435" y="198" text-anchor="middle">6</text><text class="kucuk" x="485" y="198" text-anchor="middle">7</text>
+<rect class="zemin3" x="112" y="212" width="46" height="26"/><rect class="zemin3" x="162" y="212" width="46" height="26"/><rect class="kutu" x="212" y="212" width="46" height="26"/><rect class="kutu" x="262" y="212" width="46" height="26"/><rect class="kutu" x="312" y="212" width="46" height="26"/><rect class="kutu" x="362" y="212" width="46" height="26"/><rect class="kutu" x="412" y="212" width="46" height="26"/><rect class="kutu" x="462" y="212" width="46" height="26"/>
+<text class="kucuk" x="135" y="230" text-anchor="middle">2</text><text class="kucuk" x="185" y="230" text-anchor="middle">7</text><text class="kucuk" x="235" y="230" text-anchor="middle">4</text><text class="kucuk" x="285" y="230" text-anchor="middle">0</text><text class="kucuk" x="335" y="230" text-anchor="middle">6</text><text class="kucuk" x="385" y="230" text-anchor="middle">3</text><text class="kucuk" x="435" y="230" text-anchor="middle">5</text><text class="kucuk" x="485" y="230" text-anchor="middle">1</text>
+</g>
+<path class="s1" d="M235,134 L135,190" marker-end="url(#ok12b)"/>
+<path class="s1" d="M485,134 L185,190" marker-end="url(#ok12b)"/>
+<path class="s2" d="M135,134 L285,190" marker-end="url(#ok12b)"/>
+<text class="kucuk soluk" x="530" y="152">mavi: görünür 2 ve 7,</text>
+<text class="kucuk soluk" x="530" y="168">karışık dizide 0. ve 1. sırada</text>
+<text class="kucuk soluk" x="530" y="184">turuncu: yama 0 → ρ(0) = 3</text>
+<text class="kucuk soluk" x="530" y="226">ilk n_v = 2 tutulur</text>
+<text class="kucuk soluk" x="530" y="62">yeşil: en küçük</text>
+<text class="kucuk soluk" x="530" y="78">iki gürültü</text>
+</svg>
+<figcaption>Şekil 2. Örnek 1. Üstte özgün sıra, altta karışık sıra. <code>ids_shuffle</code> karışık dizinin her yerine hangi yamanın geldiğini, <code>ids_restore</code> her yamanın karışık dizide nerede olduğunu söyler. Oklar \(i \to \rho(i)\) eşlemesidir; geri sıralamada \(y_i = \tilde y_{\rho(i)}\) okunur.</figcaption>
+</figure>
+
+  <h3>Örnek 2: komşuların hepsinin maskeli olma olasılığı</h3>
+  <p>\(N = 64\) (\(8\times8\)), \(n_v = 16\), \(k = 4\) komşu. Bölüm 9'un çarpımı:</p>
+  \[ \frac{47}{63}\cdot\frac{46}{62}\cdot\frac{45}{61}\cdot\frac{44}{60} = 0{,}746032\cdot0{,}741935\cdot0{,}737705\cdot0{,}733333. \]
+  <p>Adım adım: \(0{,}746032\cdot0{,}741935 = 0{,}553507\); \(\cdot\,0{,}737705 = 0{,}408325\); \(\cdot\,0{,}733333 = 0{,}299438\). Yaklaşık formül \(0{,}75^4 = 0{,}316406\). Paydalar 63'ten başlar: \(i\) maskeli verildiği için evren \(N - 1 = 63\) yamadır; bunların \(63 - 16 = 47\)'si maskelidir (ilk payın kaynağı). \(r = 0{,}15\) için \(n_v = \lfloor 64\cdot0{,}85\rfloor = 54\): \(\frac{9}{63}\cdot\frac{8}{62}\cdot\frac{7}{61}\cdot\frac{6}{60} = 0{,}000211\). Kod bölüm 3 formülü 20 000 maskeli örnekte Monte Carlo ile doğrular.</p>
+
+  <h3>Örnek 3: yama başına normalleştirme ve maskeli kayıp</h3>
+  <p>Üç tek kanallı \(2\times2\) yama (\(P^2C = 4\)), düzleştirilmiş:</p>
+  \[ x_1 = (2, 4, 4, 6),\quad x_2 = (0{,}1;\ 0{,}2;\ 0{,}2;\ 0{,}3),\quad x_3 = (5, 5, 5, 5). \]
+  <ol class="adim">
+    <li><strong>\(x_1\).</strong> \(\mu_1 = 16/4 = 4\). Sapmalar \((-2, 0, 0, 2)\); kareler toplamı 8; yansız varyans \(s_1^2 = 8/3 = 2{,}666667\); \(s_1 = 1{,}632993\). \(t_1 = (-2, 0, 0, 2)/1{,}632993 = (-1{,}2247;\ 0;\ 0;\ 1{,}2247)\). (\(\epsilon = 10^{-6}\) dördüncü basamağı değiştirmez.)</li>
+    <li><strong>\(x_2\).</strong> \(\mu_2 = 0{,}2\); sapmalar \((-0{,}1;\ 0;\ 0;\ 0{,}1)\); \(s_2^2 = 0{,}02/3 = 0{,}006667\). \(t_2 = (-1{,}2247;\ 0;\ 0;\ 1{,}2247)\): \(t_1\) ile aynı. Parlaklık (4 ile 0,2) ve karşıtlık (\(s\): 1,63 ile 0,08) atıldı; desen kaldı.</li>
+    <li><strong>\(x_3\).</strong> \(\mu_3 = 5\), \(s_3^2 = 0\). \(t_3 = 0/\sqrt{10^{-6}} = (0, 0, 0, 0)\).</li>
+    <li><strong>Tahminler.</strong> \(\hat x_1 = (-1;\ 0;\ 0{,}5;\ 1)\), \(\hat x_2 = (0, 0, 0, 0)\), \(\hat x_3 = (0{,}2;\ -0{,}2;\ 0;\ 0)\).</li>
+    <li><strong>Yama başına MSE.</strong> \(\ell_1 = [(0{,}2247)^2 + 0 + 0{,}25 + (0{,}2247)^2]/4 = (0{,}050508 + 0{,}25 + 0{,}050508)/4 = 0{,}087755\). \(\ell_2 = 2\cdot1{,}2247^2/4 = 0{,}7499\) (\(\epsilon\) ile kodda \(0{,}749888\)). \(\ell_3 = (0{,}04 + 0{,}04)/4 = 0{,}02\).</li>
+    <li><strong>Maske \(m = (1, 0, 1)\).</strong> \(L = (0{,}087755 + 0{,}02)/2 = 0{,}053878\). Görünür 2. yamanın büyük hatası (0,75) kayba girmez; \(\partial L/\partial\hat x_2 = 0\) (Bölüm 7, adım 2). Kod bölüm 4 bu sayıları ve gradyanın sıfır olduğunu doğrular.</li>
+  </ol>
+
+  <h3>Örnek 4: ViT-L'de belirteç sayısı ve FLOP</h3>
+  <p>Bölüm 8'in sayıları elle bulunur; burada kısa özet. \(n_e\): \(197 \to 50\). Kodlayıcı bloğu: doğrusal terim \(4{,}958 \to 1{,}258\) GFLOP (oran \(197/50 = 3{,}94\)), karesel terim \(0{,}159 \to 0{,}010\) GFLOP (oran \((197/50)^2 = 15{,}5\)). Toplam \(134{,}02/41{,}51 = 3{,}23\). Kod bölüm 5 aynı oranı <code>FlopCounterMode</code> ile gerçek ViT-L boyutlu MAE üzerinde ölçer.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0012_mae_maskeleme.py</code>. Çalıştırma (GPU kilidi ve bellek kapısıyla): <code>asama-5\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe asama-5\kod\0012_mae_maskeleme.py</code>. Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, timm 1.0.31, NumPy 2.5.4, Matplotlib 3.11.2; GPU RTX 5070 Ti. Tohum sabit. Veri: CIFAR-10 (<code>asama-5/veri</code>, torchvision). Önceden eğitilmiş ağırlık indirilmez; bütün modeller bu betikte eğitilir. Bölüm 1-4 CPU'da, 5-8 GPU'da çalışır; ön eğitim ve ince ayar bf16 otomatik karışık duyarlıkla (<a href="../../asama-3/lessons/0027-amp-karisik-duyarlik.html">Aşama 3, Ders 0027</a>).</p>
+  <p><strong>Fonksiyonlar ve sınıflar.</strong></p>
+  <ul>
+    <li><code>rastgele_maskele(x, oran)</code>: Bölüm 3-4. <code>torch.rand(B, N)</code> gürültü, <code>argsort</code> ile <code>ids_shuffle</code>, ikinci <code>argsort</code> ile <code>ids_restore</code>. <code>gather</code> görünür belirteçleri seçer; <code>expand</code> dizini \(D\) eksenine kopyasız yayar. Maske karışık sırada kurulur, <code>ids_restore</code> ile özgün sıraya döner.</li>
+    <li><code>geri_sirala(z, maske_belirteci, ids_restore)</code>: Bölüm 4, adım 4. Maske belirtecini \(N - n_v\) kez yayar, sona ekler, <code>gather(ids_restore)</code> ile özgün sıraya dizer.</li>
+    <li><code>patchify</code>, <code>unpatchify</code>: \((B, C, H, W) \leftrightarrow (B, N, P^2C)\); yama içi sıra (satır, sütun, kanal). <code>einsum</code> eksenleri yeniden düzenler. Bölüm 4 sonucu <code>F.unfold</code> ile karşılaştırır.</li>
+    <li><code>yama_normu</code>, <code>maskeli_kayip</code>: Bölüm 7'nin iki denklemi.</li>
+    <li><code>sincos_2b</code>: Bölüm 5, adım 2. İlk satır CLS içindir (sıfır).</li>
+    <li><code>MAE</code>: Bölüm 5-6. Bloklar <code>timm</code>'in <code>Block</code> sınıfıdır: Ders 0008'de sıfırdan yazdığımız ön-normalizasyonlu blokla aynı yapı, dikkat <code>F.scaled_dot_product_attention</code> ile. Konum gömmeleri öğrenilmez (<code>register_buffer</code>). <code>kodlayicida_maske=True</code> Tablo 1c'nin karşılaştırma modelidir: maskeli yamaların yerine kodlayıcıda öğrenilen bir maske belirteci konur, kodlayıcı \(N + 1\) belirteç işler. <code>cozucu_konum=False</code> Bölüm 6'nın önermesini sınar. İlklendirme MAE Ek A.1'e uyar: doğrusal katmanlar Xavier düzgün, yama gömme evrişimi doğrusal katman gibi.</li>
+    <li><code>mae_flop_formulu</code>: Bölüm 8'in formülü. <code>flop_say</code>: <code>FlopCounterMode</code>; yalnız matris çarpımı, evrişim ve dikkat çekirdeklerini sayar.</li>
+    <li><code>artir</code>: GPU'da örnek başına rastgele boyutlu kırpma (alan oranı 0,35-1) ve yatay çevirme. <code>affine_grid</code> ile her örneğe ayrı ölçek ve öteleme verilir; <code>grid_sample</code> çift doğrusal örnekler. Renk titremesi yok (MAE Tablo 1e).</li>
+    <li><code>on_egit</code>: AdamW, \(\beta = (0{,}9;\ 0{,}95)\), ağırlık sönümü 0,05 (MAE Tablo 8), 2 epoch doğrusal warmup ve kosinüs. Öğrenme oranı \(1{,}5\times10^{-3}\), batch 256. MAE'nin kuralı \(1{,}5\times10^{-4}\cdot B/256\) olurdu; çok kısa eğitim için 10 kat büyük seçildi.</li>
+    <li><code>dogrusal_yoklama</code>: kodlayıcı dondurulur, maskesiz (<code>oran=0</code>) çıkışında yama belirteçlerinin ortalaması alınır. Üstüne <code>BatchNorm1d(affine=False)</code> + <code>Linear</code> (MAE Ek A.1), SGD, momentum 0,9, ağırlık sönümü 0, kosinüs, 100 epoch.</li>
+    <li><code>ince_ayar</code>: aynı başlık (BN'siz doğrusal), AdamW, 15 epoch, etiket yumuşatma 0,1, kırpma+çevirme. <code>"son_blok"</code> yalnız son bloğu, son LayerNorm'u ve başlığı eğitir (MAE §4.3 kısmi ince ayar); <code>"tam"</code> hepsini.</li>
+  </ul>
+  <p><strong>Bölümler ve eşikler.</strong></p>
+  <ol>
+    <li>Örnek 1: bütün ara diziler; <code>ids_shuffle[ids_restore]</code> = birim.</li>
+    <li>4096 örnekte: her örnekte tam 48 maskeli; ters permütasyon; geri sıralamada görünür belirteç farkı 0; maskelenme sıklığı her yamada \(0{,}75 \pm 3\sigma\) (binom \(\sigma = 0{,}0068\)); merkez ile kenar farkı \(\le 3\sigma\).</li>
+    <li>Komşuluk olasılığı: formül ile Monte Carlo farkı \(&lt; 0{,}005\).</li>
+    <li><code>patchify</code> ↔ <code>F.unfold</code> (fark 0); gidiş-dönüş (fark 0); Örnek 3'ün sayıları; görünür yama gradyanı 0; konumsuz çözücüde maskeli tahminler arası fark 0.</li>
+    <li>FLOP formülü ↔ <code>FlopCounterMode</code> (fark 0); ViT-L oranı \(\approx 3{,}3\); ViT-B'de GPU süresi.</li>
+    <li>Ön eğitim: eğitim ve test kaybı, eğitilmemiş modelden ve "ortalama yama" taban çizgisinden düşük olmalı; görseller (PNG).</li>
+    <li>Maske oranı taraması: 4 oran, doğrusal yoklama.</li>
+    <li>Rastgele ilklendirme ile MAE: doğrusal yoklama, son blok, tam ince ayar.</li>
+  </ol>
+<pre><code>"""Ders 0012 — Maskeli otokodlayıcı: MAE.
+
+Bölümler:
+  1. Elle örnek: 8 yama, %75 maske; argsort hilesi (ids_shuffle, ids_restore, maske) ve geri sıralama
+  2. rastgele_maskele sıfırdan (batch): tutulan sayı, ters permütasyon, düzgünlük (merkez önyargısı yok)
+  3. Komşuluk olasılığı: maskeli yamanın 4 komşusunun da maskeli olma olasılığı (formül ve Monte Carlo)
+  4. patchify ↔ F.unfold; yama başına normalleştirilmiş hedef; elle kayıp; görünür yamaya gradyan 0;
+     çözücüde konum gömmesi yoksa bütün maske belirteçlerinin aynı çıktıyı vermesi
+  5. Hesap tasarrufu: FLOP formülü ↔ FlopCounterMode; ViT-L/16 + 8x512 çözücüde [M]'li ve [M]'siz oran;
+     ViT-B/16'da GPU'da ileri+geri süre
+  6. CIFAR-10'da MAE ön eğitimi (%75, normalleştirilmiş piksel) ve yeniden yapılandırma görselleri
+  7. Maske oranı deneyi: 4 oran, kısa ön eğitim, doğrusal yoklama
+  8. Doğrusal yoklama, kısmi ince ayar (son blok) ve tam ince ayar: rastgele ilklendirme ile MAE
+GPU bölümleri gpu_calistir.py ile çalışır. Tohum sabit. Veri: asama-5/veri/cifar-10-batches-py.
+"""
+import copy
+import math
+import sys
+import time
+import warnings
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchvision
+from timm.models.vision_transformer import Block
+from torch.utils.flop_counter import FlopCounterMode
+
+warnings.filterwarnings("ignore")
+sys.stdout.reconfigure(encoding="utf-8")
+KOK = Path(__file__).resolve().parent
+CIKTI = KOK / "cikti"
+CIKTI.mkdir(exist_ok=True)
+VERI = KOK.parent / "veri"
+torch.manual_seed(0)
+np.random.seed(0)
+DEV = "cuda"
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
+np.set_printoptions(precision=4, suppress=True)
+
+
+# ---------------------------------------------------------------- yardımcılar
+def rastgele_maskele(x, oran, uretec=None):
+    """x: (B, N, D). Her örnekte N(1-oran) belirteci düzgün, yerine koymadan seçer."""
+    B, N, D = x.shape
+    tut = int(N * (1 - oran))
+    gurultu = torch.rand(B, N, device=x.device, generator=uretec)
+    ids_shuffle = torch.argsort(gurultu, dim=1)          # küçük gürültü önde: tutulacaklar
+    ids_restore = torch.argsort(ids_shuffle, dim=1)      # ters permütasyon
+    ids_keep = ids_shuffle[:, :tut]
+    x_gorunen = torch.gather(x, 1, ids_keep.unsqueeze(-1).expand(-1, -1, D))
+    maske = torch.ones(B, N, device=x.device)            # 1: maskeli, 0: görünür
+    maske[:, :tut] = 0                                   # karışık sırada ilk 'tut' görünür
+    maske = torch.gather(maske, 1, ids_restore)          # özgün sıraya döndür
+    return x_gorunen, maske, ids_restore, ids_keep
+
+
+def geri_sirala(z_gorunen, maske_belirteci, ids_restore):
+    """z_gorunen: (B, tut, D) karışık sırada. Maske belirteçlerini ekler, özgün sıraya dizer."""
+    B, tut, D = z_gorunen.shape
+    N = ids_restore.shape[1]
+    z = torch.cat([z_gorunen, maske_belirteci.expand(B, N - tut, D)], dim=1)
+    return torch.gather(z, 1, ids_restore.unsqueeze(-1).expand(-1, -1, D))
+
+
+def patchify(img, p):
+    """(B, C, H, W) → (B, N, p*p*C); yama içi sıra (satır, sütun, kanal)."""
+    B, C, H, W = img.shape
+    h, w = H // p, W // p
+    x = img.reshape(B, C, h, p, w, p)
+    x = torch.einsum("bchpwq-&gt;bhwpqc", x)
+    return x.reshape(B, h * w, p * p * C)
+
+
+def unpatchify(x, p, C=3):
+    B, N, _ = x.shape
+    h = w = int(round(math.sqrt(N)))
+    x = x.reshape(B, h, w, p, p, C)
+    x = torch.einsum("bhwpqc-&gt;bchpwq", x)
+    return x.reshape(B, C, h * p, w * p)
+
+
+def yama_normu(hedef, eps=1e-6):
+    ort = hedef.mean(dim=-1, keepdim=True)
+    var = hedef.var(dim=-1, keepdim=True)                # yansız (n-1), PyTorch varsayılanı
+    return (hedef - ort) / (var + eps) ** 0.5, ort, var
+
+
+def maskeli_kayip(tahmin, hedef, maske):
+    k = ((tahmin - hedef) ** 2).mean(dim=-1)             # (B, N): yama başına MSE
+    return (k * maske).sum() / maske.sum()               # yalnız maskeli yamaların ortalaması
+
+
+def sincos_2b(D, izgara, cls=True):
+    """Sabit 2B sinüs-kosinüs konum gömmesi: D/2 kanal satır, D/2 kanal sütun koordinatı."""
+    def bir_b(d, konum):
+        omega = 1.0 / 10000 ** (torch.arange(d // 2, dtype=torch.float64) / (d / 2))
+        aci = konum[:, None] * omega[None, :]
+        return torch.cat([torch.sin(aci), torch.cos(aci)], dim=1)
+    i, j = torch.meshgrid(torch.arange(izgara, dtype=torch.float64),
+                          torch.arange(izgara, dtype=torch.float64), indexing="ij")
+    e = torch.cat([bir_b(D // 2, i.flatten()), bir_b(D // 2, j.flatten())], dim=1)
+    if cls:
+        e = torch.cat([torch.zeros(1, D, dtype=torch.float64), e], dim=0)
+    return e.float().unsqueeze(0)
+
+
+class MAE(nn.Module):
+    def __init__(self, img=32, p=4, D=192, M=6, h=3, Dd=128, Md=4, hd=4,
+                 norm_hedef=True, kodlayicida_maske=False, cozucu_konum=True):
+        super().__init__()
+        self.p, self.N = p, (img // p) ** 2
+        self.norm_hedef, self.kodlayicida_maske, self.cozucu_konum = norm_hedef, kodlayicida_maske, cozucu_konum
+        izgara = img // p
+        self.patch_embed = nn.Conv2d(3, D, p, stride=p)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, D))
+        self.register_buffer("pos_embed", sincos_2b(D, izgara))
+        self.blocks = nn.ModuleList([Block(D, h, mlp_ratio=4, qkv_bias=True) for _ in range(M)])
+        self.norm = nn.LayerNorm(D)
+        if kodlayicida_maske:                               # Tablo 1c karşılaştırması için
+            self.enc_mask_token = nn.Parameter(torch.zeros(1, 1, D))
+        self.decoder_embed = nn.Linear(D, Dd)
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, Dd))
+        self.register_buffer("decoder_pos_embed", sincos_2b(Dd, izgara))
+        self.decoder_blocks = nn.ModuleList([Block(Dd, hd, mlp_ratio=4, qkv_bias=True) for _ in range(Md)])
+        self.decoder_norm = nn.LayerNorm(Dd)
+        self.decoder_pred = nn.Linear(Dd, p * p * 3)
+        self._ilklendir()
+
+    def _ilklendir(self):
+        w = self.patch_embed.weight.data
+        nn.init.xavier_uniform_(w.view(w.shape[0], -1))      # evrişimi doğrusal katman gibi ilklendir
+        nn.init.normal_(self.cls_token, std=0.02)
+        nn.init.normal_(self.mask_token, std=0.02)
+        if self.kodlayicida_maske:
+            nn.init.normal_(self.enc_mask_token, std=0.02)
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
+
+    def kodla(self, img, oran):
+        x = self.patch_embed(img).flatten(2).transpose(1, 2)        # (B, N, D)
+        x = x + self.pos_embed[:, 1:]                               # konum, maskelemeden ÖNCE
+        B, N, D = x.shape
+        if oran == 0:
+            maske = torch.zeros(B, N, device=x.device)
+            ids_restore = torch.arange(N, device=x.device).expand(B, N)
+        elif self.kodlayicida_maske:                                # [M] kodlayıcıda: N belirteç
+            _, maske, ids_restore, _ = rastgele_maskele(x, oran)
+            mt = self.enc_mask_token + self.pos_embed[:, 1:]
+            x = x * (1 - maske.unsqueeze(-1)) + mt * maske.unsqueeze(-1)
+        else:
+            x, maske, ids_restore, _ = rastgele_maskele(x, oran)
+        cls = (self.cls_token + self.pos_embed[:, :1]).expand(B, -1, -1)
+        x = torch.cat([cls, x], dim=1)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.norm(x), maske, ids_restore
+
+    def coz(self, z, ids_restore):
+        z = self.decoder_embed(z)
+        if self.kodlayicida_maske and z.shape[1] == self.N + 1:      # sıra zaten özgün
+            y = z[:, 1:]
+        else:
+            y = geri_sirala(z[:, 1:], self.mask_token, ids_restore)
+        y = torch.cat([z[:, :1], y], dim=1)
+        if self.cozucu_konum:
+            y = y + self.decoder_pos_embed
+        for blk in self.decoder_blocks:
+            y = blk(y)
+        y = self.decoder_norm(y)
+        return self.decoder_pred(y[:, 1:])                          # CLS atılır: (B, N, p*p*3)
+
+    def forward(self, img, oran=0.75):
+        z, maske, ids_restore = self.kodla(img, oran)
+        tahmin = self.coz(z, ids_restore)
+        hedef = patchify(img, self.p)
+        if self.norm_hedef:
+            hedef, _, _ = yama_normu(hedef)
+        return maskeli_kayip(tahmin, hedef, maske), tahmin, maske
+
+
+def mae_flop_formulu(N, oran, p, D, M, Dd, Md, kodlayicida_maske=False):
+    """Matris çarpımı FLOP'u (ileri geçiş, batch 1). Blok: 24 n D^2 + 4 n^2 D (Ders 0008)."""
+    tut = N if (kodlayicida_maske or oran == 0) else int(N * (1 - oran))
+    n_e, n_d = tut + 1, N + 1
+    yama = 2 * N * (p * p * 3) * D
+    kod = M * (24 * n_e * D ** 2 + 4 * n_e ** 2 * D)
+    gec = 2 * n_e * D * Dd
+    coz = Md * (24 * n_d * Dd ** 2 + 4 * n_d ** 2 * Dd)
+    bas = 2 * N * Dd * (p * p * 3)
+    return yama + kod + gec + coz + bas, kod, coz
+
+
+def flop_say(model, x, oran):
+    with torch.no_grad(), FlopCounterMode(display=False) as fc:
+        model(x, oran)
+    return fc.get_total_flops()
+
+
+# ------------------------------------------------------------ 1. elle örnek
+print("=== 1. Elle örnek: 8 yama, oran 0.75, argsort hilesi ===")
+gurultu = torch.tensor([[0.42, 0.91, 0.07, 0.66, 0.23, 0.85, 0.54, 0.12]])
+ids_shuffle = torch.argsort(gurultu, dim=1)
+ids_restore = torch.argsort(ids_shuffle, dim=1)
+tut = int(8 * (1 - 0.75))
+print("gürültü      ", [round(v, 2) for v in gurultu[0].tolist()])
+print("ids_shuffle  ", ids_shuffle[0].tolist())
+print("ids_restore  ", ids_restore[0].tolist())
+print("tut =", tut, " ids_keep", ids_shuffle[0, :tut].tolist())
+m = torch.ones(1, 8); m[:, :tut] = 0
+print("maske (karışık sıra)", m[0].int().tolist())
+m = torch.gather(m, 1, ids_restore)
+print("maske (özgün sıra)  ", m[0].int().tolist())
+x = (torch.arange(8.) * 10).view(1, 8, 1)
+gor = torch.gather(x, 1, ids_shuffle[:, :tut].unsqueeze(-1))
+print("x", x.flatten().tolist(), "→ görünür", gor.flatten().tolist())
+z = gor + 1                                                          # "kodlayıcı": +1
+y = geri_sirala(z, torch.tensor(-1.).view(1, 1, 1), ids_restore)
+print("kodlayıcı(+1) sonrası geri sıralı:", y.flatten().tolist())
+print("ids_shuffle[ids_restore] =", ids_shuffle[0, ids_restore[0]].tolist())
+
+# ------------------------------------------------------------ 2. toplu maskeleme denetimleri
+print("\n=== 2. rastgele_maskele (B=4096, N=64, D=8, oran 0.75) ===")
+g = torch.Generator().manual_seed(1)
+x = torch.randn(4096, 64, 8, generator=g)
+xg, maske, ids_restore, ids_keep = rastgele_maskele(x, 0.75, g)
+print("x_gorunen şekli", tuple(xg.shape), " örnek başına maskeli sayısı min/max",
+      int(maske.sum(1).min()), int(maske.sum(1).max()))
+ar = torch.arange(64).expand(4096, 64)
+ids_shuffle = torch.argsort(ids_restore, dim=1)
+print("ters permütasyon: ids_shuffle[ids_restore] == arange:",
+      bool((torch.gather(ids_shuffle, 1, ids_restore) == ar).all()))
+dolu = geri_sirala(xg, torch.zeros(1, 1, 8), ids_restore)
+gorunen = (maske == 0).unsqueeze(-1)
+print("geri sıralı dizide görünür belirteç = özgün belirteç (fark):",
+      float((dolu - x).abs().masked_select(gorunen).max()))
+print("maskeli konumlar maske belirteci (0) mı:", bool((dolu.masked_select(~gorunen) == 0).all()))
+frek = maske.mean(0).view(8, 8)
+merkez = frek[2:6, 2:6].mean().item(); kenar = (frek.sum() - frek[2:6, 2:6].sum()).item() / 48
+print(f"yama başına maskelenme sıklığı: ort {frek.mean():.4f}, min {frek.min():.4f}, max {frek.max():.4f}")
+print(f"merkez 4x4 ortalaması {merkez:.4f}, kenar halkası ortalaması {kenar:.4f}")
+std_bek = math.sqrt(0.75 * 0.25 / 4096)
+print(f"binom standart sapması sqrt(0.75*0.25/4096) = {std_bek:.4f}; "
+      f"en büyük sapma / std = {(frek - 0.75).abs().max().item() / std_bek:.2f}")
+
+# ------------------------------------------------------------ 3. komşuluk olasılığı
+print("\n=== 3. Maskeli iç yamanın 4 komşusunun da maskeli olma olasılığı (8x8 ızgara) ===")
+def hepsi_maskeli_formul(N, tut, k):
+    return math.comb(N - 1 - k, tut) / math.comb(N - 1, tut)
+g = torch.Generator().manual_seed(2)
+for oran in [0.15, 0.5, 0.75, 0.9]:
+    tut = int(64 * (1 - oran))
+    _, mk, _, _ = rastgele_maskele(torch.zeros(20000, 64, 1), oran, g)
+    mk = mk.view(-1, 8, 8)
+    ic = mk[:, 1:7, 1:7]
+    komsu = mk[:, 0:6, 1:7] * mk[:, 2:8, 1:7] * mk[:, 1:7, 0:6] * mk[:, 1:7, 2:8]
+    mc = (komsu * ic).sum() / ic.sum()
+    print(f"oran {oran:.2f} (tut {tut:2d}): formül {hepsi_maskeli_formul(64, tut, 4):.4f}  "
+          f"Monte Carlo {mc.item():.4f}  yaklaşık r^4 = {oran ** 4:.4f}")
+
+# ------------------------------------------------------------ 4. hedef ve kayıp
+print("\n=== 4. patchify, yama normu, maskeli kayıp ===")
+img = torch.randn(2, 3, 32, 32, generator=torch.Generator().manual_seed(3))
+pt = patchify(img, 4)
+uf = F.unfold(img, 4, stride=4).transpose(1, 2)                      # (B, N, C*p*p) kanal önde
+uf = uf.reshape(2, 64, 3, 16).transpose(2, 3).reshape(2, 64, 48)     # (satır, sütun, kanal) sırası
+print("patchify şekli", tuple(pt.shape), " F.unfold ile fark", float((pt - uf).abs().max()),
+      " unpatchify gidiş-dönüş farkı", float((unpatchify(pt, 4) - img).abs().max()))
+e = torch.tensor([[[2., 4., 4., 6.], [0.1, 0.2, 0.2, 0.3], [5., 5., 5., 5.]]])
+t, ort, var = yama_normu(e)
+print("elle yamalar\n", e[0].numpy())
+print("ortalama", [round(v, 4) for v in ort.flatten().tolist()], " yansız varyans", [round(v, 6) for v in var.flatten().tolist()])
+print("normalleştirilmiş hedef\n", t[0].numpy())
+tah = torch.tensor([[[-1., 0., 0.5, 1.], [0., 0., 0., 0.], [0.2, -0.2, 0., 0.]]], requires_grad=True)
+mk = torch.tensor([[1., 0., 1.]])
+yb = ((tah - t) ** 2).mean(-1)
+print("yama başına MSE", [round(v, 6) for v in yb.flatten().tolist()])
+L = maskeli_kayip(tah, t, mk)
+L.backward()
+print(f"maskeli kayıp = (yama1 + yama3) / 2 = {L.item():.6f}")
+print("görünür yamaya (2.) gelen gradyan normu:", float(tah.grad[0, 1].norm()))
+
+torch.manual_seed(0)
+m_konumsuz = MAE(cozucu_konum=False).eval()
+with torch.no_grad():
+    _, tahmin, mk = m_konumsuz(torch.randn(2, 3, 32, 32), 0.75)
+tm = tahmin[0][mk[0] == 1]
+print("çözücüde konum gömmesi YOKKEN maskeli 48 tahmin arasındaki en büyük fark:",
+      float((tm - tm[0]).abs().max()))
+torch.manual_seed(0)
+m_konumlu = MAE().eval()
+with torch.no_grad():
+    _, tahmin, mk = m_konumlu(torch.randn(2, 3, 32, 32), 0.75)
+tm = tahmin[0][mk[0] == 1]
+print("çözücüde konum gömmesi VARKEN aynı fark:", round(float((tm - tm[0]).abs().max()), 4))
+
+# ------------------------------------------------------------ 5. hesap tasarrufu
+print("\n=== 5. Hesap: FLOP formülü ve ölçüm ===")
+torch.manual_seed(0)
+kucuk = MAE().to(DEV).eval()
+xk = torch.randn(1, 3, 32, 32, device=DEV)
+for oran in [0.0, 0.75]:
+    f_form, _, _ = mae_flop_formulu(64, oran, 4, 192, 6, 128, 4)
+    f_olc = flop_say(kucuk, xk, oran)
+    print(f"küçük MAE, oran {oran:.2f}: formül {f_form:,}  FlopCounterMode {f_olc:,}  fark {f_olc - f_form}")
+kucuk_m = MAE(kodlayicida_maske=True).to(DEV).eval()
+f_form, _, _ = mae_flop_formulu(64, 0.75, 4, 192, 6, 128, 4, kodlayicida_maske=True)
+print(f"küçük MAE, [M] kodlayıcıda: formül {f_form:,}  FlopCounterMode {flop_say(kucuk_m, xk, 0.75):,}")
+del kucuk, kucuk_m
+
+print("\nViT-L/16 kodlayıcı (D=1024, M=24) + çözücü (512, 8 blok), 224 piksel, N=196:")
+toplam = {}
+for ad, km in [("[M] kodlayıcıda", True), ("[M] yalnız çözücüde", False)]:
+    f, kod, coz = mae_flop_formulu(196, 0.75, 16, 1024, 24, 512, 8, kodlayicida_maske=km)
+    toplam[ad] = f
+    print(f"  {ad:20s}: kodlayıcı {kod / 1e9:7.2f} GFLOP, çözücü {coz / 1e9:6.2f} GFLOP, toplam {f / 1e9:7.2f} GFLOP")
+print(f"  oran = {toplam['[M] kodlayıcıda'] / toplam['[M] yalnız çözücüde']:.3f}  (makale Tablo 1c: 3.3x)")
+_, kod, coz = mae_flop_formulu(196, 0.0, 16, 1024, 24, 512, 8)
+print(f"  belirteç başına çözücü / kodlayıcı FLOP: {coz / kod:.4f}  (makale §4.1: %9)")
+for oran in [0.5, 0.75, 0.9]:
+    a, _, _ = mae_flop_formulu(196, oran, 16, 1024, 24, 512, 8, kodlayicida_maske=True)
+    b, _, _ = mae_flop_formulu(196, oran, 16, 1024, 24, 512, 8)
+    print(f"  maske oranı {oran:.2f}: kodlayıcı belirteci {int(196 * (1 - oran)) + 1:3d}, tasarruf {a / b:.2f}x")
+
+torch.manual_seed(0)
+f_olc = {}
+for ad, km in [("[M] kodlayıcıda", True), ("[M] yalnız çözücüde", False)]:
+    vl = MAE(img=224, p=16, D=1024, M=24, h=16, Dd=512, Md=8, hd=16, kodlayicida_maske=km).to(DEV).eval()
+    f_olc[ad] = flop_say(vl, torch.randn(1, 3, 224, 224, device=DEV), 0.75)
+    del vl
+    torch.cuda.empty_cache()
+print("  FlopCounterMode (ViT-L, batch 1):",
+      ", ".join(f"{k} {v / 1e9:.2f} GFLOP" for k, v in f_olc.items()),
+      f"→ oran {f_olc['[M] kodlayıcıda'] / f_olc['[M] yalnız çözücüde']:.3f}")
+
+print("\nGPU süresi, ViT-B/16 (D=768, M=12) + çözücü (512, 8 blok), batch 32, bf16, ileri+geri:")
+sure = {}
+for ad, km in [("[M] kodlayıcıda", True), ("[M] yalnız çözücüde", False)]:
+    torch.manual_seed(0)
+    vb = MAE(img=224, p=16, D=768, M=12, h=12, Dd=512, Md=8, hd=16, kodlayicida_maske=km).to(DEV)
+    xb = torch.randn(32, 3, 224, 224, device=DEV)
+    torch.cuda.reset_peak_memory_stats()
+    for i in range(13):
+        if i == 3:
+            torch.cuda.synchronize(); t0 = time.perf_counter()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            kayip, _, _ = vb(xb, 0.75)
+        kayip.backward()
+        vb.zero_grad(set_to_none=True)
+    torch.cuda.synchronize()
+    sure[ad] = (time.perf_counter() - t0) / 10 * 1000
+    print(f"  {ad:20s}: {sure[ad]:6.1f} ms/adım, tepe bellek {torch.cuda.max_memory_allocated() / 2**30:.2f} GB")
+    del vb, xb
+    torch.cuda.empty_cache()
+print(f"  hızlanma {sure['[M] kodlayıcıda'] / sure['[M] yalnız çözücüde']:.2f}x")
+
+# ------------------------------------------------------------ 6. CIFAR-10 ön eğitim
+print("\n=== 6. CIFAR-10'da MAE ön eğitimi ===")
+tr = torchvision.datasets.CIFAR10(VERI, train=True, download=False)
+te = torchvision.datasets.CIFAR10(VERI, train=False, download=False)
+ORT = torch.tensor([0.4914, 0.4822, 0.4465], device=DEV).view(1, 3, 1, 1)
+STD = torch.tensor([0.2470, 0.2435, 0.2616], device=DEV).view(1, 3, 1, 1)
+def tensore(ds):
+    x = torch.from_numpy(ds.data).to(DEV).permute(0, 3, 1, 2).float() / 255
+    return (x - ORT) / STD, torch.tensor(ds.targets, device=DEV)
+Xtr, Ytr = tensore(tr)
+Xte, Yte = tensore(te)
+g = torch.Generator().manual_seed(0)
+on_idx = torch.randperm(50000, generator=g)[:20000].to(DEV)          # ön eğitim alt kümesi (etiketsiz)
+et_idx = torch.randperm(50000, generator=g)[:10000].to(DEV)          # etiketli alt küme (yoklama, ince ayar)
+print(f"ön eğitim: {len(on_idx)} görüntü (etiket kullanılmaz); yoklama/ince ayar: {len(et_idx)} etiketli; "
+      f"test: {len(Xte)}")
+
+
+def artir(x, olcek=(0.35, 1.0)):
+    """GPU'da örnek başına rastgele boyutlu kırpma + yatay çevirme (affine_grid ile)."""
+    B = x.shape[0]
+    s = torch.empty(B, device=x.device).uniform_(*olcek).sqrt()     # kenar oranı = sqrt(alan oranı)
+    tx = (torch.rand(B, device=x.device) * 2 - 1) * (1 - s)
+    ty = (torch.rand(B, device=x.device) * 2 - 1) * (1 - s)
+    cev = torch.where(torch.rand(B, device=x.device) &lt; 0.5, -1.0, 1.0)
+    teta = torch.zeros(B, 2, 3, device=x.device)
+    teta[:, 0, 0] = s * cev; teta[:, 0, 2] = tx
+    teta[:, 1, 1] = s; teta[:, 1, 2] = ty
+    izgara = F.affine_grid(teta, x.shape, align_corners=False)
+    return F.grid_sample(x, izgara, mode="bilinear", padding_mode="reflection", align_corners=False)
+
+
+def cizelge(adim, toplam, isinma):
+    if adim &lt; isinma:
+        return (adim + 1) / isinma
+    return 0.5 * (1 + math.cos(math.pi * (adim - isinma) / (toplam - isinma)))
+
+
+def on_egit(oran, epok, B=256, lr=1.5e-3, kayit=None, tohum=0):
+    torch.manual_seed(tohum)
+    model = MAE().to(DEV)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
+    adim_ep = len(on_idx) // B
+    toplam = epok * adim_ep
+    adim = 0
+    for ep in range(epok):
+        sira = on_idx[torch.randperm(len(on_idx), device=DEV)]
+        top = 0.0
+        for i in range(adim_ep):
+            for gr in opt.param_groups:
+                gr["lr"] = lr * cizelge(adim, toplam, 2 * adim_ep)
+            xb = artir(Xtr[sira[i * B:(i + 1) * B]])
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                kayip, _, _ = model(xb, oran)
+            opt.zero_grad(set_to_none=True)
+            kayip.backward()
+            opt.step()
+            adim += 1
+            top += kayip.item()
+        if kayit is not None:
+            kayit.append(top / adim_ep)
+    return model
+
+
+@torch.no_grad()
+def test_kaybi(model, oran, n=2000):
+    torch.manual_seed(123)
+    top = 0.0
+    for i in range(0, n, 500):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            k, _, _ = model(Xte[i:i + 500], oran)
+        top += k.item() * 500
+    return top / n
+
+
+EPOK_ANA = 80
+torch.cuda.reset_peak_memory_stats()
+t0 = time.perf_counter()
+egri = []
+mae = on_egit(0.75, EPOK_ANA, kayit=egri)
+torch.cuda.synchronize()
+print(f"ViT (D=192, 6 blok, 3 baş) + çözücü (128, 4 blok), 4x4 yama, N=64, oran 0.75, {EPOK_ANA} epoch, "
+      f"süre {time.perf_counter() - t0:.0f} s, tepe bellek {torch.cuda.max_memory_allocated() / 2**30:.2f} GB")
+print("eğitim kaybı (normalleştirilmiş piksel, maskeli yamalar): epoch 1 {:.4f}, 10 {:.4f}, 40 {:.4f}, {} {:.4f}"
+      .format(egri[0], egri[9], egri[39], EPOK_ANA, egri[-1]))
+mae.eval()
+for oran in [0.75, 0.85, 0.95]:
+    print(f"test kaybı, oran {oran:.2f}: {test_kaybi(mae, oran):.4f}")
+torch.manual_seed(0)
+rast = MAE().to(DEV).eval()
+print(f"eğitilmemiş model test kaybı, oran 0.75: {test_kaybi(rast, 0.75):.4f} (hedefin varyansı ≈ 1)")
+
+# ortalama yama tahmini (taban çizgisi): her maskeli yamayı 0 (yamanın kendi ortalaması) tahmin et
+print("taban çizgisi 'her pikseli yamanın ortalaması say' (normalleştirilmiş hedefte tahmin 0): kayıp ≈ "
+      f"{float(yama_normu(patchify(Xte[:2000], 4))[0].pow(2).mean()):.4f}")
+
+
+@torch.no_grad()
+def gorsel(model, x, oran, tohum):
+    torch.manual_seed(tohum)
+    _, tahmin, maske = model(x, oran)
+    hedef = patchify(x, 4)
+    _, ort, var = yama_normu(hedef)
+    tahmin_px = tahmin.float() * (var + 1e-6) ** 0.5 + ort         # görüntüleme için normu geri al
+    m = maske.unsqueeze(-1)
+    maskeli_girdi = unpatchify(hedef * (1 - m), 4)                 # maskeli yama 0: veri ortalaması rengi
+    birlesik = unpatchify(hedef * (1 - m) + tahmin_px * m, 4)
+    duz = unpatchify(tahmin_px, 4)
+    return maskeli_girdi, duz, birlesik, maske
+
+
+def goster(t):
+    return (t * STD + ORT).clamp(0, 1).permute(0, 2, 3, 1).cpu().numpy()
+
+
+sec = Xte[torch.arange(8, device=DEV) * 125]
+fig, ax = plt.subplots(8, 6, figsize=(9, 12.5))
+basliklar = ["özgün", "maskeli %75", "çıktı (ham)", "görünür + tahmin", "maskeli %95", "görünür + tahmin"]
+mg75, duz75, bir75, _ = gorsel(mae, sec, 0.75, 7)
+mg95, _, bir95, _ = gorsel(mae, sec, 0.95, 7)
+for j, t in enumerate([sec, mg75, duz75, bir75, mg95, bir95]):
+    im = goster(t)
+    for i in range(8):
+        a = ax[i, j]
+        a.imshow(im[i], interpolation="nearest"); a.set_xticks([]); a.set_yticks([])
+        if i == 0:
+            a.set_title(basliklar[j], fontsize=9)
+fig.suptitle("CIFAR-10 test: küçük MAE, %75 maskeyle eğitildi (normalleştirilmiş piksel hedefi)", fontsize=10)
+fig.tight_layout()
+fig.savefig(CIKTI / "0012_yeniden_yapilandirma.png", dpi=110)
+plt.close(fig)
+
+# ------------------------------------------------------------ 7. maske oranı deneyi
+print("\n=== 7. Maske oranı deneyi: 25 epoch ön eğitim + doğrusal yoklama ===")
+
+
+@torch.no_grad()
+def oznitelik(model, X):
+    model.eval()
+    out = []
+    for i in range(0, len(X), 1000):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            z, _, _ = model.kodla(X[i:i + 1000], 0.0)
+        out.append(z[:, 1:].float().mean(1))                         # yama belirteçlerinin ortalaması
+    return torch.cat(out)
+
+
+def dogrusal_yoklama(model, epok=100):
+    torch.manual_seed(0)
+    ftr, fte = oznitelik(model, Xtr[et_idx]), oznitelik(model, Xte)
+    ytr = Ytr[et_idx]
+    bas = nn.Sequential(nn.BatchNorm1d(ftr.shape[1], affine=False), nn.Linear(ftr.shape[1], 10)).to(DEV)
+    opt = torch.optim.SGD(bas.parameters(), lr=0.1, momentum=0.9, weight_decay=0.0)
+    B, adim_ep = 256, len(ftr) // 256
+    toplam, adim = epok * adim_ep, 0
+    for ep in range(epok):
+        sira = torch.randperm(len(ftr), device=DEV)
+        bas.train()
+        for i in range(adim_ep):
+            for gr in opt.param_groups:
+                gr["lr"] = 0.1 * cizelge(adim, toplam, adim_ep)
+            j = sira[i * B:(i + 1) * B]
+            k = F.cross_entropy(bas(ftr[j]), ytr[j])
+            opt.zero_grad(); k.backward(); opt.step(); adim += 1
+    bas.eval()
+    with torch.no_grad():
+        return (bas(fte).argmax(1) == Yte).float().mean().item()
+
+
+EPOK_TARAMA = 25
+oran_sonuc = {}
+t0 = time.perf_counter()
+for oran in [0.25, 0.5, 0.75, 0.9]:
+    mdl = on_egit(oran, EPOK_TARAMA)
+    oran_sonuc[oran] = dogrusal_yoklama(mdl)
+    print(f"oran {oran:.2f}: kodlayıcı belirteci {int(64 * (1 - oran)) + 1:2d}, doğrusal yoklama {oran_sonuc[oran]:.4f}")
+    del mdl
+print(f"(tarama süresi {time.perf_counter() - t0:.0f} s)")
+torch.manual_seed(0)
+lin_rast = dogrusal_yoklama(MAE().to(DEV))
+print(f"eğitilmemiş (rastgele) kodlayıcı, doğrusal yoklama {lin_rast:.4f}")
+
+# ------------------------------------------------------------ 8. yoklama ve ince ayar
+print(f"\n=== 8. Doğrusal yoklama ve ince ayar (10 000 etiketli, 15 epoch; ana MAE: {EPOK_ANA} epoch) ===")
+
+
+class Siniflandirici(nn.Module):
+    def __init__(self, mae):
+        super().__init__()
+        self.mae = mae
+        self.bas = nn.Linear(192, 10)
+        nn.init.trunc_normal_(self.bas.weight, std=0.02); nn.init.zeros_(self.bas.bias)
+
+    def forward(self, x):
+        z, _, _ = self.mae.kodla(x, 0.0)
+        return self.bas(z[:, 1:].mean(1))
+
+
+def ince_ayar(mae, kip, epok=15, B=128, lr=1e-3):
+    torch.manual_seed(0)
+    model = Siniflandirici(mae).to(DEV)
+    for prm in model.mae.parameters():
+        prm.requires_grad = False
+    if kip == "tam":
+        for prm in model.mae.parameters():
+            prm.requires_grad = True
+    elif kip == "son_blok":
+        for prm in list(model.mae.blocks[-1].parameters()) + list(model.mae.norm.parameters()):
+            prm.requires_grad = True
+    egitilen = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(egitilen, lr=lr, weight_decay=0.05)
+    adim_ep = len(et_idx) // B
+    toplam, adim = epok * adim_ep, 0
+    for ep in range(epok):
+        model.train()
+        sira = et_idx[torch.randperm(len(et_idx), device=DEV)]
+        for i in range(adim_ep):
+            for gr in opt.param_groups:
+                gr["lr"] = lr * cizelge(adim, toplam, adim_ep)
+            j = sira[i * B:(i + 1) * B]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                k = F.cross_entropy(model(artir(Xtr[j], (0.5, 1.0))), Ytr[j], label_smoothing=0.1)
+            opt.zero_grad(set_to_none=True); k.backward(); opt.step(); adim += 1
+    model.eval()
+    dogru = 0
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for i in range(0, len(Xte), 1000):
+            dogru += (model(Xte[i:i + 1000]).argmax(1) == Yte[i:i + 1000]).sum().item()
+    return dogru / len(Xte), sum(p.numel() for p in egitilen)
+
+
+lin_mae = dogrusal_yoklama(mae)
+sonuc = {"doğrusal": {"rastgele": lin_rast, "MAE": lin_mae}}
+for kip in ["son_blok", "tam"]:
+    sonuc[kip] = {}
+    for ad in ["rastgele", "MAE"]:
+        torch.manual_seed(0)
+        kaynak = MAE().to(DEV) if ad == "rastgele" else copy.deepcopy(mae)
+        acc, n = ince_ayar(kaynak, kip)
+        sonuc[kip][ad] = acc
+        print(f"{kip:9s} {ad:9s}: test doğruluğu {acc:.4f}  (eğitilen parametre {n:,})")
+print(f"doğrusal  rastgele : test doğruluğu {lin_rast:.4f}")
+print(f"doğrusal  MAE      : test doğruluğu {lin_mae:.4f}")
+print(f"MAE'nin son blok ayarıyla kazancı (doğrusala göre): {sonuc['son_blok']['MAE'] - lin_mae:+.4f}")
+
+# ------------------------------------------------------------ şekil: kayıp, oran, yoklama
+fig, ax = plt.subplots(1, 3, figsize=(13, 3.8))
+ax[0].plot(range(1, EPOK_ANA + 1), egri, color="#2563eb")
+ax[0].set_xlabel("epoch"); ax[0].set_ylabel("maskeli yamalarda MSE"); ax[0].set_title("Ön eğitim kaybı (%75)")
+ax[0].grid(alpha=.3)
+o = list(oran_sonuc)
+ax[1].plot([100 * v for v in o], [100 * oran_sonuc[v] for v in o], "o-", color="#2563eb", label="MAE")
+ax[1].axhline(100 * lin_rast, ls="--", color="#888", label="rastgele kodlayıcı")
+ax[1].set_xlabel("maske oranı (%)"); ax[1].set_ylabel("doğrusal yoklama (%)")
+ax[1].set_title(f"Maske oranı ({EPOK_TARAMA} epoch)"); ax[1].legend(fontsize=8); ax[1].grid(alpha=.3)
+kipler = ["doğrusal", "son_blok", "tam"]
+xs = np.arange(3)
+ax[2].bar(xs - 0.18, [100 * sonuc[k]["rastgele"] for k in kipler], 0.36, color="#bbb", label="rastgele ilk.")
+ax[2].bar(xs + 0.18, [100 * sonuc[k]["MAE"] for k in kipler], 0.36, color="#2563eb", label="MAE")
+for i, k in enumerate(kipler):
+    for dx, ad in [(-0.18, "rastgele"), (0.18, "MAE")]:
+        ax[2].text(i + dx, 100 * sonuc[k][ad] + 0.5, f"{100 * sonuc[k][ad]:.1f}", ha="center", fontsize=8)
+ax[2].set_xticks(xs, ["doğrusal\nyoklama", "son blok\n+ baş", "tam ince\nayar"])
+ax[2].set_ylabel("test doğruluğu (%)"); ax[2].set_title("10 000 etiketle"); ax[2].legend(fontsize=8)
+ax[2].set_ylim(0, 100)
+fig.tight_layout()
+fig.savefig(CIKTI / "0012_oran_yoklama.png", dpi=120)
+plt.close(fig)
+print("\nPNG: cikti/0012_yeniden_yapilandirma.png, 0012_oran_yoklama.png")</code></pre>
+  <p><strong>Çıktı</strong> (bu makinede, GPU kilidi beklemesi hariç yaklaşık 8,5 dakika; ilk satır PyTorch'un <code>FlopCounterMode</code> uyarısıdır (triton kurulu değil; bu derste triton çekirdeği yok, sayım etkilenmez)):</p>
+<pre class="cikti">W1201 02:54:57.357000 23780 Lib\site-packages\torch\utils\flop_counter.py:113] triton not found; flop counting will not work for triton kernels
+=== 1. Elle örnek: 8 yama, oran 0.75, argsort hilesi ===
+gürültü       [0.42, 0.91, 0.07, 0.66, 0.23, 0.85, 0.54, 0.12]
+ids_shuffle   [2, 7, 4, 0, 6, 3, 5, 1]
+ids_restore   [3, 7, 0, 5, 2, 6, 4, 1]
+tut = 2  ids_keep [2, 7]
+maske (karışık sıra) [0, 0, 1, 1, 1, 1, 1, 1]
+maske (özgün sıra)   [1, 1, 0, 1, 1, 1, 1, 0]
+x [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0] → görünür [20.0, 70.0]
+kodlayıcı(+1) sonrası geri sıralı: [-1.0, -1.0, 21.0, -1.0, -1.0, -1.0, -1.0, 71.0]
+ids_shuffle[ids_restore] = [0, 1, 2, 3, 4, 5, 6, 7]
+
+=== 2. rastgele_maskele (B=4096, N=64, D=8, oran 0.75) ===
+x_gorunen şekli (4096, 16, 8)  örnek başına maskeli sayısı min/max 48 48
+ters permütasyon: ids_shuffle[ids_restore] == arange: True
+geri sıralı dizide görünür belirteç = özgün belirteç (fark): 0.0
+maskeli konumlar maske belirteci (0) mı: True
+yama başına maskelenme sıklığı: ort 0.7500, min 0.7349, max 0.7637
+merkez 4x4 ortalaması 0.7492, kenar halkası ortalaması 0.7503
+binom standart sapması sqrt(0.75*0.25/4096) = 0.0068; en büyük sapma / std = 2.24
+
+=== 3. Maskeli iç yamanın 4 komşusunun da maskeli olma olasılığı (8x8 ızgara) ===
+oran 0.15 (tut 54): formül 0.0002  Monte Carlo 0.0003  yaklaşık r^4 = 0.0005
+oran 0.50 (tut 32): formül 0.0528  Monte Carlo 0.0524  yaklaşık r^4 = 0.0625
+oran 0.75 (tut 16): formül 0.2994  Monte Carlo 0.2996  yaklaşık r^4 = 0.3164
+oran 0.90 (tut  6): formül 0.6631  Monte Carlo 0.6634  yaklaşık r^4 = 0.6561
+
+=== 4. patchify, yama normu, maskeli kayıp ===
+patchify şekli (2, 64, 48)  F.unfold ile fark 0.0  unpatchify gidiş-dönüş farkı 0.0
+elle yamalar
+ [[2.  4.  4.  6. ]
+ [0.1 0.2 0.2 0.3]
+ [5.  5.  5.  5. ]]
+ortalama [4.0, 0.2, 5.0]  yansız varyans [2.666667, 0.006667, 0.0]
+normalleştirilmiş hedef
+ [[-1.2247  0.      0.      1.2247]
+ [-1.2247  0.      0.      1.2247]
+ [ 0.      0.      0.      0.    ]]
+yama başına MSE [0.087755, 0.749888, 0.02]
+maskeli kayıp = (yama1 + yama3) / 2 = 0.053878
+görünür yamaya (2.) gelen gradyan normu: 0.0
+çözücüde konum gömmesi YOKKEN maskeli 48 tahmin arasındaki en büyük fark: 0.0
+çözücüde konum gömmesi VARKEN aynı fark: 1.8473
+
+=== 5. Hesap: FLOP formülü ve ölçüm ===
+küçük MAE, oran 0.00: formül 480,565,760  FlopCounterMode 480,565,760  fark 0
+küçük MAE, oran 0.75: formül 205,265,408  FlopCounterMode 205,265,408  fark 0
+küçük MAE, [M] kodlayıcıda: formül 480,565,760  FlopCounterMode 480,565,760
+
+ViT-L/16 kodlayıcı (D=1024, M=24) + çözücü (512, 8 blok), 224 piksel, N=196:
+  [M] kodlayıcıda     : kodlayıcı  122.80 GFLOP, çözücü  10.55 GFLOP, toplam  134.02 GFLOP
+  [M] yalnız çözücüde : kodlayıcı   30.44 GFLOP, çözücü  10.55 GFLOP, toplam   41.51 GFLOP
+  oran = 3.229  (makale Tablo 1c: 3.3x)
+  belirteç başına çözücü / kodlayıcı FLOP: 0.0859  (makale §4.1: %9)
+  maske oranı 0.50: kodlayıcı belirteci  99, tasarruf 1.86x
+  maske oranı 0.75: kodlayıcı belirteci  50, tasarruf 3.23x
+  maske oranı 0.90: kodlayıcı belirteci  20, tasarruf 5.79x
+  FlopCounterMode (ViT-L, batch 1): [M] kodlayıcıda 134.02 GFLOP, [M] yalnız çözücüde 41.51 GFLOP → oran 3.229
+
+GPU süresi, ViT-B/16 (D=768, M=12) + çözücü (512, 8 blok), batch 32, bf16, ileri+geri:
+  [M] kodlayıcıda     :   81.2 ms/adım, tepe bellek 3.62 GB
+  [M] yalnız çözücüde :   41.1 ms/adım, tepe bellek 2.57 GB
+  hızlanma 1.97x
+
+=== 6. CIFAR-10'da MAE ön eğitimi ===
+ön eğitim: 20000 görüntü (etiket kullanılmaz); yoklama/ince ayar: 10000 etiketli; test: 10000
+ViT (D=192, 6 blok, 3 baş) + çözücü (128, 4 blok), 4x4 yama, N=64, oran 0.75, 80 epoch, süre 160 s, tepe bellek 1.71 GB
+eğitim kaybı (normalleştirilmiş piksel, maskeli yamalar): epoch 1 0.9249, 10 0.4610, 40 0.3944, 80 0.3754
+test kaybı, oran 0.75: 0.4778
+test kaybı, oran 0.85: 0.5714
+test kaybı, oran 0.95: 0.7225
+eğitilmemiş model test kaybı, oran 0.75: 1.8885 (hedefin varyansı ≈ 1)
+taban çizgisi 'her pikseli yamanın ortalaması say' (normalleştirilmiş hedefte tahmin 0): kayıp ≈ 0.9791
+
+=== 7. Maske oranı deneyi: 25 epoch ön eğitim + doğrusal yoklama ===
+oran 0.25: kodlayıcı belirteci 49, doğrusal yoklama 0.5360
+oran 0.50: kodlayıcı belirteci 33, doğrusal yoklama 0.5579
+oran 0.75: kodlayıcı belirteci 17, doğrusal yoklama 0.5589
+oran 0.90: kodlayıcı belirteci  7, doğrusal yoklama 0.5572
+(tarama süresi 236 s)
+eğitilmemiş (rastgele) kodlayıcı, doğrusal yoklama 0.4323
+
+=== 8. Doğrusal yoklama ve ince ayar (10 000 etiketli, 15 epoch; ana MAE: 80 epoch) ===
+son_blok  rastgele : test doğruluğu 0.4852  (eğitilen parametre 447,178)
+son_blok  MAE      : test doğruluğu 0.6732  (eğitilen parametre 447,178)
+tam       rastgele : test doğruluğu 0.5680  (eğitilen parametre 3,505,466)
+tam       MAE      : test doğruluğu 0.7334  (eğitilen parametre 3,505,466)
+doğrusal  rastgele : test doğruluğu 0.4323
+doğrusal  MAE      : test doğruluğu 0.6041
+MAE'nin son blok ayarıyla kazancı (doğrusala göre): +0.0691
+
+PNG: cikti/0012_yeniden_yapilandirma.png, 0012_oran_yoklama.png</pre>
+  <p><strong>Okuma.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> Örnek 1'in bütün ara dizileri birebir çıkar. <code>ids_shuffle[ids_restore]</code> birim permütasyondur (Bölüm 4).</li>
+    <li><strong>2. bölüm:</strong> her örnekte tam 48 maskeli yama vardır; maske sayısı rastgele değil, sabittir. Geri sıralamada görünür belirteç farkı tam 0. Yama başına maskelenme sıklığı 0,7349-0,7637; en büyük sapma binom standart sapmasının 2,24 katı, \(3\sigma\) eşiğinin altında. Merkez 4×4 bölge 0,7492, kenar halkası 0,7503: merkez önyargısı yok (Bölüm 3, adım 5).</li>
+    <li><strong>3. bölüm:</strong> formül ile Monte Carlo en çok 0,0004 farklı (eşik 0,005). %15'te maskeli bir iç yamanın dört komşusunun da maskeli olma olasılığı 0,0002; %75'te 0,2994; %90'da 0,6631. \(r^4\) yaklaşımı küçük ızgarada 0,3 ile 1,7 puan arasında sapar (%75'te 0,3164 ile 0,2994; Bölüm 9, adım 3).</li>
+    <li><strong>4. bölüm:</strong> <code>patchify</code> ile <code>F.unfold</code> (kanal sırası düzeltilince) ve gidiş-dönüş farkı 0. Örnek 3'ün sayıları çıkar: \(\ell = (0{,}087755;\ 0{,}749888;\ 0{,}02)\), \(L = 0{,}053878\); görünür yamanın gradyan normu 0. Çözücüde konum gömmesi yokken 48 maskeli tahminin en büyük farkı tam 0 (Bölüm 6, önerme); konum gömmesiyle 1,85.</li>
+    <li><strong>5. bölüm:</strong> küçük modelde formül ile <code>FlopCounterMode</code> farkı 0; %75 maskeyle ileri geçiş \(480{,}6 \to 205{,}3\) MFLOP (2,34 kat). ViT-L/16 boyutlu gerçek MAE'de ölçüm de formül de 134,02 ve 41,51 GFLOP verir: oran 3,229, makalenin 3,3 katına yakın (Bölüm 8). Çözücünün belirteç başına payı 0,086 (makale: %9). ViT-B/16'da ileri+geri adım 81,2 ms'den 41,1 ms'ye iner: 1,97 kat; tepe bellek 3,62 GB'tan 2,57 GB'a. Makale ViT-L'de 2,8 kat ölçer (Tablo 2); kodlayıcı büyüdükçe kazanç büyür (Alıştırma 2).</li>
+    <li><strong>6. bölüm:</strong> 80 epoch ön eğitim 160 s, tepe bellek 1,71 GB. Eğitim kaybı 0,925'ten 0,375'e iner; Şekil 5 solda eğri ilk 10 epoch'ta hızla düşer, sonra yavaşça iner. Test kaybı %75'te 0,478; "her pikseli yamanın ortalaması say" taban çizgisi 0,979; eğitilmemiş model 1,889. Model maskeli yamaların desenini gerçekten tahmin eder. %75'le eğitilen model %85 ve %95'te de çalışır; kayıp 0,571 ve 0,723'e çıkar (MAE Şekil 4'ün küçük ölçekli karşılığı).</li>
+    <li><strong>7. bölüm:</strong> 25 epoch'luk taramada doğrusal yoklama %25'te 53,6, %50'de 55,8, %75'te 55,9, %90'da 55,7. Düşük oran açıkça geride; %50-90 arası farklar 0,3 puanın altında ve tek tohumla ölçüldü, yani gürültü düzeyinde. Makalenin ViT-L eğrisindeki belirgin %75 tepesi (Şekil 5) bu küçük modelde ve kısa eğitimde ortaya çıkmaz; görülen eğilim "düşük oran kötü, yüksek oran en az o kadar iyi ve 4 kat ucuz"dur. Eğitilmemiş kodlayıcı 43,2 verir.</li>
+    <li><strong>8. bölüm:</strong> 80 epoch'luk MAE doğrusal yoklamada 60,4 (25 epoch'luk modelden 4,5 puan iyi: uzun eğitim yoklamayı artırır, MAE Şekil 7). Yalnız son blok ve başlık ayarlanınca 67,3 (+6,9); tam ince ayarda 73,3. Rastgele ilklendirmeyle aynı protokoller 43,2, 48,5 ve 56,8 verir: 10 000 etiketle MAE ön eğitimi tam ince ayarda 16,5 puan kazandırır. Doğrusal yoklamadan bir blok ayarına geçişin MAE'de rastgele modelden büyük olması (6,9 ile 5,3) Bölüm 10'un küçük ölçekli izidir. Kontrastif modelle karşılaştırma bu betikte yapılmadı; o karşılaştırma için MAE Şekil 9'a bak.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-label="Üç maske biçimi: rastgele yüzde 75, blok yüzde 50, ızgara yüzde 75">
+<text x="113" y="22" text-anchor="middle">rastgele, %75</text>
+<text x="340" y="22" text-anchor="middle">blok, %50</text>
+<text x="567" y="22" text-anchor="middle">ızgara, %75</text>
+<g id="izgara12">
+<rect class="kutu" x="49" y="34" width="128" height="128"/>
+</g>
+<rect class="zemin3" x="49" y="34" width="16" height="16"/><rect class="zemin3" x="97" y="34" width="16" height="16"/><rect class="zemin3" x="145" y="50" width="16" height="16"/><rect class="zemin3" x="65" y="66" width="16" height="16"/><rect class="zemin3" x="129" y="66" width="16" height="16"/><rect class="zemin3" x="81" y="82" width="16" height="16"/><rect class="zemin3" x="161" y="82" width="16" height="16"/><rect class="zemin3" x="49" y="98" width="16" height="16"/><rect class="zemin3" x="113" y="98" width="16" height="16"/><rect class="zemin3" x="97" y="114" width="16" height="16"/><rect class="zemin3" x="145" y="114" width="16" height="16"/><rect class="zemin3" x="65" y="130" width="16" height="16"/><rect class="zemin3" x="129" y="130" width="16" height="16"/><rect class="zemin3" x="49" y="146" width="16" height="16"/><rect class="zemin3" x="113" y="146" width="16" height="16"/><rect class="zemin3" x="161" y="146" width="16" height="16"/>
+<path class="ince" d="M65,34 L65,162 M81,34 L81,162 M97,34 L97,162 M113,34 L113,162 M129,34 L129,162 M145,34 L145,162 M161,34 L161,162 M49,50 L177,50 M49,66 L177,66 M49,82 L177,82 M49,98 L177,98 M49,114 L177,114 M49,130 L177,130 M49,146 L177,146"/>
+<rect class="kutu" x="276" y="34" width="128" height="128"/>
+<rect class="zemin3" x="276" y="34" width="128" height="128"/>
+<rect class="kutu" x="292" y="50" width="64" height="48"/>
+<rect class="kutu" x="340" y="98" width="48" height="48"/>
+<rect class="kutu" x="276" y="114" width="32" height="32"/>
+<path class="ince" d="M292,34 L292,162 M308,34 L308,162 M324,34 L324,162 M340,34 L340,162 M356,34 L356,162 M372,34 L372,162 M388,34 L388,162 M276,50 L404,50 M276,66 L404,66 M276,82 L404,82 M276,98 L404,98 M276,114 L404,114 M276,130 L404,130 M276,146 L404,146"/>
+<rect class="kutu" x="503" y="34" width="128" height="128"/>
+<rect class="zemin3" x="503" y="34" width="16" height="16"/><rect class="zemin3" x="535" y="34" width="16" height="16"/><rect class="zemin3" x="567" y="34" width="16" height="16"/><rect class="zemin3" x="599" y="34" width="16" height="16"/>
+<rect class="zemin3" x="503" y="66" width="16" height="16"/><rect class="zemin3" x="535" y="66" width="16" height="16"/><rect class="zemin3" x="567" y="66" width="16" height="16"/><rect class="zemin3" x="599" y="66" width="16" height="16"/>
+<rect class="zemin3" x="503" y="98" width="16" height="16"/><rect class="zemin3" x="535" y="98" width="16" height="16"/><rect class="zemin3" x="567" y="98" width="16" height="16"/><rect class="zemin3" x="599" y="98" width="16" height="16"/>
+<rect class="zemin3" x="503" y="130" width="16" height="16"/><rect class="zemin3" x="535" y="130" width="16" height="16"/><rect class="zemin3" x="567" y="130" width="16" height="16"/><rect class="zemin3" x="599" y="130" width="16" height="16"/>
+<path class="ince" d="M519,34 L519,162 M535,34 L535,162 M551,34 L551,162 M567,34 L567,162 M583,34 L583,162 M599,34 L599,162 M615,34 L615,162 M503,50 L631,50 M503,66 L631,66 M503,82 L631,82 M503,98 L631,98 M503,114 L631,114 M503,130 L631,130 M503,146 L631,146"/>
+<text class="kucuk" x="113" y="182" text-anchor="middle">16 / 64 görünür, dağınık</text>
+<text class="kucuk soluk" x="113" y="198" text-anchor="middle">ft 84,9 · lin 73,5</text>
+<text class="kucuk" x="340" y="182" text-anchor="middle">büyük bloklar silinir</text>
+<text class="kucuk soluk" x="340" y="198" text-anchor="middle">%50: ft 83,9 · lin 72,3</text>
+<text class="kucuk soluk" x="340" y="214" text-anchor="middle">%75: ft 82,8 · lin 63,9</text>
+<text class="kucuk" x="567" y="182" text-anchor="middle">her 2×2'den biri görünür</text>
+<text class="kucuk soluk" x="567" y="198" text-anchor="middle">ft 84,0 · lin 66,0</text>
+</svg>
+<figcaption>Şekil 3. Maske biçimleri (yeşil: görünür) ve MAE Tablo 1f'nin ViT-L sonuçları (ft: ince ayar, lin: doğrusal yoklama). Blok maskeleme görevi zorlaştırır, yeniden yapılandırma bulanıklaşır; ızgara maskeleme kolaylaştırır, temsil zayıflar. Rastgele örnekleme hem yüksek orana izin verir hem en iyi sonucu verir. Rastgele örnekteki 16 yeşil yama yalnız gösterim içindir.</figcaption>
+</figure>
+
+<figure>
+<img src="../kod/cikti/0012_yeniden_yapilandirma.png" alt="CIFAR-10 test görüntüleri: özgün, yüzde 75 maskeli girdi, ham çıktı, görünür yamalarla birleştirilmiş tahmin, yüzde 95 maskeli girdi ve birleştirilmiş tahmin" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Küçük MAE'nin CIFAR-10 test görüntülerinde yeniden yapılandırması. "Çıktı (ham)": modelin bütün 64 yama için çıktısı; görünür yamalarda kayıp olmadığı için oradaki çıktı daha kötüdür (renkli gürültü), makalenin Şekil 2 dipnotundaki olgu. "Görünür + tahmin": görünür yamalar gerçek, maskeli yamalar tahmin. Normalleştirilmiş hedef yüzünden tahmin gerçek yamanın ortalaması ve standart sapmasıyla piksele çevrildi (Bölüm 7, adım 6). %95 sütununda yalnız 3 yama görünür, buna rağmen renkler doğru görünür: bu renk modelden değil, sızıntıdan gelir (Hata 4). Desen ise modelden gelir: kamyonun kırmızı gövdesi, geminin beyaz silueti, köpeğin koyu yüzü kabaca yerindedir.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0012_oran_yoklama.png" alt="Solda ön eğitim kaybı, ortada maske oranına göre doğrusal yoklama doğruluğu, sağda doğrusal yoklama, son blok ve tam ince ayar doğrulukları" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Sol: 80 epoch ön eğitimde maskeli yamalardaki MSE (normalleştirilmiş hedef; hedefin varyansı yaklaşık 1). Orta: 25 epoch ön eğitimde maske oranı ve doğrusal yoklama; kesikli çizgi eğitilmemiş kodlayıcıdır. Sağ: 10 000 etiketli alt kümede üç protokol; gri rastgele ilklendirme, mavi MAE ile ön eğitilmiş kodlayıcı. Bütün sayılar tek tohumlu, CIFAR-10 test kümesinin tamamında (10 000 görüntü).</figcaption>
+</figure>
+
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Geri sıralamada <code>ids_shuffle</code> kullanmak</span>Belirti: kayıp düşer ama yavaş; yeniden yapılandırmalar yamaların yerini karıştırır. Neden: <code>gather(z, 1, ids_shuffle)</code> karışık diziyi bir kez daha karıştırır; özgün sıra \(\tilde y_{\rho(i)}\) ister (Bölüm 4). Düzeltme: <code>ids_restore = argsort(ids_shuffle)</code> ile <code>gather</code>; testi yaz: görünür konumlarda geri sıralı belirteç = özgün belirteç (kod bölüm 2, fark 0).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Konum gömmesini maskelemeden sonra eklemek ya da çözücüde unutmak</span>Belirti: kodlayıcıya karışık sırada konum eklenirse yamalar yanlış konumu alır; çözücüde konum yoksa bütün maskeli yamalara aynı bulanık tahmin çizilir. Neden: seçimden sonra <code>pos_embed[:, :n_v]</code> eklemek ilk \(n_v\) konumu verir, gerçek konumları değil; çözücü sıra değişimine eşdeğişkendir (Bölüm 6, önerme). Düzeltme: kodlayıcıda konum, <code>rastgele_maskele</code>'den önce; çözücüde geri sıralamadan sonra bütün \(N+1\) belirtece.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Kaybı bütün yamalara bölmek ya da maskeyi ters kullanmak</span>Belirti: <code>(k * maske).mean()</code> kaybı \(|\mathcal{M}|/N\) kat küçültür; öğrenme oranı fiilen değişir, oran taramasında oranlar adil karşılaştırılmaz. <code>maske</code>'yi "görünür = 1" sanmak görünür yamaları eğitir: kayıp çabuk düşer (kopyalama), temsil zayıf kalır. Düzeltme: \(\sum m_i\ell_i / \sum m_i\); kural "1 = maskeli = kayba girer"; görünür yamaya gradyanın 0 olduğunu test et (kod bölüm 4).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Normalleştirilmiş hedefle eğitilen modelin görselini "kalite" diye okumak</span>Belirti: yeniden yapılandırmalar şaşırtıcı derecede doğru renkte. Neden: çıktıyı görüntüye çevirmek için maskeli yamanın <em>gerçek</em> ortalaması ve standart sapması kullanılır (Bölüm 7, adım 6); renk ve parlaklık modelden değil, sızıntıdan gelir. Düzeltme: görseli yalnız desen için yorumla; nicel karşılaştırmada test kaybını ve aşağı akış doğruluğunu kullan. Sayısal yeniden yapılandırma kalitesi istiyorsan ham piksel hedefli (<code>norm_hedef=False</code>) model eğit.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: MAE kodlayıcısını yalnız doğrusal yoklamayla değerlendirmek</span>Belirti: MAE, kontrastif modelden kötü görünür; ekip yöntemi bırakır. Neden: MAE öznitelikleri güçlü ama doğrusal olmayan özniteliklerdir (Bölüm 10). Düzeltme: en az bir blok ya da MLP başlığıyla kısmi ince ayar ölç; tespit ve bölütleme için aktarım sonucuna bak (MAE Şekil 9, Tablo 4).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Kullanımda maskelemeyi açık bırakmak</span>Belirti: ince ayar ve çıkarım her çalıştırmada farklı sonuç verir; doğruluk düşük. Neden: <code>forward</code> varsayılan oranla (0,75) çağrılır; kodlayıcı rastgele 16 yama görür. Düzeltme: öznitelik çıkarımında <code>oran=0</code>; bu yolda karıştırma da yapılmamalı. Kod <code>oran == 0</code> için ayrı yol açar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Görünür sayıyı yuvarlarken şaşırmak</span>Belirti: \(N = 64\), \(r = 0{,}9\) için 6 değil 7 görünür yama bekleyen kod şekil hatası verir. Neden: \(n_v = \lfloor N(1-r)\rfloor\) ve kayan nokta: \(1 - 0{,}9 = 0{,}0999\ldots\); \(64\cdot0{,}0999\ldots = 6{,}39\) → 6. Düzeltme: \(n_v\)'yi tek yerde hesapla, şekilleri ondan türet; oranı raporlarken gerçek oranı (\(58/64 = 0{,}906\)) yaz.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. <code>ids_shuffle = (3, 0, 2, 1)</code>. <code>ids_restore</code> nedir?</p>
+    <button>\((3, 0, 2, 1)\)</button>
+    <button>\((1, 3, 2, 0)\)</button>
+    <button>\((0, 1, 2, 3)\)</button>
+    <button>\((2, 3, 1, 0)\)</button>
+    <p class="aciklama">Doğru: \(\rho(i)\) = \(i\)'nin \(\sigma\)'daki yeri. 0 konum 1'de, 1 konum 3'te, 2 konum 2'de, 3 konum 0'da: \((1, 3, 2, 0)\). Denetim: \(\sigma(\rho(0)) = \sigma(1) = 0\). \((3, 0, 2, 1)\) \(\sigma\)'nın kendisidir; bu permütasyon kendi tersi değildir (Bölüm 4).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Çözücüye konum gömmesi eklemeyi unuttun. Eğitimden sonra maskeli yamaların tahminleri için ne beklersin?</p>
+    <button>Daha keskin olurlar, çünkü kodlayıcıda konum vardır</button>
+    <button>Rastgele farklı olurlar</button>
+    <button>Bir görüntünün bütün maskeli yamaları aynı tahmini alır</button>
+    <button>Görünür yamalarla aynı olurlar</button>
+    <p class="aciklama">Doğru: maskeli konumların girdisi aynı vektördür (\(\mathbf{m}\)). Çözücü sıra değişimine eşdeğişken olduğundan iki maskeli satırı değiştirmek çıktıyı değiştirmez; bu satırların çıktısı eşit olmak zorundadır (Bölüm 6, önerme; kod bölüm 4'te fark 0). Kodlayıcıdaki konum görünür belirteçlerin içindedir; maske belirteçlerine ulaşmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. ViT-L/16 MAE'de maske oranını 0,75'ten 0,5'e indirirsen kodlayıcı-[M]'li modele göre FLOP tasarrufu yaklaşık nasıl değişir?</p>
+    <button>3,2 kattan 1,9 kata iner</button>
+    <button>3,2 kattan 2 kata, çünkü tasarruf \(1/(1-r)\)'dir</button>
+    <button>Değişmez; çözücü baskındır</button>
+    <button>3,2 kattan 6,4 kata çıkar</button>
+    <p class="aciklama">Doğru: Bölüm 8'in formülüyle \(r = 0{,}5\)'te \(n_e = 99\), oran \(1{,}86\). \(1/(1-r) = 2\) yalnız kodlayıcının doğrusal terimi için geçerlidir; çözücü ve yama gömme iki durumda aynı olduğu için toplam oran bunun altında kalır. Çözücü baskın değildir: 134 GFLOP'un 10,6'sı.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. MAE ViT-L doğrusal yoklamada MoCo v3'ün gerisinde, ama yalnız son bloğu ince ayarlayınca öne geçiyor. En iyi açıklama hangisi?</p>
+    <button>MAE daha az epoch eğitildi</button>
+    <button>MAE'nin öznitelikleri zayıf; son blok onları baştan öğreniyor</button>
+    <button>Doğrusal yoklamada BatchNorm kullanıldığı için MAE cezalanıyor</button>
+    <button>MAE öznitelikleri güçlü ama doğrusal ayrılabilir değil; son katmanlar yeniden yapılandırmaya özelleşiyor</button>
+    <p class="aciklama">Doğru: piksel üretme amacı son katmanları yeniden yapılandırmaya iter; bilgi orada ama doğrusal bir sınıflandırıcıya hazır değil. Bir blok ayarı 73,5'i 81,0'a çıkarır (MAE §4.3). Daha derin çözücü bu özelleşmeyi çözücüye kaydırır ve yoklamayı yükseltir (Tablo 1a). BatchNorm afinsizdir, doğrusal kalır ve bütün yöntemlere aynı uygulanır (Ek A.1).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Bir video MAE'sinde her kareye bağımsız rastgele maske koydun; kayıp çok çabuk düşüyor ama temsil zayıf. Önerilen düzeltme nedir?</p>
+    <button>Maske oranını %15'e indirmek</button>
+    <button>Aynı uzamsal maskeyi bütün karelere uygulamak (tüp maskeleme) ve oranı %90'a çıkarmak</button>
+    <button>Kayıp hesabına görünür yamaları da katmak</button>
+    <button>Çözücüdeki konum gömmesini kaldırmak</button>
+    <p class="aciklama">Doğru: bağımsız maskede bir yamanın komşu karedeki karşılığı çoğu zaman görünür; model hareketsiz bölgeyi kopyalar (sızıntı). Tüp maskeleme bir konumu bütün zaman ekseninde maskeler; zamansal artıklık yüzünden oran da %90-95'e çıkarılır (VideoMAE §3.3; Ders 0035). Oranı düşürmek görevi daha da kolaylaştırır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle maskeleme.</strong> \(N = 6\), \(r = 0{,}5\), gürültü \(u = (0{,}8;\ 0{,}1;\ 0{,}5;\ 0{,}3;\ 0{,}9;\ 0{,}2)\). <code>ids_shuffle</code>, <code>ids_restore</code>, <code>ids_keep</code> ve özgün sıradaki maskeyi elle bul. Belirteçler \(x_i = i\) ise ve "kodlayıcı" belirteci 10 ile çarpıyorsa, maske belirteci \(-1\) ile geri sıralı diziyi yaz. <code>rastgele_maskele</code> yerine sabit gürültüyle aynı adımları kodla doğrula.
+      <details><summary>Cevap</summary>
+      <p>\(n_v = \lfloor 6\cdot0{,}5\rfloor = 3\). Sıralı: \(0{,}1\) (1), \(0{,}2\) (5), \(0{,}3\) (3), \(0{,}5\) (2), \(0{,}8\) (0), \(0{,}9\) (4). \(\sigma = (1, 5, 3, 2, 0, 4)\); \(\texttt{ids\_keep} = (1, 5, 3)\). \(\rho\): 0 konum 4'te, 1 konum 0'da, 2 konum 3'te, 3 konum 2'de, 4 konum 5'te, 5 konum 1'de: \(\rho = (4, 0, 3, 2, 5, 1)\). Karışık maske \((0, 0, 0, 1, 1, 1)\); özgün \(m_i = \tilde m_{\rho(i)} = (1, 0, 1, 0, 1, 0)\). Görünür \((x_1, x_5, x_3) = (1, 5, 3)\), kodlayıcı sonrası \((10, 50, 30)\). Karışık dizi \((10, 50, 30, -1, -1, -1)\); \(y_i = \tilde y_{\rho(i)}\): \((-1, 10, -1, 30, -1, 50)\).</p>
+<pre><code>u = torch.tensor([[0.8, 0.1, 0.5, 0.3, 0.9, 0.2]])
+s = u.argsort(1); r = s.argsort(1)
+z = torch.gather(torch.arange(6.).view(1, 6, 1), 1, s[:, :3, None]) * 10
+print(s, r, geri_sirala(z, torch.tensor(-1.).view(1, 1, 1), r).flatten())
+# tensor([[1, 5, 3, 2, 0, 4]]) tensor([[4, 0, 3, 2, 5, 1]]) tensor([-1., 10., -1., 30., -1., 50.])</code></pre></details></li>
+    <li><strong>ViT-B/16 için tasarruf.</strong> \(D = 768\), \(M = 12\); çözücü \(D_d = 512\), \(M_d = 8\); 224 piksel. Bölüm 8'in formülüyle [M]'li ve [M]'siz toplam FLOP'u ve oranı bul. Oran ViT-L'den neden küçük? Kod bölüm 5'teki ölçülen hızlanmayla karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>Kodlayıcı bloğu \(n = 197\): \(24\cdot197\cdot589\,824 + 4\cdot38\,809\cdot768 = 2\,788\,687\,872 + 119\,221\,248 = 2\,907\,909\,120\); 12 blok \(34{,}895\) GFLOP. \(n = 50\): \(24\cdot50\cdot589\,824 + 4\cdot2\,500\cdot768 = 707\,788\,800 + 7\,680\,000 = 715\,468\,800\); 12 blok \(8{,}586\) GFLOP. Çözücü \(10{,}551\) GFLOP. Yama gömme \(2\cdot196\cdot768\cdot768 = 0{,}231\); \(W_d\): \(2\cdot197\cdot768\cdot512 = 0{,}155\) ya da \(2\cdot50\cdot768\cdot512 = 0{,}039\); baş \(0{,}154\). [M]'li \(0{,}231 + 34{,}895 + 0{,}155 + 10{,}551 + 0{,}154 = 45{,}99\); [M]'siz \(0{,}231 + 8{,}586 + 0{,}039 + 10{,}551 + 0{,}154 = 19{,}56\) GFLOP. Oran \(2{,}35\). Kodlayıcı küçüldü, çözücü aynı kaldı: çözücünün payı \(10{,}55/19{,}56 = \%54\)'e çıktı. Büyük kodlayıcıda MAE'nin kazancı daha büyüktür; makalenin ViT-H'de 3,5-4,1 kat hızlanma bulması bununla uyumludur. Kod bölüm 5 bu yapılandırmada ileri+geri adımda 1,97 kat hızlanma ölçer: FLOP oranından (2,35) küçük. Neden: LayerNorm, softmax, gather ve bellek kopyası gibi işlemler FLOP formülünde yoktur; küçük belirteç sayısında GPU da tam dolmaz.</p>
+<pre><code>a, _, _ = mae_flop_formulu(196, 0.75, 16, 768, 12, 512, 8, kodlayicida_maske=True)
+b, _, _ = mae_flop_formulu(196, 0.75, 16, 768, 12, 512, 8)
+print(a / 1e9, b / 1e9, a / b)   # 45.99 19.56 2.35</code></pre></details></li>
+    <li><strong>Tüp maskeleme.</strong> <code>rastgele_maskele</code>'yi \((B, T\cdot N_{xy}, D)\) video belirteçleri için genişlet: <code>tup=True</code> iken gürültü \((B, N_{xy})\) üretilsin, bütün \(T\) zaman dilimine aynı maske uygulansın. Belirteç sırası zaman öncelikli olsun: \(n = t\cdot N_{xy} + j\). \(T = 8\), \(N_{xy} = 196\), \(r = 0{,}9\) için her örnekte kaç görünür belirteç kalır? Testi yaz: her konumun maskesi bütün zamanlarda aynı mı?
+      <details><summary>Cevap</summary>
+<pre><code>def tup_maskele(x, oran, T):
+    B, N, D = x.shape
+    Nxy = N // T
+    tut_xy = int(Nxy * (1 - oran))
+    gurultu = torch.rand(B, Nxy, device=x.device)
+    ids_xy = gurultu.argsort(1)[:, :tut_xy]                        # görünür uzamsal konumlar
+    t = torch.arange(T, device=x.device).view(1, T, 1) * Nxy
+    ids_keep = (t + ids_xy.unsqueeze(1)).reshape(B, T * tut_xy)     # her zamanda aynı konumlar
+    maske_xy = torch.ones(B, Nxy, device=x.device)
+    maske_xy.scatter_(1, ids_xy, 0)
+    maske = maske_xy.repeat(1, T)                                   # (B, T*Nxy), zaman öncelikli
+    x_gor = torch.gather(x, 1, ids_keep.unsqueeze(-1).expand(-1, -1, D))
+    return x_gor, maske, ids_keep
+
+x = torch.randn(2, 8 * 196, 4)
+xg, m, _ = tup_maskele(x, 0.9, 8)
+print(xg.shape, bool((m.view(2, 8, 196) == m.view(2, 8, 196)[:, :1]).all()))
+# torch.Size([2, 152, 4]) True</code></pre>
+      <p>\(\lfloor 196\cdot0{,}1\rfloor = 19\) uzamsal konum, \(19\cdot8 = 152\) görünür belirteç (1568'den). Geri sıralama için <code>ids_restore</code> gerekmez; çözücüde <code>scatter</code> ile maske belirteçlerinin üstüne görünürleri yazmak yeter (ya da <code>ids_keep</code>'i tam bir permütasyona tamamlayıp <code>argsort</code> al). VideoMAE ayrıca 2 karelik küp gömme kullanır; \(T\) burada küp sayısıdır (Ders 0035).</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Görüntünün dörtte üçünü silmek: MAE'yi 300 satırda yazıp CIFAR-10'da eğitmek." Üç şekil: (1) Şekil 2 gibi <code>argsort</code> hilesinin tek bir 8 yamalık örnekte gösterimi; (2) Bölüm 9'daki komşu olasılığı tablosu ve %15 ile %75'in farkı; (3) Şekil 4'teki yeniden yapılandırmalar ve "renk sızıntısı" uyarısı.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2111.06377">He ve ark. 2022 — Masked Autoencoders Are Scalable Vision Learners</a> (arXiv 2111.06377). §1 (i)-(iii) dil ile görü farkı, Şekil 1 mimari; §2 otokodlayıcı ve DAE; §3 maskeleme, MAE kodlayıcısı, çözücüsü, yeniden yapılandırma hedefi, dipnot 1 (kaybın yalnız maskeli yamada olması), "Simple implementation" (karıştırma ve geri sıralama); §4.1 Şekil 4-5 maske oranı, Tablo 1a-f (çözücü derinliği ve genişliği, maske belirteci, hedef, artırma, maske biçimi), Tablo 2 duvar saati, Şekil 6 maske biçimleri, Şekil 7 eğitim süresi; §4.2 Tablo 3; §4.3 Şekil 9 kısmi ince ayar; §5 Tablo 4-5 COCO ve ADE20K; Ek A.1 ViT yapısı, sinüs-kosinüs konum gömmesi, kukla sınıf belirteci, Tablo 8 ön eğitim ayarı, doğrusal yoklamada afinsiz BatchNorm; Ek B doğrusal yoklama karşılaştırması.</li>
+    <li><a href="https://udlbook.github.io/udlbook/">Prince — Understanding Deep Learning</a> (MIT Press 2023; PDF sürümü 2026-09-02). §9.3.7 öz-denetimli öğrenme, üretken ve kontrastif aileler, Şekil 9.12c (s. 152-153); §12.6.1 BERT ön eğitimi, Şekil 12.10 (s. 220); Böl. 17 notları, "Relation to other models": otokodlayıcı, doğrusal otokodlayıcı ve PCA (s. 345).</li>
+    <li><a href="https://d2l.ai">Zhang, Lipton, Li, Smola — Dive into Deep Learning</a> (çevrim içi PDF). §11.4.2.2 maskeli dil modelleme amacı, denklem (11.10), tipik oran %15.</li>
+    <li><a href="https://arxiv.org/abs/2304.02643">Kirillov ve ark. 2023 — Segment Anything</a> (arXiv 2304.02643). §3 "Image encoder" (MAE ile ön eğitilmiş ViT); Ek A "Image encoder" (ViT-H/16, pencereli ve küresel dikkat, 16 kat küçültülmüş gömme).</li>
+    <li><a href="https://arxiv.org/abs/2408.00714">Ravi ve ark. 2024 — SAM 2: Segment Anything in Images and Videos</a> (arXiv 2408.00714). §4 "Image encoder" (MAE ile ön eğitilmiş Hiera).</li>
+    <li><a href="https://arxiv.org/abs/2203.12602">Tong ve ark. 2022 — VideoMAE</a> (arXiv 2203.12602). §3.1 görüntü MAE'sinin özeti; §3.3 tüp maskeleme ve %90-95 oran.</li>
+    <li>Adla anılan, bu aşamaya indirilmeyen çalışmalar: Devlin ve ark. 2019 (BERT); Vincent ve ark. 2008 (gürültü giderici otokodlayıcı); Chen, Xie, He 2021 (MoCo v3); Bao ve ark. 2021 (BEiT). Sayfa ve denklem numarası verilmedi. MoCo v3 ve BYOL sayıları MAE makalesinden aktarıldı.</li>
+    <li>PyTorch belgesi: <a href="https://docs.pytorch.org/docs/stable/generated/torch.argsort.html"><code>torch.argsort</code></a>, <a href="https://docs.pytorch.org/docs/stable/generated/torch.gather.html"><code>torch.gather</code></a>. <code>timm</code> 1.0.31: <code>timm.models.vision_transformer.Block</code>.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 12, şu adımı anlamadım". Bölüm 4'ün ters permütasyon ispatını ve Bölüm 6'nın önermesini kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0011-kontrastif-ogrenme-simclr.html">← Kontrastif öğrenme: SimCLR ve MoCo</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0013-dino-dinov2-dinov3.html">Öz-damıtma: DINO, DINOv2, DINOv3 →</a>
+</nav>
+
+</main>
+</body>
+</html>
