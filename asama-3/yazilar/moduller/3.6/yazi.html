@@ -1,0 +1,1083 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Derin Öğrenme 3.6 — PyTorch ve eğitim pratiği: tensör, eğitim döngüsü, AMP, DDP ve yeniden üretilebilirlik</title>
+</head>
+<body>
+<h1>Derin Öğrenme 3.6 — PyTorch ve eğitim pratiği: tensör, eğitim döngüsü, AMP, DDP ve yeniden üretilebilirlik</h1>
+<p>Derin Öğrenme Türkçe · Aşama 3 · Ders 3.6 · Okuma süresi: yaklaşık 174 dk</p>
+<p><strong>Bu dersin sonunda:</strong></p>
+<ul><li>Bir tensörün depo, şekil, adım ve ofsetini yazar, view ile kopya farkını adım koşuluyla açıklar, özel bir autograd.Function yazıp gradcheck ile doğrularsın.</li><li>nn.Module'ün parametre, buffer ve alt modülleri nasıl kaydettiğini açıklar, DataLoader argümanlarını sayarsın; kontrol noktasından devam eden bir eğitim ve doğrulama döngüsünü sıfırdan yazarsın.</li><li>Öğrenmeyen bir ağı başlangıç kaybı, tek batch ezberi, gradyan normu, güncelleme/ağırlık oranı ve ölü birim oranıyla sırayla denetlersin.</li><li>float32, float16 ve bfloat16'nın bit düzenini ve sınırlarını elle hesaplar, kayıp ölçeklemeyi sayıyla gösterir, autocast ve GradScaler ile döngü yazarsın.</li><li>Darboğazı ölçerek bulur, channels_last, pin_memory ve torch.compile'ın ne zaman işe yaradığını açıklarsın.</li><li>DDP iskeletini torchrun ile yazar, etkin batch boyutunu ve öğrenme oranını hesaplarsın; rastgelelik kaynaklarını sabitler, çok tohumla ortalama ± standart sapma raporlarsın.</li></ul>
+<h2>Bu derste</h2>
+<ul><li>Konu 1: PyTorch tensörü ve autograd iç yapısı</li><li>Konu 2: nn.Module, DataLoader ve eğitim döngüsü</li><li>Konu 3: Eğitim reçetesi ve hata ayıklama</li><li>Konu 4: Karışık duyarlık (AMP)</li><li>Konu 5: Performans: profil çıkarma, bellek biçimi, torch.compile</li><li>Konu 6: Çok GPU'lu eğitim: DDP</li><li>Konu 7: Deney takibi ve yeniden üretilebilirlik</li></ul>
+<h2>Konu 1: PyTorch tensörü ve autograd iç yapısı</h2>
+<h3>Önce hatırla</h3>
+<p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 3.2).</strong> <code>Value</code> sınıfında gradyanlar neden <code>=</code> ile değil <code>+=</code> ile yazılır?</p>
+<p><strong>Soru 2 (Ders 3.2).</strong> Vektör-Jacobian çarpımı (VJP) nedir ve Jacobian'ın tamamı neden kurulmaz?</p>
+<p><strong>Soru 3 (Ders 3.1).</strong> Ters mod otomatik türev, skaler kayıp için ileri moddan neden ucuzdur?</p>
+<h3>Neden gerekli</h3>
+<p><strong>Not.</strong> Bu dersteki PyTorch kodu PyTorch 2.15.0 (yalnız CPU, Windows) ile çalıştırıldı; aşağıdaki çıktı gerçek çıktıdır. Hata mesajları ve <code>grad_fn</code> adları da bu sürümde ayrıca denendi. CUDA ile CPU karışınca çıkan cihaz hataları RTX 5070 Ti'de (PyTorch 2.15, CUDA 13.2) ayrıca denendi (bölüm 1b). Tensör depo adreslerini yazmadım: her çalıştırmada değişir.</p>
+<p>PyTorch'u "NumPy ama GPU'da ve türevli" diye kullanabilirsin. Ama üç hata sınıfı bu görüşle açıklanmaz:</p>
+<ul><li><strong>Sessiz kopya ve sessiz paylaşım.</strong> <code>x.t()</code> kopya değildir; <code>view</code> ile yazdığın değer başka bir tensörde de değişir. Bazen de <code>reshape</code> sana sessizce kopya verir ve beklediğin yazma gerçekleşmez.</li><li><strong>"one of the variables needed for gradient computation has been modified by an inplace operation".</strong> Bu hata mesajı sürüm sayacını bilmeden anlaşılmaz.</li><li><strong>Gradyan birikimi.</strong> <code>zero_grad()</code> unutulduğunda eğitim neden bozulur? <code>.grad</code>'ın toplanması bir tasarım kararıdır; nedenini bilirsen gradyan biriktirme (accumulation, Konu 6) için de kullanırsın.</li></ul>
+<p>Ayrıca <code>autograd.Function</code> yazmayı bilmek, PyTorch'un bilmediği bir işlemi (özel bir CUDA çekirdeği, sayısal kararlı bir fonksiyon, bir yuvarlama işlemi) eğitime sokmanın yoludur.</p>
+<h3>Sezgi</h3>
+<h4>Tensör = depo + bir bakış açısı</h4>
+<p>Bir tensörün verisi tek boyutlu, düz bir bellek dizisidir: depo (storage). Tensör nesnesi bu diziye bakan bir pencere tarif eder:</p>
+<ul><li><strong>shape:</strong> her eksenin uzunluğu.</li><li><strong>stride (adım):</strong> bir eksende indeksi 1 artırınca depoda kaç <em>eleman</em> ilerlendiği. (NumPy adımı bayt cinsinden verir; PyTorch eleman cinsinden.)</li><li><strong>storage_offset:</strong> tensörün ilk elemanının depodaki yeri.</li><li>dtype ve device.</li></ul>
+<p>Transpoze, dilimleme ve <code>expand</code> yalnız bu üç sayıyı değiştirir. Veri kopyalanmaz. Şekil 1, aynı depoya iki farklı bakışı gösterir.</p>
+<figure><img src="gorsel/k1-sek-01.png" alt="Aynı depoya iki bakış: x ve x.t()"></figure>
+<p><em>Şekil 1. Hücre içi sayılar depodaki adreslerdir; renk hangi satıra ait olduğunu gösterir. x.t() depoyu kopyalamaz; yalnız şekil (4, 3) ve adım (1, 4) olur. Transpozede aynı renkler dikey dizilir: adres sırası artık bitişik değil.</em></p>
+<p>Şekil 2 dört dilimin depoda hangi hücrelere dokunduğunu gösterir. <code>expand</code> bütün satırlar için aynı hücrelere dokunur (adım 0).</p>
+<figure><img src="gorsel/k1-sek-02.png" alt="Dilimlerin depoda dokunduğu hücreler"></figure>
+<p><em>Şekil 2. Dilimin depoda dokunduğu hücreler (turuncu). Hiçbiri veri kopyalamaz: yalnız ofset, adım ve uzunluk değişir. Son satırda expand: depo 3 elemanlıdır; adım 0 olduğundan iki satır aynı hücreleri okur.</em></p>
+<h4>Autograd = ileri geçişte kaydedilen bir fiş</h4>
+<p>Gradyan isteyen bir tensörle işlem yapınca PyTorch, işlemin sonucuna bir <code>grad_fn</code> (geri geçiş düğümü) iliştirir. Düğüm, geri geçişte gereken tensörleri saklar ve girdilerinin düğümlerine işaret eder. İleri geçişin sonunda elinde, sonuçtan girdilere giden bir zincir (graf) vardır. <code>backward()</code> bu zinciri tersten yürür. Graf <em>her ileri geçişte yeniden kurulur</em> (dinamik graf); bu yüzden Python <code>if</code> ve <code>for</code> kullanabilirsin.</p>
+<figure><img src="gorsel/k1-sek-03.png" alt="z=w·x+b, L=z² grafı: ileri değerler ve geri gradyanlar"></figure>
+<p><em>Şekil 3. Kodun 4. bölümündeki graf. İleri geçişte her düğüm bir grad_fn olur; geri geçişte L̄ = 1 tohumdan başlayıp her düğümde yerel türevle çarpılır. Kodda x gradyan istemez; bu yüzden x.grad = None. w ve b yaprak; .grad'leri 28 ve 14.</em></p>
+<h3>Matematik: adım adım</h3>
+<h4>1. Adres formülü ve view koşulu</h4>
+<p>Simgeler: <em>k</em> boyut sayısı, <em>n</em>₁, …, <em>n</em>ₖ eksen uzunlukları, <em>s</em>₁, …, <em>s</em>ₖ adımlar, <em>o</em> ofset, <em>i</em>₁, …, <em>i</em>ₖ bir elemanın indeksleri.</p>
+<figure><img src="gorsel/k1-form-01.png" alt="Formül: \text{adres}(i_1,\dots,i_k) = o + \sum_{j=1}^{k} i_j\,s_j"></figure>
+<figure><img src="gorsel/k1-tur-01.png" alt="Türetme kartı: 1. Adres formülü ve view koşulu"></figure>
+<p><em>Türetme kartı: Adres formülü ve view koşulu (adımlar numaralı).</em></p>
+<p><strong>view hangi durumda mümkün?</strong> <code>view(yeni şekil)</code>, depoyu kopyalamadan yalnız şekil ve adımı yeniden yazar. Bu her zaman mümkün değildir. İki bitişik ekseni (<em>n</em>ⱼ, <em>s</em>ⱼ) ve (<em>n</em>ⱼ₊₁, <em>s</em>ⱼ₊₁) tek eksene birleştirmek istiyoruz; birleşik eksen <em>n</em>ⱼ<em>n</em>ⱼ₊₁ uzunluğunda ve adımı <em>s</em>ⱼ₊₁ olmalı.</p>
+<figure><img src="gorsel/k1-tur-02.png" alt="Türetme kartı: 1. Adres formülü ve view koşulu"></figure>
+<p><em>Türetme kartı: Adres formülü ve view koşulu (adımlar numaralı, sonuç kutusu en altta).</em></p>
+<h4>1b. dtype ve device</h4>
+<p><strong>dtype</strong> her elemanın türünü ve bayt boyutunu belirler. Bellek = eleman sayısı × <code>element_size()</code>. Örnek: 12 elemanlı float32 tensör 12·4 = 48 bayt; aynısı float16 ile 24 bayt; int64 ile 96 bayt.</p>
+<ul><li>Python <code>int</code> listesi <code>int64</code>, Python <code>float</code> listesi <code>float32</code> (varsayılan) verir.</li><li><strong>Tür yükseltme (type promotion):</strong> iki tensör farklı türdeyse sonuç "daha geniş" türdedir: <code>int64 + float32 → float32</code>, <code>float16 + float32 → float32</code>, <code>float32 + float64 → float64</code>. Python sayısı (ör. <code>x * 2.5</code>) aynı kategorideki tensör türünü büyütmez: float32 tensör float32 kalır. <code>int</code> tensör <code>/ 2</code> gerçek bölmedir ve float32 verir.</li><li><code>t.to(torch.float16)</code> ya da <code>t.half()</code> <em>yeni bir depo</em> kurar (kopya); tür değişiminde view olmaz.</li><li><strong>device:</strong> tensörün yaşadığı yer (<code>cpu</code>, <code>cuda:0</code>). İki tensör farklı cihazdaysa işlem <code>RuntimeError</code> verir. CUDA ile CPU karışınca (PyTorch 2.15, CUDA 13.2, RTX 5070 Ti ile denendi) iki biçim görülür. Eleman bazlı işlemde: <code>Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!</code> Matris çarpımı, <code>Linear</code>, kayıp ve <code>torch.cat</code> içinde: <code>Expected all tensors to be on the same device, but got mat1 is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA_addmm)</code> (<code>mat1</code> ve <code>wrapper_CUDA_addmm</code> işleme göre değişir). Tek istisna: 0 boyutlu (skaler) CPU tensörü, CUDA tensörle işleme girebilir. Ayrıca <code>cuda_tensör.numpy()</code> <code>TypeError</code> verir ("Use Tensor.cpu() to copy the tensor to host memory first"). <code>t.to("cuda")</code> veriyi cihazlar arası kopyalar ve yeni tensör döndürür; tensör zaten oradaysa kendisini döndürür.</li></ul>
+<h4>2. Geri geçiş motoru</h4>
+<p>Simgeler: <em>L</em> skaler kayıp, her düğüm <em>v</em>ᵢ = <em>f</em>ᵢ(girdiler). Ters mod otomatik türev (Ders 3.1, 3.2): her düğümde <em>v̄</em>ᵢ = ∂<em>L</em>/∂<em>v</em>ᵢ ("adjoint") hesaplanır.</p>
+<figure><img src="gorsel/k1-tur-03.png" alt="Türetme kartı: 2. Geri geçiş motoru"></figure>
+<p><em>Türetme kartı: Geri geçiş motoru (adımlar numaralı, sonuç kutusu en altta).</em></p>
+<h4>3. Sürüm sayacı: yerinde işlem neden tehlikeli?</h4>
+<p>Geri geçiş için bazı düğümler tensör <em>değerlerini</em> saklar. Örneğin <em>y</em> = <em>e</em>ˣ için <em>dy</em>/<em>dx</em> = <em>e</em>ˣ = <em>y</em>: düğüm çıktının kendisini saklar. <em>y</em> = <em>x</em>₁<em>x</em>₂ için ∂<em>y</em>/∂<em>x</em>₁ = <em>x</em>₂: çarpma girdileri saklar. Saklanan tensör sonradan yerinde değiştirilirse geri geçiş yanlış sayı üretirdi.</p>
+<ol><li>Her tensör (ve onun view'ları, <code>detach()</code> ürünü) bir <em>sürüm sayacı</em> paylaşır. Her yerinde işlem (<code>add_</code>, <code>mul_</code>, <code>x[i]=...</code>) sayacı 1 artırır.</li><li>Düğüm tensörü saklarken o anki sürümü de saklar.</li><li>Geri geçişte saklanan tensör açılırken (unpack) sayaç karşılaştırılır. Fark varsa hata atılır.</li></ol>
+<p>Her yerinde işlem hata vermez. Değiştirilen tensör geri geçişte kullanılmıyorsa (ör. <em>y</em> = 2<em>x</em>, sonra <code>y.add_(1)</code>; çarpma sabit 2'yi, toplama hiçbir şeyi saklamaz) sorun yoktur. Hata yalnız saklanan bir değer değişince çıkar. Gradyan isteyen <em>yaprak</em> tensöre, grad modu açıkken yerinde işlem uygulamak her zaman hata verir; eniyileyici ağırlık güncellemesini bu yüzden <code>torch.no_grad()</code> altında yapar.</p>
+<figure><img src="gorsel/k1-sek-04.png" alt="Sürüm sayacı: kayıtlı sürüm ile şimdiki sürüm uyuşmayınca hata"></figure>
+<p><em>Şekil 4. Sürüm sayacı zaman çizgisi. exp, geri geçiş için çıktıyı saklar ve o anki sürümü (0) kaydeder. add_ sayacı 1 yapar. backward saklanan tensörü açarken iki sayı uyuşmaz ve hata atılır.</em></p>
+<h4>4. no_grad, detach, inference_mode</h4>
+<figure><img src="gorsel/k1-tab-01.png" alt="Tablo"></figure>
+<p><code>model.eval()</code> bu araçların hiçbirini yapmaz: yalnız dropout ve BatchNorm gibi katmanların davranışını değiştirir (Konu 2). Doğrulamada ikisi birden gerekir: <code>model.eval()</code> ve <code>torch.no_grad()</code>.</p>
+<p><code>inference_mode</code> satırının dayanağı resmî belgedir: "Compared to <code>no_grad</code>, it removes additional overhead by disabling view tracking and version counter bumps" ve bu kipte üretilen tensörler autograd'ın kaydettiği işlemlerde kullanılamaz. Bu makinede (PyTorch 2.15) ölçüldü: inference tensöründe <code>y._version</code> okumak <code>RuntimeError: Inference tensors do not track version counter.</code> verir; onu <code>backward</code> gerektiren bir işleme sokmak <code>RuntimeError: Inference tensors cannot be saved for backward.</code> verir (mesajın devamı: <code>clone()</code> al ya da <code>no_grad</code> kullan). <code>no_grad</code> altında üretilen tensör ise normal tensördür: <code>is_inference()</code> <code>False</code>, <code>_version</code> 0.</p>
+<h4>5. Özel autograd.Function ve gradcheck</h4>
+<p>PyTorch'un bilmediği bir işlem için ileri ve geri geçişi sen yazarsın. Belgeye göre (PyTorch 2.0 ve sonrası) önerilen biçim: <code>forward</code> (ctx'siz), <code>setup_context</code>, <code>backward</code>; hepsi <code>@staticmethod</code>; kullanım <code>Fonksiyon.apply(...)</code>.</p>
+<ol><li><code>forward(girdiler)</code>: ileri hesabı yapar.</li><li><code>setup_context(ctx, inputs, output)</code>: geri geçişte gerekenleri <code>ctx.save_for_backward(...)</code> ile (tensörler) ya da <code>ctx.sayi = ...</code> ile (tensör olmayanlar) saklar.</li><li><code>backward(ctx, *grad_ciktilar)</code>: çıktı gradyanlarını alır, <strong>her ileri girdisi için bir gradyan</strong> döndürür; tensör olmayan ya da gradyan istemeyen girdi için <code>None</code>.</li></ol>
+<p>Örnek: <em>y</em> = <em>x</em>². Eleman bazlı olduğundan Jacobian köşegen: diag(2<em>x</em>). VJP: <em>x̄</em> = <em>ȳ</em>⊙2<em>x</em>. <em>k</em> çarpanlı <em>y</em> = <em>kx</em>² için <em>x̄</em> = 2<em>k</em> <em>x</em>⊙<em>ȳ</em>, <em>k</em> sayı olduğundan onun için <code>None</code>.</p>
+<p><strong>gradcheck.</strong> Yazdığın <code>backward</code>'ı sayısal türevle denetler. Girdinin her <em>j</em> bileşeni için merkezi fark <code>J_(·j)^(sayısal) ≈ (f(x + εe_j) − f(x − εe_j))/2ε</code> (Ders 3.1) hesaplanır ve çözümsel Jacobian ile karşılaştırılır. Koşul eleman başına: <code>|J^(çözümsel) − J^(sayısal)| ≤ atol + rtol|J^(sayısal)|</code>. Varsayılanlar (belge): <code>eps=1e-6</code>, <code>atol=1e-5</code>, <code>rtol=1e-3</code>.</p>
+<figure><img src="gorsel/k1-tur-04.png" alt="Türetme kartı: 5. Özel autograd.Function ve gradcheck"></figure>
+<p><em>Türetme kartı: Özel autograd.Function ve gradcheck (adımlar numaralı, sonuç kutusu en altta).</em></p>
+<h4>6. Dispatcher'a kısa bakış</h4>
+<p><code>torch.add(a, b)</code> doğrudan bir toplama çekirdeği çalıştırmaz. İşlem bir <em>operatör</em> olarak (ör. <code>aten::add.Tensor</code>) dispatcher'a gider. Dispatcher, girdi tensörlerinin taşıdığı <em>dispatch anahtarları</em> kümesine (CPU ya da CUDA, autograd, autocast ve benzerleri) bakar ve en yüksek öncelikli anahtarın çekirdeğini çağırır. Autograd katmanı önce çalışır: grafa düğüm ekler, gereken tensörleri saklar ve işlemi bir alt katmana (gerçek hesabı yapan CPU ya da CUDA çekirdeği) yeniden gönderir. <code>no_grad</code> bu katmanın kayıt yapmasını kapatır. Karışık duyarlık (Konu 4) ve diğer özellikler de aynı mekanizmaya ayrı katmanlar olarak takılır. dtype seçimi ayrı bir adımdır: backend çekirdeği içinde dtype'a göre dallanılır. (Ayrıntı: ezyang'ın PyTorch internals yazısı. 2019 tarihli yazı eski yapıyı anlatır: önce autograd için "variable" dispatch'i, sonra cihaz ve düzene (layout) göre dinamik dispatch, en son çekirdek içinde dtype'a göre dallanma. Bugünkü dispatch anahtarı kümesi bu sırayı genelleştirir; autograd'ın backend'den önce çalışması değişmedi.)</p>
+<figure><img src="gorsel/k1-sek-05.png" alt="Dispatcher katmanları"></figure>
+<p><em>Şekil 5. Bir işlemin dispatcher içindeki yolu (kavramsal çizim). Her katman işini yapıp işlemi bir alt katmana yeniden gönderir; en altta gerçek hesabı backend çekirdeği yapar. no_grad ve inference_mode Autograd katmanındaki kaydı kapatır.</em></p>
+<h3>Elle örnek</h3>
+<h4>Adres hesabı</h4>
+<p><em>x</em> =<code>arange(12).reshape(3,4)</code>: depo (0, 1, 2, …, 11), <em>s</em> = (4, 1), <em>o</em> = 0. <em>t</em> = <em>x</em>ᵀ: <em>n</em> = (4, 3), <em>s</em> = (1, 4).</p>
+<figure><img src="gorsel/k1-tur-05.png" alt="Türetme kartı: Adres hesabı"></figure>
+<p><em>Türetme kartı: Adres hesabı (adımlar numaralı).</em></p>
+<h4>Grafın geri geçişi</h4>
+<p><em>w</em> = 3, <em>x</em> = 2, <em>b</em> = 1; <em>z</em> = <em>wx</em> + <em>b</em>; <em>L</em> = <em>z</em>². Ara düğüm <em>v</em> = <em>wx</em>.</p>
+<figure><img src="gorsel/k1-tur-06.png" alt="Türetme kartı: Grafın geri geçişi"></figure>
+<p><em>Türetme kartı: Grafın geri geçişi (adımlar numaralı).</em></p>
+<p><em>y</em> = <em>x</em>·<em>x</em>, <em>x</em> = 3: <code>MulBackward0</code> iki girdi için de <em>x</em>'i verir. Katkılar toplanır: 3 + 3 = 6 = 2<em>x</em>. Döngüde zeroing yapmadan iki kez <code>(x*x).backward()</code> çağırırsan <code>x.grad</code> 6 sonra 12 olur.</p>
+<h4>gradcheck sayıları</h4>
+<p><em>y</em> = <em>x</em>², <em>x</em> = 1,5, <em>ε</em> = 10⁻⁶: çözümsel 2<em>x</em> = 3,0. Sayısal: ((1,5 + 10⁻⁶)² − (1,5 − 10⁻⁶)²)/2·10⁻⁶ = 4·1,5·10⁻⁶/2·10⁻⁶ = 3,0. (Merkezi fark ikinci dereceden fonksiyonlar için tam doğrudur.) Fark 0, eşik içinde ⇒ <code>True</code>. <code>YanlisKare</code> için çözümsel 3<em>x</em> = 4,5 ve sayısal 3,0: fark 1,5 &gt; 10⁻⁵ + 10⁻³·3 (kodda <code>YanlisKare</code> varsayılan <code>atol=1e-5</code> ile çağrılır) ⇒ <code>False</code>.</p>
+<h3>Kod: PyTorch</h3>
+<p>Aşağıdaki dosya tek başına çalışır (yalnız <code>torch</code>). <code>tensor_autograd.py</code> olarak kaydet. CPU'da çalışır, GPU gerekmez.</p>
+<p>https://gist.github.com/rose-omer/3fd0ccf614d8b97c0ccfa3800eaec4c6</p>
+<p>Gerçek çıktı (PyTorch 2.15.0+cpu; hata satırları yalnız "hata mesajı beklenen metni içeriyor mu" biçiminde yazdırılır, çünkü tam metin sürümden sürüme değişebilir). Windows konsolunda Türkçe karakter bozuk görünürse <code>set PYTHONUTF8=1</code> ile çalıştır:</p>
+<p>https://gist.github.com/rose-omer/e802a2e8934e7e4313c21f61e147886c</p>
+<p>Çıktıyı oku:</p>
+<ul><li><code>x.t()</code>: şekil (4, 3), adım (1, 4), bitişik değil; veri aynı depoda.</li><li><code>x[1]</code> ofset 4, <code>x[:,1]</code> ofset 1 ve adım 4. <code>expand</code> adım 0.</li><li><code>t.view(12)</code> hata verir; <code>reshape</code> kopya yapar; <code>contiguous</code> adımları (3, 1) yapar.</li><li><code>a / 2</code> int64 tensörde float32 verir (gerçek bölme).</li><li>Gradyan: 28, 14, <code>None</code>; birikim 2, 4, 6.</li><li>Sürüm sayacı 0 → 1; ardından geri geçişte sürüm hatası.</li><li><code>gradcheck</code>: doğru <code>backward</code> için <code>True</code>, 3x'li hatalı için <code>False</code>.</li></ul>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1.</strong> <code>zero_grad()</code> unutmak. Belirti: kayıp düşmüyor ya da dalgalanıyor; <code>.grad</code> büyüyor. Neden: gradyanlar birikir. Düzeltme: her adımdan önce <code>optimizer.zero_grad()</code> (Konu 2).</p>
+<p><strong>Hata 2.</strong> <code>RuntimeError: Trying to backward through the graph a second time</code>. Neden: saklanan tensörler ilk <code>backward</code>'da serbest bırakıldı. Düzeltme: genelde her adımda ileri geçişi yeniden çalıştır; bir kayıp değerini adımlar arasında taşıyorsan <code>.detach()</code>; gerçekten iki kez geri yürüyeceksen <code>retain_graph=True</code>.</p>
+<p><strong>Hata 3.</strong> Kayıp günlüğüne <code>loss</code> tensörünü koymak. Belirti: bellek her adımda büyür. Neden: liste her adımın grafını canlı tutar. Düzeltme: <code>loss.item()</code> ya da <code>loss.detach()</code>.</p>
+<p><strong>Hata 4.</strong> Yerinde işlem. Belirti: "modified by an inplace operation" hatası; ya da yaprakta "a leaf Variable that requires grad is being used in an in-place operation". Düzeltme: yerinde olmayan karşılığı kullan (<code>x = x + 1</code>). Eniyileyici adımı gibi bilinçli ağırlık güncellemelerini <code>torch.no_grad()</code> içinde yap.</p>
+<p><strong>Hata 5.</strong> <code>view</code> yerine <code>reshape</code> beklenmedik kopya verir. Belirti: yazdığın değer orijinalde görünmüyor. Düzeltme: paylaşım istiyorsan <code>view</code> kullan (hata verirse paylaşım zaten mümkün değil).</p>
+<p><strong>Hata 6.</strong> <code>gradcheck</code>'i float32 girdiyle çalıştırmak. Belirti: doğru <code>backward</code> bile başarısız. Düzeltme: <code>dtype=torch.double</code>.</p>
+<p><strong>Hata 7.</strong> <code>backward</code>'tan yanlış sayıda değer döndürmek. Belirti: "returned an incorrect number of gradients". Düzeltme: <code>forward</code> kaç girdi aldıysa o kadar değer (gerekirse <code>None</code>).</p>
+<p><strong>Hata 8.</strong> Yaprak olmayan tensörün <code>.grad</code>'ına bakmak. Belirti: <code>None</code> (ve uyarı). Düzeltme: <code>retain_grad()</code>.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> Bitişik bir tensörün şekli (2, 3, 4). Eleman cinsinden adımları nedir?</p>
+<p>a) (1, 2, 6) — her eksen bir önceki eksen kadar büyür</p>
+<p>b) (12, 4, 1) — her adım sağdaki eksenlerin çarpımıdır</p>
+<p>c) (24, 12, 4) — toplam eleman sayısına bölünerek</p>
+<p>d) (4, 3, 2) — şeklin ters sırası alınarak</p>
+<p><strong>Soru 2.</strong> x = arange(12).reshape(3,4) ve t = x.t(). t[2, 1] elemanı depoda kaçıncı adreste durur (ofset 0)?</p>
+<p>a) 9 (= 2·4 + 1, x'in adımlarıyla)</p>
+<p>b) 5 (= 1·4 + 1, bu x[1, 1] elemanı)</p>
+<p>c) 11 (= son elemanın adresi)</p>
+<p>d) 6 (= 2·1 + 1·4, t'nin adımlarıyla)</p>
+<p><strong>Soru 3.</strong> x = torch.tensor(3.0, requires_grad=True) iken (x*x).backward() zero_grad yapılmadan iki kez çalıştırılıyor (her seferinde yeni graf). x.grad kaçtır?</p>
+<p>a) 6, ikinci çağrı birincinin üzerine yazar</p>
+<p>b) 9, x'in karesi saklanıp kullanılır</p>
+<p>c) 12, her çağrı 2x = 6 ekler</p>
+<p>d) 18, 3·6 gibi bir çarpan eklenir</p>
+<p><strong>Soru 4.</strong> Hangi kod parçası geri geçişte "modified by an inplace operation" hatası verir? (x yaprak, requires_grad=True)</p>
+<p>a) y = x.exp(); y.mul_(2); y.sum().backward()</p>
+<p>b) y = x * 2; y.add_(1); y.sum().backward()</p>
+<p>c) y = x.detach(); y.add_(1) (graf kullanılmıyor)</p>
+<p>d) with torch.no_grad(): x.add_(1) (eniyileyici adımı gibi)</p>
+<p><strong>Soru 5.</strong> Özel bir Function'ın forward'ı (x, k) alıyor; x tensör, k Python sayısı. backward kaç değer döndürmelidir?</p>
+<p>a) 1: yalnız tensör girdi için gradyan</p>
+<p>b) 2: x için gradyan, k için None</p>
+<p>c) 3: ctx, x ve k için birer değer</p>
+<p>d) 2: x için gradyan, k için sıfır tensörü</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Kaynağa bakmadan yaz.</strong> <code>Sigmoid</code> adlı özel bir <code>autograd.Function</code> yaz (çıktıyı sakla, <em>x̄</em> = <em>ȳ</em> <em>y</em>(1 − <em>y</em>)). <code>gradcheck</code> ile double girdide <code>True</code> almalısın. Sonra <code>backward</code>'da <em>y</em>(1 − <em>y</em>) yerine <em>y</em> yaz ve <code>False</code> aldığını gör.</li><li><strong>Bozup ölç.</strong> (a) <code>x.t().view(-1)</code>'i dene ve hata mesajını oku; (b) <code>v = x.view(...)</code> ile yazıp <code>x</code>'in değiştiğini göster; (c) yukarıdaki <code>exp</code> + <code>add_</code> örneğinde <code>_version</code> değerlerini yazdır ve <code>add_</code> yerine <code>b2 = b2 + 1</code> yap: hata kaybolur; (d) aynı şekil için <code>x.stride()</code> ile NumPy'ın <code>arr.strides</code> (bayt) değerlerini karşılaştır: bölme çarpanı <code>itemsize</code>.</li><li><strong>Medium yazısı.</strong> Başlık: "PyTorch tensörü bir dizi değil, bir bakış açısıdır: stride, view ve sessiz kopya". Üç şekil fikri: (1) depo hücreleri ve transpozenin adres eşlemesi (kendi çizdiğin); (2) <em>z</em> = <em>wx</em> + <em>b</em> grafı, ileri değerler ve geri gradyanlar iki renkte; (3) sürüm sayacı zaman çizgisi: hatanın nerede doğduğu.</li></ol>
+<h2>Konu 2: nn.Module, DataLoader ve eğitim döngüsü</h2>
+<h3>Önce hatırla</h3>
+<p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Konu 1).</strong> Bir adımda <code>zero_grad()</code> çağırmazsan <code>.grad</code>'a ne olur ve neden?</p>
+<p><strong>Soru 2 (Ders 3.4).</strong> BatchNorm eğitimde ve çıkarımda hangi istatistikle normalleştirir?</p>
+<p><strong>Soru 3 (Ders 3.3).</strong> Kosinüs çizelgesinin formülü nedir; epoch başında mı sonunda mı ilerletilir?</p>
+<h3>Neden gerekli</h3>
+<p><strong>Not.</strong> Bu dersteki kod PyTorch 2.15.0 (CPU, Windows) ile çalıştırıldı; aşağıdaki çıktı bu CPU koşusunun gerçek çıktısıdır. Aynı kod RTX 5070 Ti'de (PyTorch 2.15, CUDA 13.2, <code>pin_memory=True</code>, <code>non_blocking=True</code>) hatasız çalıştı; bölüm sonundaki not GPU çıktısını verir. <code>num_workers=2</code> (korumalı ve korumasız), <code>torch.load</code> varsayılanı, BatchNorm hareketli istatistiği ve hata mesajları da bu sürümde ayrıca denendi. Kayıp ve doğruluk sayıları son basamakta CPU ve sürüme göre oynayabilir.</p>
+<p>Ders 3.2'de bir MLP'yi NumPy'la, her matrisi elle yöneterek eğittin. PyTorch bu işi üç nesneye böler:</p>
+<ul><li><code>nn.Module</code>: parametreleri ve alt katmanları <em>kaydeden</em> bir ağaç. Eniyileyiciye "hangi parametreler?", kayda "hangi durum?" sorusunu cevaplar.</li><li><code>Dataset</code> ve <code>DataLoader</code>: veriyi örnek örnek tarif eder, batch'ler, karıştırır, paralel yükler.</li><li>Eğitim döngüsü: altı satır (sıfırla, ileri, kayıp, geri, güncelle, çizelge). Sıra değişirse sessiz hata çıkar.</li></ul>
+<p>Bu üç yapının her biri kendi hata sınıfını getirir: kaydedilmeyen parametre (eniyileyici hiçbir şeyi güncellemez), <code>eval()</code> unutmak, çizelgeyi yanlış zamanda ilerletmek, kontrol noktasında eniyileyici durumunu kaybetmek, Windows'ta işçi süreçlerinin ana betiği yeniden çalıştırması. Bu ders bunların hepsini kaynağından açıklar.</p>
+<h3>Sezgi</h3>
+<h4>Module = kayıt defterleri olan bir ağaç</h4>
+<p><code>nn.Module</code> içinde üç sözlük vardır: <code>_parameters</code> (eğitilen tensörler), <code>_buffers</code> (eğitilmeyen ama durumun parçası olan tensörler) ve <code>_modules</code> (alt modüller). Bir özniteliğe atama yaptığında (<code>self.x = ...</code>) Module'ün <code>__setattr__</code>'ı değerin türüne bakar: <code>nn.Parameter</code> ise <code>_parameters</code>'a, <code>nn.Module</code> ise <code>_modules</code>'e gider. Düz bir tensör ya da Python listesi <em>kaydedilmez</em>. Şekil 1 örnek modelin ağacını ve <code>state_dict</code> anahtarlarını gösterir.</p>
+<figure><img src="gorsel/k2-sek-01.png" alt="MLP modül ağacı ve parametre sayıları"></figure>
+<p><em>Şekil 1. Kod bölümündeki modelin ağacı. Her kutu bir kayıt: parametreler eğitilir, buffer'lar eğitilmez ama state_dict'e girer, alt modüller ağacı kurar. Sequential'ın çocukları 0, 1, 2, ... adlarını alır. Sayılar elle hesaplandı: 96 + 64 + 1056 + 99 = 1315.</em></p>
+<h4>DataLoader = indeks akışından batch üretme hattı</h4>
+<p>Bir <code>DataLoader</code> veriyi değil <em>indeksleri</em> karıştırır. Sampler indeks üretir, batch sampler onları <em>B</em>'lik gruplara böler, her indeks için <code>dataset[i]</code> çağrılır, örnek listesi <code>collate_fn</code> ile tek bir batch tensörüne birleştirilir. <code>num_workers&gt;0</code> ise bu iş ayrı süreçlerde yapılır. Şekil 2 hattı gösterir.</p>
+<figure><img src="gorsel/k2-sek-02.png" alt="DataLoader hattı: sampler, batch sampler, dataset, collate, pin memory"></figure>
+<p><em>Şekil 2. DataLoader hattı (kavramsal). Karıştırma örnekleri değil indeksleri karıştırır. Dataset yalnız tek örneği bilir; batch'i collate_fn kurar. Mavi: indeks tarafı; turuncu: işçi tarafı; yeşil: ana süreç tarafı.</em></p>
+<figure><img src="gorsel/k2-tab-01.png" alt="Tablo"></figure>
+<h4>Eğitim döngüsü = durum makinesi</h4>
+<p>Altı satırın sırasının nedeni, her satırın hangi duruma dokunduğudur: <code>.grad</code> (sıfırla ve doldur), graf (ileri geçişte kurulur, geri geçişte tüketilir), parametre (<code>step</code>), öğrenme oranı (çizelge). Şekil 3 sırayı ve her adımdaki durumu gösterir.</p>
+<figure><img src="gorsel/k2-sek-03.png" alt="Eğitim döngüsünün adım sırası ve her adımın dokunduğu durum"></figure>
+<p><em>Şekil 3. Eğitim döngüsü ve her adımın durumu. Sıra bozulursa: zero_grad atlanırsa gradyan birikir; step backward'dan önce gelirse eski gradyanla güncellenir; sched.step opt.step'ten önce gelirse ilk oran atlanır.</em></p>
+<h3>Matematik: adım adım</h3>
+<h4>1. Batch sayısı ve son batch</h4>
+<p>Simgeler: <em>N</em> örnek sayısı, <em>B</em> batch boyutu.</p>
+<figure><img src="gorsel/k2-tur-01.png" alt="Türetme kartı: 1. Batch sayısı ve son batch"></figure>
+<p><em>Türetme kartı: Batch sayısı ve son batch (adımlar numaralı).</em></p>
+<p>Örnek <em>N</em> = 1000, <em>B</em> = 64: 1000/64 = 15,625. ⌈·⌉ = 16 batch (15 tam + son batch 1000 − 960 = 40). <code>drop_last=True</code> ile 15 batch; 40 örnek atılır. Şekil 4 batch boyutlarını gösterir.</p>
+<figure><img src="gorsel/k2-sek-04.png" alt="N=1000, B=64 için batch boyutları"></figure>
+<p><em>Şekil 4. N = 1000, B = 64: 15 tam batch (mavi) ve 40 örnekli son batch (turuncu). drop_last=True son batch'i atar (⌊1000/64⌋ = 15 adım); False ise 16 adım atılır.</em></p>
+<h4>2. Epoch kaybı: batch ortalamalarının ağırlıklı ortalaması</h4>
+<p><code>CrossEntropyLoss</code> varsayılan olarak <em>batch ortalaması</em> verir (<code>reduction='mean'</code>). Epoch kaybı için bu ortalamaları batch boyutlarıyla ağırlıklı ortala. Simgeler: <code>ℓ_b</code> <em>b</em>. batch'in ortalama kaybı, <code>n_b</code> boyutu.</p>
+<figure><img src="gorsel/k2-form-01.png" alt="Formül: \bar L=\frac{\sum_b n_b\,\ell_b}{\sum_b n_b}"></figure>
+<p>Basit ortalama <code>(1/#b) Σ_b ℓ_b</code> yalnız tüm batch'ler aynı boyutluysa doğrudur. Örnek: boyutlar (4, 4, 2), ortalama kayıplar (1,0; 2,0; 5,0). Basit ortalama (1 + 2 + 5)/3 = 2,667. Doğrusu (4·1 + 4·2 + 2·5)/10 = 22/10 = 2,2. Kod bu yüzden <code>kayip.item()*len(yb)</code> toplar ve toplam örnek sayısına böler.</p>
+<h4>3. BatchNorm hareketli ortalaması: <code>eval()</code> neden bu kadar önemli</h4>
+<p>Simgeler: <em>α</em> momentum (BatchNorm'da varsayılan 0,1; eniyileyici momentumuyla karışmasın), <code>μ_B</code> batch ortalaması, <em>μ̂</em>ₜ <em>t</em>. güncellemeden sonraki hareketli ortalama. Belgeye göre güncelleme:</p>
+<figure><img src="gorsel/k2-form-02.png" alt="Formül: \hat\mu_t=(1-\alpha)\,\hat\mu_{t-1}+\alpha\,\mu_B"></figure>
+<figure><img src="gorsel/k2-tur-02.png" alt="Türetme kartı: 3. BatchNorm hareketli ortalaması: eval() neden bu kadar önemli"></figure>
+<p><em>Türetme kartı: BatchNorm hareketli ortalaması: eval() neden bu kadar önemli (adımlar numaralı).</em></p>
+<p>Çıkarımda bu değer kullanılır. Eğitimin ilk onlarca adımında hareketli ortalama gerçek ortalamadan uzaktır; <code>eval()</code> doğruluğu bu yüzden başlarda <code>train()</code> doğruluğundan kötü olabilir. Bu bir hata değil; ortalama oturunca düzelir.</p>
+<p>İkinci ayrıntı (belge): normalleştirmede batch'in <em>sapmalı</em> (böleni <em>B</em>) varyansı kullanılır; hareketli varyansa ise <em>sapmasız</em> (böleni <em>B</em> − 1) tahmin girer. Örnek <em>x</em> = (1, 2, 3, 4): ortalama 2,5; kareler toplamı 2,25 + 0,25 + 0,25 + 2,25 = 5. Sapmalı 5/4 = 1,25; sapmasız 5/3 = 1,667. İlk güncelleme (başlangıç varyansı 1): 0,9·1 + 0,1·1,667 = 1,0667.</p>
+<figure><img src="gorsel/k2-sek-05.png" alt="BatchNorm hareketli ortalamasının gerçek ortalamaya yaklaşması"></figure>
+<p><em>Şekil 5. α = 0,1 ile hareketli ortalama, gerçek ortalamanın 1 − 0,9ᵗ katıdır. Çizgi formül; noktalar özyinelemeli güncellemenin doğrudan hesabı (aynı değerler). t = 10'da yalnız %65'i oturmuştur.</em></p>
+<h4>4. Öğrenme oranı çizelgesi ve adım sırası</h4>
+<p><code>CosineAnnealingLR(opt, T_max=T)</code>, epoch başına <code>sched.step()</code> ile (belgeye göre):</p>
+<figure><img src="gorsel/k2-form-03.png" alt="Formül: \eta_t=\eta_{\min}+\tfrac12(\eta_{\max}-\eta_{\min})\Big(1+\cos\frac{\pi t}{T_{\max}}\Big),\qquad \eta_{\min}=0 \text{ varsayılan}"></figure>
+<p>Örnek: <em>η</em>ₘₐₓ = 0,01, <em>T</em> = 12. <em>t</em> = 0: 0,005·2 = 0,01. <em>t</em> = 3: cos(<em>π</em>/4) = 0,7071, 0,005·1,7071 = 0,008536. <em>t</em> = 6: cos(<em>π</em>/2) = 0, 0,005. <em>t</em> = 9: cos(3<em>π</em>/4) = −0,7071, 0,005·0,2929 = 0,001464. Epoch <em>e</em> (0'dan) sırasında oran <em>η</em>ₑ'dir; çünkü çizelge her epoch <em>sonunda</em> ilerler.</p>
+<figure><img src="gorsel/k2-sek-06.png" alt="CosineAnnealingLR, T_max=12, başlangıç 0,01"></figure>
+<p><em>Şekil 6. η_t = 0,005 (1 + cos(π t / 12)). Noktalar epoch başlarında kullanılan oranlar: 0,010000; 0,009830; 0,009330; ...; 0,000170. Turuncu: epoch 5 sonunda (6 çizelge adımı sonra) yazılan kontrol noktası; devam eden eğitim 0,005 ile sürer.</em></p>
+<p><strong>Sıra kuralı.</strong> Belgeye göre çizelge <em>eniyileyici adımından sonra</em> ilerletilir. Önce çizelgeyi ilerletirsen ilk oran değeri atlanır (PyTorch 1.1'den beri). Epoch başına ilerleyen çizelgede <code>sched.step()</code> epoch döngüsünün sonunda; adım başına ilerleyen çizelgede (ör. <code>OneCycleLR</code>, adım cinsinden tanımlanmış warmup) <code>opt.step()</code>'in hemen arkasında çağrılır. İkinci durumda <em>T</em>ₘₐₓ epoch değil toplam adımdır.</p>
+<h4>5. Kontrol noktasında ne saklanır, neden?</h4>
+<p>Eğitimi kaldığın yerden sürdürmek için iterasyonun <em>bütün</em> durumu gerekir:</p>
+<ul><li><strong>Model</strong> <code>state_dict</code>: parametreler ve kalıcı buffer'lar (BatchNorm'un hareketli ortalamaları, girdi istatistikleri).</li><li><strong>Eniyileyici</strong> <code>state_dict</code>: Adam için her parametrenin <em>m</em> ve <em>v</em> tahminleri ve adım sayısı (Ders 3.3). Kaybedersen eniyileyici sıfırdan başlar: ilk adımlar bias düzeltmesiyle yine büyük atar ve eğitim sıçrar.</li><li><strong>Çizelge</strong> <code>state_dict</code>: kaçıncı adımda olduğu. Kaybedersen oran yeniden <em>η</em>₀'dan başlar.</li><li><strong>Epoch</strong> sayısı ve en iyi doğrulama değeri.</li><li>(İsteğe bağlı) rastgelelik durumları: tam yeniden üretim için (Konu 7).</li></ul>
+<p>Yazma güvenliği: önce geçici dosyaya yaz, sonra <code>os.replace</code> ile asıl yola taşı. Yazma sırasında süreç ölürse eski dosya sağlam kalır. Yükleme: <code>torch.load(..., map_location=cihaz, weights_only=True)</code>. PyTorch 2.15 belgesinde <code>torch.load</code> imzası <code>weights_only=True</code> gösterir: varsayılan <code>True</code>'dur (belge sayfası hangi sürümde değiştiğini yazmaz). Belgeye göre <code>weights_only=True</code> yalnız tensör, temel Python türleri, sözlük ve <code>torch.serialization.add_safe_globals()</code> ile eklenen türleri yükler. Bu makinede denendi: kendi sınıfından bir nesne içeren dosya, <code>weights_only</code> verilmeden <code>UnpicklingError</code> ("Weights only load failed") verdi; <code>weights_only=False</code> ile yüklendi. Güvenmediğin bir dosyada <code>False</code> yapma (rastgele kod çalıştırabilir). Sıra: önce modeli cihaza taşı, sonra eniyileyiciyi kur, sonra durumu yükle.</p>
+<figure><img src="gorsel/k2-sek-07.png" alt="Kontrol noktasının içeriği ve yüklenişi"></figure>
+<p><em>Şekil 7. Kontrol noktası dört parça saklar. Yüklerken önce model cihaza taşınır, eniyileyici kurulur, sonra üç durum yüklenir. Birini unutmak eğitimi başka bir noktadan başlatır.</em></p>
+<h4>6. Windows'ta işçi süreçleri</h4>
+<p><code>num_workers&gt;0</code> iken her işçi ayrı bir süreçtir. Windows'ta başlatma yöntemi <code>spawn</code>'dır: yeni süreç sıfır bir Python yorumlayıcısı açar ve ana betiği <em>içe aktarır</em>. Betiğin en üst düzeyindeki her satır işçide de çalışır. Eğitim kodu korumasız duruyorsa işçi süreç eğitimi başlatmaya çalışır ve hata ya da sonsuz süreç çoğalması çıkar. Belgeye göre çözüm: ana kodu <code>if __name__ == "__main__":</code> altına koy; <code>Dataset</code>, <code>collate_fn</code> ve <code>worker_init_fn</code> dosya düzeyinde (korumanın dışında) tanımlı ve <em>picklelanabilir</em> olsun (lambda olmaz).</p>
+<p>Ayrıca her epoch işçiler yeniden başlar (<code>persistent_workers=False</code> iken); Windows'ta bu başlatma pahalıdır. Veri bellekte bir tensörse <code>num_workers=0</code> çoğunlukla daha hızlıdır: indeksleme mikrosaniyeler sürer, süreçler arası kopyalama daha pahalıdır. Gerçek yük (dosya okuma, JPEG çözme, artırma) varsa işçi ekle. Bu bir ölçüm sorusudur (Konu 5).</p>
+<h3>Elle örnek</h3>
+<h4>Parametre sayısı</h4>
+<p><code>Linear(girdi, çıktı)</code>: ağırlık çıktı×girdi, sapma çıktı.</p>
+<figure><img src="gorsel/k2-tur-03.png" alt="Türetme kartı: Parametre sayısı"></figure>
+<p><em>Türetme kartı: Parametre sayısı (adımlar numaralı).</em></p>
+<h4>Bir epoch'un adımları</h4>
+<figure><img src="gorsel/k2-tur-04.png" alt="Türetme kartı: Bir epoch&#x27;un adımları"></figure>
+<p><em>Türetme kartı: Bir epoch'un adımları (adımlar numaralı).</em></p>
+<h4>Bir BatchNorm güncellemesi</h4>
+<p><em>μ̂</em>₀ = 0, her batch <code>μ_B = 2</code>, <em>α</em> = 0,1: <em>μ̂</em>₁ = 0,2; <em>μ̂</em>₂ = 0,9·0,2 + 0,1·2 = 0,38; <em>μ̂</em>₃ = 0,9·0,38 + 0,2 = 0,542. Formül: 2 (1 − 0,9³) = 2·0,271 = 0,542. Tutuyor.</p>
+<h3>Kod: PyTorch</h3>
+<p>Aşağıdaki dosya tek başına çalışır (yalnız <code>torch</code>, yapay veri, CPU'da çalışır, GPU varsa kullanır). <code>egitim.py</code> olarak kaydet. Kısa bir deney olduğu için birkaç saniyede biter.</p>
+<p>https://gist.github.com/rose-omer/d3d9b369819387f44c4c4c62fdf05c2a</p>
+<p><strong>Çalıştırıldı.</strong> Bu veri için en iyi olası doğruluk (Bayes), 2 milyon örnekli NumPy ölçümüne göre 0,895'tir. Ama doğrulama kümesi yalnız 300 örnektir ve Bayes sınıflandırıcısı bu kümede 0,910 alır; model 0,90 ile 0,92 arasında dolaşır. Yani 300 örnekte doğruluk ±0,02 oynar ve 0,895'i aşabilir. Epoch ortalaması eğitim kaybı (0,51) ln 3 ≈ 1,1'den çok düşüktür: ortalama, epoch boyunca düşen kaybı içerir; ln 3 yalnız ilk batch'in beklentisidir.</p>
+<p>Gerçek çıktı (PyTorch 2.15.0+cpu):</p>
+<p>https://gist.github.com/rose-omer/732d2b99d337099d5d895341655f874e</p>
+<p><strong>GPU'da aynı kod.</strong> Kod RTX 5070 Ti'de (<code>cihaz = "cuda"</code>, <code>pin_memory=True</code>, <code>non_blocking=True</code>) aynen çalıştırıldı. Yapısal çıktılar CPU çıktısıyla birebir aynıdır (batch sayıları, şekiller, 1315 parametre, 13 <code>state_dict</code> anahtarı, 1184/131 sönümlü/sönümsüz, kontrol noktasından devam: <code>lr 0.005000</code>, epoch 7). Kayıp ve doğruluk üçüncü ondalıkta farklıdır; GPU koşusunda epoch 1: eğitim 0.5094/0.831, doğrulama 0.2594/0.907; epoch 12: eğitim 0.2814/0.896, doğrulama 0.2491/0.910. <code>pin_memory</code>'nin etkisini ayrı bir denemeyle de baktım:</p>
+<p>https://gist.github.com/rose-omer/eb8c35347d1bf3f6ee8e8bbe37af22ea</p>
+<p><code>pin_memory=False: xb.is_pinned()=False  yb.is_pinned()=False</code></p>
+<p><code>pin_memory=True: xb.is_pinned()=True  yb.is_pinned()=True</code></p>
+<p><code>GPU'ya kopya: cuda:0 | değerler eşit: True</code></p>
+<p>Çıktıyı oku:</p>
+<ul><li><code>1315</code> parametre: elle hesapla aynı (bölüm "Elle örnek").</li><li>Buffer adları: <code>ort</code>, <code>std</code> ve BatchNorm'un üç buffer'ı. Parametre değiller ama <code>state_dict</code>'te (13 anahtar) ve <code>.to(cihaz)</code> ile taşınırlar.</li><li><code>train</code> kipinde aynı girdiyle iki çıktı farklı (dropout) ve <code>num_batches_tracked</code> 2'ye çıkar; <code>eval</code> kipinde çıktılar aynı ve sayaç değişmez.</li><li>Öğrenme oranları kosinüs formülüyle aynı: 0,010000 → 0,009830 → … → 0,000170.</li><li>Kontrol noktası epoch 5'te yazıldı (çizelge o anda 6 adım ilerlemiş: oran 0,005). Devam kısmı epoch 7'den (indeks 6) başlar ve 0,005000 ile sürer. Eniyileyici durumu 8 parametre için yüklenir (bütün parametreler adım atmıştır).</li></ul>
+<p><strong>Çalıştırırken dikkat:</strong> <code>CALISAN</code>'ı 2 yaparsan Windows'ta <code>spawn</code> devreye girer; koruma (<code>if __name__ == "__main__"</code>) olduğu için çalışır. Küçük bellek-içi veride yavaşladığını göreceksin.</p>
+<h4>Özel collate_fn örneği (değişken uzunluk)</h4>
+<p>Her örnek farklı uzunluktaysa varsayılan <code>default_collate</code> tensörleri yığamaz (<code>torch.stack</code> şekil uyuşmazlığı hatası). Kendi <code>collate_fn</code>'ini yazarsın: örnek listesini alır, tek bir batch döndürür. Dosya düzeyinde tanımla (Windows).</p>
+<p>https://gist.github.com/rose-omer/fa26d3e748b456ae788d8f41c955abeb</p>
+<p>Beklenen çıktı (tamamı kesin):</p>
+<p><code>(4, 5) [3, 5, 2, 4] [0, 1, 0, 1]</code></p>
+<p><code>[[1.0, 1.0, 1.0, 0.0, 0.0], [2.0, 2.0, 2.0, 2.0, 2.0], [3.0, 3.0, 0.0, 0.0, 0.0], [4.0, 4.0, 4.0, 4.0, 0.0]]</code></p>
+<p><code>varsayılan collate_fn: uzunluklar farklı, yığılamadı</code></p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1.</strong> Alt modülleri Python listesine koymak: <code>self.katmanlar = [nn.Linear(...), ...]</code>. Belirti: <code>ValueError: optimizer got an empty parameter list</code> ya da parametre sayısı 0 çıkar; <code>.to(cihaz)</code> katmanları taşımaz. Neden: liste <code>_modules</code>'e kaydolmaz. Düzeltme: <code>nn.ModuleList</code> ya da <code>nn.Sequential</code>.</p>
+<p><strong>Hata 2.</strong> Düz tensörü öznitelik yapmak (<code>self.maske = torch.ones(3)</code>). Belirti: <code>state_dict</code>'te yok, <code>.to("cuda")</code>'dan sonra cihaz uyuşmazlığı hatası. Düzeltme: eğitilmeyen durum için <code>register_buffer</code>; eğitilen için <code>nn.Parameter</code>.</p>
+<p><strong>Hata 3.</strong> Doğrulamada <code>model.eval()</code> unutmak ya da eğitime dönerken <code>model.train()</code> unutmak. Belirti: doğrulama gürültülü ya da eğitim BatchNorm'u dondurulmuş gibi. Neden: <code>eval()</code> yalnız bu katmanların davranışını değiştirir. Düzeltme: her döngünün başında kipi açıkça ayarla (kodda öyle).</p>
+<p><strong>Hata 4.</strong> Doğrulamada <code>torch.no_grad()</code> unutmak. Belirti: bellek şişer, doğrulama yavaş. <code>eval()</code> gradyanı kapatmaz. Düzeltme: <code>@torch.no_grad()</code> ya da <code>with torch.inference_mode()</code>.</p>
+<p><strong>Hata 5.</strong> <code>scheduler.step()</code>'i <code>optimizer.step()</code>'ten önce çağırmak. Belirti: PyTorch uyarısı; ilk oran değeri atlanır. Düzeltme: epoch sonunda, ya da adım başına ilerleyen çizelgede <code>opt.step()</code>'ten hemen sonra.</p>
+<p><strong>Hata 6.</strong> Kontrol noktasına yalnız <code>model.state_dict()</code> koymak. Belirti: devam edince kayıp sıçrar, oran başa döner. Düzeltme: eniyileyici, çizelge ve epoch'u da sakla (kodda <code>kaydet</code>).</p>
+<p><strong>Hata 7.</strong> Windows'ta <code>num_workers&gt;0</code> ile <code>if __name__ == "__main__":</code> koymamak. Belirti: <code>RuntimeError</code> ("An attempt has been made to start a new process before the current process has finished its bootstrapping phase" benzeri); ana süreçte ardından "DataLoader worker ... exited unexpectedly" (PyTorch 2.15, Windows, denendi) ya da süreç çoğalması. Düzeltme: koruma; <code>Dataset</code> ve <code>collate_fn</code> dosya düzeyinde.</p>
+<p><strong>Hata 8.</strong> Epoch kaybını batch kayıplarının basit ortalamasıyla hesaplamak. Belirti: son batch küçükse rapor hafif yanlış. Düzeltme: boyutla ağırlıkla (bölüm 2).</p>
+<p><strong>Hata 9.</strong> Eniyileyiciyi, model GPU'ya taşınmadan <em>önce</em> kurmak. Belirti: eniyileyici durumu yanlış cihazda ya da hata. Düzeltme: önce <code>model.to(cihaz)</code>, sonra eniyileyici.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> N = 1000 örnek, batch_size = 64, drop_last = True. Bir epoch'ta kaç optimizer adımı atılır?</p>
+<p>a) 16 adım, son batch küçük de olsa kullanılır</p>
+<p>b) 14 adım, son iki batch atılır</p>
+<p>c) 15 adım, son 40 örnek bu epoch'ta kullanılmaz</p>
+<p>d) 15,625 adım, kesirli sayı oluşur</p>
+<p><strong>Soru 2.</strong> Bir epoch'ta batch boyutları (4, 4, 2) ve batch ortalama kayıpları (1,0; 2,0; 5,0). Doğru epoch kaybı nedir?</p>
+<p>a) 2,2 — (4·1 + 4·2 + 2·5) / 10</p>
+<p>b) 2,67 — (1 + 2 + 5) / 3</p>
+<p>c) 2,0 — ortanca batch kaybı</p>
+<p>d) 3,0 — en büyük iki kaybın ortalaması</p>
+<p><strong>Soru 3.</strong> model.eval() çağrısı tam olarak ne yapar?</p>
+<p>a) Gradyan hesabını kapatır; graf kurulmaz</p>
+<p>b) Bütün ağırlıkları dondurur; eniyileyici adım atamaz</p>
+<p>c) Modeli GPU'dan CPU'ya taşır ve belleği boşaltır</p>
+<p>d) Dropout ve BatchNorm gibi katmanların kipini değiştirir</p>
+<p><strong>Soru 4.</strong> BatchNorm momentum = 0,1, running_mean = 0 ile başlıyor. İlk eğitim batch'inin ortalaması 5. İlk güncellemeden sonra running_mean nedir?</p>
+<p>a) 5,0, çünkü yeni ortalama eskinin yerine geçer</p>
+<p>b) 0,5, çünkü (1 − 0,1)·0 + 0,1·5</p>
+<p>c) 4,5, çünkü (1 − 0,1)·5 eklenir</p>
+<p>d) 0,05, çünkü momentum iki kez uygulanır</p>
+<p><strong>Soru 5.</strong> Windows'ta num_workers = 2 ile DataLoader kullanan bir betik, if __name__ == "__main__": koruması olmadan hata veriyor. Neden?</p>
+<p>a) DataLoader işçileri yalnız Linux'ta desteklenir; Windows'ta çalışmaz</p>
+<p>b) Koruma, GPU belleğini işçi süreçler arasında paylaştırmak için gerekir</p>
+<p>c) Windows spawn kullanır: işçi, ana betiği içe aktarıp üst düzey kodu çalıştırır</p>
+<p>d) Koruma, pin_memory'nin çalışması için Python'ca zorunlu kılınmıştır</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Kaynağa bakmadan yaz.</strong> Kendi <code>Dataset</code> (yapay veri), <code>nn.Module</code> (2 gizli katmanlı MLP) ve altı satırlık eğitim döngüsünü yaz. Beklenen: parametre sayısını elle hesaplayıp <code>sum(p.numel() ...)</code> ile eşleştir; <code>len(DataLoader)</code>'i ⌈<em>N</em>/<em>B</em>⌉ ile eşleştir; kayıp epoch'larla düşer.</li><li><strong>Bozup ölç.</strong> (a) Katmanları Python listesine koy ve <code>parameters()</code> sayısını yazdır; (b) doğrulamadan <code>model.eval()</code>'i sil ve aynı model için doğrulama kaybını iki kez ölç: farkı gör; (c) <code>sched.step()</code>'i <code>opt.step()</code>'ten önceye al ve uyarıyı oku; (d) kontrol noktasından eniyileyiciyi çıkarıp devam et: ilk epoch'ta kayıp sıçrar mı?</li><li><strong>Medium yazısı.</strong> Başlık: "Eğitim döngüsünün altı satırı: sıra neden önemli". Üç şekil fikri: (1) altı adımın durum diyagramı (<code>.grad</code>, graf, parametre, oran); (2) <code>state_dict</code> anahtarlarının modül ağacından türemesi; (3) kendi ölçtüğün BatchNorm hareketli ortalamasının 1 − (1 − <em>α</em>)ᵗ eğrisine oturması.</li></ol>
+<h2>Konu 3: Eğitim reçetesi ve hata ayıklama</h2>
+<h3>Önce hatırla</h3>
+<p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 3.4).</strong> 10 sınıflı bir softmax sınıflandırıcıyı rastgele ilklendirdin. Başlangıç kaybı yaklaşık kaç olmalı?</p>
+<p><strong>Soru 2 (Konu 2).</strong> <code>model.train()</code> ile <code>model.eval()</code> neyi değiştirir?</p>
+<p><strong>Soru 3 (Ders 3.5).</strong> Veri sızıntısı (data leakage) nedir? Belirtisi ne olur?</p>
+<h3>Neden gerekli</h3>
+<p>Sinir ağı eğitimi çoğu zaman <strong>sessizce</strong> bozulur. Kod hata vermez. Kayıp düşer. Ama model olması gerekenden kötüdür.</p>
+<p>Karpathy'nin "A Recipe for Training Neural Networks" yazısı iki saptamayla başlar. Birincisi: eğitim "sızıntılı bir soyutlamadır" (leaky abstraction). Bir kütüphane çağrısı ağı kendiliğinden çalıştırmaz. İkincisi: eğitim sessizce başarısız olur. Yazıdaki örnekler: yatay çevirme yaparken etiketleri de çevirmeyi unutmak; hedefi girdiye sızdıran bir bir-kayma hatası; kaybı değil gradyanı kırpmak gerekirken kaybı kırpmak.</p>
+<p>Çözüm yöntemdir. Basit kurulumla başla. Her adımda tek bir şeyi doğrula. Karmaşıklığı sırayla ekle. Bu ders o sırayı ve her adımın sayısal ölçüsünü verir.</p>
+<p><strong>Genel ilke.</strong> Bir şeyi ölçmeden "ağ kötü" deme. Her belirtiyi bir sayıya bağla: başlangıç kaybı, gradyan normu, güncelleme/ağırlık oranı, ölü birim oranı.</p>
+<h3>Sezgi</h3>
+<p>Reçete bir merdivendir. Alttaki basamak çalışmadan üsttekine çıkma. Şekil 1 sırayı gösterir.</p>
+<figure><img src="gorsel/k3-sek-01.png" alt="Eğitim reçetesinin altı adımı"></figure>
+<p><em>Şekil 1. Dersin altı adımı. Her kutu bir sonrakinin ön koşuludur. Karpathy'nin yazısındaki başlıklarla eşleşme aşağıdaki kutudadır.</em></p>
+<p>Eğitimi izlerken üç kaynak vardır: kayıp eğrisi, katman istatistikleri ve tek batch testi. Önce kayıp eğrisinin dört tipik biçimine bak.</p>
+<figure><img src="gorsel/k3-sek-02.png" alt="Dört tipik kayıp eğrisi: iyi, öğrenme oranı küçük, öğrenme oranı büyük, takılı"></figure>
+<p><em>Şekil 2. Dört kayıp eğrisi (şematik, ölçüm değil). Yeşil: sağlıklı düşüş. Mavi: öğrenme oranı çok küçük (yavaş). Turuncu: öğrenme oranı çok büyük (sıçrama). Mor: ln C'de takılı kalma.</em></p>
+<h3>Nasıl çalışır: adım adım</h3>
+<p>Altı adımın her birini sırayla işleriz. Her adımın sonunda neyi doğruladığını söylerim.</p>
+<p><strong>Yazıyla eşleşme.</strong> Karpathy'nin yazısında da altı başlık vardır, ama bölüşüm farklıdır: (1) Become one with the data, (2) Set up the end-to-end training/evaluation skeleton + get dumb baselines, (3) Overfit, (4) Regularize, (5) Tune, (6) Squeeze out the juice. Bu derste "başlangıç kaybını doğrula" ve "tek batch'e ezberlet" ayrı adımdır; yazıda ikisi de 2. başlığın alt maddesidir. Dersin 5. adımı yazının 3. ve 4. başlığını, dersin 6. adımı yazının 5. ve 6. başlığını birleştirir. "İnsan başarısı" ve "ağın hemen önünde çizdir" maddeleri yazıda 2. başlıktadır; burada veriyle ilgili oldukları için 1. adımdadır.</p>
+<h4>Adım 1: Veriyi tanı</h4>
+<ul><li>Binlerce örneğe gerçekten bak: görüntü, etiket, ham metin. Yinelenen, bozuk, yanlış etiketli örnek ara.</li><li>Sınıf dağılımını say. Dengesiz mi?</li><li>Aykırı örnekleri sırala ve incele; çoğu zaman veri ya da önişleme hatasını gösterir.</li><li>Ağın yapacağı işi kendin yap: bu girdiden etiketi çıkarabiliyor musun? İnsan başarısı bir üst sınır fikri verir.</li><li>Ağa giren veriyi <em>ağın hemen önünde</em> çizdir (<code>x, y = batch</code> satırından hemen sonra). Veri artırma ve önişleme hataları burada görünür.</li></ul>
+<h4>Adım 2: Uçtan uca iskelet ve basit temel çizgi</h4>
+<ul><li>Yanlış yapması zor bir model kur: doğrusal sınıflandırıcı ya da küçük bir ağ.</li><li>Tohumu sabitle (Konu 7). Veri artırmayı kapat. Değerlendirmeyi tam doğrulama kümesinde yap, batch'lerin düzleştirilmiş kaybıyla değil.</li><li><strong>Temel çizgi (baseline):</strong> hiçbir şey öğrenmeyen en iyi tahmin. Sınıflandırmada hep en sık sınıfı söyleyen model. Kayıp ölçütü olarak sınıf oranları <code>π_c</code> ile sabit tahminin kaybı <code>H(π) = −Σ_c π_c ln π_c</code> olur. Modelin bunu geçmesi gerekir.</li><li>Girdiyi sıfırla ve eğit. Sonuç gerçek girdiyle eğitilenden kötü olmalı. Değilse model girdiyi kullanmıyordur.</li><li>Karpathy'nin bu başlıktaki öteki maddeleri: oyuncak modelin kapasitesini biraz artırınca eğitim kaybı düşmeli; sabit bir test batch'inin tahminlerini eğitim boyunca çizdir (oynaklık öğrenme oranının çok büyük ya da küçük olduğunu gösterir); önce özel bir durumu çalışır yaz, sonra genelleştir ve aynı sonucu aldığını doğrula (önce döngülü kod, sonra vektörleştirme).</li></ul>
+<h4>Adım 3: Başlangıç kaybını doğrula</h4>
+<p><em>C</em> sınıflı, softmax ve çapraz entropili bir ağda, ilklendirme sonrası ilk batch'te tahmin kabaca düzgün dağılımdır: <code>p_c ≈ 1/C</code>. Doğru sınıfın kaybı:</p>
+<figure><img src="gorsel/k3-form-01.png" alt="Formül: L_0 = -\ln \frac{1}{C} = \ln C"></figure>
+<figure><img src="gorsel/k3-tur-01.png" alt="Türetme kartı: Adım 3: Başlangıç kaybını doğrula"></figure>
+<p><em>Türetme kartı: Adım 3: Başlangıç kaybını doğrula (adımlar numaralı).</em></p>
+<p>Örnekler: <em>C</em> = 10 için ln 10 = 2,3026. <em>C</em> = 1000 için ln 1000 = 6,9078.</p>
+<p><strong>Okuma kuralı.</strong> İlk kayıp ln <em>C</em>'den çok büyükse (ör. 10 sınıfta 25) son katmanın çıkışı çok büyüktür: son katmanın ağırlıklarını küçült (ilklendirme, Ders 3.4). ln <em>C</em>'den belirgin biçimde küçükse çoğu zaman etiket ya da veri sızıntısı vardır; çünkü şansın çok altına inen kayıp rastgele ağda beklenmez (küçük sapmalar olağandır: aşağıdaki çıktıda 1,6082 &lt; 1,6094). (İstisna: sapmayı sınıf oranlarına kurduysan beklenen değer <em>H</em>(<em>π</em>)'dir.)</p>
+<p>Regresyon ve dengesiz sınıflar için ince ayar: son katman sapmasını hedefin ortalamasına kur. Hedef ortalaması 50 ise çıkış sapmasını 50 yap. Pozitif:negatif oranı 1:10 ise sapmayı, başlangıç olasılığı 0,1 olacak biçimde kur (Karpathy'nin örneği; tam oran 1/11 ≈ 0,09 olur). Sigmoid çıkışta <em>σ</em>(<em>b</em>) = 0,1 için <em>b</em> = ln(0,1/0,9) ≈ −2,20 olur. Böylece ilk adımlar boşuna "ortalamayı bulmakla" geçmez.</p>
+<h4>Adım 4: Tek batch'e ezberlet</h4>
+<ul><li>Tek bir küçük batch al (2 ile 16 örnek yeterli). Düzenlileştirmeyi, veri artırmayı, dropout'u kapat.</li><li>Bu batch üzerinde yüzlerce adım eğit. Kayıp sıfıra yaklaşmalı; tahmin ve etiket örtüşmeli.</li><li>İnmiyorsa hat bozuktur. Hatalı olabilecekler: kayıp fonksiyonu, etiketler, veri yükleyici, öğrenme oranı, <code>optimizer.zero_grad()</code> eksikliği, parametrelerin eniyileyiciye verilmemesi.</li></ul>
+<p>Şekil 3 karar akışını gösterir.</p>
+<figure><img src="gorsel/k3-sek-03.png" alt="Tek batch testi karar akışı"></figure>
+<p><em>Şekil 3. Tek batch testi. "Hayır" yolu, hatanın eğitimin kendisinde (veri hattı ve düzenleme dışında) olduğunu gösterir.</em></p>
+<h4>Adım 5: Önce aşırı öğren, sonra düzenlileştir</h4>
+<ul><li>Model eğitim kümesinde yüksek başarıya çıkamıyorsa kapasite ya da eniyileme sorunu vardır. Düzenlileştirme eklemek yardım etmez.</li><li>Önce kapasiteyi artır; eğitim kaybı düşsün. Basit, kanıtlanmış bir mimariyle başla (ilgili bir makalede iş gören en basit mimari). Karmaşıklığı tek tek ekle; her eklemenin işe yaradığını doğrula.</li><li>Adam için 3×10⁻⁴ güvenli bir başlangıç noktasıdır (Karpathy): Adam kötü öğrenme oranını daha çok bağışlar. Karpathy'ye göre iyi ayarlanmış SGD evrişimli ağlarda Adam'ı neredeyse her zaman az farkla geçer; ama SGD'nin iyi öğrenme oranı aralığı çok daha dardır.</li><li>Öğrenme oranı çizelgesinin varsayılanına güvenme. Önce sabit oranla başla; azaltmayı en sona bırak.</li><li>Sonra eğitim–doğrulama farkı büyürse düzenlileştir. Karpathy'nin sırası: daha çok gerçek veri (en iyi düzenlileştirici); veri artırma; önceden eğitilmiş ağdan başlama; daha küçük girdi boyutu; daha küçük model; daha küçük batch (BatchNorm istatistiği gürültülenir); dropout (az ve dikkatli; BatchNorm ile iyi geçinmez); ağırlık sönümü; erken durdurma; son olarak daha büyük model ve erken durdurma (Ders 3.5).</li></ul>
+<h4>Adım 6: Ayarla</h4>
+<ul><li>Izgara (grid) araması yerine rastgele arama kullan. Ağ bazı hiperparametrelere çok daha duyarlıdır; ızgara aynı değeri tekrar tekrar dener, rastgele arama duyarlı eksende daha çok farklı değer dener. Google'ın Tuning Playbook'u keşif aşamasında noktaları daha düzgün yayan yarı rastgele (quasi-random) aramayı önerir.</li><li>Öğrenme oranını logaritmik ölçekte tara (ör. 10⁻⁵ ile 10⁻¹ arası).</li><li>Son aşamada (yazının "Squeeze out the juice" başlığı): topluluk (ensemble) ve daha uzun eğitim. Karpathy topluluğun doğruluğa yaklaşık %2 kattığını söyler. Ağlar çoğu zaman beklenenden uzun süre iyileşmeye devam eder.</li></ul>
+<h4>İzlenecek istatistikler</h4>
+<p><strong>Gradyan normu.</strong> Tüm parametre gradyanlarının tek vektör sayıldığı ℓ₂ normu:</p>
+<figure><img src="gorsel/k3-form-02.png" alt="Formül: \lVert g \rVert = \sqrt{\sum_{k} \lVert g_k \rVert^2}"></figure>
+<p><em>g</em>ₖ = <em>k</em>. parametre tensörünün gradyanı. Sağlıklı eğitimde norm düzgün biçimde azalır ya da dalgalanır. Ani sıçrama patlama başlangıcıdır (Ders 3.4). Katman katman sürekli 1e-6 gibi küçük değer kaybolan gradyanı gösterir (Ders 3.4).</p>
+<p><strong>Güncelleme/ağırlık oranı.</strong> Bir adımda ağırlığın ne kadar değiştiğini ağırlığın büyüklüğüne oranlarız:</p>
+<figure><img src="gorsel/k3-form-03.png" alt="Formül: r = \frac{\lVert \Delta w \rVert}{\lVert w \rVert}"></figure>
+<figure><img src="gorsel/k3-tur-02.png" alt="Türetme kartı: İzlenecek istatistikler"></figure>
+<p><em>Türetme kartı: İzlenecek istatistikler (adımlar numaralı).</em></p>
+<p><strong>Dikkat.</strong> 10⁻³ bir kanun değil, kaba bir başlangıç ölçüsüdür. Mimariye, eniyileyiciye ve eğitim aşamasına göre değişir. Önemli olan katmanların birbirine göre oranıdır: biri diğerlerinden 100 kat küçük ya da büyükse bakmaya değer.</p>
+<p>Şekil 4 oranı logaritmik eksende gösterir.</p>
+<figure><img src="gorsel/k3-sek-04.png" alt="Güncelleme ağırlık oranı için logaritmik eksen ve iyi bölge"></figure>
+<p><em>Şekil 4. Güncelleme/ağırlık oranı için logaritmik eksen. Yeşil bölge kaba hedef aralığıdır; sınırlar kesin değildir.</em></p>
+<p><strong>Aktivasyon histogramı ve ölü birim oranı.</strong> Her katmanın çıkışının ortalamasına, standart sapmasına ve histogramına bak. Hepsi sıfıra yığılıyorsa sinyal kayboluyor; uç değerlere yığılıyorsa doygunluk var (Ders 3.1, 3.4).</p>
+<p>ReLU için <strong>ölü birim oranı</strong>: tüm batch boyunca hiç ateşlenmeyen (çıkışı hep 0 olan) birimlerin oranı:</p>
+<figure><img src="gorsel/k3-form-04.png" alt="Formül: \text{ölü oran} = \frac{\#\{\, j : h_{ij} = 0 \;\; \forall i \,\}}{J}"></figure>
+<p><em>h</em>ᵢⱼ = <em>i</em>. örneğin <em>j</em>. birimdeki ReLU çıkışı; <em>J</em> = birim sayısı; <em>i</em> tüm batch örneklerini gezer. Oran yüksekse (özellikle başlangıçtan sonra yükseliyorsa) öğrenme oranı çok büyük olmuş ya da ilklendirme kötü olabilir (ölü ReLU, Ders 3.1).</p>
+<h4>Kayıp eğrisi teşhis tablosu</h4>
+<figure><img src="gorsel/k3-tab-01.png" alt="Tablo"></figure>
+<h4>Sık hata: softmax'ı iki kez uygulamak</h4>
+<p>PyTorch'ta <code>nn.CrossEntropyLoss</code> logit bekler ve softmax'ı kendi içinde uygular. Modelin çıkışına softmax koyup sonra bu kayba verirsen softmax iki kez uygulanır. Ağ yine "öğrenir", ama kayıp eğrisi ve gradyan bozulur. Sayısal örneği "Elle örnek" bölümünde hesaplarız.</p>
+<figure><img src="gorsel/k3-sek-05.png" alt="Beş birimli ReLU katmanında beş örnek için ateşleme tablosu"></figure>
+<p><em>Şekil 5. Beş birimli bir ReLU katmanının beş örnekteki çıkışı. Satırı tümüyle 0 olan birim ölüdür: birim 2 ve birim 4. Ölü oran 2/5 = 0,4. Birim 1, 3 ve 5 bazı örneklerde 0 verir ama ölü değildir.</em></p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: Başlangıç kaybı</h4>
+<p>5 sınıflı problem: ln 5 = 1,6094. Aşağıdaki NumPy kodu bunu doğrular. Son katman Kaiming ölçeğinde ilklendirilince ilk kayıp 1,7498; ölçeği 0,01 ile çarpınca 1,6082; ölçeği 10 ile çarpınca 18,1007 çıkar. Büyük çıkış ölçeği ilk kaybı şişirir; bu yüzden son katmanı küçük ilklendiririz.</p>
+<h4>Örnek 2: Güncelleme/ağırlık oranı</h4>
+<p>Bir katmanın ‖<em>w</em>‖ = 12,0, ‖<em>g</em>‖ = 0,5 ve <em>η</em> = 0,1 olsun (düz SGD).</p>
+<figure><img src="gorsel/k3-tur-03.png" alt="Türetme kartı: Örnek 2: Güncelleme/ağırlık oranı"></figure>
+<p><em>Türetme kartı: Örnek 2: Güncelleme/ağırlık oranı (adımlar numaralı).</em></p>
+<h4>Örnek 3: Ölü birim oranı</h4>
+<p>Şekil 5'teki tabloda 5 birimden 2'sinin tüm satırı 0. Oran 2/5 = 0,4.</p>
+<h4>Örnek 4: Softmax'ı iki kez uygulamak</h4>
+<p>3 sınıflı logit <em>z</em> = [2, 0, −1], doğru sınıf 0.</p>
+<figure><img src="gorsel/k3-tur-04.png" alt="Türetme kartı: Örnek 4: Softmax&#x27;ı iki kez uygulamak"></figure>
+<p><em>Türetme kartı: Örnek 4: Softmax'ı iki kez uygulamak (adımlar numaralı).</em></p>
+<h4>Örnek 5: Gerçek bir tek batch koşusu</h4>
+<p>Aşağıdaki NumPy koşusunda 16 örnek, 5 sınıf, rastgele etiket var. Rastgele etiketi ezberlemek için ağın gerçekten kapasitesi olmalı. Kayıp 1,93'ten 0,010'a iner. Güncelleme/ağırlık oranı başta 10⁻² civarındadır (log₁₀ = −2,00); kayıp ve gradyan küçüldükçe <code>10^(−3,8)</code>'e düşer. Düz SGD'de <em>r</em> = <em>η</em>‖<em>g</em>‖/‖<em>w</em>‖ olduğundan, gradyan küçülünce oranın düşmesi beklenir.</p>
+<h3>Kod: sıfırdan</h3>
+<p>Önce NumPy: iki katmanlı ağ, tek batch, başlangıç kaybı, gradyan normu, güncelleme/ağırlık oranı, ölü birim oranı. Her şey elle yazılır; PyTorch gerekmez.</p>
+<p>https://gist.github.com/rose-omer/666ae49205d1aa18e957840a56c21359</p>
+<p>Bu kodun bu makinedeki çıktısı (NumPy, tohum 0):</p>
+<p>https://gist.github.com/rose-omer/6d749dca5544bc5403e224e798e0969a</p>
+<p>Şimdi PyTorch karşılığı. Forward hook'u (<code>register_forward_hook</code>) her ReLU'nun çıkışını yakalar. Gradyan normu için <code>clip_grad_norm_</code> sonsuz eşikle çağrılır; kırpma yapmaz, yalnız toplam normu döndürür.</p>
+<p>https://gist.github.com/rose-omer/785978ee612c77fc601205d989c1f4bc</p>
+<p>Bu kodun CPU'daki çıktısı (PyTorch 2.15, yalnız CPU, tohum 0):</p>
+<p>https://gist.github.com/rose-omer/2f2bdb39d97c00af48ff59764204043f</p>
+<p>Kod CPU'da çalıştırıldı. Model ve veri <code>.cuda()</code> ile GPU'ya taşınarak da çalıştırıldı (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows): satırlar CPU çıktısıyla aynı; yalnız son basamaklar farklı (ilk kayıp 1,67736268, son kayıp 0,03722419). Sayılar PyTorch sürümüne ve donanıma göre biraz değişebilir. Adam ile güncelleme/ağırlık oranı başta 10⁻² civarındadır (adım büyüklüğü <em>η</em> = 10⁻³ ve ‖<em>w</em>‖ küçük olduğu için); gradyan küçüldükçe 10⁻³'e iner.</p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: Yanlış eksen.</strong> Belirti: kayıp düşer ama sonuç kötü; ya da hata mesajı yok. Neden: <code>softmax(dim=...)</code> yanlış eksende; batch ile öznitelik eksenini karıştırmak; <code>view</code> ile eksenleri karıştırmak (eksen sırasını değiştirmek için <code>permute</code>/<code>transpose</code> gerekir). Denetim (Karpathy'nin "backprop ile bağımlılık çiz" testi): girdiye <code>requires_grad=True</code> ver; yalnız <em>i</em>. örneğin çıkışlarının toplamını geri yay. Girdi gradyanı yalnız <em>i</em>. örnekte sıfır dışı olmalı. Başka örneklerde de sıfır dışıysa batch örnekleri birbirine karışıyordur. (BatchNorm eğitim modunda örnekleri meşru olarak karıştırır; testi <code>eval()</code> modunda yap.)</p>
+<p><strong>Hata 2: Softmax'ı iki kez uygulamak.</strong> Belirti: kayıp tabanda takılır (3 sınıfta 0,551). Düzeltme: modelin çıkışı logit olsun; softmax yalnız kayıp içinde uygulansın.</p>
+<p><strong>Hata 3: eval() unutmak.</strong> Belirti: eğitimde iyi, doğrulamada garip dalgalı sonuç. Neden: dropout açık kalır ya da BatchNorm batch istatistiğiyle çalışır. Düzeltme: doğrulama öncesi <code>model.eval()</code>, ardından <code>torch.no_grad()</code>; eğitime dönünce <code>model.train()</code>.</p>
+<p><strong>Hata 4: Veri sızıntısı.</strong> Belirti: doğrulama başarısı gerçeğe aykırı yüksek. Neden: eğitim ve doğrulama örneklerinin kesişmesi; normalizasyon istatistiğinin tüm veriden hesaplanması; aynı kişinin ya da aynı sahnenin iki tarafa düşmesi. Düzeltme: bölmeyi gruba göre yap; istatistiği yalnız eğitimden hesapla.</p>
+<p><strong>Hata 5: Etiket kayması.</strong> Belirti: kayıp düşer, doğruluk şansa yakın kalır. Neden: <code>shuffle</code> yaparken girdi ve etiketi ayrı karıştırmak; veri artırma görüntüyü çevirirken kutu ya da maske etiketini çevirmemek; bir kaydırma hatası. Denetim: ağın hemen önünde örnek ve etiketi birlikte çizdir.</p>
+<p><strong>Hata 6: zero_grad eksik.</strong> Belirti: kayıp önce düşer, sonra patlar; gradyan normu adım adım büyür. Neden: gradyanlar birikir (Konu 1). Düzeltme: her adımda <code>optimizer.zero_grad()</code>.</p>
+<p><strong>Hata 7: Kaybı kırpmak.</strong> Belirti: kırpma var ama patlama sürüyor. Neden: kırpılacak olan kayıp değil gradyandır. Düzeltme: <code>clip_grad_norm_</code> (Ders 3.4).</p>
+<p><strong>Hata 8: Ayarı tek koşuya dayandırmak.</strong> Belirti: bir koşuda iyi, tekrarında kötü. Neden: tohum farkı. Düzeltme: birden çok tohum (Konu 7).</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> 100 sınıflı bir problemde ilk adımda kayıp 87 çıkıyor. En olası neden hangisidir?</p>
+<p>a) Ağ zaten çok iyi öğrenmiş; kayıp bu yüzden büyük görünüyor</p>
+<p>b) Veri sızıntısı olmuş; doğrulama kümesi eğitime karışmış</p>
+<p>c) Son katmanın çıkışları çok büyük; ağ başta güvenle yanlış tahmin ediyor</p>
+<p>d) Öğrenme oranı çok küçük olduğu için ilk adım kaybı yükseltiyor</p>
+<p><strong>Soru 2.</strong> Tek batch testinde 300 adımdan sonra kayıp ln <em>C</em> civarında kalıyor. Bu neyi gösterir?</p>
+<p>a) Eğitim hattında bir sorun var; tam veriye geçmeden önce düzeltilmeli</p>
+<p>b) Model fazla büyük; düzenlileştirme eklemek gerekir</p>
+<p>c) Normal bir sonuç; tam veride düşecektir</p>
+<p>d) Veri artırma kapalı olduğu için model ezberleyemiyor</p>
+<p><strong>Soru 3.</strong> Bir katmanda log₁₀(Δ<em>w</em>/<em>w</em>) değeri −6 ölçülüyor; öteki katmanlarda −3 civarı. Ne düşünürsün?</p>
+<p>a) Bu katman öteki katmanlardan iyi eğitilmiş; dokunma</p>
+<p>b) Bu katmanın gradyanı patlıyor; kırpma eşiğini düşür</p>
+<p>c) Sayı hatası; log10 değeri her zaman −3 çıkar</p>
+<p>d) Bu katman neredeyse hiç güncellenmiyor; öğrenme oranı, ilklendirme ya da gradyan akışına bak</p>
+<p><strong>Soru 4.</strong> Çıkışına softmax konmuş bir model <code>nn.CrossEntropyLoss</code> ile eğitiliyor. Üç sınıfta kayıp 0,56 civarında takılır. Neden?</p>
+<p>a) Öğrenme oranı çok küçük olduğu için kayıp bu değerde duruyor ve ilerlemiyor</p>
+<p>b) Softmax iki kez uygulanıyor; kayıp ln((<em>e</em> + 2)/<em>e</em>) ≈ 0,551 tabanının altına inemiyor</p>
+<p>c) Üç sınıflı problemlerde kayıp doğal olarak 0,56 civarına yakınsar ve orada kalır</p>
+<p>d) Çapraz entropi 0,5'in altına yalnızca ikili sınıflandırma problemlerinde inebilir</p>
+<p><strong>Soru 5.</strong> Eğitim kaybı çok iyi, doğrulama kaybı eğitimden belirgin kötü ve artıyor. Reçeteye göre sıradaki adım nedir?</p>
+<p>a) Öğrenme oranını büyüt ve eğitimi uzat</p>
+<p>b) Modeli küçült ve eğitim kümesini daralt</p>
+<p>c) Düzenlileştir: daha çok veri, veri artırma, ağırlık sönümü, erken durdurma</p>
+<p>d) Tek batch testini yinele; hat bozuk olmalı</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Kaynağa bakmadan yaz:</strong> iki katmanlı bir MLP için başlangıç kaybını, tek batch testini ve güncelleme/ağırlık oranını ölçen bir betik yaz. Beklenen: 10 sınıf için ilk kayıp ≈ 2,30; tek batch'te kayıp 0'a yakın; oranlar 10⁻⁴ ile 10⁻² arasında.</li><li><strong>Bozup ölç:</strong> aynı ağın çıkışına bir <code>softmax</code> ekleyip <code>CrossEntropyLoss</code> ile eğit. Kayıp tabanını (ln((<em>e</em> + <em>C</em> − 1)/<em>e</em>)) hesapla ve ölçtüğünle karşılaştır. Sonra öğrenme oranını 100 kat artır; güncelleme/ağırlık oranının ve ölü birim oranının nasıl değiştiğini kaydet.</li><li><strong>Medium yazısı:</strong> başlık önerisi: "Ağım neden öğrenmiyor? Altı ölçümle eğitim hata ayıklama". Üç şekil fikri: (a) reçetenin altı basamaklı merdiveni; (b) dört tipik kayıp eğrisi ve belirti–neden tablosu; (c) kendi ağından katman başına güncelleme/ağırlık oranının logaritmik eksende çizimi.</li></ol>
+<h2>Konu 4: Karışık duyarlık (AMP)</h2>
+<h3>Önce hatırla</h3>
+<p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 3.1).</strong> log-sum-exp hilesi neden gerekir? Ne yapar?</p>
+<p><strong>Soru 2 (Ders 3.4).</strong> norm kırpma gradyanın yönünü değiştirir mi?</p>
+<p><strong>Soru 3 (Konu 1).</strong> bir float32 tensörün her elemanı kaç bayt tutar? float16 kaç bayt?</p>
+<h3>Neden gerekli</h3>
+<p>Modern GPU'larda eğitim iki şeyle sınırlanır: bellek ve işlem hızı. Her sayıyı 32 bit yerine 16 bit tutarsan her tensör yarı yer kaplar. Matris çarpımı ve evrişim, 16 bitlik girdileri destekleyen donanım birimlerinde (NVIDIA'da tensör çekirdekleri) daha hızlı çalışabilir. Kazancın büyüklüğü donanıma ve modele bağlıdır; ölçmeden sayı verme (Konu 5).</p>
+<p>Ama 16 bit iki şeyi bozar:</p>
+<ul><li><strong>Aralık dar.</strong> float16'nın en büyük sayısı 65504; en küçük normal sayısı yaklaşık 6,1×10⁻⁵. Küçük gradyanlar sıfıra düşer (alt taşma), büyük aktivasyonlar sonsuza çıkar (taşma).</li><li><strong>Duyarlık düşük.</strong> Yaklaşık 3 ondalık basamak. Büyük sayıya küçük sayı eklemek işe yaramaz: 1 + 10⁻⁴ = 1.</li></ul>
+<p><strong>Karışık duyarlık (mixed precision)</strong> bu iki sorunu birlikte çözer: ağır işlemleri 16 bitte yap, hassas işlemleri ve ağırlıkları 32 bitte tut; float16 kullanırsan gradyanı <em>ölçekle</em> ki küçük değerler kaybolmasın.</p>
+<h3>Sezgi</h3>
+<p>Üç format da bir sayıyı üç parçaya böler: işaret, üs (exponent), mantis (mantissa). Üs aralığı, mantis duyarlığı belirler. Şekil 1 bit düzenini gösterir.</p>
+<figure><img src="gorsel/k4-sek-01.png" alt="float32, float16 ve bfloat16 bit düzenleri"></figure>
+<p><em>Şekil 1. Üç formatın bit düzeni; genişlikler bit sayısıyla orantılıdır. bfloat16, float32'nin üs alanını korur ve mantisini 7 bite kırpar. float16 üsten 3 bit vazgeçip mantise verir.</em></p>
+<p>Şekil 2 aynı farkı sayı doğrusu üzerinde gösterir. Eksen log₁₀ |<em>x</em>|'tir; her çentik 10 kat büyüme demektir.</p>
+<figure><img src="gorsel/k4-sek-02.png" alt="Üç formatın temsil edebildiği aralıklar logaritmik eksende"></figure>
+<p><em>Şekil 2. Temsil edilebilen mutlak değer aralıkları. float16 dardır; 1e-9 ile 1e-4 arasındaki gradyanların büyük kısmı onun normal aralığının altında kalır, yaklaşık dörtte biri (kodda %27,1) sıfıra yuvarlanır. bfloat16 ve float32 aynı aralığı kapsar.</em></p>
+<p>Kayıp ölçekleme bu sorunu basit bir hileyle çözer: kaybı büyük bir <em>S</em> ile çarp, geri yay, gradyanları <em>S</em>'ye böl. Gradyanlar geri yayılırken float16'nın rahat aralığına kayar.</p>
+<figure><img src="gorsel/k4-sek-03.png" alt="Kayıp ölçekleme ile gradyan bölgesinin float16 aralığına kayması"></figure>
+<p><em>Şekil 3. Ölçekleme gradyan bölgesini sağa kaydırır (10 tabanında 4,82 basamak). Gradyanlar sıfıra düşen bölgeden normal aralığa gelir. Dikkat: ölçek çok büyükse bölgenin sağ ucu 65504'ü aşar ve taşma olur.</em></p>
+<h3>Matematik: adım adım</h3>
+<h4>1. Kayan noktalı sayının formülü</h4>
+<p>Bir sayı üç alanla kodlanır: işaret biti <em>s</em> (0 ya da 1), üs alanı <em>e</em> (işaretsiz tam sayı), mantis alanı <em>m</em> (işaretsiz tam sayı). <em>p</em> mantis bit sayısı, <em>b</em> üs sapması (bias). Üs <em>k</em> bitse <em>b</em> = 2ᵏ⁻¹ − 1.</p>
+<p><strong>Normal sayı</strong> (0 &lt; <em>e</em> &lt; <em>e</em>ₘₐₓ, <em>e</em>ₘₐₓ = üs alanının hepsi 1 hâli; bu değer sonsuz ve NaN için ayrılmıştır):</p>
+<figure><img src="gorsel/k4-form-01.png" alt="Formül: x = (-1)^s \cdot 2^{\,e-b} \cdot \left(1 + \frac{m}{2^p}\right)"></figure>
+<p><strong>Altnormal sayı</strong> (<em>e</em> = 0; sıfıra doğru kademeli küçülme):</p>
+<figure><img src="gorsel/k4-form-02.png" alt="Formül: x = (-1)^s \cdot 2^{\,1-b} \cdot \frac{m}{2^p}"></figure>
+<p>Normal sayılarda baştaki "1" gizlidir; saklanmaz. Altnormalde gizli 1 yoktur; bu yüzden sıfıra yaklaştıkça duyarlık azalır.</p>
+<figure><img src="gorsel/k4-tab-01.png" alt="Tablo"></figure>
+<p><strong>float16 sınırlarının türetilmesi.</strong></p>
+<figure><img src="gorsel/k4-tur-01.png" alt="Türetme kartı: 1. Kayan noktalı sayının formülü"></figure>
+<p><em>Türetme kartı: Kayan noktalı sayının formülü (adımlar numaralı).</em></p>
+<p><strong>eps ve yuvarlama hatası.</strong> eps = 1 ile sonraki sayı arasındaki fark = 2⁻ᵖ. En yakına yuvarlamada göreli hata en çok <em>u</em> = 2⁻⁽ᵖ⁺¹⁾: float16'da 4,9×10⁻⁴, bfloat16'da 3,9×10⁻³, float32'de 6,0×10⁻⁸.</p>
+<h4>2. Taşma, alt taşma, duyarlık kaybı</h4>
+<ul><li><strong>Taşma (overflow):</strong> sonuç 65504'ü (daha kesin: 65520 ve üzerini) aşarsa float16'da ∞ olur. Örnek: 256×256 = 65536 taşar. <em>e</em>¹² = 162754,8 taşar; softmax'ın ham üsleri bu yüzden float32'de hesaplanır.</li><li><strong>Alt taşma (underflow):</strong> sonuç 2⁻²⁴'ün yarısına (≈ 2,98×10⁻⁸) eşit ya da ondan küçükse 0'a yuvarlanır (tam yarıda eşitlik çift sayıya, yani 0'a gider). 10⁻⁸ → 0. Aradaki bölgede (altnormal) sayı vardır ama duyarlık düşüktür: 10⁻⁶ float16'da 1,013×10⁻⁶ olur (%1,3 hata).</li><li><strong>Duyarlık kaybı:</strong> 1 + 10⁻⁴ float16'da 1 kalır, çünkü 1'in yanındaki aralık 9,77×10⁻⁴ ve 10⁻⁴ bunun yarısından küçüktür. 2048 + 1 de 2048 kalır: 2048'de sayılar arası fark 2'dir ve eşitlikte çift sayıya yuvarlanır.</li></ul>
+<blockquote><p><strong>Sonuç.</strong> Ağırlık güncellemesi <em>ηg</em> çoğu zaman ağırlıktan çok küçüktür (ör. <em>w</em> = 1, <em>ηg</em> = 10⁻⁴). float16'da bu güncelleme kaybolur. Bu yüzden ana ağırlıklar (master weights) float32 tutulur.</p></blockquote>
+<h4>3. Kayıp ölçekleme: neden işe yarar</h4>
+<p><em>S</em> pozitif bir sabit olsun. Ölçeklenmiş kayıp <em>L</em>′ = <em>S</em> <em>L</em>. Zincir kuralı doğrusaldır; sabit dışarı çıkar:</p>
+<figure><img src="gorsel/k4-form-03.png" alt="Formül: \frac{\partial L&#x27;}{\partial \theta} = \frac{\partial (S L)}{\partial \theta} = S\,\frac{\partial L}{\partial \theta}"></figure>
+<figure><img src="gorsel/k4-tur-02.png" alt="Türetme kartı: 3. Kayıp ölçekleme: neden işe yarar"></figure>
+<p><em>Türetme kartı: Kayıp ölçekleme: neden işe yarar (adımlar numaralı).</em></p>
+<p><strong>Sayısal örnek.</strong> Gerçek gradyan <em>g</em> = 10⁻⁸. float16'ya doğrudan çevirirsen 10⁻⁸ &lt; 2,98×10⁻⁸ olduğundan 0 olur.</p>
+<figure><img src="gorsel/k4-tur-03.png" alt="Türetme kartı: 3. Kayıp ölçekleme: neden işe yarar"></figure>
+<p><em>Türetme kartı: Kayıp ölçekleme: neden işe yarar (adımlar numaralı).</em></p>
+<p><strong>Ölçek çok büyükse.</strong> En büyük gerçek gradyan 3 olsun. <em>S</em> = 65536 ise 3×65536 = 196608 &gt; 65504: taşar, gradyan ∞ olur. Bu adımın güncellemesi atlanır, <em>S</em> yarıya iner:</p>
+<figure><img src="gorsel/k4-tur-04.png" alt="Türetme kartı: 3. Kayıp ölçekleme: neden işe yarar"></figure>
+<p><em>Türetme kartı: Kayıp ölçekleme: neden işe yarar (adımlar numaralı).</em></p>
+<p>Bu yüzden ölçek <strong>dinamiktir</strong>: inf/NaN görünce küçültülür; uzun süre sorun yoksa tekrar büyütülür (aşağıda).</p>
+<h4>4. GradScaler adımları</h4>
+<p><code>torch.amp.GradScaler</code> şu parametrelerle gelir (varsayılanlar): <code>init_scale=65536.0</code>, <code>growth_factor=2.0</code>, <code>backoff_factor=0.5</code>, <code>growth_interval=2000</code>, <code>enabled=True</code>. Bir eğitim adımı:</p>
+<figure><img src="gorsel/k4-tur-05.png" alt="Türetme kartı: 4. GradScaler adımları"></figure>
+<p><em>Türetme kartı: GradScaler adımları (adımlar numaralı).</em></p>
+<figure><img src="gorsel/k4-sek-04.png" alt="GradScaler adım akışı"></figure>
+<p><em>Şekil 4. GradScaler adımları. Sorunsuz adım ölçeği zamanla büyütür; inf bulunan adım atlanır ve ölçeği yarıya indirir.</em></p>
+<h4>5. Neden <code>unscale_</code> kırpmadan önce?</h4>
+<p>Kırpma eşiği gerçek gradyan biriminde düşünülür (ör. norm 1,0). Ölçekli gradyanı kırparsan eşik anlamsızlaşır.</p>
+<figure><img src="gorsel/k4-tur-06.png" alt="Türetme kartı: 5. Neden unscale_ kırpmadan önce?"></figure>
+<p><em>Türetme kartı: Neden unscale_ kırpmadan önce? (adımlar numaralı).</em></p>
+<p>Doğru sıra: <code>scale(loss).backward()</code> → <code>unscale_(opt)</code> → <code>clip_grad_norm_</code> → <code>step(opt)</code> → <code>update()</code>. PyTorch belgesinin gradyan kırpma örneği de bu sıradadır. Bu makinede ölçüldü (float16, <em>S</em> = 2¹⁶, 3 evrişimli küçük model, kırpma eşiği 1,0): <code>unscale_</code> çağrılmadan kırpılınca ölçekli norm 1117 idi, norm 1,0'a kırpıldı ve <em>S</em>'ye bölününce etkin gradyan normu 1,526×10⁻⁵ = 1/65536 çıktı. Doğru sırada gradyan normu 0,017 idi, eşiğin altında kaldı ve kırpma devreye girmedi. Belgeye göre <code>unscale_</code> her optimizer için bir <code>step</code> başına yalnız bir kez ve bütün gradyanlar biriktikten sonra çağrılır; iki kez çağırmak <code>RuntimeError</code> verir.</p>
+<p><strong>Gradyan biriktirme ile AMP.</strong> <em>k</em> mikro batch'i biriktirip tek adım atıyorsan (Konu 6) AMP örnekleri sayfasının sırası şudur:</p>
+<figure><img src="gorsel/k4-tur-07.png" alt="Türetme kartı: 5. Neden unscale_ kırpmadan önce?"></figure>
+<p><em>Türetme kartı: Neden unscale_ kırpmadan önce? (adımlar numaralı).</em></p>
+<p>Birden çok kayıp varsa her birine ayrı <code>scaler.scale</code> uygula. Birden çok optimizer varsa her birine <code>scaler.step</code> çağır; <code>scaler.update()</code> o iterasyonda bütün optimizer'lar adım attıktan sonra bir kez çağrılır.</p>
+<h4>6. bfloat16'da ölçekleme neden gerekmez?</h4>
+<p>bfloat16'nın üs alanı float32 ile aynıdır (8 bit). Aralığı float32 kadardır: en küçük normal sayı 1,18×10⁻³⁸. float32'de temsil edilen gradyanlar bfloat16'da da alt taşmaz. Kaybedilen şey duyarlıktır (mantis 7 bit, eps 7,8×10⁻³); aralık değil. Ölçeklemenin tek amacı aralık kaymasıdır; bu yüzden gerekmez. Belgede bunun karşılığı şudur: <code>torch.autocast</code> belgesindeki CPU eğitim örneği (bfloat16) <code>GradScaler</code> kullanmaz; AMP örnekleri sayfası ölçeklemeyi float16 gradyanlar için anlatır. "bfloat16'da ölçekleyici gerekmez" cümlesi belgede açıkça yazmaz; yukarıdaki aralık hesabından çıkar. Belge ayrıca bfloat16 ile önceden eğitilmiş çoğu modelin float16 aralığında (en çok 65504) çalışamadığını belirtir: bu modellerde gradyanlar alt taşma yerine taşar ve ölçek 1'in altına inebilir.</p>
+<h4>7. <code>autocast</code> neyi hangi duyarlıkta yapar?</h4>
+<p><code>torch.autocast</code> bir bağlam yöneticisidir. İçinde her işlemin girdilerini, işlemin listesine göre yeni türe çevirir. Parametrelerin kendisi float32 kalır; çevirme anlık yapılır. CUDA'da varsayılan tür float16, CPU'da bfloat16'dır. Şekil 5, PyTorch belgesindeki listelerin kısa özetidir.</p>
+<figure><img src="gorsel/k4-sek-05.png" alt="autocast: float16&#x27;da, float32&#x27;de ve en geniş türde çalışan işlemler"></figure>
+<p><em>Şekil 5. CUDA'da autocast listelerinden seçmeler (PyTorch belgesi, torch.amp). Liste sürümle değişebilir; tam liste için belgeye bak.</em></p>
+<ul><li><strong>float16'ya inenler:</strong> matris çarpımı ve evrişim ailesi. Bunlar hesabın çoğunu yapar ve 16 bitte hızlanır.</li><li><strong>float32'de kalanlar:</strong> üstel ve logaritma (taşma, alt taşma riski), toplamlar ve normlar (çok sayıda terimin toplanmasında yuvarlama birikir), softmax ve kayıp fonksiyonları (duyarlık ve kararlılık gerekir), LayerNorm ve GroupNorm.</li><li><code>binary_cross_entropy</code> ve <code>nn.BCELoss</code> autocast altında hata verir; <code>binary_cross_entropy_with_logits</code> / <code>BCEWithLogitsLoss</code> kullan.</li><li>Yalnız ileri geçişi ve kaybı <code>autocast</code> içine al; <code>backward()</code> dışarıda kalır. Geri geçiş işlemleri, karşılık gelen ileri işlemin türünde çalışır.</li></ul>
+<h4>8. Bellek ve hız: ne beklemeli?</h4>
+<ul><li><strong>Bellek.</strong> Kalıcı tensörler (ağırlık, gradyan, Adam durumu) float32 kalır. Azalan kısım, geri geçiş için saklanan aktivasyonlardır; bunlar 16 bitte yarı boyuttadır. Ayrıca autocast ağırlıkların 16 bitlik kopyalarını önbellekte tutar. Toplam kazanç 2 kat değil; modele bağlıdır.</li><li><strong>Örnek ölçüm</strong> (bu makinede, bu modelde: 6 evrişim bloğu 3-64-64-128-128-256-256, BatchNorm + ReLU, batch 128, girdi 3×64×64, SGD momentum; RTX 5070 Ti, GPU canlı sistemle paylaşımlı; 30 adım × 3 tekrar, 10 adım ısınma, medyan). Tepe bellek (<code>max_memory_allocated</code>): float32 659 MiB, float16 ve bfloat16 346 MiB (yaklaşık yüzde 53). Adım süresi: float32 TF32 kapalı 27,5 ms; float32 TF32 açık 18,2 ms (cuDNN evrişimi PyTorch varsayılanında TF32 kullanır); float16 + GradScaler 12,4 ms; bfloat16 11,3 ms. TF32 açık float32'ye göre kazanç yaklaşık 1,5 kat (float16) ve 1,6 kat (bfloat16); TF32 kapalı float32'ye göre 2,2 ve 2,4 kat. Bu küçük modelde aktivasyonlar belleğe baskın olduğu için bellek neredeyse yarıya indi; ağırlığı baskın büyük modellerde kazanç daha az olur. "AMP kazancı" taban çizgisine bağlıdır: float32 TF32 açık mı kapalı mı diye yaz.</li><li><strong>Hız.</strong> Kazanç tensör çekirdeği olan GPU'da ve matris çarpımı/evrişim ağırlıklı modellerde belirir. Küçük modelde ya da veri yüklemesi sınırlıysa görünmeyebilir. Sayıyı kendi donanımında ölç (Konu 5).</li><li><strong>Doğruluk.</strong> Çoğu zaman aynıdır; ama doğrulayana kadar varsayma. Bir tohumlu koşuyu float32 ve AMP ile karşılaştır.</li></ul>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: 0,1'in bit düzeni (float16 ve bfloat16)</h4>
+<p>0,1 = 1,6×2⁻⁴ (çünkü 1,6/16 = 0,1).</p>
+<figure><img src="gorsel/k4-tur-08.png" alt="Türetme kartı: Örnek 1: 0,1&#x27;in bit düzeni (float16 ve bfloat16)"></figure>
+<p><em>Türetme kartı: Örnek 1: 0,1'in bit düzeni (float16 ve bfloat16) (adımlar numaralı).</em></p>
+<p>Aşağıdaki NumPy kodu bu üç sonucu aynen üretir.</p>
+<h4>Örnek 2: Bellek aritmetiği</h4>
+<p>Bir aktivasyon tensörü: şekil (32, 64, 112, 112).</p>
+<figure><img src="gorsel/k4-tur-09.png" alt="Türetme kartı: Örnek 2: Bellek aritmetiği"></figure>
+<p><em>Türetme kartı: Örnek 2: Bellek aritmetiği (adımlar numaralı).</em></p>
+<p>Bu bir hesap, ölçüm değil: tek tensörün boyutudur. Gerçek eğitim belleği ağırlık, gradyan, eniyileyici durumu, çalışma alanı ve önbellek de içerir.</p>
+<h4>Örnek 3: Ölçek dinamiği</h4>
+<p>Kodun 7. bölümü, <code>growth_interval=3</code> ile (yalnız öğretici; varsayılan 2000) bir benzetim yapar. Çıktı: ilk adımda <em>S</em> = 65536, tepe gradyan 1 olduğundan 65536 &gt; 65504 taşar; adım atlanır, <em>S</em> = 32768. Sonraki üç sorunsuz adımdan sonra <em>S</em> tekrar 65536 olur. Adım 5'te tepe gradyan 2'dir: 2×65536 taşar; <em>S</em> yine yarıya iner. Ölçek, taşmanın eşiğinde gidip gelir.</p>
+<h3>Kod: sıfırdan</h3>
+<p>Önce NumPy. Bit düzenini ayrıştırır, taşma ve alt taşmayı gösterir, kayıp ölçeklemeyi 1000 rastgele küçük gradyanla dener ve ölçek dinamiğini benzetir. bfloat16 NumPy'da yoktur; float32'nin üst 16 bitini yuvarlayarak biz üretiriz.</p>
+<p>https://gist.github.com/rose-omer/1b31a81b58922d36b6e43c98928228d0</p>
+<p>Bu kodun bu makinedeki çıktısı:</p>
+<p>https://gist.github.com/rose-omer/4d7240984aef828b485a7375a3d32ec9</p>
+<p>Çıktıyı oku: ölçeksiz dönüşümde gradyanların yüzde 27,1'i sıfıra düşer; 2¹⁶ ile ölçeklenince hiçbiri düşmez ve geri alınan değerin göreli hatası 4,6×10⁻⁴ kalır (float16 yuvarlama sınırı 4,9×10⁻⁴).</p>
+<p><strong>Gerçek modelde ölçüm</strong> (bu makinede, bu modelde: 3 evrişim katmanı, MSE kaybı, batch 16, girdi 3×32×32, RTX 5070 Ti; hedef model çıkışına 10⁻³ ölçeğinde gürültü eklenerek gradyan küçük tutuldu). float16 + autocast, ölçeksiz: parametre gradyanı elemanlarının yüzde 73,4'ü sıfıra düştü; ilk evrişim katmanının gradyanının tamamı sıfır oldu. Kayıp 2¹⁶ ile ölçeklenince sıfıra düşen eleman olmadı. bfloat16'da ölçeksiz de sıfıra düşen olmadı. Uyarı: bfloat16 gradyanı sıfıra düşmedi ama duyarlığı düşüktür; bu denemede float32 gradyanına göre göreli hatası 15,5 çıktı (hedefe uzaklık 10⁻³, bfloat16'nın yuvarlama hatasından 7,8×10⁻³ küçük; uzaklık 10⁻¹ iken hata 0,16). "Ölçeksiz bfloat16 doğru gradyan verir" diye okuma.</p>
+<p>Şimdi PyTorch AMP eğitim döngüsü. <code>torch.cuda.amp</code> eskidir; güncel API <code>torch.amp.GradScaler</code> ve <code>torch.autocast</code>'tır. GPU bfloat16'yı destekliyorsa ölçekleyici kapatılır.</p>
+<p>https://gist.github.com/rose-omer/ddafd021ac1315e4263d7fb04a0e1f29</p>
+<p>Bu kodun CPU'daki çıktısı (PyTorch 2.15, yalnız CPU, tohum 0):</p>
+<p><code>adım  25 kayıp 1.8739 grad_norm 0.305 ölçek 1.0</code></p>
+<p><code>adım  50 kayıp 1.3591 grad_norm 0.337 ölçek 1.0</code></p>
+<p><code>adım  75 kayıp 0.8466 grad_norm 0.298 ölçek 1.0</code></p>
+<p><code>adım 100 kayıp 0.4560 grad_norm 0.228 ölçek 1.0</code></p>
+<p><code>doğruluk: 0.99609375</code></p>
+<p>Aynı kodun GPU'daki çıktısı (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows). <code>torch.cuda.is_bf16_supported()</code> doğru döndüğü için kod bfloat16 yolunu seçer ve ölçekleyici kapalı kalır (ölçek 1,0):</p>
+<p><code>adım  25 kayıp 1.8518 grad_norm 0.316 ölçek 1.0</code></p>
+<p><code>adım  50 kayıp 1.3181 grad_norm 0.349 ölçek 1.0</code></p>
+<p><code>adım  75 kayıp 0.7934 grad_norm 0.304 ölçek 1.0</code></p>
+<p><code>adım 100 kayıp 0.4176 grad_norm 0.223 ölçek 1.0</code></p>
+<p><code>doğruluk: 0.99609375</code></p>
+<p>Float16 + GradScaler yolunu denemek için <code>bf16 = False</code> yazıldı (ikinci satırdaki koşul), geri kalan kod aynı. GPU çıktısı:</p>
+<p><code>adım  25 kayıp 1.8514 grad_norm 0.316 ölçek 65536.0</code></p>
+<p><code>adım  50 kayıp 1.3181 grad_norm 0.349 ölçek 65536.0</code></p>
+<p><code>adım  75 kayıp 0.7939 grad_norm 0.304 ölçek 65536.0</code></p>
+<p><code>adım 100 kayıp 0.4179 grad_norm 0.223 ölçek 65536.0</code></p>
+<p><code>doğruluk: 0.99609375</code></p>
+<p>Kod CPU'da ve GPU'da (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows) çalıştırıldı. CPU'da <code>enabled=False</code> olduğundan döngü sıradan float32 eğitimidir; ölçek 1,0 görünür. GPU'da varsayılan yol bfloat16'dır; float16 + GradScaler zorlanınca ölçek 100 adımda 65536 kaldı (taşma olmadı; <code>growth_interval=2000</code> dolmadı). Ayrı bir denemede GPU'da <code>Linear</code> çıkışı float16, <code>cross_entropy</code> kaybı float32, parametre ve gradyan float32 çıktı; CPU'da <code>torch.autocast("cpu", dtype=torch.bfloat16)</code> ile <code>Linear</code> çıkışı bfloat16, kayıp float32 çıktı. <code>torch.autocast</code>, <code>torch.amp.GradScaler(device, enabled=...)</code>, <code>scale</code>, <code>unscale_</code>, <code>step</code>, <code>update</code>, <code>get_scale</code> docs.pytorch.org (torch.amp ve AMP örnekleri) ile karşılaştırıldı. Hız ve bellek için bu makinede ölçülmüş örnek sayılar "8. Bellek ve hız" bölümündedir; kendi GPU'nda yine ölç.</p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: Kırpmadan önce unscale_ yok.</strong> Belirti: AMP'de eğitim yavaşlar ya da durur; kırpma her adımda devrededir. Neden: ölçekli gradyan kırpılır. Düzeltme: <code>scaler.unscale_(optimizer)</code>, sonra <code>clip_grad_norm_</code>.</p>
+<p><strong>Hata 2: backward()'u autocast içine almak.</strong> Belirti: çoğu zaman görünür bir hata yoktur; ama PyTorch belgesi autocast altında geri geçişi önermez. Neden: geri işlemler zaten karşılık gelen ileri işlemin türünde çalışır; autocast yalnız ileri geçişi ve kaybı sarmalıdır. Düzeltme: <code>backward()</code> bağlamın dışında.</p>
+<p><strong>Hata 3: Kayıp NaN, ölçek sürekli düşüyor.</strong> Belirti: <code>get_scale()</code> her adım yarıya iner; adımlar atlanır. Neden: gradyanlar gerçekten taşıyor ya da NaN üretiyor (öğrenme oranı, kötü veri, kararsız bir işlem). Ölçeği küçültmek yalnız ölçeklemenin yol açtığı taşmayı çözer; modelin kendi ürettiği inf/NaN'ı çözmez. Düzeltme: float32 ile aynı koşuyu dene; NaN oluşuyorsa AMP'nin dışında bir sorun vardır.</p>
+<p><strong>Hata 4: float16'da BCELoss.</strong> Belirti: autocast altında hata. Düzeltme: <code>BCEWithLogitsLoss</code> kullan; modelin son katmanına sigmoid koyma.</p>
+<p><strong>Hata 5: Çıkarımda ölçekleyici.</strong> Belirti: gereksiz kod. Düzeltme: çıkarımda yalnız <code>autocast</code> yeterli; <code>GradScaler</code> gradyan içindir.</p>
+<p><strong>Hata 6: Her cihazda GradScaler'ı zorla açmak.</strong> Belirti: işe yaramayan kod ve kod karışıklığı. PyTorch 2.15'te <code>torch.amp.GradScaler("cpu", enabled=True)</code> uyarı vermedi; <code>scale</code>, <code>step</code>, <code>update</code> hatasız çalıştı ve ölçek 65536,0 kaldı (denendi). bfloat16 ölçek gerektirmez. Düzeltme: <code>enabled</code> bayrağını cihaza ve türe bağla (örnek koddaki gibi).</p>
+<p><strong>Hata 7: İlk adım atlanınca çizelge uyarısı.</strong> Belirti: öğrenme oranı çizelgesinin "optimizer.step()'ten önce çağrıldı" uyarısı. Neden: ilk adımlarda ölçek büyük olduğu için taşma ve adım atlama olabilir; <code>optimizer.step()</code> atlanır ama çizelge ilerler. PyTorch 2.15'te (CUDA, <code>StepLR</code>) denendi: uyarı gerçekten çıkar (<code>Detected call of lr_scheduler.step() before optimizer.step()</code>), ama yalnız eğitimin ilk adımı atlanırsa ve yalnız bir kez. İlk adım sorunsuz, ikinci adım atlanırsa uyarı çıkmaz (ölçek 65536'dan 32768'e indi, uyarı sayısı 0). Taşmayı tetiklemek için kayıp elle 1e30 ile çarpıldı. Bu zararsızdır; çizelgeyi yine de <code>optimizer.step()</code>'ten sonra çağır.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> bfloat16, aynı 16 bit içinde float16'ya göre neyi takas eder?</p>
+<p>a) Aralığı daraltır, duyarlığı artırır; küçük gradyanlar için daha güvenlidir</p>
+<p>b) Duyarlığı azaltır, aralığı float32 düzeyine çıkarır; ölçekleme gereksizleşir</p>
+<p>c) İşaret bitini atar; böylece mantise bir bit daha ayırır</p>
+<p>d) Üs ve mantisi birbirinden bağımsız yapar; böylece taşma hiç olmaz</p>
+<p><strong>Soru 2.</strong> Kayıp ölçekleme için <em>S</em> neden 2'nin kuvveti seçilir?</p>
+<p>a) Çünkü <em>S</em> 2'nin kuvveti olunca gradyanlar ne taşar ne alt taşar</p>
+<p>b) Çünkü GPU yalnızca 2'nin kuvveti olan sayılarla çarpma yapabilir</p>
+<p>c) Çünkü ölçek 2'nin kuvveti olunca geri yayılım daha az adım ister</p>
+<p>d) Çünkü 2'nin kuvvetiyle çarpmak yalnız üs alanını değiştirir, mantis aynı kalır</p>
+<p><strong>Soru 3.</strong> AMP döngüsünde gradyan norm kırpması kullanıyorsun. Doğru sıra hangisidir?</p>
+<p>a) scale(loss).backward() → unscale_(opt) → clip_grad_norm_ → step(opt) → update()</p>
+<p>b) scale(loss).backward() → clip_grad_norm_ → unscale_(opt) → step(opt) → update()</p>
+<p>c) clip_grad_norm_ → scale(loss).backward() → unscale_(opt) → update() → step(opt)</p>
+<p>d) unscale_(opt) → scale(loss).backward() → clip_grad_norm_ → update() → step(opt)</p>
+<p><strong>Soru 4.</strong> GradScaler bir adımda gradyanlarda inf bulursa ne olur?</p>
+<p>a) Ağırlıklar yarım adımla güncellenir ve ölçek aynı kalır</p>
+<p>b) İnf değerler 0'a çevrilir, adım normal atılır ve ölçek ikiye katlanır</p>
+<p>c) optimizer.step() atlanır, ağırlıklar değişmez ve ölçek yarıya iner</p>
+<p>d) Eğitim hata verip durur; inf yönetimi elle yapılır</p>
+<p><strong>Soru 5.</strong> autocast ile bile ana ağırlıklar neden float32 tutulur?</p>
+<p>a) Çünkü float16 ağırlıklar GPU belleğine sığmaz</p>
+<p>b) Çünkü küçük güncellemeler (<em>ηg</em>) float16'da büyük ağırlığa eklenirken yuvarlanıp kaybolur</p>
+<p>c) Çünkü matris çarpımı float32 ağırlık olmadan çalışmaz</p>
+<p>d) Çünkü ağırlıklar hiçbir zaman çevrilemez; autocast onları atlar</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Kaynağa bakmadan yaz:</strong> bir float16 sayıyı (ör. 0,3) elle bitlerine ayır ve NumPy ile doğrula. Beklenen: işaret 0, üs alanı −2 + 15 = 13, mantis 0,2×1024 ≈ 205; değer ≈ 0,30005.</li><li><strong>Bozup ölç:</strong> NumPy kodunda ölçeği 2⁴, 2¹⁰, 2¹⁶, 2²⁴ yap. Her birinde (a) sıfıra düşen gradyan oranını, (b) inf olan gradyan oranını, (c) geri alınan gradyanın göreli hatasını yaz. Ölçek büyüdükçe önce alt taşma azalır, sonra taşma başlar: hangi ölçekte kırıldığını bul.</li><li><strong>Medium yazısı:</strong> başlık önerisi: "float16'da gradyanlar nasıl kayboluyor? Kayıp ölçeklemeyi sıfırdan anlamak". Üç şekil fikri: (a) üç formatın bit düzeni; (b) log eksende aralıklar ve gradyan bölgesi; (c) ölçekleme öncesi ve sonrası gradyan histogramı.</li></ol>
+<h2>Konu 5: Performans: profil çıkarma, bellek biçimi, torch.compile</h2>
+<h3>Önce hatırla</h3>
+<p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Konu 1).</strong> bir tensörün adımı (stride) nedir? <code>transpose</code> neden kopya üretmez?</p>
+<p><strong>Soru 2 (Konu 2).</strong> <code>DataLoader</code>'da <code>num_workers</code> ve <code>pin_memory</code> ne işe yarar?</p>
+<p><strong>Soru 3 (Konu 4).</strong> float16 eğitiminde gradyanı neden ölçekleriz?</p>
+<h3>Neden gerekli</h3>
+<p>Bir eğitim yavaşsa en çok yapılan hata, tahminle hızlandırmaktır: "model büyük, o halde derleyeyim". Yavaşlık çoğu zaman başka yerdedir: veri yükleme, CPU–GPU aktarımı, Python yükü. Yanlış yeri hızlandırmak toplam süreyi neredeyse hiç değiştirmez.</p>
+<p>Bunun sayısal nedeni Amdahl yasasıdır. Toplam sürenin <em>f</em> oranını oluşturan bir parçayı <em>s</em> kat hızlandırırsan toplam hızlanma:</p>
+<figure><img src="gorsel/k5-form-01.png" alt="Formül: \text{hızlanma} = \frac{1}{(1-f) + f/s}"></figure>
+<p><em>f</em> = hızlandırılan parçanın toplam süre içindeki payı (0 ile 1 arası). <em>s</em> = o parçanın kaç kat hızlandığı. Örnek: adımın %50'si veri bekleme, %10'u aktarım, %40'ı model olsun. Modeli 2 kat hızlandırırsan (<em>f</em> = 0,4, <em>s</em> = 2):</p>
+<figure><img src="gorsel/k5-form-02.png" alt="Formül: \frac{1}{0{,}6 + 0{,}4/2} = \frac{1}{0{,}8} = 1{,}25"></figure>
+<p>Toplam hızlanma yalnız 1,25 kat. Veri yüklemeyi 2 kat hızlandırsaydın (<em>f</em> = 0,5): 1/(0,5 + 0,25) = 1,33 kat olurdu. Sıra önemlidir: önce ölç, sonra en büyük payı hızlandır.</p>
+<h3>Sezgi</h3>
+<p>Bir eğitim adımı bir boru hattıdır. Darboğaz hattın en yavaş halkasıdır.</p>
+<figure><img src="gorsel/k5-sek-01.png" alt="Veri boru hattı: diskten GPU modeline"></figure>
+<p><em>Şekil 1. Bir eğitim adımının halkaları ve ölçüm bölümleri. Üç süre: veri yükleme, aktarım, hesap.</em></p>
+<p>GPU işleri <strong>eşzamansızdır</strong> (asynchronous). Python bir çekirdek (kernel) çağırınca GPU'ya "şunu yap" diye bir iş bırakır ve hemen ilerler. GPU işi arkada sürdürür. Bu yüzden zamanı doğrudan <code>time.perf_counter()</code> ile okursan yalnız işi <em>başlatma</em> süresini ölçersin.</p>
+<figure><img src="gorsel/k5-sek-02.png" alt="CPU ve GPU şeritlerinde eşzamansız çalışma; yanlış ve doğru zaman okuma noktaları"></figure>
+<p><em>Şekil 2. CPU üç çekirdeği hızla kuyruğa koyar ve ilerler. İlk kesikli çizgide saat okunursa GPU işi henüz bitmemiştir. Doğru okuma <code>synchronize</code>'dan sonradır.</em></p>
+<p>Bellek biçimi de hızı etkiler. Aynı tensör bellekte iki sırayla durabilir. Şekil 3, küçük bir tensörde farkı gösterir.</p>
+<figure><img src="gorsel/k5-sek-03.png" alt="NCHW ve channels_last bellek sıraları"></figure>
+<p><em>Şekil 3. Aynı 12 sayı iki bellek sırasında. channels_last'ta bir pikselin bütün kanalları yan yana durur; evrişim çekirdekleri çoğu zaman bunu sever. Mantıksal şekil değişmez; yalnız adımlar değişir.</em></p>
+<h3>Nasıl çalışır: adım adım</h3>
+<h4>1. Darboğaz bulma sırası</h4>
+<p>Adım süresi, üst üste binme yoksa üç parçanın toplamıdır:</p>
+<figure><img src="gorsel/k5-form-03.png" alt="Formül: T = t_{\text{veri}} + t_{\text{aktarım}} + t_{\text{hesap}}"></figure>
+<p><em>t</em>ᵥₑᵣᵢ = eğitim döngüsünün veri yükleyiciden batch beklediği süre. <code>t_(aktarım)</code> = batch'in GPU'ya kopyalanma süresi. <em>t</em>ₕₑₛₐₚ = ileri geçiş, geri geçiş ve eniyileyici adımı. Sırayla şunları dene:</p>
+<ol><li><strong>Veri:</strong> yalnız <code>for batch in loader: pass</code> döngüsünü zamanla. Model yok. Bu süre adım süresine yakınsa darboğaz veridir. <code>num_workers</code> artırınca düşüyor mu? Ayrıca döngü içinde <code>veri_bekleme</code> süresini ölç: <code>batch</code>'i alma anıyla önceki adımın bitişi arasındaki fark.</li><li><strong>Sentetik girdi:</strong> aynı batch'i GPU'da hazır tutup modeli yalnız onunla çalıştır. Hız belirgin artıyorsa darboğaz veri hattıdır (okuma, artırma, aktarım).</li><li><strong>Aktarım:</strong> <code>x.to(cihaz)</code> süresini <code>synchronize</code> ile ölç. <code>pin_memory</code> ve <code>non_blocking</code> burada etkilidir.</li><li><strong>Hesap:</strong> model ileri-geri süresini CUDA olaylarıyla ölç. Burada <code>channels_last</code>, AMP (Konu 4), <code>torch.compile</code> devreye girer.</li><li><strong>İşlem düzeyi:</strong> <code>torch.profiler</code> hangi işlemin ne kadar sürdüğünü gösterir.</li><li><strong>İpucu:</strong> <code>nvidia-smi</code>'de GPU kullanımı düşük ve dalgalıysa GPU çoğu zaman iş bekliyor demektir; bu genellikle veri ya da CPU tarafı sorunudur.</li></ol>
+<h4>2. GPU zamanını doğru ölçmek</h4>
+<p>CUDA çağrıları eşzamansızdır (Şekil 2). İki doğru yol vardır:</p>
+<ul><li><code>torch.cuda.synchronize()</code>: GPU'nun kuyruktaki bütün işi bitirmesini bekler. Saat okumadan önce ve sonra çağır.</li><li>CUDA olayları: <code>torch.cuda.Event(enable_timing=True)</code> ile <code>record()</code> çağır; sonra <code>synchronize()</code> yap; <code>başla.elapsed_time(bitir)</code> milisaniye verir. PyTorch'un <code>torch.compile</code> öğreticisi de zamanı bu yöntemle ölçer ve bunu en doğru yöntem olarak anar.</li></ul>
+<p><strong>Ölçüm</strong> (RTX 5070 Ti; GPU başka işlerle paylaşımlı): 5 kez 4096×4096 float32 matris çarpımı <code>synchronize</code> olmadan 0,17 ms, <code>perf_counter</code> ile <code>synchronize</code> arasında 25,9 ms, CUDA olaylarıyla 24,7 ms ölçüldü (10 tekrar, 3 ısınma). Fark yaklaşık 150 kat.</p>
+<p><strong>Dikkat.</strong> <code>synchronize</code> hattı durdurur. Yalnız ölçerken kullan. Eğitim döngüsünde her adımda <code>loss.item()</code> ya da <code>.cpu()</code> çağırmak da örtük bir senkronizasyondur; GPU'nun önden gitmesini engeller. Ayar rehberinin listesindeki öteki örtük senkronizasyonlar: <code>print(cuda_tensor)</code>, <code>cuda_tensor.nonzero()</code>, CUDA tensörünün sonucuna bağlı Python <code>if</code>'i ve cihazlar arası kopyalar. Kaybı belli aralıklarla oku.</p>
+<h4>3. Ölçüm yöntemi: ısınma, tekrar, ortalama, sapma</h4>
+<figure><img src="gorsel/k5-tur-01.png" alt="Türetme kartı: 3. Ölçüm yöntemi: ısınma, tekrar, ortalama, sapma"></figure>
+<p><em>Türetme kartı: Ölçüm yöntemi: ısınma, tekrar, ortalama, sapma (adımlar numaralı).</em></p>
+<p>Hesap örneği (varsayımsal ölçümler, ms): 10,2; 9,8; 10,0; 10,4; 9,6.</p>
+<figure><img src="gorsel/k5-tur-02.png" alt="Türetme kartı: 3. Ölçüm yöntemi: ısınma, tekrar, ortalama, sapma"></figure>
+<p><em>Türetme kartı: Ölçüm yöntemi: ısınma, tekrar, ortalama, sapma (adımlar numaralı).</em></p>
+<h4>4. <code>channels_last</code></h4>
+<p>Şekil (<em>N</em>, <em>C</em>, <em>H</em>, <em>W</em>) olan bir tensörün standart (NCHW) adımları (<em>CHW</em>, <em>HW</em>, <em>W</em>, 1)'dir. <code>channels_last</code> şekli aynı gösterir ama belleği (<em>N</em>, <em>H</em>, <em>W</em>, <em>C</em>) sırasında tutar. Adımlar:</p>
+<figure><img src="gorsel/k5-form-04.png" alt="Formül: \text{NCHW: } (CHW,\ HW,\ W,\ 1) \qquad \text{channels\_last: } (HWC,\ 1,\ WC,\ C)"></figure>
+<p>Sayısal doğrulama (<em>N</em>, <em>C</em>, <em>H</em>, <em>W</em>) = (2, 3, 4, 5):</p>
+<figure><img src="gorsel/k5-tur-03.png" alt="Türetme kartı: 4. channels_last"></figure>
+<p><em>Türetme kartı: channels_last (adımlar numaralı).</em></p>
+<p>Evrişim çekirdekleri (cuDNN) çoğu zaman NHWC düzeniyle daha verimli çalışır; PyTorch'un ayar rehberi, evrişimli ağlarda AMP ile birlikte <code>channels_last</code> kullanmayı önerir ve desteğin "deneysel" olduğunu belirtir. Kazanç modele ve donanıma bağlıdır; ölç.</p>
+<ul><li>Kullanım: <code>model = model.to(memory_format=torch.channels_last)</code> ve <code>x = x.to(memory_format=torch.channels_last)</code>.</li><li>Doğrulama: <code>x.is_contiguous(memory_format=torch.channels_last)</code>; <code>x.stride()</code>.</li><li>İkisini birlikte yap: bu güvenli ve açık yoldur. Yalnız birini yaparsan bellek biçimi uyuşmayabilir ve katmanlar arasında dönüşüm (kopya) gerekebilir; ama bu kesin değildir, aşağıdaki ölçüme bak.</li></ul>
+<p><strong>Ölçüm</strong> (bu makinede, bu modelde; genelleme yapma). Model: 6 evrişim bloğu (Conv-BatchNorm-ReLU, kanallar 3-64-64-128-128-256-256), girdi 128×3×64×64, SGD momentum, eğitim adımı, RTX 5070 Ti, GPU canlı sistemle paylaşımlı. Her ölçüm 3 tekrar × 40 adım, 15 adım ısınma; iki sıralamada tekrarlandı.</p>
+<figure><img src="gorsel/k5-tab-01.png" alt="Tablo"></figure>
+<p>Yorum: bu makinede ve bu modelde channels_last float32'de yaklaşık 4 kat yavaştı, bfloat16'da yaklaşık 1,5 kat hızlıydı. bfloat16'da yalnız modeli ya da yalnız girdiyi çevirmek, ikisini birden çevirmekle aynı hıza ulaştı: "yalnız birini yaparsan kazanç silinir" bu modelde ölçümle doğrulanmadı. Başka model, donanım ve sürümde sonuç değişebilir. Kural: channels_last'ı açmadan önce kendi modelinde, kendi hesap türünde ölç.</p>
+<h4>5. <code>cudnn.benchmark</code></h4>
+<p><code>torch.backends.cudnn.benchmark = True</code>: cuDNN, her <em>yeni</em> girdi yapılandırması için (şekil, tür, evrişim parametreleri) birkaç algoritmayı dener, en hızlısını seçer ve önbelleğe koyar. Girdi şekli sabitse ilk denemeden sonra hızlı algoritma kullanılır. Girdi şekli sürekli değişiyorsa her yeni şekil yeniden deneme maliyeti getirir; bu durumda kapat. PyTorch ayar rehberi bu otomatik seçimin deterministik olmayabileceğini de söyler (Konu 7).</p>
+<p><strong>Ölçüm</strong> (bu makinede, RTX 5070 Ti; 3 evrişimli küçük model 3-64-128-128, batch 16, ileri geçiş, her bayrak ayrı süreçte): <code>benchmark=True</code> ilk çağrıyı 81 ms'den 844 ms'ye çıkardı. Girdi boyutu her çağrıda değişince (64'ten 120'ye, 8'er adımla) her yeni boyutta 230-320 ms arama maliyeti çıktı; aynı boyutlar ikinci turda önbellekten geldi (1-4 ms). Kararlı hızda bu küçük modelde fark görünmedi (2,9 ms ikisinde de).</p>
+<h4>6. <code>pin_memory</code> ve <code>non_blocking</code></h4>
+<ul><li>Normal ("pageable") ana bellek işletim sistemi tarafından disk takasına alınabilir; GPU'nun DMA birimi ondan doğrudan okuyamaz. Sürücü önce geçici sabit belleğe kopyalar.</li><li><strong>Sabitlenmiş (pinned, page-locked)</strong> bellek takasa alınmaz. Kopya doğrudan yapılır ve eşzamansız olabilir.</li><li><code>DataLoader(pin_memory=True)</code> batch'leri sabitler. Sonra <code>x.to(cihaz, non_blocking=True)</code> çağrısı CPU'yu beklemeden döner; kopya GPU işleriyle üst üste binebilir.</li><li>Bedel: sabit bellek takasa gidemez; çok kullanırsan sistem belleği sıkışır.</li><li><code>non_blocking</code>, sabitlenmemiş kaynakla anlamlı bir kazanç vermez. GPU'dan CPU'ya <code>non_blocking</code> kopyada veriyi okumadan önce senkronize et.</li></ul>
+<p><strong>Ölçüm</strong> (bu makinede, RTX 5070 Ti; 64 MiB float32 tensör, GPU'ya kopya, medyan): sabitlenmemiş bellekten 7,5 ms (8,4 GB/s), sabitlenmişten 1,9 ms (32 GB/s); yaklaşık 3,8 kat. <code>non_blocking=True</code> sabitlenmiş kaynakla çağrıyı 0,1 ms'de CPU'ya döndürdü; sabitlenmemiş kaynakla çağrı yine yaklaşık 7,7 ms bekledi. GPU'dan sabitlenmiş bir CPU tensörüne <code>non_blocking</code> kopyada, <code>synchronize</code>'dan önce okunan değer eskiydi (başlangıç değeri -1,0 görüldü); sonra doğru değerler geldi.</p>
+<h4>7. Küçük ama bedava ayarlar</h4>
+<ul><li><code>optimizer.zero_grad(set_to_none=True)</code>: gradyanları sıfırlamak yerine <code>None</code> yapar; bellek yazma işlemini azaltır; geri geçiş gradyanı eklemek yerine doğrudan atar. (PyTorch ayar rehberi; sayısal davranışın sıfırlamadan farklı olduğunu not eder.) Güncel sürümlerde (2.15 dahil) <code>set_to_none=True</code> zaten varsayılandır.</li><li>Doğrulamada <code>torch.no_grad()</code>.</li><li>Bir <code>Conv2d</code>'in hemen ardından <code>BatchNorm2d</code> geliyorsa <code>bias=False</code>: BatchNorm ortalamayı çıkardığı için sapma işe yaramaz.</li><li>Batch boyutunu belleğin elverdiği kadar büyüt.</li></ul>
+<h4>8. <code>torch.compile</code></h4>
+<p><code>torch.compile</code>, PyTorch kodunu çalışma anında (JIT) derleyip hızlı çekirdeklere çevirir. Kodun çoğu değişmez. Modül için <code>model = torch.compile(model)</code>; fonksiyon için <code>@torch.compile</code>.</p>
+<figure><img src="gorsel/k5-sek-04.png" alt="torch.compile boru hattı ve graf kırılması"></figure>
+<p><em>Şekil 4. torch.compile boru hattı. Kırılma hata değildir; kod yine doğru çalışır, ama kırılma noktasında optimizasyon fırsatı kaybolur.</em></p>
+<p><strong>Ne yapar?</strong></p>
+<ol><li><strong>İzleme (tracing):</strong> TorchDynamo, Python kodunu çalıştırırken PyTorch işlemlerini bulur ve bir <strong>graf</strong> yakalar (graf yakalama). PyTorch öğreticisine göre izlenmesi zor kod hata ya da sessiz yanlışlık yerine <em>graf kırılması</em> üretir.</li><li><strong>Arka uç (backend):</strong> yakalanan graf bir derleyiciye verilir. Varsayılan arka uç <code>inductor</code>'dur (<code>torch.compile</code> belgesi: "performans ile yük arasında iyi bir denge"). GPU'da kaynaştırılmış çekirdekler üretir.</li><li><strong>Kaynaştırma (fusion):</strong> art arda gelen eleman bazlı işlemler tek çekirdekte birleşir. Öğreticiye göre hızlanmanın kaynakları Python yükünün ve GPU okuma/yazma trafiğinin azalmasıdır.</li></ol>
+<p><strong>Kaynaştırma neden hızlandırır?</strong> Eleman bazlı işlemler bellek bant genişliğiyle sınırlıdır: işlem süresi hesaptan çok okuma/yazma miktarına bağlıdır. PyTorch ayar rehberindeki GELU yaklaşımını sayalım: <em>y</em> = 0,5 <em>x</em> (1 + erf(<em>x</em>/1,41421)). <em>N</em> elemanlı <em>x</em> için eager modda her işlem ayrı çekirdek:</p>
+<figure><img src="gorsel/k5-tur-04.png" alt="Türetme kartı: 8. torch.compile"></figure>
+<p><em>Türetme kartı: torch.compile (adımlar numaralı).</em></p>
+<p>Trafik oranı 11/2 = 5,5. Bu kuramsal bir üst sınırdır, ölçüm değildir: gerçek kazanç çekirdek başlatma yüküne, önbelleğe ve donanıma bağlıdır.</p>
+<p><strong>Graf kırılması.</strong> Bir çekirdeğin sonucu Python'a dönmeli ve bir <code>if</code> bu sonuca bağlıysa Dynamo grafı orada keser: öncesi derlenir, <code>if</code> Python'da çalışır, sonrası ayrı graf olur. Kırılma sayısı arttıkça kazanç azalır. Görmek için <code>torch._logging.set_logs(graph_breaks=True)</code>. Kırılmayı hata yapmak için <code>torch.compile(f, fullgraph=True)</code>: ilk kırılmada hata verir. PyTorch 2.15'te hem CPU hem CUDA tensörüyle, <code>backend="eager"</code> ile denendi: <code>print</code> çağrısı ve veriye bağlı <code>if y.sum() &gt; 0</code> ikisi de <code>fullgraph=True</code> ile hata verdi (sırasıyla <code>Unsupported: Failed to trace builtin operator</code> ve <code>Unsupported: Data-dependent branching</code>); <code>torch._dynamo.explain</code> ikisinde de 1 kırılma, 2 graf saydı. <code>if x.sum().item() &gt; 0</code> biçimi de <code>fullgraph=True</code> ile hata verdi (<code>UserError</code>, "data-dependent expression" iletisiyle). Veriye bağlı dalı graf içinde tutmak için öğretici <code>torch.cond</code>'u önerir.</p>
+<p><strong>Yeniden derleme.</strong> Derlenmiş kod, izleme sırasında yapılan varsayımlara (girdi şekli, tür, cihaz, <code>requires_grad</code> gibi) bağlıdır. Varsayım bozulursa yeniden derleme olur. Tipik örnek: son batch'in boyutu küçüktür. <code>dynamic</code> parametresi (belgeye göre): <code>None</code> (varsayılan) değişimi algılar ve daha dinamik biçimde yeniden derler; <code>True</code> baştan dinamik şekille derler; <code>False</code> hep özelleştirir. Yeniden derleme sayısını azaltmak için <code>drop_last=True</code> ve sabit şekil kullan.</p>
+<p><strong>Modlar</strong> (<code>mode</code> parametresi, belgeye göre):</p>
+<figure><img src="gorsel/k5-tab-02.png" alt="Tablo"></figure>
+<p><strong>İlk çağrının yavaşlığı.</strong> Derleme ilk çağrıda olur. PyTorch öğreticisinde basit bir fonksiyon için ilk derlenmiş çağrı yaklaşık 0,45 s, eager çağrı yaklaşık 0,04 s sürmüştür (öğreticinin kendi makinesinde; sayı sana ait değildir). Sonraki çağrılar derlenmiş koddan çalışır.</p>
+<figure><img src="gorsel/k5-sek-05.png" alt="Çağrı sayısına göre eager ve compile süresi, ısınma bölgesi"></figure>
+<p><em>Şekil 5. Şematik süre profili (ölçüm değil). Derleme yatırım gibidir: ilk çağrıda pahalıdır, ısındıktan sonra her çağrıda kazandırır.</em></p>
+<p><strong>Başa baş sayısı.</strong> Derleme süresi <code>t_c</code>, eager çağrı süresi <em>t</em>ₑ, derlenmiş çağrı süresi <code>t_d</code> olsun. Derleme şu çağrı sayısından sonra kâr eder:</p>
+<figure><img src="gorsel/k5-form-05.png" alt="Formül: n^{*} = \frac{t_c}{t_e - t_d}"></figure>
+<p>Varsayımsal örnek: <code>t_c = 40</code> s, <em>t</em>ₑ = 100 ms, <code>t_d = 60</code> ms. <em>n</em>* = 40/0,04 = 1000 çağrı. Kısa bir deneyde derleme zarar verebilir; uzun bir eğitimde kâr eder.</p>
+<p><strong>Gereksinimler ve notlar.</strong></p>
+<ul><li>PyTorch öğreticisi, derleme için bir C++ derleyicisi (g++ gibi) ve Python geliştirme paketi gerektiğini söyler.</li><li>Windows'ta C++ derleyicisi olarak MSVC (<code>cl</code>; Visual Studio Build Tools) gerekir ve <code>cl</code> PATH'te olmalıdır: <code>x64 Native Tools</code> komut isteminden ya da <code>vcvars64.bat</code> çalıştırdıktan sonra başlat. Bu makinede Build Tools 2022 kuruluydu ama <code>cl</code> PATH'te değildi; bu yüzden <code>torch.compile(model)</code> ilk çağrıda <code>InductorError: InvalidCxxCompiler: Compiler: cl is not found</code> hatası verdi. <code>vcvars64.bat</code> ortamında CPU'da varsayılan arka uçla derleme çalıştı (süreler Kod bölümünde). <code>torch.compile(..., backend="eager")</code> yalnız Dynamo izlemesini çalıştırır (C++ derlemesi yapmaz); hızlanma vermez, ama graf kırılmasını görmek için yeter.</li><li>GPU'da varsayılan arka uç (inductor) Triton ister. Windows için PyTorch'un resmi tekerleğinde Triton yoktur. Bu makinede (RTX 5070 Ti, PyTorch 2.15 + CUDA 13.2, Windows 11) <code>torch.compile(model)</code> GPU modelinde ilk çağrıda <code>torch._inductor.exc.TritonMissing: Cannot find a working triton installation</code> hatası verdi (<code>cl</code> ortamdayken de). Anlamı: sorun derleyici değil, Triton paketinin yokluğudur; <code>mode="reduce-overhead"</code> da aynı hatayı verdi. Linux'ta Triton PyTorch ile kurulur ve GPU derlemesi çalışması beklenir; bu makinede Linux'ta ya da <code>triton-windows</code> ile denenmedi. Bu derste GPU'da derlenmiş hız ölçülmedi.</li><li><code>torch.compile(model)</code> bir sarmalayıcı döndürür; <code>state_dict()</code> anahtarları <code>_orig_mod.</code> önekiyle gelir. Kaydederken özgün modülün <code>state_dict</code>'ini kullan.</li><li>Her adımda <code>torch.compile</code> çağırma; bir kez çağır, sonra kullan.</li><li>Derlenmiş ve eager çıktılar küçük sayısal farklarla ayrılabilir (kaynaştırma toplama sırasını değiştirir; Konu 7).</li></ul>
+<h4>9. Bellek ölçümü</h4>
+<ul><li><code>torch.cuda.reset_peak_memory_stats()</code> tepe sayacını sıfırlar.</li><li><code>torch.cuda.max_memory_allocated()</code>: başlangıçtan (ya da son sıfırlamadan) beri tensörlerin tuttuğu en yüksek bellek (bayt).</li><li><code>nvidia-smi</code>'de görünen değer bundan büyüktür: PyTorch'un önbellekleyen ayırıcısı (<code>max_memory_reserved</code>) ve CUDA bağlamı da yer tutar.</li><li>Ölçümden önce ve sonra <code>synchronize</code>; aynı girdi şekli.</li></ul>
+<h4>10. Profil çıkarma</h4>
+<p><code>torch.profiler.profile</code> işlem başına CPU ve CUDA süresini toplar. <code>key_averages().table(sort_by=...)</code> özet tablo verir: CPU için <code>cpu_time_total</code>, CUDA için <code>cuda_time_total</code> ile sırala. Çok uzun çalıştırma; birkaç adım yeter. İlk CUDA profil koşusu ek yük taşıyabilir.</p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: Amdahl</h4>
+<p>Adım: veri %50, aktarım %10, model %40. Model 2 kat hızlanırsa toplam 1/(0,6 + 0,2) = 1,25. Veri 2 kat hızlanırsa 1/(0,5 + 0,25) = 1,33. Aktarım 2 kat hızlanırsa 1/(0,9 + 0,05) = 1,05. En büyük pay en çok kazandırır.</p>
+<h4>Örnek 2: Ölçüm istatistiği</h4>
+<p>Yukarıdaki beş ölçüm: ortalama 10,0, sapma 0,32. İki yöntemin ortalamaları 10,0 ve 9,8 ise fark (0,2) sapmanın (0,32) altında: kazanç kanıtlanmadı. Bu kaba bir ölçüttür; ortalamaları standart hatayla karşılaştırmanın kesin yolu Konu 7'dedir.</p>
+<h4>Örnek 3: Adımlar</h4>
+<p>(2, 3, 4, 5) şekli için NCHW adımları (60, 20, 5, 1), channels_last adımları (60, 1, 15, 3). Aşağıdaki NumPy kodu aynı sayıları üretir: <code>transpose(0,3,1,2)</code> bir görünüm verir (kopya yok); bellek (<em>N</em>, <em>H</em>, <em>W</em>, <em>C</em>) kalır.</p>
+<h4>Örnek 4: Kaynaştırma trafiği</h4>
+<p>GELU yaklaşımı: eager 11<em>N</em>, kaynaştırılmış 2<em>N</em> eleman hareketi: kuramsal oran 5,5.</p>
+<h4>Örnek 5: Derleme yatırımı</h4>
+<p><code>t_c = 40</code> s, <em>t</em>ₑ = 100 ms, <code>t_d = 60</code> ms: başa baş 1000 çağrı. 300 adımlık bir deneme derlemeye değmez; 100 000 adımlık eğitim değer.</p>
+<h3>Kod: sıfırdan</h3>
+<p>Önce NumPy: zaman ölçüm yardımcı fonksiyonu (ısınma, tekrar, ortalama, sapma, medyan) ve bellek biçimi adımları. Matris küçüktür (256×256); ağır iş yoktur. <code>sync</code> parametresi GPU'da <code>torch.cuda.synchronize</code> geçirmek içindir.</p>
+<p>https://gist.github.com/rose-omer/3f3c7bca1f379ee842b33ae3e85bf061</p>
+<p>Bu kodun bu makinedeki çıktısı. İlk satırdaki süre bu makineye aittir; başka makinede değişir.</p>
+<p><code>256x256 matmul: ortalama 0.257 ms, sapma 0.117 ms, medyan 0.249 ms (sayılar makineye göre değişir)</code></p>
+<p><code>NCHW şekil (2, 3, 4, 5) adım (eleman): (60, 20, 5, 1)</code></p>
+<p><code>channels_last şekil (2, 3, 4, 5) adım (eleman): (60, 1, 15, 3)</code></p>
+<p><code>aynı mantıksal şekil, farklı bellek sırası; sürekli mi? NCHW: True | channels_last: False</code></p>
+<p><code>eleman (1,2,3,1): NCHW adresi 116 | channels_last adresi 110</code></p>
+<p>Şimdi PyTorch: aynı yardımcı fonksiyon CUDA olaylarıyla, bellek ölçümü, <code>channels_last</code>, <code>cudnn.benchmark</code>, <code>torch.compile</code>, <code>pin_memory</code> ve profil. Model ve girdi küçüktür.</p>
+<p>https://gist.github.com/rose-omer/7b0fb569e6f5fccc89cbf7efcf6765af</p>
+<p>PyTorch kodunun CPU'daki çıktısı (PyTorch 2.15, yalnız CPU, 2 iş parçacığı, Windows; MSVC ortamı <code>vcvars64.bat</code> ile kurulu, boş derleme önbelleği, <code>TORCHINDUCTOR_COMPILE_THREADS=1</code>). Süreler bu makineye aittir, ölçüm gürültülüdür ve kazanç kanıtı değildir:</p>
+<p>https://gist.github.com/rose-omer/0acfa7db9532ae40195edcfa3e753ce8</p>
+<p>Aynı kodun GPU'daki çıktısı (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows). <code>torch.compile</code> satırında çalışma durur:</p>
+<p><code>eager      : (0.42800959572196007, 0.23022256769698352, 0.3959039896726608)</code></p>
+<p><code>adımlar NCHW: (3072, 1024, 32, 1) | channels_last: (3072, 1, 96, 3)</code></p>
+<p><code>channels_last mi: True</code></p>
+<p><code>channels_last: (0.3301376044750214, 0.14479596383191948, 0.294512003660202)</code></p>
+<p><code>torch._inductor.exc.TritonMissing: Cannot find a working triton installation. Either the package is not installed or it is too old. More information on installing Triton can be found at: https://github.com/triton-lang/triton</code></p>
+<p>CPU'da kod hatasız çalıştı. Bu makinede MSVC Build Tools kuruludur ama <code>cl</code> PATH'te değildir; <code>vcvars64.bat</code> ortamında <code>torch.compile</code> varsayılan arka uçla (inductor) CPU'da derlendi. İlk çağrı boş önbellekle 55 s sürdü (ayrı bir denemede, aynı model ve girdi, soğuk önbellekle 40,6 s, sıcak önbellekle 6,7 s ölçüldü). Derlenmiş çağrı bu küçük modelde eager'dan hızlı değildi (medyan 0,48 ms ve 0,37 ms; sapma ortalamanın büyük bir kesri). Küçük bir eleman bazlı fonksiyonda (GELU yaklaşımı, 1 milyon eleman) derlenmiş çağrı daha hızlıydı (medyan 0,129 ms ve 0,553 ms: yaklaşık 4,3 kat; ayrı denemede). GPU'da varsayılan arka uç çalışmadı: Windows için PyTorch tekerleğinde Triton yoktur ve <code>import triton</code> bulunamaz. <code>cl</code> ortamdayken de aynı hata çıktı. Bu, Windows'a özgü bir kurulum sınırıdır; Linux'ta Triton PyTorch ile gelir ve <code>torch.compile</code>'ın GPU'da çalışması beklenir, ama bu makinede Linux'ta denenmedi. GPU'da derlenmiş hız bu makinede ölçülmedi; topluluk paketi <code>triton-windows</code> kurulmadı. Aynı kurulumda <code>backend="eager"</code>, <code>"aot_eager"</code> ve <code>"cudagraphs"</code> GPU'da çalıştı (ilk çağrı sırasıyla yaklaşık 189, 265 ve 469 ms) ama derlenmiş hız vermez. GPU'ya özgü öteki konular (<code>synchronize</code>, <code>channels_last</code>, <code>cudnn.benchmark</code>, <code>pin_memory</code>) ayrı betiklerle ölçüldü; sonuçlar ilgili bölümlerdeki "Ölçüm" notlarındadır. API'ler docs.pytorch.org belgeleriyle karşılaştırıldı (torch.compile öğreticisi ve API sayfası, ayar rehberi, profiler tarifi).</p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: synchronize olmadan GPU zamanı.</strong> Belirti: ölçülen süre gülünç derecede kısa. Neden: yalnız çekirdek başlatma süresini ölçtün (Şekil 2). Düzeltme: <code>torch.cuda.synchronize()</code> ya da CUDA olayları.</p>
+<p><strong>Hata 2: İlk çağrıyı ölçmek.</strong> Belirti: çok yavaş, çok değişken ölçüm. Neden: derleme, <code>cudnn.benchmark</code> seçimi, bellek ayırma. Düzeltme: ısınma çağrıları at.</p>
+<p><strong>Hata 3: Tek koşuyla karar vermek.</strong> Belirti: aynı kod bir gün hızlı, bir gün yavaş. Neden: gürültü. Düzeltme: tekrar, ortalama ± sapma, medyan; farkı sapmayla karşılaştır.</p>
+<p><strong>Hata 4: Değişken şekille cudnn.benchmark = True.</strong> Belirti: eğitim yavaşlar, her yeni boyutta duraklama. Düzeltme: şekli sabitle (pad, <code>drop_last</code>) ya da bayrağı kapat.</p>
+<p><strong>Hata 5: channels_last'ı yalnız modele uygulamak.</strong> Belirti: kazanç yok ya da yavaşlama olabilir (bellek biçimi uyuşmazsa). Düzeltme: güvenli yol, model ve girdi ikisi de <code>channels_last</code>. Bu makinede, bu modelde bfloat16'da yalnız birini çevirmek de ikisini çevirmek kadar hızlıydı; float32'de ise üç birleşimin hepsi NCHW'den yavaştı. Her zaman ölç.</p>
+<p><strong>Hata 6: non_blocking kopyadan sonra hemen okumak.</strong> Belirti: GPU'dan CPU'ya <code>non_blocking</code> kopyada eski ya da yarım veri (bu makinede sabitlenmiş hedefte -1,0 başlangıç değeri okundu). Düzeltme: okumadan önce senkronize et.</p>
+<p><strong>Hata 7: Her adımda .item().</strong> Belirti: GPU kullanımı düşük. Neden: örtük senkronizasyon. Düzeltme: kaybı belli aralıklarla (ör. 50 adımda bir) oku.</p>
+<p><strong>Hata 8: Derlenmiş modelin state_dict'ini doğrudan kaydetmek.</strong> Belirti: yüklemede anahtar uyuşmazlığı (<code>_orig_mod.</code> öneki). Düzeltme: özgün modülden kaydet.</p>
+<p><strong>Hata 9: Peak belleği sıfırlamamak.</strong> Belirti: <code>max_memory_allocated</code> öncekinden büyük çıkıyor. Düzeltme: ölçümden önce <code>reset_peak_memory_stats()</code>.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> Bir GPU işlemini <code>time.perf_counter()</code> ile ölçüp 0,2 ms buluyorsun; işlem aslında 15 ms sürüyor. En olası neden hangisidir?</p>
+<p>a) perf_counter GPU'da yanlış çalışır; her zaman çok küçük değer verir</p>
+<p>b) GPU işlemleri ilk çağrıda her zaman çok hızlı çalışır</p>
+<p>c) CUDA çağrıları eşzamansızdır; saat yalnızca çekirdeği başlatma süresini ölçtü</p>
+<p>d) İşlem bellek ayırdığı için süre ölçümden sonra eklenir</p>
+<p><strong>Soru 2.</strong> Eğitim adımının %50'si veri bekleme, %50'si modeldir (aktarım ihmal, üst üste binme yok). <code>torch.compile</code> modeli 2 kat hızlandırırsa toplam hızlanma yaklaşık nedir?</p>
+<p>a) 2 kat; toplam süre modelin hızıyla belirlenir</p>
+<p>b) Yaklaşık 1,33 kat; veri bekleme aynı kalır</p>
+<p>c) Yaklaşık 1,5 kat; iki parçanın ortalaması alınır</p>
+<p>d) Hiç değişmez; compile veri hattını da yavaşlatır</p>
+<p><strong>Soru 3.</strong> <code>cudnn.benchmark = True</code> iken her batch'te girdi boyutu değişiyor. Ne gözlenir?</p>
+<p>a) Her batch daha hızlı çalışır; çünkü cuDNN her seferinde en iyi algoritmayı bulur</p>
+<p>b) Sonuçlar deterministik olur; çünkü algoritma sabitlenir</p>
+<p>c) Hiçbir etkisi olmaz; bayrak yalnız bellek kullanımını değiştirir</p>
+<p>d) Her yeni şekil için algoritma denemesi yinelenir; eğitim yavaşlayabilir</p>
+<p><strong>Soru 4.</strong> <code>torch.compile</code> ile sarılmış modelin ilk iterasyonu eager'den kat kat yavaş. Doğru yorum hangisidir?</p>
+<p>a) Beklenen davranış: ilk çağrı izleme ve derleme içerir; ölçümü ısınma sonrasında yap</p>
+<p>b) Derleme başarısız olmuştur; model eager'e düşmüştür</p>
+<p>c) Model yanlış yazılmıştır; compile her çağrıda ek yük bindirmemelidir</p>
+<p>d) GPU bellek yetersizdir; batch boyutunu küçültmek gerekir</p>
+<p><strong>Soru 5.</strong> Evrişimli bir modelde <code>channels_last</code> kullanmak istiyorsun. En güvenli uygulama hangisidir?</p>
+<p>a) Yalnız girdiyi <code>channels_last</code> yap; modelin biçimine bakma</p>
+<p>b) Yalnız modeli <code>channels_last</code> yap; girdi şekli zaten aynıdır</p>
+<p>c) Hem modeli hem girdiyi <code>channels_last</code> yap, sonra kendi hesap türünde ölç</p>
+<p>d) Tensörü <code>view</code> ile (N,H,W,C)'ye çevir; aynı etkiyi verir</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Kaynağa bakmadan yaz:</strong> <code>zaman_olc(fn, isinma, tekrar)</code> fonksiyonunu yaz; ortalama, sapma ve medyan döndürsün. NumPy matmul (256×256) ile dene. Beklenen: sapma ortalamanın küçük bir kesri; ısınma 0 iken ilk ölçüm diğerlerinden büyük çıkabilir.</li><li><strong>Bozup ölç:</strong> <code>tekrar</code> sayısını 1, 5, 50 yap. Sapmanın ve medyan ile ortalama farkının nasıl değiştiğini yaz. Sonra ısınmayı 0 yap ve ilk ölçümün ne kadar saptığını kaydet. PyTorch ve GPU'n varsa <code>synchronize</code>'ı çıkarıp farkı gör.</li><li><strong>Medium yazısı:</strong> başlık önerisi: "Eğitimim neden yavaş? GPU'da zamanı doğru ölçmek ve darboğazı bulmak". Üç şekil fikri: (a) eşzamansız CPU ve GPU şeritleri ve yanlış/doğru saat okuması; (b) boru hattının üç süresi ve Amdahl hızlanma grafiği; (c) NCHW ve channels_last bellek sırası.</li></ol>
+<h2>Konu 6: Çok GPU'lu eğitim: DDP</h2>
+<h3>Önce hatırla</h3>
+<p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 3.3).</strong> mini-batch gradyanı gerçek gradyanın neden yansız tahminidir? Batch boyutu <em>B</em> arttıkça varyans nasıl değişir?</p>
+<p><strong>Soru 2 (Ders 3.3).</strong> doğrusal ölçekleme kuralı nedir? Neden warmup ile birlikte kullanılır?</p>
+<p><strong>Soru 3 (Ders 3.4).</strong> BatchNorm küçük batch'te neden bozulur?</p>
+<h3>Neden gerekli</h3>
+<p>Tek GPU iki durumda yetmez: eğitim çok uzun sürer ya da batch belleğe sığmaz. İkisinde de çözüm, işi birkaç GPU'ya bölmektir.</p>
+<p><strong>Veri paralelliği</strong> (data parallelism) en yaygın yoldur. Her GPU modelin <em>tam bir kopyasını</em> tutar. Batch'i parçalara böl; her GPU kendi parçasının gradyanını hesaplar. Gradyanları ortala. Hepsi aynı güncellemeyi yapar; kopyalar özdeş kalır.</p>
+<p>Zorluk iki yerdedir. Birincisi iletişim: gradyanları GPU'lar arası taşımak zaman alır. İkincisi doğruluk: parçalar, sayma, karıştırma, istatistik ve kayıt dikkatle yönetilmezse sonuç tek GPU'dakinden sessizce sapar. Bu ders ikisini de ele alır.</p>
+<h3>Sezgi</h3>
+<figure><img src="gorsel/k6-sek-01.png" alt="Üç GPU&#x27;da veri paralelliği: parçalar, kopyalar, all-reduce"></figure>
+<p><em>Şekil 1. Veri paralelliği: parçala, ayrı ayrı hesapla, gradyanları ortala, aynı güncellemeyi yap.</em></p>
+<p><strong>All-reduce</strong> ("herkes toplasın, herkes sonucu alsın") iletişim işlemidir. Basit yol bütün gradyanları bir GPU'ya yollayıp toplamaktır; o GPU darboğaz olur. Halka (ring) yöntemi yükü herkese eşit paylaştırır: vektörü <em>K</em> parçaya böl, parçaları halkada dolaştır.</p>
+<figure><img src="gorsel/k6-sek-02.png" alt="Dört GPU&#x27;lu halka all-reduce"></figure>
+<p><em>Şekil 2. Halka all-reduce (K = 4). Her GPU yalnız sağ komşusuna gönderir. Toplam gönderim süreç sayısına çok az bağlıdır; <em>K</em> büyüdükçe 2<em>S</em>'ye yaklaşır (<em>S</em> = gradyan vektörünün boyutu).</em></p>
+<p>DDP gradyanları tek seferde değil, <strong>kovalar</strong> (bucket) hâlinde ortalar. Geri geçiş son katmandan başlar; bir kovanın gradyanları hazır olunca onun all-reduce'u başlar ve öteki katmanların geri geçişiyle aynı anda sürer. PyTorch belgesine göre kova başına varsayılan boyut 25 MiB'dir (<code>bucket_cap_mb</code>) ve kova indirgemesi geri geçişle örtüşebilir.</p>
+<p>Bu düzen bir varsayıma dayanır: her parametre her iterasyonda bir gradyan alır. DDP, bir kovanın bütün gradyanları hazır olunca onu indirger. İleri geçişte kullanılmayan bir parametre varsa (ör. bir dal yalnız bazı girdilerde çalışıyorsa) onun gradyanı hiç gelmez ve kova tamamlanmaz. <code>find_unused_parameters</code> (varsayılan <code>False</code>) bunun içindir: <code>True</code> olunca DDP her ileri geçişten sonra çıktıdan başlayarak autograd grafını gezer ve gradyan almayacak parametreleri baştan "hazır" işaretler. Bedeli her iterasyonda bu taramadır; yalnız gerçekten kullanılmayan parametre varsa aç. <code>False</code> iken kullanılmayan parametre olursa DDP uygulamada bir sonraki iterasyonda "önceki iterasyonun indirgemesi bitmedi" türünden bir hata verir. Ayrıca DDP ile sardıktan sonra modelin parametrelerini değiştirme: DDP gradyan indirgeme işlevlerini kurulurken parametrelere bağlar.</p>
+<figure><img src="gorsel/k6-sek-03.png" alt="Geri geçiş ve kova all-reduce&#x27;unun üst üste binmesi"></figure>
+<p><em>Şekil 3. Kovalı all-reduce, geri geçişle üst üste biner. Kova 1, katman 3'ün gradyanı hazır olur olmaz yola çıkar; sonraki katmanlar hesaplanırken iletişim sürer. Örtüşme olmasaydı iletişim hesap bittikten sonra başlar ve adım uzardı (sağdaki çizgi). Süreler ölçek değildir.</em></p>
+<h3>Matematik: adım adım</h3>
+<h4>1. Gradyan ortalaması neden tam batch gradyanıdır?</h4>
+<p><em>K</em> süreç (GPU), her birinde <em>b</em> örnek. Toplam <em>N</em> = <em>K</em> <em>b</em> örnek. ℓᵢ(<em>θ</em>) = <em>i</em>. örneğin kaybı, <em>θ</em> = parametreler. Kayıp, batch ortalamasıdır:</p>
+<figure><img src="gorsel/k6-form-01.png" alt="Formül: L(\theta) = \frac{1}{N}\sum_{i=1}^{N} \ell_i(\theta)"></figure>
+<p>Gradyan doğrusaldır; toplamın türevi türevlerin toplamıdır:</p>
+<figure><img src="gorsel/k6-form-02.png" alt="Formül: g = \nabla L = \frac{1}{N}\sum_{i=1}^{N} \nabla \ell_i"></figure>
+<p>Süreç <em>r</em>'nin parçası ℬ<em>r</em> (<em>b</em> örnek). Süreç <em>r</em>, kendi ortalama kaybının gradyanını hesaplar:</p>
+<figure><img src="gorsel/k6-form-03.png" alt="Formül: g_r = \frac{1}{b}\sum_{i \in \mathcal{B}_r} \nabla \ell_i"></figure>
+<figure><img src="gorsel/k6-tur-01.png" alt="Türetme kartı: 1. Gradyan ortalaması neden tam batch gradyanıdır?"></figure>
+<p><em>Türetme kartı: Gradyan ortalaması neden tam batch gradyanıdır? (adımlar numaralı, sonuç kutusu en altta).</em></p>
+<p><strong>Parçalar eşit değilse</strong> (<em>n</em>ᵣ örnek) doğru gradyan ağırlıklı ortalamadır: <em>g</em> = Σᵣ(<em>n</em>ᵣ/<em>N</em>) <em>g</em>ᵣ. Düz ortalama küçük parçanın örneklerine fazla ağırlık verir. Örnek: 6 ve 2 örnek. Düz ortalamada her örneğin ağırlığı: rank 0'daki örnekler 1/2·1/6 = 1/12, rank 1'dekiler 1/2·1/2 = 1/4: üç kat. Bu yüzden eğitimde parçalar eşit olmalıdır (aşağıdaki <code>DistributedSampler</code> bunu sağlar).</p>
+<p>Not: PyTorch belgesi, gradyanların ortalanması nedeniyle kayıp <em>toplam</em> ise (ortalama değil) <em>K</em> süreçte <em>b</em>'lik batch'lerle hesaplanan gradyanın, tek süreçte <em>Kb</em>'lik batch'le hesaplanandan <em>K</em> kat küçük olacağını söyler (belge bu sayılar için <em>M</em> ve <em>N</em> harflerini kullanır). Kaybı ortalama olarak tanımla.</p>
+<h4>2. Halka all-reduce: ne kadar veri taşınır?</h4>
+<p>Her süreçte <em>S</em> elemanlı bir vektör <em>v</em>ᵣ olsun. Hedef: her süreçte Σᵣ <em>v</em>ᵣ.</p>
+<figure><img src="gorsel/k6-tur-02.png" alt="Türetme kartı: 2. Halka all-reduce: ne kadar veri taşınır?"></figure>
+<p><em>Türetme kartı: Halka all-reduce: ne kadar veri taşınır? (adımlar numaralı).</em></p>
+<p>Karşılaştırma: bütün süreçler vektörünü tek bir sürece yollarsa o süreç (<em>K</em> − 1)<em>S</em> eleman alır; yük <em>K</em> ile büyür. Halka yöntemi bu darboğazı kaldırır. Gerçek kütüphane (NCCL) topolojiye göre farklı algoritmalar seçebilir; mantık aynıdır.</p>
+<h4>3. <code>DataParallel</code> neden önerilmez?</h4>
+<p><code>DataParallel</code> belgesi açıkça "tek düğümde bile çok GPU'lu eğitim için DDP kullanılması önerilir" der. PyTorch belgelerine göre <code>DataParallel</code> tek süreçli ve çok iş parçacıklıdır, yalnız tek makinede çalışır. DDP'ye göre genellikle yavaştır; nedenler: Python'un GIL'i (iş parçacıkları arasında çekişme), her iterasyonda modelin yeniden kopyalanması ve girdilerin dağıtılması, çıktıların toplanması. DDP süreç başına bir GPU kullanır: GIL yok, model bir kez kopyalanır, gradyan iletişimi geri geçişle örtüşür. Çok makineli eğitimi de yalnız DDP destekler. Yeni kodda DDP kullan.</p>
+<h4>4. Kavramlar: rank, world size, süreç grubu</h4>
+<figure><img src="gorsel/k6-tab-01.png" alt="Tablo"></figure>
+<p>Kural: <strong>süreç başına bir GPU</strong>. PyTorch DDP öğreticisi GPU'ların DDP süreçleri arasında paylaşılamayacağını söyler. DDP oluşturulurken parametre ve tamponları senkronlar (öğreticiye göre rank 0'dan yayınlar); bu yüzden süreçlerin başlangıç ağırlıkları aynıdır. Windows'ta öğreticiye göre yalnız Gloo arka ucu desteklenir. Bu makinede doğrulandı: PyTorch 2.15 + CUDA 13.2 Windows tekerleğinde NCCL yoktur; Gloo ise CPU tensörleriyle çalıştı, CUDA tensörüyle <code>all_reduce</code> süreci çökertti (Not'a bak).</p>
+<h4>5. <code>DistributedSampler</code> ve <code>set_epoch</code></h4>
+<p>Her sürecin veri kümesinin ayrık bir alt kümesini görmesi gerekir. <code>DistributedSampler</code> bunu yapar. <em>n</em> örnek, <em>K</em> süreç için:</p>
+<figure><img src="gorsel/k6-tur-03.png" alt="Türetme kartı: 5. DistributedSampler ve set_epoch"></figure>
+<p><em>Türetme kartı: DistributedSampler ve set_epoch (adımlar numaralı).</em></p>
+<p>Örnek (Şekil 4): <em>n</em> = 10, <em>K</em> = 4, karıştırma yok. <em>m</em> = 3, toplam 12; ekstra indeksler 0 ve 1. Süreç 0: 0, 4, 8; süreç 1: 1, 5, 9; süreç 2: 2, 6, 0*; süreç 3: 3, 7, 1* (^* = tekrar). Bu yüzden doğrulama metriğini sampler ile hesaplarsan iki örnek iki kez sayılır; fark küçüktür ama sıfır değildir. Kesin doğrulama için örnek sayısına göre düzelt ya da doğrulamayı tek süreçte yap.</p>
+<figure><img src="gorsel/k6-sek-04.png" alt="On indeksin dört sürece bölüşümü ve dolgu"></figure>
+<p><em>Şekil 4. DistributedSampler bölüşümü (n=10, K=4, karıştırma yok). Her süreç 3 örnek alır. Yıldızlı iki indeks dolgudur; 0 ve 1 numaralı örnekler bir epoch'ta iki kez görülür.</em></p>
+<h4>6. Etkin batch boyutu ve öğrenme oranı</h4>
+<p>Her süreçte <code>batch_size</code> <em>b</em> (süreç başına). <em>K</em> süreç. Gradyan biriktirme adımı <em>a</em> (aşağıda). Bir eniyileyici adımına giren örnek sayısı:</p>
+<figure><img src="gorsel/k6-form-04.png" alt="Formül: B_{\text{etkin}} = b \cdot K \cdot a"></figure>
+<p>Doğrusal ölçekleme kuralı (Ders 3.3): temel batch <em>B</em>₀ için iyi bulunmuş öğrenme oranı <em>η</em>₀ ise yeni oran <em>η</em> = <em>η</em>₀·<em>B</em>ₑₜₖᵢₙ/<em>B</em>₀. Örnek: <em>b</em> = 32, <em>K</em> = 4, <em>a</em> = 2 ise <em>B</em>ₑₜₖᵢₙ = 256. Temel <em>η</em>₀ = 0,1 (<em>B</em>₀ = 64 için): <em>η</em> = 0,1×256/64 = 0,4. Bu bir <em>başlangıç noktasıdır</em>, kanun değildir; çok büyük batch'te bozulur. Warmup ile birlikte kullan. Kuralın bilinen kaynağı Goyal ve ark. (2017, "Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour", arXiv:1706.02677): ResNet-50'yi momentumlu SGD, doğrusal ölçekleme ve kademeli warmup ile 8192'lik batch'e kadar doğruluk kaybı olmadan eğittiler; daha büyük batch'te doğruluk düştü. Kural SGD için türetildi; Adam türü eniyileyicilerde aynı biçimde geçerli olduğunu varsayma.</p>
+<h4>7. SyncBatchNorm</h4>
+<p>DDP'de BatchNorm her süreçte yalnız o sürecin <em>b</em> örneğinin istatistiğini kullanır. <em>b</em> küçükse istatistik gürültülüdür (Ders 3.4). <code>SyncBatchNorm</code> istatistiği bütün süreçlerin örnekleri üzerinden hesaplar. Matematik (eşit parçalar):</p>
+<figure><img src="gorsel/k6-tur-04.png" alt="Türetme kartı: 7. SyncBatchNorm"></figure>
+<p><em>Türetme kartı: SyncBatchNorm (adımlar numaralı).</em></p>
+<p>Bedel: her BatchNorm katmanında ek iletişim. PyTorch belgesi: yalnız DDP ile ve süreç başına tek GPU ile kullanılır; <code>BatchNorm*D</code> katmanlarını DDP ile sarmadan önce <code>SyncBatchNorm.convert_sync_batchnorm(model)</code> ile dönüştür; senkronizasyon yalnız eğitimde olur, <code>eval()</code> modunda kapanır.</p>
+<h4>8. Kayıt, günlük ve kaydetme: yalnız rank 0</h4>
+<ul><li>Her süreç aynı kodu çalıştırır. <code>print</code> ve günlükleme <code>rank == 0</code> ile sınırlanmazsa çıktı K kez tekrarlanır.</li><li>Kontrol noktasını yalnız rank 0 kaydeder; aksi hâlde K süreç aynı dosyaya yazar. Kaydetmeden sonra <code>dist.barrier()</code>: öbür süreçler kayıt bitmeden devam etmesin (DDP öğreticisi bu deseni kullanır).</li><li>DDP sarmalayıcısı parametre anahtarlarına <code>module.</code> öneki ekler. Kaydederken <code>model.module.state_dict()</code> kullan; yüklerken <code>map_location</code> ver (öğretici: aksi hâlde her süreç aynı cihaza yükleyebilir).</li><li><strong>Dikkat:</strong> <code>all_reduce</code> ve <code>barrier</code> gibi toplu işlemler <em>bütün</em> süreçlerde çağrılmalıdır. Yalnız rank 0'da çağırırsan program sonsuza kadar bekler (kilitlenir).</li></ul>
+<h4>9. Ölçümleri süreçler arası toplama</h4>
+<p>Her süreç yalnız kendi parçasının kaybını görür. Raporlanacak değer tüm verinin ortalamasıdır. Ortalamaların ortalaması, parçalar eşit değilse yanlıştır. Doğrusu: ağırlıklı toplam ve sayıyı topla, sonra böl:</p>
+<figure><img src="gorsel/k6-form-05.png" alt="Formül: \bar\ell = \frac{\sum_r \ell_r\, n_r}{\sum_r n_r}"></figure>
+<p>ℓᵣ = süreç <em>r</em>'nin ortalama kaybı, <em>n</em>ᵣ = örnek sayısı. Örnek: ℓ₀ = 0,50 (<em>n</em>₀ = 32), ℓ₁ = 0,70 (<em>n</em>₁ = 16). Ortalamaların ortalaması 0,60 yanlış; doğrusu (0,50·32 + 0,70·16)/48 = 27,2/48 = 0,5667. Kodda: <code>t = tensor([toplam, adet]); dist.all_reduce(t, op=SUM); t[0]/t[1]</code>. Doğruluk için "doğru sayısı" ve "toplam sayı" aynı biçimde toplanır.</p>
+<h4>10. <code>torchrun</code> ile başlatma</h4>
+<p><code>torchrun</code>, her GPU için bir süreç açar ve <code>RANK</code>, <code>LOCAL_RANK</code>, <code>WORLD_SIZE</code>, <code>MASTER_ADDR</code>, <code>MASTER_PORT</code> ortam değişkenlerini ayarlar (torchrun belgesi). Tek makine, <em>K</em> GPU:</p>
+<p><code>torchrun --standalone --nnodes=1 --nproc-per-node=4 egitim.py</code></p>
+<p>Betikte <code>dist.init_process_group(backend="nccl")</code> bu değişkenleri okur; <code>RANK</code> ve <code>WORLD_SIZE</code>'ı elle verme ve sabit kodlama. <code>device_ids=[LOCAL_RANK]</code> ile DDP'yi sar. Çok makinede her makinede <code>torchrun</code> çalıştırılır ve bir rendezvous uç noktası verilir (DDP öğreticisi). Windows'ta yalnız <code>gloo</code> arka ucu kullanılabilir; bu makinede o da yalnız CPU'da çalıştı.</p>
+<p><strong>Deneme ortamı.</strong> <code>torchrun</code> süreçler arası iletişim için yerel TCP bağlantıları kurar ve kendi seçtiği ek portları açar; derslerin yazıldığı makine başka işlerle paylaşımlı olduğu için <code>torchrun</code> orada denenmedi. Çok süreçli deneme yine de yapılabilir: iki süreç, <code>torch.multiprocessing.spawn</code>, <code>gloo</code>, yalnız CPU ve tek boş yüksek port (<code>MASTER_PORT=29511</code>) ile çalıştı; sonuçlar aşağıdaki Not'tadır. Kodu önce tek süreçle çalıştır (aşağıdaki iskelet bunu destekler). Çok GPU'lu eğitimi Linux ya da WSL2 ve NCCL ile, uygun bir makinede yap.</p>
+<h4>11. Gradyan biriktirme (accumulation)</h4>
+<p>Büyük etkin batch'i belleğe sığdıramıyorsan <em>a</em> küçük mikro-batch'in gradyanını biriktirip tek adım at. Her mikro-batch kaybını <em>a</em>'ya böl:</p>
+<figure><img src="gorsel/k6-form-06.png" alt="Formül: g = \sum_{j=1}^{a} \nabla \frac{L_j}{a} = \frac{1}{a}\sum_{j=1}^{a} \nabla L_j"></figure>
+<p><em>L</em>ⱼ = <em>j</em>. mikro-batch'in ortalama kaybı. Mikro-batch'ler eşit boyutluysa bu, birleşik batch'in ortalama gradyanıdır (bölüm 1'deki aynı hesap). PyTorch gradyanları <code>.grad</code>'da zaten biriktirir (Konu 1); bu yüzden <code>zero_grad</code> yalnız etkin adımdan sonra çağrılır.</p>
+<ul><li>DDP'de her mikro-batch'in <code>backward</code>'ı all-reduce başlatır. Gereksiz iletişimi önlemek için ilk <em>a</em> − 1 mikro-batch'te <code>with model.no_sync():</code> kullan; ileri geçiş de bağlamın içinde olmalıdır (DDP belgesi). Son mikro-batch'te normal çağır.</li><li>AMP ile (Konu 4): <code>scaler.step</code> ve <code>scaler.update</code> yalnız etkin adımda çağrılır; PyTorch AMP örnekleri bunu açıkça söyler.</li><li>Öğrenme oranı çizelgesi etkin adım başına ilerler.</li><li>BatchNorm istatistikleri mikro-batch başınadır; biriktirme büyük batch'in BatchNorm davranışını <em>birebir</em> taklit etmez.</li></ul>
+<figure><img src="gorsel/k6-sek-05.png" alt="İki GPU ve iki mikro-adımla etkin batch kutuları"></figure>
+<p><em>Şekil 5. İki GPU ve iki mikro-adım: bir eniyileyici adımı 128 örnek görür. İlk mikro-adımda iletişim atlanır; ikinci mikro-adımda gradyanlar ortalanır ve eniyileyici çalışır.</em></p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: Gradyan ortalaması</h4>
+<p>Dört örneğin gradyanları (tek parametre, sayısal oyuncak): 1, 3, 5, 7. İki GPU, her birinde iki örnek.</p>
+<figure><img src="gorsel/k6-tur-05.png" alt="Türetme kartı: Örnek 1: Gradyan ortalaması"></figure>
+<p><em>Türetme kartı: Örnek 1: Gradyan ortalaması (adımlar numaralı).</em></p>
+<h4>Örnek 2: Halka all-reduce, <em>K</em> = 3, <em>S</em> = 3</h4>
+<p>Vektörler: <em>v</em>₀ = [1, 2, 3], <em>v</em>₁ = [10, 20, 30], <em>v</em>₂ = [100, 200, 300]. Hedef: hepsinde [111, 222, 333]. Parça = tek eleman.</p>
+<figure><img src="gorsel/k6-tab-02.png" alt="Tablo"></figure>
+<p>RS = reduce-scatter, AG = all-gather. Her adımda her süreç 1 eleman gönderdi; toplam 4 adım × 1 = 4 eleman. Formül: 2(<em>K</em> − 1)/<em>K</em>·<em>S</em> = 2·2/3·3 = 4. ✓</p>
+<h4>Örnek 3: Sampler</h4>
+<p>Şekil 4: <em>n</em> = 10, <em>K</em> = 4: <em>m</em> = 3, toplam 12, ekstra 0 ve 1. <code>drop_last=True</code> ile <em>m</em> = ⌈(10 − 4)/4⌉ = 2, toplam 8; ilk 8 indeks: süreç 0: 0, 4; süreç 1: 1, 5; süreç 2: 2, 6; süreç 3: 3, 7. İndeks 8 ve 9 o epoch'ta atılır.</p>
+<h4>Örnek 4: Etkin batch ve lr</h4>
+<p><em>b</em> = 32, <em>K</em> = 4, <em>a</em> = 2 → 256. Temel <em>η</em>₀ = 0,1 (<em>B</em>₀ = 64) → <em>η</em> = 0,4. <em>K</em> = 1 (tek GPU), <em>a</em> = 8 ile aynı etkin batch 256 elde edilir; ama BatchNorm istatistiği <em>b</em> = 32 örnekten hesaplanır, 256'dan değil.</p>
+<h4>Örnek 5: Ölçüm toplama</h4>
+<p>ℓ₀ = 0,50 (32 örnek), ℓ₁ = 0,70 (16 örnek): doğru ortalama 0,5667, düz ortalama 0,60 (yanlış).</p>
+<h3>Kod: sıfırdan</h3>
+<p>Önce NumPy: GPU gerekmeden aynı fikirleri sınar. İçeriği: (1) <em>K</em> parçanın gradyan ortalamasının tam batch gradyanına eşitliği, (2) eşit olmayan parça, (3) gradyan biriktirme eşitliği, (4) halka all-reduce benzetimi, (5) sampler bölüşümü, (6) ölçüm toplama, (7) etkin batch.</p>
+<p>https://gist.github.com/rose-omer/d2b81c6dd97271ab79ee7908c62eaf58</p>
+<p>Bu kodun bu makinedeki çıktısı:</p>
+<p>https://gist.github.com/rose-omer/fbccd80605888b9da9270ba58c215ad9</p>
+<p>Şimdi PyTorch DDP iskeleti. Aynı dosya tek süreçte (<code>python ddp_iskelet.py</code>), <code>torchrun</code> ile çok süreçte çalışacak biçimde yazıldı: <code>RANK</code> ortam değişkeni yoksa dağıtık mod kapalıdır.</p>
+<p>https://gist.github.com/rose-omer/7b5e9446048ba929ecb1f749b4408a3d</p>
+<p>İskeletin tek süreçteki (dağıtık olmayan yol) CPU çıktısı (PyTorch 2.15, yalnız CPU, <code>python ddp_iskelet.py</code>):</p>
+<p><code>epoch 0 kayıp 0.6257 (dünya 1, etkin batch 64)</code></p>
+<p><code>epoch 1 kayıp 0.4794 (dünya 1, etkin batch 64)</code></p>
+<p><code>epoch 2 kayıp 0.3782 (dünya 1, etkin batch 64)</code></p>
+<p>Dağıtık olmayan yol (<code>RANK</code> yok) hem CPU'da hem GPU'da (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows) çalıştırıldı; ikisinde de kayıplar aynı: 0.6257 / 0.4794 / 0.3782. Dağıtık yol Windows'ta <code>torch.multiprocessing.spawn</code> ile iki süreç, <code>gloo</code>, CPU olarak çalıştırıldı (<code>init_process_group</code>, <code>DDP</code> sarmalama, <code>no_sync</code>, <code>all_reduce</code>, <code>barrier</code> çalıştı; yalnız rank 0 kaydetti, kayıt anahtarlarında <code>module.</code> öneki yok). İki süreçli epoch kayıpları: 0.6282 / 0.4805 / 0.3660 (etkin batch 128, öğrenme oranı iki kat; tek süreçle bire bir eşleşmesi beklenmez). Başka denemeler iki süreçli CPU/gloo ile yapıldı: (1) farklı tohumla kurulan iki modelin ağırlıkları DDP sarmalamasından sonra rank 0'ınkine eşitlendi; (2) yerel gradyanlar farklıyken (en büyük fark 0,63) DDP gradyanları iki rankta aynıydı ve yerel gradyanların ortalamasıyla 3×10⁻⁸ içinde uyuştu; (3) BatchNorm'suz küçük bir MLP'de tek süreç (batch 32) ve iki süreç (2×16) 48 adım boyunca kayıp eğrilerini 1,2×10⁻⁷ içinde eşleştirdi; BatchNorm eklenince (SyncBatchNorm olmadan) eğriler ayrıştı (kayıp farkı 0,08'e çıktı), çünkü BatchNorm süreç başına 16 örneğin istatistiğini kullanır; (4) <code>no_sync</code> ile ilk mikro-adımdan sonra rankların gradyanları farklıydı (iletişim atlandı), son adımda aynıydı; ileri geçiş <code>no_sync</code> dışında kalınca iletişim atlanmadı (sonuç sayısal olarak yine doğruydu); (5) <code>DistributedSampler</code>: Şekil 4'teki bölüşüm, dolgu, <code>drop_last</code>, <code>set_epoch</code> etkisi ve "sampler ile <code>shuffle</code> birlikte verilemez" hatası (<code>ValueError: sampler option is mutually exclusive with shuffle</code>) doğrulandı; (6) ağırlıklı ortalama 0,5667 çıktı. CPU'da <code>SyncBatchNorm</code> ile eğitim kipinde ileri geçiş <code>ValueError: SyncBatchNorm layers only work with GPU modules</code> verdi (<code>eval()</code> kipinde hata yok); iskeletin dönüşümü yalnız <code>cuda</code> cihazında yapması bu yüzden gereklidir.  <strong>Denenemeyen kısım (GPU'da çok süreçli DDP).</strong> Bu kurulumda (Windows, PyTorch 2.15 + CUDA 13.2) NCCL yoktur: <code>torch.distributed.is_nccl_available()</code> <code>False</code> döner ve iskeletin GPU dalı <code>RuntimeError: Distributed package doesn't have NCCL built in</code> verir. <code>gloo</code> ile CUDA tensörü üzerinde <code>all_reduce</code> ya da DDP geri geçişi süreci çökertti (çıkış kodu 0xC0000005, erişim ihlali). <code>SyncBatchNorm</code> dönüşümü ve GPU ileri geçişi <code>world_size=1</code> ile çalıştı, geri geçişte süreç çöktü. Bu yüzden GPU üzerinde çok süreçli DDP bu makinede doğrulanmadı: bu kısım Linux (ya da WSL2) ve NCCL gerektirir. <code>torchrun</code> komutu da bu makinede denenmedi. API'ler docs.pytorch.org belgeleriyle karşılaştırıldı (DDP öğreticisi, <code>DistributedDataParallel</code>, <code>SyncBatchNorm</code>, torchrun). <code>--nproc-per-node</code> yazımı torchrun belgesindeki biçimdir.</p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: set_epoch yok.</strong> Belirti: her epoch aynı örnek sırası. Düzeltme: her epoch başında <code>sampler.set_epoch(epoch)</code>.</p>
+<p><strong>Hata 2: Sampler ile shuffle=True.</strong> Belirti: <code>DataLoader</code> hata verir (sampler ve shuffle birlikte verilemez). Düzeltme: karıştırmayı sampler'a bırak: <code>shuffle=False</code> ya da <code>sampler</code> verirken <code>shuffle</code> verme.</p>
+<p><strong>Hata 3: Yalnız rank 0'da toplu işlem.</strong> Belirti: program takılır; zaman aşımı (varsayılan 30 dakika) dolunca <code>RuntimeError: Timed out waiting ... for recv operation to complete</code> ile ölür (PyTorch 2.15, gloo; 6 saniyelik zaman aşımıyla, yalnız rank 0 <code>all_reduce</code> çağırınca denendi: 6,0 s sonra hata). Neden: <code>all_reduce</code>, <code>barrier</code> gibi çağrıları bütün süreçler yapmalıdır. Düzeltme: koşulu yalnız yazdırma ve kaydetme için kullan.</p>
+<p><strong>Hata 4: Her sürecin kaydetmesi.</strong> Belirti: bozuk ya da yarım dosya. Düzeltme: yalnız rank 0 kaydeder, ardından <code>barrier</code>.</p>
+<p><strong>Hata 5: Ortalamaların ortalaması.</strong> Belirti: raporlanan kayıp tek GPU'dakinden farklı. Düzeltme: ağırlıklı toplam ve sayıyı <code>all_reduce</code> et, sonra böl.</p>
+<p><strong>Hata 6: Etkin batch'i unutup öğrenme oranını değiştirmemek.</strong> Belirti: GPU sayısını artırınca sonuç kötüleşir. Düzeltme: <em>B</em>ₑₜₖᵢₙ = <em>b</em> <em>K</em> <em>a</em> hesapla; ölçeklemeyi ve warmup'ı düşün.</p>
+<p><strong>Hata 7: SyncBatchNorm'ı DDP'den sonra dönüştürmek.</strong> Neden: dönüşüm BatchNorm katmanlarını yeni parametreli <code>SyncBatchNorm</code> katmanlarıyla değiştirir; DDP ise gradyan indirgemesini sarma anındaki parametrelere bağlamıştır. Belge dönüşümü DDP'den önce yapmayı şart koşar. Düzeltme: <code>convert_sync_batchnorm</code> DDP sarmasından önce.</p>
+<p><strong>Hata 8: DDP sarmalayıcısının anahtarlarını karıştırmak.</strong> Belirti: yüklemede "module." önek uyuşmazlığı. Düzeltme: <code>model.module.state_dict()</code> ile kaydet.</p>
+<p><strong>Hata 9: Doğrulama sayısının sampler dolgusundan kayması.</strong> Belirti: doğrulama doğruluğu hafifçe farklı. Neden: sampler dolgu için örnekleri tekrar eder (Şekil 4). Düzeltme: doğrulamada yinelenenleri say ya da tek süreçte değerlendir.</p>
+<p><strong>Hata 10: no_sync dışında biriktirme.</strong> Belirti: eğitim çalışır ama yavaş. Neden: her mikro-batch'te gereksiz all-reduce. Düzeltme: son mikro-batch dışında <code>no_sync()</code>.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> İki GPU'da biri 6, diğeri 2 örnek işliyor (kayıplar ortalama). Gradyanların düz ortalaması neden tam batch gradyanını vermez?</p>
+<p>a) Küçük parçadaki örnekler daha fazla ağırlık alır; doğru sonuç ağırlıklı ortalamadır</p>
+<p>b) Düz ortalama her zaman tam batch gradyanını verir; sorun yoktur</p>
+<p>c) Büyük parçadaki örnekler daha fazla ağırlık alır; gradyan şişer</p>
+<p>d) Gradyan doğrusal değildir; parçaların ortalaması hiçbir zaman eşit olmaz</p>
+<p><strong>Soru 2.</strong> Eğitimde <code>sampler.set_epoch(epoch)</code> çağrısını unuttun. Ne olur?</p>
+<p>a) Dolgu indeksleri eklenmez; son batch eksik kalır</p>
+<p>b) Süreçler farklı örnek alır ve gradyanlar birbirini götürür</p>
+<p>c) Karıştırma her epoch'ta aynı sırayı üretir; model her epoch aynı örnek dizisini görür</p>
+<p>d) İletişim başlamaz; program kilitlenir</p>
+<p><strong>Soru 3.</strong> SyncBatchNorm hangi durumda en çok işe yarar?</p>
+<p>a) Süreç başına batch büyükse; istatistik zaten çok iyidir ve dönüşüm ek kazanç sağlar</p>
+<p>b) Süreç başına batch çok küçükse; istatistiği bütün süreçlerden hesaplamak gürültüyü azaltır</p>
+<p>c) Model yalnız çıkarımda kullanılıyorsa; eval modunda senkronizasyon çalışır</p>
+<p>d) Tek GPU'da eğitirken; sync işlemi bellek kullanımını düşürür</p>
+<p><strong>Soru 4.</strong> <em>b</em> = 32, 8 GPU, gradyan biriktirme 4. Temel <em>η</em>₀ = 0,1 (batch 256 için). Doğrusal ölçekleme ile başlangıç öğrenme oranı nedir?</p>
+<p>a) 0,1; öğrenme oranı batch boyutundan bağımsızdır</p>
+<p>b) 0,2; yalnız GPU sayısıyla çarpılır</p>
+<p>c) 0,8; GPU sayısıyla çarpılır</p>
+<p>d) 0,4; etkin batch 1024'tür, oran 4 kat artar</p>
+<p><strong>Soru 5.</strong> DDP, <code>DataParallel</code>'e göre neden genellikle daha hızlıdır?</p>
+<p>a) Gradyanlar hiç iletilmez; her GPU bağımsız eğitir</p>
+<p>b) Süreç başına bir GPU kullanır: GIL çekişmesi yok, model bir kez kopyalanır, iletişim geri geçişle örtüşür</p>
+<p>c) Daha büyük sayı türü kullanır; bu yüzden işlemler hızlanır</p>
+<p>d) Batch'i dört kat küçültür; böylece her adım kısalır</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Kaynağa bakmadan yaz:</strong> NumPy'da <em>K</em> parçaya bölünmüş bir doğrusal regresyon gradyanı için "ortalama gradyan = tam batch gradyanı" doğrulamasını yaz. Beklenen: fark 10⁻¹⁶ mertebesinde. Sonra parçaları eşitsiz (6+2) yap; farkın büyüdüğünü ve ağırlıklı ortalamayla kapandığını göster.</li><li><strong>Bozup ölç:</strong> halka all-reduce benzetimini <em>K</em> = 2, 4, 8, 16 için çalıştır; süreç başına gönderilen eleman sayısını 2(<em>K</em> − 1)/<em>K</em>·<em>S</em> formülüyle karşılaştır. Sonra "hepsi rank 0'a gönder" yönteminin rank 0'a gelen eleman sayısını (<em>K</em> − 1)<em>S</em> olarak hesapla ve ikisini yan yana yaz.</li><li><strong>Medium yazısı:</strong> başlık önerisi: "İki GPU'da eğitim neden aynı sonucu verir? DDP'yi sıfırdan anlamak". Üç şekil fikri: (a) veri paralelliği ve all-reduce şeması; (b) halka all-reduce'un adım adım tablosu; (c) <code>DistributedSampler</code> bölüşümü ve dolgu.</li></ol>
+<h2>Konu 7: Deney takibi ve yeniden üretilebilirlik</h2>
+<h3>Önce hatırla</h3>
+<p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Konu 2).</strong> kontrol noktasına (checkpoint) hangi dört şeyi koyarsın?</p>
+<p><strong>Soru 2 (Konu 6).</strong> <code>DistributedSampler</code>'da <code>set_epoch</code> neden gerekir?</p>
+<p><strong>Soru 3 (Konu 5).</strong> <code>cudnn.benchmark = True</code> sonuçların tekrarlanabilirliğini neden etkileyebilir?</p>
+<h3>Neden gerekli</h3>
+<p>Aynı kodu iki kez çalıştırdın: doğrulama doğruluğu %91,2 ve %90,7. Yeni bir yöntemi denedin: %91,4. Yöntem işe yaradı mı, yoksa fark tohum gürültüsü mü? Tohumu sabitlemeden ve birden çok koşu yapmadan bu soruya cevap veremezsin.</p>
+<p>Yeniden üretilebilirlik (reproducibility) dört iş görür:</p>
+<ul><li><strong>Hata ayıklama:</strong> hata her çalıştırmada aynı yerde çıkmazsa onu izlemek çok zordur.</li><li><strong>Karşılaştırma:</strong> iki yöntemi karşılaştırırken gürültüyü ölçmen gerekir.</li><li><strong>Güven:</strong> altı ay sonra "bu sonucu nasıl aldım?" sorusuna cevap bulursun.</li><li><strong>Paylaşım:</strong> Medium yazısı okuyan biri kodunu çalıştırınca benzer sonucu görmelidir.</li></ul>
+<p>İki ayrı hedef var. <strong>Bit düzeyinde tekrar:</strong> aynı makine, aynı yazılım, aynı tohum, aynı sonuç. <strong>İstatistiksel tekrar:</strong> farklı tohumlarda sonucun ortalaması ve yayılımı benzer. İlkini hata ayıklarken, ikincisini rapor yazarken kullan. PyTorch belgesi tam tekrarın PyTorch sürümleri, commit'ler ve platformlar arasında garanti edilmediğini açıkça söyler; CPU ile GPU sonuçları da aynı tohumla farklı çıkabilir.</p>
+<h3>Sezgi</h3>
+<p>Bir eğitim koşusunda rastgelelik tek yerden gelmez. Hepsini bulup sabitlemen gerekir.</p>
+<figure><img src="gorsel/k7-sek-01.png" alt="Eğitim sonucunu etkileyen rastgelelik kaynakları"></figure>
+<p><em>Şekil 1. Rastgelelik kaynakları. Mavi: tohumla sabitlenenler. Turuncu: tohumla tek başına sabitlenemeyenler (donanım, çekirdek sırası, algoritma seçimi, işçiler, bölme). Yeşil: sonuç.</em></p>
+<p>Neden "aynı tohum" bazen yetmez? Kayan noktalı toplama <em>birleşmeli değildir</em>: (<em>a</em> + <em>b</em>) + <em>c</em> ile <em>a</em> + (<em>b</em> + <em>c</em>) farklı sonuç verebilir. GPU, binlerce iş parçacığıyla toplarken sırayı çalıştırmadan çalıştırmaya değiştirebilir.</p>
+<figure><img src="gorsel/k7-sek-02.png" alt="float32&#x27;de toplama sırasının sonucu değiştirmesi"></figure>
+<p><em>Şekil 2. Aynı üç sayı, iki toplama sırası, iki sonuç (0 ve 1). GPU'da paralel toplamanın sırası değişirse son bitler değişir; eğitim boyunca bu fark büyüyebilir.</em></p>
+<p>İyi bir deney bir klasördür: her koşu kendi klasörüne ne çalıştığını ve ne çıktığını yazar.</p>
+<figure><img src="gorsel/k7-sek-03.png" alt="Bir çalışma klasörünün içeriği"></figure>
+<p><em>Şekil 3. Çalışma klasörü düzeni. Ad: zaman damgası, deney adı, tohum. Bir koşunun bütün kaydı tek yerde durur.</em></p>
+<h3>Nasıl çalışır: adım adım</h3>
+<h4>1. Rastgelelik kaynakları ve nasıl sabitlenir</h4>
+<figure><img src="gorsel/k7-tab-01.png" alt="Tablo"></figure>
+<h4>2. Tohum sabitleme fonksiyonu</h4>
+<p>Fonksiyon yaşam döngüsünün başında, <em>model ve DataLoader oluşturulmadan önce</em> bir kez çağrılır. İçindeki sıra şöyle:</p>
+<ol><li><code>random.seed(s)</code> ve <code>np.random.seed(s)</code>.</li><li><code>torch.manual_seed(s)</code>. Belgeye göre CPU ve CUDA üreteçlerini tohumlar; çok GPU için <code>torch.cuda.manual_seed_all(s)</code> açık çağrısı zararsızdır.</li><li>Deterministik mod istenirse: <code>CUBLAS_WORKSPACE_CONFIG</code> ortam değişkenini (<code>:16:8</code> ya da <code>:4096:2</code>; PyTorch'un RNN belgesindeki örnek değerler. NVIDIA cuBLAS belgesi <code>:16:8</code> (başarımı sınırlayabilir) ve <code>:4096:8</code> (GPU belleğinde yaklaşık 24 MiB ek yer) değerlerini verir) CUDA başlamadan önce kur; <code>cudnn.benchmark = False</code>, <code>cudnn.deterministic = True</code>, <code>torch.use_deterministic_algorithms(True)</code>.</li></ol>
+<p><strong>Bu makinede ölçüldü</strong> (RTX 5070 Ti, PyTorch 2.15 + CUDA 13.2, Windows; genelleme yapma: bu sürümde ve bu modellerde). <code>CUBLAS_WORKSPACE_CONFIG</code> bu kurulumda gerekmedi: <code>use_deterministic_algorithms(True)</code> değişken kurulu olmadan da <code>torch.mm</code>'de hata vermedi ve koşular bit düzeyinde aynı çıktı; değişkeni CUDA başlamadan önce, sonra ya da ilk matris çarpımından sonra kurmak hiçbir sonucu değiştirmedi. PyTorch belgesi CUDA 10.2 ve üstü için değişkeni önerir; eski CUDA sürümleri bu makinede denenmedi. Kendi kurulumunda hata alırsan değişkeni CUDA başlamadan önce kur. Aşağıdaki <code>tohum_sabitle(0, True)</code> CUDA başlamadan önce çağrılınca <code>CUBLAS_WORKSPACE_CONFIG=:16:8</code>, <code>cudnn.benchmark=False</code>, <code>cudnn.deterministic=True</code>, deterministik mod ve <code>warn_only</code> kuruldu. <code>tohum_sabitle(s, False)</code> yalnız bayrakları açar; daha önce açılmış deterministik modu kapatmaz.</p>
+<p><strong>İşçi tohumu.</strong> DataLoader her işçiye <code>base_seed + worker_id</code> tohumunu verir (PyTorch belgesi). <code>base_seed</code> ana süreçte, verilen <code>generator</code>'dan ya da global üreteçten gelir. Bu yüzden iki ayrı şey gerekir:</p>
+<ul><li><code>generator</code>: <code>g = torch.Generator(); g.manual_seed(s)</code>. Karıştırma sırasını ve <code>base_seed</code>'i sabitler.</li><li><code>worker_init_fn</code>: işçi içinde NumPy ve <code>random</code>'a tohum verir: <code>tohum = torch.initial_seed() % 2**32; np.random.seed(tohum); random.seed(tohum)</code>. <code>% 2**32</code> NumPy tohumunun 32 bite sığması içindir. Belge de başka kütüphanelerin tohumunu <code>worker_init_fn</code> içinde <code>torch.initial_seed()</code> ya da <code>get_worker_info().seed</code> ile vermeyi önerir.</li></ul>
+<p>Windows'ta işçi süreçleri <code>spawn</code> ile başlar; <code>worker_init_fn</code> picklable olmalıdır (lambda olmaz) ve betik <code>if __name__ == "__main__":</code> altında çalışmalıdır (Konu 2).</p>
+<h4>3. Deterministik algoritmalar ve bedeli</h4>
+<p><code>torch.use_deterministic_algorithms(True)</code> PyTorch'a mümkün olan her yerde deterministik algoritma kullandırır. Belgeye göre:</p>
+<ul><li>Deterministik karşılığı olan işlemler (ör. bazı CUDA evrişimleri) o karşılığa geçer.</li><li>Karşılığı olmayan işlem <code>RuntimeError</code> fırlatır. <code>warn_only=True</code> ile hata yerine uyarı verir; ama o işlem yine deterministik olmayan yolla çalışır. Bu makinede (PyTorch 2.15 + CUDA 13.2) şu işlemler hata verdi: <code>torch.bincount(weights=...)</code>, <code>nn.AdaptiveAvgPool2d</code> geri geçişi, <code>Tensor.put_(accumulate=True)</code>, <code>ctc_loss</code> geri geçişi ve 2B <code>nll_loss</code>. İleti biçimi: <code>... does not have a deterministic implementation, but you set 'torch.use_deterministic_algorithms(True)'. You can turn off determinism just for this operation, or you can use the 'warn_only=True' option ...</code>. <code>index_add_</code>, <code>scatter_add_</code>, <code>index_put_(accumulate=True)</code>, <code>F.interpolate(mode='bilinear')</code> geri geçişi, <code>embedding_bag</code>, <code>conv2d</code> ve <code>MaxPool2d</code> deterministik karşılıklarına geçtiği için hata vermedi. <code>warn_only=True</code> ile <code>bincount(weights=...)</code> hata yerine <code>UserWarning</code> verdi.</li><li>Deterministik mod açıkken <code>torch.empty</code> gibi ilklendirilmemiş bellek döndüren işlemlerin çıktısı bilinen bir değerle doldurulur (<code>torch.utils.deterministic.fill_uninitialized_memory</code>, varsayılan <code>True</code>). Bu da yavaşlatır; program ilklendirilmemiş belleği hiç okumuyorsa kapatılabilir.</li><li>Deterministik işlemler genellikle daha yavaştır. Belge bunu açıkça söyler; ayrıca bu ayarın tek başına bit düzeyinde tekrar için yetmeyebileceğini ve sonuçların PyTorch sürümleri, commit'ler ve platformlar arasında tekrarlanmayacağını belirtir.</li><li><code>torch.backends.cudnn.deterministic</code> yalnız cuDNN evrişimlerini etkiler; <code>use_deterministic_algorithms</code> daha geniştir. <code>cudnn.benchmark</code> ayrı bir bayraktır.</li></ul>
+<p><strong>Ölçüm</strong> (bu makinede: RTX 5070 Ti, PyTorch 2.15 + CUDA 13.2, Windows; bu sürümde ve bu iki küçük modelde; genelleme yapma). Aynı tohum, aynı veri, her koşu ayrı süreçte, 5 + 100 adım SGD momentum, son parametrelerin SHA-256 özeti karşılaştırıldı. İki model: Conv-BatchNorm-ReLU ×3 + Linear ("düz") ve aynısına <code>max_pool2d</code> + <code>F.interpolate(mode="bilinear")</code> eklenmiş hâli ("yukarı örnekleme"; bilinear geri geçişi atomik toplama kullanır).</p>
+<figure><img src="gorsel/k7-tab-02.png" alt="Tablo"></figure>
+<p>Yani <code>cudnn.deterministic</code> tek başına atomik toplama içeren modelde yetmedi; <code>use_deterministic_algorithms(True)</code> iki modelde de koşuları bit düzeyinde aynı yaptı (<code>CUBLAS_WORKSPACE_CONFIG</code> kurulu olsa da olmasa da). Süre bedeli: düz modelde yaklaşık %10 ile %30 (gürültü düzeyinde; GPU canlı sistemle paylaşımlı), yukarı örnekleme modelinde yaklaşık 2,3 ile 3,2 kat yavaşlama (iki ayrı ölçüm turunda 100 adımlık ortalama). Bedel modele bağlıdır.</p>
+<p>Pratik tavsiye: <strong>hata ayıklarken</strong> deterministik modu aç (aynı hata aynı yerde çıksın). <strong>Rapor için</strong> hızdan vazgeçme; birden çok tohumla koş ve dağılımı bildir (bölüm 7).</p>
+<h4>4. Yapılandırma kaydı</h4>
+<p>Bir koşunun sonucunu yeniden üretmek için şunlar gerekir:</p>
+<ol><li><strong>Config dosyası:</strong> bütün hiperparametreler tek yapıda (JSON/YAML ya da bir <code>dataclass</code>): öğrenme oranı, batch, epoch, model genişliği, tohum.</li><li><strong>Komut satırı:</strong> tam çağrı (<code>sys.argv</code>). Komut satırından gelen bir değer config'i ezmiş olabilir.</li><li><strong>Git commit:</strong> <code>git rev-parse HEAD</code>. Çalışma ağacı temiz değilse (<code>git status --porcelain</code> boş değilse) bunu da kaydet: "kirli" bir koşu tam commit'ten üretilemez.</li><li><strong>Ortam sürümleri:</strong> Python, NumPy, PyTorch, CUDA (<code>torch.version.cuda</code>), cuDNN (<code>torch.backends.cudnn.version()</code>), GPU adı, işletim sistemi. İstersen <code>pip freeze</code> çıktısı.</li><li><strong>Veri sürümü:</strong> veri dosyalarının adı, boyutu ya da bir karma değeri; bölmenin tohumu.</li></ol>
+<h4>5. Deney günlüğü: neler kaydedilir</h4>
+<ul><li><strong>Her koşu için:</strong> config, tohum, komut, git commit ve kirli bayrağı, ortam, başlangıç ve bitiş zamanı, süre.</li><li><strong>Epoch başına:</strong> eğitim kaybı, doğrulama kaybı ve metriği, öğrenme oranı, gradyan normu (Konu 3). JSONL formatı uygundur: her satır bağımsız bir JSON nesnesi, dosya sonuna eklenir; yarım kalan koşuda da okunur.</li><li><strong>Sonunda:</strong> en iyi epoch ve seçim ölçütü, doğrulama sonucu, test sonucu (yalnız bir kez; Ders 3.5), kontrol noktası yolu.</li><li><strong>İnsan notu:</strong> hipotez ("ağırlık sönümünü artırınca doğrulama açığı küçülür"), beklenti, gerçek sonuç, karar. Bir defterde sırayla yaz; altı ay sonra neden denediğini hatırlarsın.</li></ul>
+<figure><img src="gorsel/k7-sek-04.png" alt="Deney yaşam döngüsü: yapılandırmadan yazıya"></figure>
+<p><em>Şekil 4. Deney yaşam döngüsü. Her adım bir önceki adımın kaydına dayanır.</em></p>
+<h4>6. Çok tohumla ortalama ve standart sapma</h4>
+<p>Bir koşunun sonucu rastgele bir örnektir. <em>n</em> tohumla <em>x</em>₁, …, <em>x</em>ₙ elde ettin. Üç sayı raporla:</p>
+<figure><img src="gorsel/k7-form-01.png" alt="Formül: \bar x = \frac{1}{n}\sum_{i=1}^{n} x_i \qquad s = \sqrt{\frac{\sum_{i=1}^{n}(x_i-\bar x)^2}{n-1}} \qquad \text{SE} = \frac{s}{\sqrt{n}}"></figure>
+<p><em>x̄</em> = ortalama. <em>s</em> = örneklem standart sapması: tohumdan tohuma yayılım. <em>n</em> − 1 paydası (Bessel düzeltmesi) ortalamayı da örnekten tahmin ettiğimiz içindir; NumPy'da <code>np.std(x, ddof=1)</code>. SE = standart hata: ortalamanın kendisinin belirsizliği; √<em>n</em> ile küçülür, <em>s</em> ise <em>n</em> arttıkça küçülmez.</p>
+<p>Örnek (varsayımsal doğruluklar, %): 91,2; 90,8; 91,6; 90,9; 91,5.</p>
+<figure><img src="gorsel/k7-tur-01.png" alt="Türetme kartı: 6. Çok tohumla ortalama ve standart sapma"></figure>
+<p><em>Türetme kartı: Çok tohumla ortalama ve standart sapma (adımlar numaralı).</em></p>
+<p><strong>İki yöntemi karşılaştırma.</strong> A yönteminin sonuçları yukarıdaki beş sayı. B yöntemi (varsayımsal): 91,5; 91,1; 91,9; 91,3; 91,7; <em>x̄</em> = 91,5, <em>s</em> = 0,316. Ortalamalar arası fark 0,3; standart sapmalar ≈ 0,35 ve 0,32. Fark, tohumlar arası yayılımla aynı büyüklükte (Şekil 5): "B daha iyi" iddiası bu veriyle kanıtlanmış sayılmaz. Daha çok tohum ya da eşleştirilmiş karşılaştırma gerekir.</p>
+<figure><img src="gorsel/k7-sek-05.png" alt="İki yöntemin beşer tohumlu sonuçları, ortalama ve standart sapma bantları"></figure>
+<p><em>Şekil 5. Hipotetik beşer tohum. Bantlar büyük ölçüde örtüşür: ortalamalar 0,3 farklı olsa da yayılım aynı büyüklüktedir.</em></p>
+<p><strong>Hangisi ne zaman?</strong> <em>s</em>, tek bir koşunun ne kadar oynayabileceğini söyler: "bu yöntemi bir kez koşarsan sonuç bu kadar oynar". SE, ortalamanın ne kadar oynayabileceğini söyler: iki ortalamayı karşılaştırırken kullanılır. Bağımsız iki grubun ortalama farkının standart hatası:</p>
+<figure><img src="gorsel/k7-form-02.png" alt="Formül: \text{SE}_{B-A} = \sqrt{\frac{s_A^2}{n_A} + \frac{s_B^2}{n_B}}"></figure>
+<figure><img src="gorsel/k7-tur-02.png" alt="Türetme kartı: 6. Çok tohumla ortalama ve standart sapma"></figure>
+<p><em>Türetme kartı: Çok tohumla ortalama ve standart sapma (adımlar numaralı).</em></p>
+<p><strong>Eşleştirilmiş karşılaştırma.</strong> Aynı tohumda iki yöntemi koşarsan (aynı bölme, aynı veri sırası) tohumdan gelen ortak gürültü kısmen sönebilir. Bu durumda iki grup bağımsız değildir; yukarıdaki formül yerine farkların kendisine bakılır. Her tohum için farkı <em>d</em>ᵢ = <em>x</em>ᵢᴮ − <em>x</em>ᵢᴬ al; <em>d̄</em>, <code>s_d</code> (yine <em>n</em> − 1 paydalı) ve <code>SE_d = s_d/√n</code> hesapla. Yukarıdaki varsayımsal veride <em>d</em> = 0,3; 0,3; 0,3; 0,4; 0,2: <em>d̄</em> = 0,3, <code>s_d = 0,071</code>, <code>SE_d = 0,032</code>. Oran <code>d̄/SE_d = 9,5</code> (eşleştirilmiş <em>t</em>, serbestlik <em>n</em> − 1 = 4; %5 iki yönlü eşik 2,776, yani yaklaşık 2,78; aynı sayısal yöntemle hesaplandı); fark tutarlı. Bu örnek bilerek kurulmuştur: gerçekte tohum, iki yöntemde hep aynı gürültüyü üretmez, eşleştirme yarar sağlamayabilir. Yine de farkı tohum tohum yan yana yaz.</p>
+<p><strong>Kaç tohum?</strong> En az 3, tercihen 5 ve üzeri. <em>n</em> küçükken <em>s</em> kendisi de gürültülüdür; "±" yaklaşık bir fikir verir, kesin değildir.</p>
+<h4>7. Karşılaştırmada adil olma</h4>
+<ul><li><strong>Aynı bütçe:</strong> adım sayısı, epoch, FLOP ya da duvar saati süresi. Hangisini sabit tuttuğunu yaz. Daha pahalı yöntem daha uzun koşuyorsa kazanç yöntemden değil süreden gelir.</li><li><strong>Aynı ayar çabası:</strong> A için 50 öğrenme oranı denedin, B için 3 denedin ve A kazandıysa bu adil değildir. Her yöntem için aynı sayıda deneme ve aynı arama uzayı kullan (Tuning Playbook).</li><li><strong>Aynı veri ve bölme:</strong> aynı eğitim/doğrulama/test bölünmesi; aynı önişleme; aynı değerlendirme kodu.</li><li><strong>Ayarı doğrulamada yap, testte değil:</strong> test kümesi yalnız son raporda bir kez kullanılır (Ders 3.5, Konu 3).</li><li><strong>Güçlü temel çizgi:</strong> önerdiğin yöntemi, ayarlanmış bir temel çizgiyle karşılaştır; varsayılan ayarlı bir temel çizgi zayıf rakiptir.</li><li><strong>Aynı tohum sayısı:</strong> her yöntem için <em>n</em> aynı.</li><li><strong>Başarısız koşuları sakla:</strong> ıraksayan ya da NaN veren koşuları sessizce atma; sayıyı raporla.</li></ul>
+<h4>8. Ablation tablosu kurmak</h4>
+<p>Ablation (söküm deneyi), bir yöntemin hangi bileşeninin ne kadar katkı yaptığını ölçer. Yöntem: <strong>tam model</strong> bir satırdır. Sonra her seferde <em>yalnız bir</em> bileşeni çıkar (ya da temel çizgiye ekle) ve her satırı aynı bütçe, aynı ayar ve aynı tohum sayısıyla koş.</p>
+<figure><img src="gorsel/k7-tab-03.png" alt="Tablo"></figure>
+<ul><li>Tablo biçimidir; sayıları kendi koşularından doldur. Burada uydurma sayı yok.</li><li>Bileşenler etkileşebilir: A tek başına çıkarılınca küçük, B ile birlikte çıkarılınca büyük kayıp olabilir. Bu yüzden 5. satır gibi birleşik satırlar ekle.</li><li>Δ sütununu yaz; ama Δ, <em>s</em>'den küçükse ("fark gürültü içinde") belirt.</li><li>Her çıkarmada çıkarılan bileşenin yerine konması gereken bir şey olabilir (ör. warmup yoksa öğrenme oranını yeniden ayarla); aksi hâlde "bileşen yok" değil "kötü ayar" ölçersin. Bu da adil karşılaştırmanın parçasıdır.</li></ul>
+<h4>9. Sonuçları Medium yazısına taşımak</h4>
+<figure><img src="gorsel/k7-tur-03.png" alt="Türetme kartı: 9. Sonuçları Medium yazısına taşımak"></figure>
+<p><em>Türetme kartı: Sonuçları Medium yazısına taşımak (adımlar numaralı).</em></p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: Toplama sırası</h4>
+<p><em>a</em> = 10⁸, <em>b</em> = 1, <em>c</em> = −10⁸, float32. float32'de 10⁸ civarında ardışık sayılar 2²⁶ ≤ 10⁸ &lt; 2²⁷ olduğundan 2²⁶⁻²³ = 8 aralıklıdır.</p>
+<figure><img src="gorsel/k7-tur-04.png" alt="Türetme kartı: Örnek 1: Toplama sırası"></figure>
+<p><em>Türetme kartı: Örnek 1: Toplama sırası (adımlar numaralı).</em></p>
+<h4>Örnek 2: İstatistik</h4>
+<p>Bölüm 6'daki hesap: 91,2 ± 0,35 (<em>n</em> = 5), SE 0,16.</p>
+<h4>Örnek 3: İşçi tohumu</h4>
+<p><em>g</em> üretecinden base\_seed = 1000 çekildiğini varsayalım (örnek sayı). İşçiler 0, 1, 2, 3 için PyTorch tohumları 1000, 1001, 1002, 1003 olur. <code>seed_worker</code> her işçide bu torch tohumundan NumPy ve <code>random</code> tohumunu türetir: işçiler farklı, ama koşudan koşuya aynı tohumları alır. <code>generator</code> verilmezse <code>base_seed</code> global üreteçten çekilir ve global üreteç tohumlandıysa yine sabit olur; bağımsız bir <code>generator</code> bunu veri hattına özel yapar ve başka yerdeki rastgele çağrılardan korur.</p>
+<h4>Örnek 4: Çalışma klasörü</h4>
+<p>Kod, <code>runs/2026-11-30_14-05-12_deneme_s0/</code> gibi bir klasör açar; <code>config.json</code>, <code>ortam.json</code>, <code>metrikler.jsonl</code> yazar. Aşağıdaki kod geçici bir klasörde dener ve siler.</p>
+<h3>Kod: sıfırdan</h3>
+<p>Tek dosya. Kod bu makinede CPU'da ve GPU ortamında (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows) çalıştırıldı. PyTorch bulunamazsa <code>tohum_sabitle</code> yalnız Python ve NumPy'ı tohumlar. İçerik: <code>tohum_sabitle</code>, <code>isci_tohumu</code>, <code>Yapilandirma</code> ve komut satırı, git ve ortam kaydı, çalışma klasörü, JSONL metrik yazımı, çok tohumlu rapor.</p>
+<p>https://gist.github.com/rose-omer/9a3294d837f94b89634c82174928b3aa</p>
+<p>Bu kodun bu makinedeki çıktısı. "Tohum sonuçları" oyuncak <code>deney</code> fonksiyonundan gelir (gerçek eğitim değildir; tohuma bağlı sahte doğruluk üretir).</p>
+<p><code>aynı tohum aynı sayı mı: True</code></p>
+<p><code>(1e8 + 1) + (-1e8) = 0.0 | (1e8 + (-1e8)) + 1 = 1.0</code></p>
+<p><code>ileri sıra: 998.5642700195312 | geri sıra: 998.5414428710938 | float64 (referans): 998.5706627697155</code></p>
+<p><code>kaydedilen dosyalar: ['config.json', 'metrikler.jsonl', 'ortam.json']</code></p>
+<p><code>tohum sonuçları: [91.91 91.85 91.03 91.92 91.22]</code></p>
+<p><code>rapor: 91.58 ± 0.42 (n=5 tohum, ± standart sapma); standart hata = 0.19</code></p>
+<p>Çıktıyı oku: aynı tohum aynı sayıları verir; toplama sırası 0 ya da 1 verir; 1 milyon float32 sayının iki sırayla toplamı kesin float64 değerinden ve birbirinden farklıdır; klasörde üç dosya oluşur; 5 tohumun özeti ortalama ± sapma biçiminde yazılır.</p>
+<p>Şimdi PyTorch'a özgü iki parça: <code>DataLoader</code> için <code>seed_worker</code> ve <code>generator</code>, ve deterministik mod.</p>
+<p>https://gist.github.com/rose-omer/6deec8c8f4a2d498e31b715f272f0a76</p>
+<p>Bu kodun CPU'daki çıktısı (PyTorch 2.15, yalnız CPU, Windows; <code>num_workers=2</code> ile <code>spawn</code>):</p>
+<p><code>aynı tohum, aynı sıra mı: True</code></p>
+<p><code>deterministik mod açık mı: True</code></p>
+<p>İki kod bloğu da CPU'da ve GPU ortamında (RTX 5070 Ti, PyTorch 2.15, CUDA 13.2, Windows) çalıştırıldı; çıktılar aynı. GPU'ya özgü kısımlar (CUBLAS değişkeni, CUDA üreteçleri, cuDNN bayrakları, deterministik mod) bölüm 2 ve 3'teki "Ölçüm" notlarında anlatıldı. Ayrıca <code>tohum_sabitle(0, True)</code> GPU ortamında CUDA başlamadan önce çağrıldı ve <code>CUBLAS_WORKSPACE_CONFIG=:16:8</code> ile deterministik mod kuruldu; torch dalı çalıştı (<code>cudnn.deterministic=True</code>, <code>benchmark=False</code>, deterministik mod açık); iki işçili <code>DataLoader</code> iki koşuda aynı NumPy ve <code>random</code> değerlerini üretti. <code>torch.manual_seed</code>, <code>torch.use_deterministic_algorithms(True, warn_only=True)</code>, <code>cudnn</code> bayrakları ve <code>DataLoader(worker_init_fn=..., generator=...)</code> docs.pytorch.org "Reproducibility" notu ve API belgeleriyle karşılaştırıldı. <code>CUBLAS_WORKSPACE_CONFIG</code> için <code>:16:8</code> ve <code>:4096:2</code> değerleri <code>torch.nn.RNN</code> belgesindeki uyarıdan alındı; kendi CUDA sürümün için güncel PyTorch ve NVIDIA belgesine bak.</p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: Tohumu çok geç sabitlemek.</strong> Belirti: aynı tohum, farklı sonuç. Neden: model ve DataLoader tohumdan önce oluşturulmuş. Düzeltme: <code>tohum_sabitle</code> programın en başında.</p>
+<p><strong>Hata 2: Yalnız torch.manual_seed.</strong> Belirti: NumPy tabanlı artırma ve işçiler tekrarlanmıyor. Düzeltme: <code>random</code>, NumPy, işçi tohumu ve <code>generator</code>.</p>
+<p><strong>Hata 3: Deterministik modun garanti sandığı yer.</strong> Belirti: farklı makinede ya da sürümde farklı sonuç. Neden: belge, sürümler ve platformlar arasında tam tekrar vaat etmez. Düzeltme: sürümleri kaydet; çok tohumla raporla.</p>
+<p><strong>Hata 4: Tek tohumla sonuç bildirmek.</strong> Belirti: "iyileşme" tekrarlanamıyor. Düzeltme: en az 3 ila 5 tohum; ortalama ± sd, <em>n</em> ile.</p>
+<p><strong>Hata 5: ± ne demek yazmamak.</strong> Belirti: okuyucu sd mi SE mi bilmiyor. Düzeltme: "± standart sapma, n=5" yaz.</p>
+<p><strong>Hata 6: Ayarı test kümesinde yapmak.</strong> Belirti: raporlanan sonuç iyimser. Düzeltme: ayar doğrulamada; test bir kez.</p>
+<p><strong>Hata 7: Temel çizgiyi ayarlamamak.</strong> Belirti: yöntem "çok iyi" görünüyor. Düzeltme: temel çizgiye aynı sayıda deneme ver.</p>
+<p><strong>Hata 8: Commit ve ortam kaydı yok.</strong> Belirti: altı ay sonra sonucu üretemiyorsun. Düzeltme: <code>config.json</code> ve <code>ortam.json</code> her koşuda; "kirli" bayrağını işaretle.</p>
+<p><strong>Hata 9: Birleşik etkiyi atlamak.</strong> Belirti: ablation'da her bileşen "az önemli" görünüyor ama hepsi birlikte çok önemli. Düzeltme: birleşik çıkarma satırları.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> Aynı tohum, aynı kod ve aynı GPU ile iki koşu küçük farklarla ayrılıyor. Hangisi en olası açıklamadır?</p>
+<p>a) Tohum yalnız bir kez etki eder; ikinci koşuda otomatik silinir</p>
+<p>b) GPU'lar her çalıştırmada rastgele ağırlık seçer</p>
+<p>c) PyTorch tohumu CUDA üreteçlerine hiçbir zaman uygulamaz</p>
+<p>d) Bazı CUDA işlemlerinde toplama sırası değişir ve kayan nokta toplaması birleşmeli değildir</p>
+<p><strong>Soru 2.</strong> A yöntemi 91,2 ± 0,35 (n=5), B yöntemi 91,5 ± 0,32 (n=5, ± standart sapma). Ne söylersin?</p>
+<p>a) Fark tohumlar arası yayılım kadar; B'nin daha iyi olduğu bu veriyle kanıtlanmadı</p>
+<p>b) B kesin olarak daha iyi; ortalaması daha yüksek</p>
+<p>c) A kesin olarak daha iyi; standart sapması daha büyük</p>
+<p>d) Karşılaştırma imkânsız; ortalama ve sapma birlikte yorumlanamaz</p>
+<p><strong>Soru 3.</strong> DataLoader'a hem <code>worker_init_fn</code> hem <code>generator</code> vermenin amacı nedir?</p>
+<p>a) İşçi sayısını otomatik ayarlamak ve belleği azaltmak</p>
+<p>b) Veriyi GPU'ya daha hızlı taşımak</p>
+<p>c) İşçi içindeki NumPy/random artırmalarını ve karıştırma sırasını tekrarlanabilir kılmak</p>
+<p>d) Bütün işçilerin tam olarak aynı tohumu kullanmasını sağlamak</p>
+<p><strong>Soru 4.</strong> <code>torch.use_deterministic_algorithms(True)</code> açılınca ne beklersin?</p>
+<p>a) Bütün işlemler daha hızlı çalışır; çünkü rastgelelik azalır</p>
+<p>b) Bazı işlemler yavaşlar; deterministik karşılığı olmayan işlem hata verir (ya da <code>warn_only</code> ile uyarır)</p>
+<p>c) Farklı PyTorch sürümlerinde ve platformlarda aynı bit düzeyinde sonuç garantisi</p>
+<p>d) DataLoader işçileri otomatik tohumlanır ve karıştırma sabitlenir</p>
+<p><strong>Soru 5.</strong> Yöntem A için 50 öğrenme oranı denendi, yöntem B için 3. A, B'yi geçti. Bu karşılaştırma hakkında ne dersin?</p>
+<p>a) Adil: A daha çok deneme yaptığı için daha iyi ayarlandı ve bu bir erdemdir</p>
+<p>b) Adil: sonuç yalnızca ortalamaya bakılarak yorumlanır</p>
+<p>c) Adil değil: yalnız B'nin tohum sayısı artırılırsa düzelir</p>
+<p>d) Adil değil: ayar çabası eşit olmalı; fark yöntemden değil ayardan gelebilir</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Kaynağa bakmadan yaz:</strong> <code>tohum_sabitle(s)</code>, <code>calisma_klasoru(kok, cfg)</code> ve <code>metrik_yaz</code> fonksiyonlarını yaz. Beklenen: aynı tohumla iki çağrı aynı sayıları verir; klasörde <code>config.json</code>, <code>ortam.json</code> ve <code>metrikler.jsonl</code> oluşur.</li><li><strong>Bozup ölç:</strong> 1 milyon <code>float32</code> sayıyı rastgele 5 farklı sırada ardışık topla ve <code>float64</code> referansla farkı yaz. Farkın sırayla değiştiğini göster. Sonra oyuncak <code>deney</code> fonksiyonunu <em>n</em> = 3, 5, 10, 30 tohumla çalıştır; <em>s</em> ve SE'nin nasıl değiştiğini (SE küçülür, <em>s</em> yaklaşık sabit kalır) yaz.</li><li><strong>Medium yazısı:</strong> başlık önerisi: "Aynı tohum, farklı sonuç: yeniden üretilebilir deney nasıl kurulur?". Üç şekil fikri: (a) rastgelelik kaynakları haritası; (b) toplama sırasının sonucu değiştirdiği örnek; (c) iki yöntemin çok tohumlu nokta dizisi ve ortalama ± sapma bantları.</li></ol>
+<h2>Cevaplar</h2>
+<h3>Konu 1: PyTorch tensörü ve autograd iç yapısı</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Bir değişken ifadede birden çok yerde kullanılabilir (ör. <em>y</em> = <em>x</em>·<em>x</em>). Toplam türev, her yoldan gelen katkıların toplamıdır. <code>=</code> kullansan son yolun katkısı öncekini ezerdi. PyTorch aynı nedenle yaprakların <code>.grad</code>'ını toplar (bu derste <code>zero_grad</code> gereği buradan çıkar).</p>
+<p><strong>Soru 2.</strong> <em>y</em> = <em>f</em>(<em>x</em>), <em>J</em> = ∂<em>y</em>/∂<em>x</em>. VJP, <em>v</em>ᵀ<em>J</em> ya da <em>J</em>ᵀ<em>v</em> hesabıdır; <em>v</em> çıktı tarafından gelen gradyandır. Geri geçişte her düğüm yalnız bu çarpımı yapar. <em>J</em> tam kurulursa <code>n_(çıktı)×n_(girdi)</code> bellek ve işlem gerekir; elemanbazlı işlemlerde <em>J</em> köşegendir ve çarpım tek bir eleman çarpımına iner.</p>
+<p><strong>Soru 3.</strong> Ters mod, bütün girdilere göre gradyanı tek geri geçişle verir (maliyet ileri geçişin birkaç katı). İleri mod her girdi için ayrı geçiş ister. Kayıp tek bir sayı, parametre milyonlarca olduğundan ters mod seçilir.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: b)</strong> Doğru: (12, 4, 1). s_j = n_{j+1}···n_k: s_3 = 1, s_2 = 4, s_1 = 3·4 = 12. Birinci seçenek sütun öncelikli (Fortran) düzenin adımlarıdır; PyTorch varsayılanı değil. Üçüncü seçenek gerçek bir adım dizisi değil. Dördüncü şeklin sadece ters sırası.</p>
+<p><strong>Soru 2: d)</strong> Doğru: 6. t için shape (4, 3), stride (1, 4): adres = 0 + 2·1 + 1·4 = 6. Bu, x[1, 2] ile aynı elemandır (1·4 + 2·1 = 6). 9, x'in adımlarını t'ye uygulamak olurdu. 5 ve 11 formüle uymayan sayılardır.</p>
+<p><strong>Soru 3: c)</strong> Doğru: 12. d(x·x)/dx = 2x = 6; yaprakta .grad toplanır: 6 + 6 = 12. Birinci seçenek üzerine yazmayı varsayar (gerçekte eklenir). 9 ve 18 ilgisiz sayılardır.</p>
+<p><strong>Soru 4: a)</strong> Doğru: birinci. exp geri geçişte çıktısını saklar (d exp = exp); mul_ çıktıyı yerinde değiştirir; sürüm 0 → 1; backward hata verir. İkincide mul yalnız sabit 2'yi, add hiçbir şey saklamaz; y'nin değeri geri geçişte gerekmez, hata yok. Üçüncüde graf yok. Dördüncüde no_grad içinde yerinde işlem kayıt dışıdır; bilinçli güncelleme budur.</p>
+<p><strong>Soru 5: b)</strong> Doğru: 2 (x için gradyan, k için None). backward, forward'ın her girdisi için bir değer döndürmelidir; tensör olmayan girdi için None. 1 değer eksik olurdu ve hata verir. ctx dönüş değeri değil, ilk argümandır. Sıfır tensörü yerine None verilir; sıfır tensörü k'nın tensör olduğunu ima ederdi.</p>
+<h3>Konu 2: nn.Module, DataLoader ve eğitim döngüsü</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Yaprak tensörün <code>.grad</code>'ı her <code>backward()</code>'da <em>üstüne eklenir</em>. Gradyanlar birikir; güncelleme yanlış büyüklükte ve yanlış yönde olur. <code>zero_grad(set_to_none=True)</code> <code>.grad</code>'ı <code>None</code> yapar; bir sonraki <code>backward</code> yeniden atar.</p>
+<p><strong>Soru 2.</strong> Eğitimde batch ortalaması ve varyansıyla; aynı anda hareketli ortalamaları günceller. Çıkarımda (<code>eval()</code>) eğitimde biriken hareketli ortalama ve varyansı kullanır. Bu yüzden <code>model.eval()</code> unutulursa doğrulama sonuçları batch'e bağlı olur.</p>
+<p><strong>Soru 3.</strong> <em>η</em>ₜ = <em>η</em>ₘᵢₙ + (1/2)(<em>η</em>ₘₐₓ − <em>η</em>ₘᵢₙ)(1 + cos(<em>πt</em>/<em>T</em>)). Adım sayacı <em>t</em> bir birim ilerleyince oran değişir. Epoch başına ilerletiliyorsa epoch sonunda, adım başına ilerletiliyorsa her <code>optimizer.step()</code>'ten sonra.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: c)</strong> Doğru: 15. ⌊1000/64⌋ = 15; 15·64 = 960 örnek kullanılır, 40 örnek atılır. 16, drop_last=False durumudur (son batch 40 örnekli). 14 formüle uymaz. Adım sayısı tam sayıdır.</p>
+<p><strong>Soru 2: a)</strong> Doğru: 2,2. Kayıp batch ortalamasıdır; epoch ortalaması için her ortalama örnek sayısıyla ağırlıklanır: 22/10 = 2,2. 2,67 basit ortalamadır; küçük son batch'e fazla ağırlık verir. Ortanca ve "en büyük iki" ölçütün tanımıyla ilgisizdir.</p>
+<p><strong>Soru 3: d)</strong> Doğru: son seçenek. eval() self.training bayrağını alt modüllere de yayarak False yapar; Dropout kapanır, BatchNorm hareketli istatistikleri kullanır. Gradyanı kapatan torch.no_grad ya da inference_mode'dur. Ağırlıkları dondurmak requires_grad_(False) işidir. Cihaz taşıma .to().</p>
+<p><strong>Soru 4: b)</strong> Doğru: 0,5. Güncelleme x̂ ← (1 − α)·x̂ + α·x_batch = 0,9·0 + 0,1·5 = 0,5. Eniyileyici momentumunun aksine burada α yeni değerin ağırlığıdır. 5,0 α = 1 olurdu. 4,5 formülü yanlış terime uygular. 0,05 ortada olmayan bir ikinci çarpandır.</p>
+<p><strong>Soru 5: c)</strong> Doğru: spawn. Windows'ta yeni süreç ana modülü içe aktarır; korumasız eğitim kodu her işçide de başlar. İşçiler Windows'ta desteklenir (birinci seçenek yanlış). Koruma GPU belleğiyle ya da pin_memory ile ilgili değil.</p>
+<h3>Konu 3: Eğitim reçetesi ve hata ayıklama</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Yaklaşık ln 10 ≈ 2,30. İlklendirme iyiyse çıkış hemen hemen düzgün dağılımdır: her sınıfa 1/10 verir. Kayıp −ln(1/10) = ln 10 olur.</p>
+<p><strong>Soru 2.</strong> Yalnız modu değiştiren katmanların davranışını: dropout eğitimde maske uygular, çıkarımda uygulamaz; BatchNorm eğitimde batch istatistiğini kullanır, çıkarımda hareketli ortalamaları kullanır. Ağırlıklar ve gradyan hesabı aynı kalır.</p>
+<p><strong>Soru 3.</strong> Test (ya da doğrulama) bilgisinin eğitime karışmasıdır. Belirti: doğrulama başarısı gerçekçi olmayacak kadar iyidir, ama gerçek veride model çöker.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: c)</strong> Beklenen ilk kayıp ln 100 ≈ 4,6. 87 bunun çok üstündedir: logitler büyük ve yanlış sınıfa güvenli. Çözüm son katmanın ölçeğini küçültmektir. Sızıntı kaybı ln <em>C</em>'nin altına iter, üstüne değil. Öğrenme oranı henüz hiç adım atılmamış ilk kaybı etkilemez.</p>
+<p><strong>Soru 2: a)</strong> Küçük bir batch'i ezberlemek en kolay görevdir. Ezberleyemeyen hat bozuktur: kayıp, etiket, eniyileyici ya da öğrenme oranı. Düzenlileştirme ezberi zorlaştırır, kolaylaştırmaz. Veri artırma testte zaten kapalı olmalıdır; kapalı olması ezberi bozmaz.</p>
+<p><strong>Soru 3: d)</strong> Oran 10⁻⁶ ise güncelleme ağırlığın milyonda biridir; katman fiilen donmuştur. Patlama oranı büyütür, küçültmez. Oran sabit değildir; katmanlar arası 1000 kat fark bir uyarıdır.</p>
+<p><strong>Soru 4: b)</strong> İlk softmax çıkışı [0, 1] aralığındadır. İkinci softmax bu sayıları üs alınca en fazla <em>e</em> kat fark eder. Doğru sınıfın en yüksek olasılığı <em>e</em>/(<em>e</em> + 2) = 0,576 olur ve kayıp bundan aşağı inemez. Öğrenme oranı tabanı belirlemez. Üç sınıflı genel bir yakınsama değeri yoktur.</p>
+<p><strong>Soru 5: c)</strong> Eğitim kaybı düşükse hat çalışıyor; sorun genelleme açığıdır. Reçete: önce aşırı öğren, sonra düzenlileştir. Öğrenme oranını büyütmek açığı büyütür. Eğitim kümesini daraltmak aşırı öğrenmeyi artırır. Tek batch testi hattı sınar; burada hat sağlamdır.</p>
+<h3>Konu 4: Karışık duyarlık (AMP)</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> <em>e</em>ᶻ büyük <em>z</em> için taşar. Hile, <em>z</em>'den en büyük değeri çıkarır: <code>ln Σ e^(z_i) = m + ln Σ e^(z_i−m)</code>. Sonuç matematiksel olarak aynıdır; üsler artık en çok <em>e</em>⁰ = 1 olur ve taşmaz.</p>
+<p><strong>Soru 2.</strong> Hayır. Norm eşiği <em>τ</em>'yu aşarsa gradyan <em>τ</em>/‖<em>g</em>‖ ile çarpılır: yalnız uzunluk kısalır, yön korunur.</p>
+<p><strong>Soru 3.</strong> float32: 4 bayt. float16: 2 bayt. Bellek = eleman sayısı × eleman başına bayt (storage'ın dtype'ı belirler).</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: b)</strong> bfloat16'da üs 8 bit, mantis 7 bittir. Aralık float32 kadardır (en büyük ≈ 3,4×10³⁸); duyarlık float16'dan düşüktür (eps 7,8×10⁻³ karşısında 9,8×10⁻⁴). İşaret biti atılmaz. Taşma yine olabilir; yalnız eşik çok yüksektir.</p>
+<p><strong>Soru 2: d)</strong> İkili kayan noktada 2ᵏ ile çarpma üs alanına <em>k</em> eklemektir. Mantis bitleri değişmez; aralıkta kaldığı sürece yeni yuvarlama hatası oluşmaz. Taşmayı <em>S</em>'nin değeri belirler, kuvvet olması değil. Donanım her sayıyla çarpabilir. Adım sayısı ölçekten etkilenmez.</p>
+<p><strong>Soru 3: a)</strong> Kırpma eşiği gerçek gradyan biriminde anlamlıdır; bu yüzden önce <em>S</em>'ye bölünür (unscale_), sonra kırpılır. Ölçekli gradyanı kırparsan neredeyse her adımda eşiği aşar ve etkin gradyanı çok küçültürsün (Bölüm 5'teki örnekte yaklaşık 52 000 kat). Gradyan henüz yokken unscale_ çağırmak anlamsızdır. update() her zaman step()'ten sonra gelir.</p>
+<p><strong>Soru 4: c)</strong> scaler.step() inf/NaN görünce optimizer.step()'i çağırmaz; scaler.update() ölçeği backoff_factor (0,5) ile küçültür. Böylece bir sonraki denemede taşma olasılığı azalır. Sonsuzları sıfırlayıp ilerlemek ağırlığı bozar. Kod durmaz; bu işleme tasarım gereği hazırdır.</p>
+<p><strong>Soru 5: b)</strong> Örnek: <em>w</em> = 1, güncelleme 10⁻⁴. float16'da 1 + 10⁻⁴ = 1; güncelleme yok olur. float32'de ağırlık güncellenir. Bellek ana neden değildir. autocast ağırlıkları işlem anında 16 bite çevirir; çevirme mümkündür ve matris çarpımı bu kopyalarla çalışır.</p>
+<h3>Konu 5: Performans: profil çıkarma, bellek biçimi, torch.compile</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Adım, bir eksende bir eleman ilerlemek için depolamada atlanan eleman sayısıdır. <code>transpose</code> aynı depolamayı paylaşır; yalnız şekil ve adım demetini yer değiştirir. Veri yerinde kalır; bu yüzden sonuç genellikle "contiguous" değildir.</p>
+<p><strong>Soru 2.</strong> <code>num_workers</code> veriyi ayrı süreçlerde hazırlar; eğitim ve veri okuma üst üste biner. <code>pin_memory=True</code> batch'i sabitlenmiş (page-locked) ana belleğe koyar; GPU'ya kopya hızlanır ve eşzamansız olabilir.</p>
+<p><strong>Soru 3.</strong> Küçük gradyanlar float16'nın alt sınırının (≈ 6×10⁻⁵ normal, 6×10⁻⁸ altnormal) altına düşüp sıfır olur. Kaybı <em>S</em> ile çarpmak gradyanları aralığa kaydırır; sonra float32'de <em>S</em>'ye bölünür.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: c)</strong> Python çekirdeği kuyruğa bırakıp hemen ilerler; GPU işi arkada sürer. Okumadan önce <code>torch.cuda.synchronize()</code> gerekir (ya da CUDA olayları). perf_counter her yerde doğrudur; yanlış olan, neyi ölçtüğüdür. İlk çağrı genellikle daha yavaştır, hızlı değil.</p>
+<p><strong>Soru 2: b)</strong> Amdahl: 1/((1 − 0,5) + 0,5/2) = 1/0,75 = 1,33. Hızlanan parça yalnız toplamın yarısıdır. 2 kat olması için bütün adım hızlanmalıdır. Ortalama almak yanlış bir modeldir. compile veri hattını yavaşlatmaz; sadece ona dokunmaz.</p>
+<p><strong>Soru 3: d)</strong> benchmark, her yeni yapılandırma için algoritmaları dener ve sonucu önbelleğe koyar. Şekil sürekli değişirse deneme maliyeti tekrar tekrar ödenir. Bayrak deterministik olmayan seçimler yapabilir; belge bunu uyarır. Bayrak bellek değil hız ayarıdır.</p>
+<p><strong>Soru 4: a)</strong> Derleme ilk çağrıda yapılır. Sonraki çağrılar derlenmiş koddan çalışır. Başarısız derleme hata ya da graf kırılması üretir, sessiz bir yavaşlama değil. Bellek yetersizliği ayrı bir hata olarak görünür. Kısa denemelerde derleme yatırımı geri dönmeyebilir (başa baş sayısı).</p>
+<p><strong>Soru 5: c)</strong> Biçim uyumsuzsa çekirdekler girdiyi katmanlar arasında kopyalayarak dönüştürebilir. Bu makinedeki ölçümde (bu model, bfloat16) yalnız birini çevirmek de aynı hızı verdi; yani "kazanç silinir" kesin değildir. Yine de ikisini birlikte çevirmek açık ve güvenlidir. Aynı ölçümde float32'de channels_last yaklaşık 4 kat yavaştı: açmadan önce ölç. Mantıksal şekil (N,C,H,W) kalır; yalnız bellek sırası değişir. <code>view</code> ile (N,H,W,C)'ye çevirmek şekli değiştirir ve sonraki katmanlar yanlış eksende çalışır; doğru araç <code>.to(memory_format=...)</code>'tır.</p>
+<h3>Konu 6: Çok GPU'lu eğitim: DDP</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Örnekler bağımsız ve aynı dağılımdan seçildiği için mini-batch gradyanının beklenen değeri tam batch gradyanına eşittir. Varyans 1/<em>B</em> ile azalır.</p>
+<p><strong>Soru 2.</strong> Batch boyutu <em>k</em> kat artarsa öğrenme oranı da <em>k</em> kat artırılır. Büyük öğrenme oranıyla başlangıçta eğitim kararsız olabilir; doğrusal warmup oranı küçükten hedefe kademeli çıkarır.</p>
+<p><strong>Soru 3.</strong> Ortalama ve varyans batch'ten tahmin edilir; birkaç örnekle tahmin gürültülüdür. Eğitimde gürültülü istatistik, çıkarımda hareketli ortalamalarla uyuşmaz.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: a)</strong> Düz ortalamada her sürecin ağırlığı 1/2'dir; bir sürecin içindeki örnek ağırlığı 1/(2<em>n</em>ᵣ) olur. Rank 1'deki örnekler (1/4) rank 0'dakilerden (1/12) üç kat ağırlık alır. Doğrusu Σ(<em>n</em>ᵣ/<em>N</em>)<em>g</em>ᵣ. Gradyan, kayıp toplamına göre doğrusaldır; eşit parçalarda ortalama doğrudur.</p>
+<p><strong>Soru 2: c)</strong> Sampler'ın karıştırma sırası tohuma ve epoch numarasına bağlıdır. set_epoch çağrılmazsa epoch sabit kalır ve sıra tekrarlanır (belge bunu açıkça söyler). Dolgu karıştırmadan bağımsızdır. Gradyan iletişimi sampler'dan bağımsızdır; kilitlenmez.</p>
+<p><strong>Soru 3: b)</strong> Küçük yerel batch'te ortalama ve varyans tahmini gürültülüdür. SyncBatchNorm istatistiği <em>Kb</em> örnekten hesaplar. Büyük yerel batch'te kazanç azdır ve her katmanda iletişim maliyeti vardır. Belgeye göre senkronizasyon yalnız eğitimdedir ve yalnız DDP ile çalışır.</p>
+<p><strong>Soru 4: d)</strong> <em>B</em>ₑₜₖᵢₙ = 32·8·4 = 1024. <em>η</em> = 0,1·1024/256 = 0,4. Yalnız GPU sayısıyla çarpmak biriktirmeyi unutmaktır. Bu bir başlangıç noktasıdır; warmup ile kullan ve gerekirse ayarla.</p>
+<p><strong>Soru 5: b)</strong> DataParallel tek süreçli ve çok iş parçacıklıdır; GIL, her iterasyonda model kopyalama ve girdi/çıktı dağıtımı yavaşlatır. DDP gradyanları all-reduce ile ortalar (iletişim vardır) ve kovalı yapı sayesinde geri geçişle örtüşür. DDP sayı türünü ya da batch'i kendiliğinden değiştirmez.</p>
+<h3>Konu 7: Deney takibi ve yeniden üretilebilirlik</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Model <code>state_dict</code>'i, eniyileyici durumu, çizelge durumu ve epoch numarası. Eniyileyici ve çizelge olmadan eğitime kaldığı yerden devam edilemez (ör. Adam momentleri kaybolur).</p>
+<p><strong>Soru 2.</strong> Karıştırma sırası tohuma ve epoch numarasına bağlıdır. Çağrılmazsa her epoch aynı sırayla gelir.</p>
+<p><strong>Soru 3.</strong> cuDNN her yeni girdi yapılandırması için algoritmaları dener ve en hızlısını seçer. Seçim zamanlamaya bağlıdır ve koşudan koşuya değişebilir; farklı algoritma farklı sayısal sonuç verebilir. PyTorch ayar rehberi bu otomatik seçimin deterministik olmayabileceğini belirtir.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: d)</strong> Atomik toplama gibi işlemlerde iş parçacıklarının sırası çalıştırmadan çalıştırmaya değişebilir; kayan noktalı toplama birleşmeli olmadığı için son bitler farklı çıkar. Deterministik mod bu işlemlerin deterministik karşılıklarını seçer. <code>manual_seed</code> CPU ve CUDA üreteçlerini tohumlar; tohum silinmez; ağırlık seçimi tohumla kurulur.</p>
+<p><strong>Soru 2: a)</strong> Ortalama farkı 0,3; standart sapmalar 0,3 düzeyinde. Bu örtüşme, farkın tohum gürültüsü olabileceğini gösterir. Daha çok tohum ya da eşleştirilmiş karşılaştırma gerekir. Standart sapma büyüklüğü hangi yöntemin iyi olduğunu söylemez. Ortalama ve sapma birlikte yorumlanır; imkânsız değildir.</p>
+<p><strong>Soru 3: c)</strong> generator, karıştırma sırasını ve işçilere dağıtılan base_seed'i sabitler. worker_init_fn, işçi içinde NumPy ve random gibi kütüphanelere tohum verir. Amaç tekrar edilebilirliktir; hız ya da bellek ayarı değildir. İşçilerin <em>farklı</em> tohum alması istenir (aynı olması aynı artırmaları üretir).</p>
+<p><strong>Soru 4: b)</strong> Belgeye göre deterministik işlemler genellikle daha yavaştır ve karşılığı olmayan işlem RuntimeError fırlatır. Sürümler ve platformlar arasında tekrar garanti edilmez. DataLoader için ayrıca worker_init_fn ve generator gerekir.</p>
+<p><strong>Soru 5: d)</strong> Karşılaştırmada bütçe ve ayar çabası eşit olmalıdır. A'nın 50 denemesi B'nin 3 denemesinden daha iyi bir öğrenme oranı bulmuş olabilir; fark yöntemden değil ayardan gelir. Tohum sayısını artırmak ayar eşitsizliğini gidermez.</p>
+<h2>Ders özeti</h2>
+<ul><li>Tensör, depo üzerine bir bakıştır: şekil, adım ve ofset. Transpoze ve dilimleme veriyi kopyalamaz; adres = <em>o</em> + Σ <em>i</em>ⱼ<em>s</em>ⱼ. Autograd her ileri geçişte graf kurar; gradyanlar yapraklarda birikir ve yerinde işlem sürüm sayacını artırır.</li><li>nn.Module yalnız parametre, buffer ve alt modül olarak kaydedilenleri tanır. DataLoader indeksleri karıştırır; epoch kaybı batch boyutlarıyla ağırlıklı ortalanır (4, 4, 2 boyutlarında 2,2). Kontrol noktası model, eniyileyici, çizelge ve epoch'u saklar.</li><li>Eğitim sessizce bozulur; her belirtiyi bir sayıya bağla. <em>C</em> sınıflı problemde başlangıç kaybı ln <em>C</em> olmalıdır (<em>C</em> = 5 için 1,6094). Önce tek batch'i ezberlet, sonra düzenlileştir, en son ayarla.</li><li>float16'da en büyük sayı 65504'tür; 1 + 10⁻⁴ yine 1 kalır. Kayıp ölçekleme küçük gradyanı aralığa taşır, ana ağırlıklar float32 kalır. bfloat16'nın üs alanı float32 ile aynıdır, bu yüzden ölçekleme gerekmez.</li><li>Önce ölç, sonra hızlandır: Amdahl'a göre en büyük pay en çok kazandırır. Ölçümde ısınma, tekrar ve sapma kullan. torch.compile derleme süresini ister; 300 adımlık deneme değmez, 100 000 adımlık eğitim değer.</li><li>DDP'de her GPU modelin tam kopyasını tutar ve gradyanlar ortalanır; sonuç tek büyük batch ile aynıdır. Etkin batch <em>B</em> = <em>b</em>·<em>K</em>·<em>a</em> olur (32·4·2 = 256); doğrusal ölçekleme ile <em>η</em> = 0,4 başlangıç noktası verir.</li><li>Yeniden üretilebilirlik için bütün rastgelelik kaynaklarını sabitle ve yapılandırmayı kaydet. Tek koşu bir örnektir; çok tohumla ortalama ± standart sapma raporla (91,2 ± 0,35, <em>n</em> = 5). Karşılaştırmada bütçe ve ayar çabası eşit olmalıdır.</li></ul>
+<h2>Gezinme</h2>
+<ul><li>Önceki ders: Derin Öğrenme 3.5 — Genelleme (yakında)</li><li>Sonraki ders: yok</li><li>Aşama dizini: <a href="https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html">Derin Öğrenme 3 — Derin öğrenme çekirdeği: dizin</a></li><li>Kod (depo): <a href="https://github.com/rose-omer/ml-yol-haritasi">https://github.com/rose-omer/ml-yol-haritasi</a></li></ul>
+<h2>Kaynaklar</h2>
+<p>Kaynak 1: <a href="http://blog.ezyang.com/2019/05/pytorch-internals/">PyTorch internals (ezyang)</a> — Konu 1: tensör, depo, adım, dispatch bölümleri ve kısa bir autograd bölümü (sürüm sayacını anlatmaz); bu dersin 1. ve 6. bölümü. Konu 5: tensör, adım ve bellek düzeni arka planı.</p>
+<p>Kaynak 2: <a href="https://dlsyscourse.org/">CMU 10-414/714 Deep Learning Systems</a> — Konu 1: otomatik türev ve hesap grafı dersleri (tensör düzeni ve autograd tasarımı).</p>
+<p>Kaynak 3: <a href="https://github.com/karpathy/micrograd">micrograd (Karpathy)</a> — Konu 1: Ders 3.2'nin motoruyla karşılaştır: aynı fikir, skaler düzeyde.</p>
+<p>Kaynak 4: <a href="https://d2l.ai/">Dive into Deep Learning</a> — Konu 2: PyTorch sürümünde 5. bölüm "Computation" (adres yolu <code>chapter_builders-guide</code>; eski adı "Builders' Guide"): katmanlar ve modüller, parametre yönetimi, dosya okuma ve yazma; ve her bölümdeki eğitim döngüleri.</p>
+<p>Kaynak 5: <a href="https://karpathy.ai/zero-to-hero.html">Neural Networks: Zero to Hero (Karpathy)</a> — Konu 2: makemore videolarındaki eğitim döngüsü ve BatchNorm bölümü; döngünün elle yazılmış hâli. Konu 3: ilklendirme ve izleme dersleri.</p>
+<p>Kaynak 6: <a href="http://karpathy.github.io/2019/04/25/recipe/">A Recipe for Training Neural Networks (Karpathy)</a> — Konu 3: tamamı; ders bu sırayı izler. Konu 7: tohumu sabitleme ve basit başlangıç.</p>
+<p>Kaynak 7: <a href="https://github.com/google-research/tuning_playbook">Deep Learning Tuning Playbook</a> — Konu 3: deney yürütme ve ayar bölümleri. Konu 4: eğitim kararlılığı notları. Konu 7: deney yürütme, ayar çabası ve karşılaştırma.</p>
+<p>Kaynak 8: <a href="https://docs.pytorch.org/docs/2.15/amp.html">PyTorch belgesi: torch.amp</a> — Konu 4: autocast ve GradScaler, işlem listeleri.</p>
+<p>Kaynak 9: <a href="https://docs.pytorch.org/docs/2.15/notes/amp_examples.html">PyTorch belgesi: Automatic Mixed Precision examples</a> — Konu 4: kırpma ve biriktirme örnekleri.</p>
+<p>Kaynak 10: <a href="https://docs.pytorch.org/tutorials/intermediate/torch_compile_tutorial.html">Introduction to torch.compile</a> — Konu 5: tamamı; graf kırılması ve zaman ölçümü bölümleri.</p>
+<p>Kaynak 11: <a href="https://docs.pytorch.org/docs/2.15/generated/torch.compile.html">torch.compile API belgesi</a> — Konu 5: <code>mode</code>, <code>dynamic</code>, <code>fullgraph</code> parametreleri.</p>
+<p>Kaynak 12: <a href="https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html">Performance Tuning Guide</a> — Konu 5: cudnn.benchmark, channels_last, pin_memory, zero_grad.</p>
+<p>Kaynak 13: <a href="https://docs.pytorch.org/tutorials/recipes/recipes/profiler_recipe.html">Profiler tarifi</a> — Konu 5: <code>torch.profiler</code> kullanımı.</p>
+<p>Kaynak 14: <a href="https://docs.pytorch.org/tutorials/intermediate/ddp_tutorial.html">Getting Started with Distributed Data Parallel</a> — Konu 6: tamamı; kurulum, kontrol noktası ve torchrun bölümleri.</p>
+<p>Kaynak 15: <a href="https://docs.pytorch.org/docs/2.15/generated/torch.nn.parallel.DistributedDataParallel.html">DistributedDataParallel belgesi</a> — Konu 6: kova, <code>no_sync</code>, <code>find_unused_parameters</code>.</p>
+<p>Kaynak 16: <a href="https://docs.pytorch.org/docs/2.15/elastic/run.html">torchrun belgesi</a> — Konu 6: ortam değişkenleri ve kullanım.</p>
+<p>Kaynak 17: <a href="https://docs.pytorch.org/docs/2.15/data.html">torch.utils.data belgesi</a> — Konu 6: <code>DistributedSampler</code> ve <code>set_epoch</code>. Konu 7: işçi tohumlama, <code>generator</code>.</p>
+<p>Kaynak 18: <a href="https://docs.pytorch.org/docs/2.15/generated/torch.nn.SyncBatchNorm.html">SyncBatchNorm belgesi</a> — Konu 6: dönüşüm ve kısıtlar.</p>
+<p>Kaynak 19: <a href="https://docs.pytorch.org/docs/2.15/notes/randomness.html">PyTorch notu: Reproducibility</a> — Konu 7: tohumlar, deterministik algoritmalar, DataLoader.</p>
+<p>Kaynak 20: <a href="https://docs.pytorch.org/docs/2.15/generated/torch.use_deterministic_algorithms.html">torch.use_deterministic_algorithms</a> — Konu 7: <code>warn_only</code>, bedel.</p>
+<p>Takıldığın adımı yorumlara yaz; ders numarasını ve adımı belirt.</p>
+</body>
+</html>

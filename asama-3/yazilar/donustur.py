@@ -615,11 +615,15 @@ class Ders:
         self.cnt = Counter()
         self.bolumler = []          # (id, h2_tokens, bloklar)
         main = find_all(self.dom, "main")[0]
+        # bölüm dışındaki kutular (ör. başlıktan sonraki "Not" kutusu) ilk gövde bölümünün başına girer
+        ust = [k for k in main.kids if isinstance(k, Node) and k.tag == "div" and "kutu" in k.cls()]
         for sec in [k for k in main.kids if isinstance(k, Node) and k.tag == "section"]:
             sid = sec.a.get("id", "")
             h2 = [k for k in sec.kids if isinstance(k, Node) and k.tag == "h2"][0]
             rest = [k for k in sec.kids if k is not h2]
-            self.bolumler.append((sid, strip_ends(inl(h2.kids)), self.bolum_bloklari(sid, rest)))
+            bl = self.bolum_bloklari(sid, rest)
+            if ust and sid not in ("hatirla", "sinav", "kaynak"): bl = self.bloklar(ust) + bl; ust = []
+            self.bolumler.append((sid, strip_ends(inl(h2.kids)), bl))
         self._kodlar = []
         for sid, h2, bl in self.bolumler: self.adlandir(bl, h2)
         self.gist_adlandir()
@@ -736,7 +740,16 @@ class Ders:
                     steps = [{"t": strip_ends(inl(x.kids)), "raw": ser(x.kids)} for x in items]
                     out.append({"k": "adim", "steps": steps, "mat": any("\\(" in s["raw"] or "\\[" in s["raw"] for s in steps)})
                 else:
-                    out.append({"k": "list", "ord": tg == "ol", "items": [strip_ends(inl(x.kids)) for x in items]})
+                    grup = []
+                    for x in items:
+                        if "\\[" not in ser(x.kids):
+                            grup.append(strip_ends(inl(x.kids))); continue
+                        # maddenin içindeki ayrı satır formül: madde metni, formül görseli, devam paragrafı
+                        bl = self.bloklar(x.kids)
+                        if bl and bl[0]["k"] == "p": grup.append(bl.pop(0)["t"])
+                        if grup: out.append({"k": "list", "ord": tg == "ol", "items": grup}); grup = []
+                        out += bl
+                    if grup: out.append({"k": "list", "ord": tg == "ol", "items": grup})
             elif tg == "table":
                 out.append(self.tablo(k))
             elif tg == "figure":
@@ -1409,7 +1422,7 @@ def gorselleri_uret(d, cikti, man=None, yedek=None):
                 kayit(b["dosya"], "tablo", tex=[h[1] for h in (b["head"] or [])] + [c[1] for r in b["rows"] for c in r], boyut=[w, h])
             elif k == "turetme":
                 w, h = u.render(b["dosya"], kart_govde(b), math=True)
-                tex = [s["raw"] for s in b["steps"]]; disp = 0
+                tex = [s["raw"] for s in b["steps"]]; disp = sum(len(re.findall(r"(?<!\\)\\\[", s["raw"])) for s in b["steps"])
                 if b["sonuc"]:
                     for x in b["sonuc"]["bloklar"]:
                         tex.append(x["tex"] if x["k"] == "formul" else x.get("raw", "")); disp += x["k"] == "formul"
@@ -1562,6 +1575,12 @@ def sayilar(s):
     return Counter(SAYI.findall(s))
 
 
+def gorsel_tex_sayilari(kayit, tx):
+    """Görsel kaydındaki metnin sayıları: formülde düz TeX (\"<\" işareti etiket sayılmaz); kart ve tabloda HTML (önce etiketler atılır, sonra &lt; çözülür)."""
+    if kayit.get("tur") == "formul": return sayilar(html.unescape(tx))
+    return sayilar(html.unescape(re.sub(r"<[^>]+>", " ", tx)))
+
+
 def denetle(yol):
     d = yukle_ders(yol); cikti = cikti_klasoru(d)
     dosyalar = sorted([f for f in os.listdir(cikti) if re.fullmatch(r"parca-\d+\.html", f)], key=lambda x: int(re.findall(r"\d+", x)[0]))
@@ -1583,7 +1602,7 @@ def denetle(yol):
     ders_hatirla = len(find_all(d.dom, "details"))
     ders_ali = len(find_all([s for s in find_all(d.dom, "section") if s.a.get("id") == "alistirma"][0], "li"))
     ders_kaynak = len(find_all([s for s in find_all(d.dom, "section") if s.a.get("id") == "kaynak"][0], "a"))
-    ders_display = len(re.findall(r"\\\[", re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)))
+    ders_display = len(re.findall(r"(?<!\\)\\\[", re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)))
     # sayılar: üst bilgi/gezinti hariç, svg ve pre ayrı
     ham = re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)
     ham = re.sub(r"<pre.*?</pre>", "", ham, flags=re.S)
@@ -1659,7 +1678,7 @@ def denetle(yol):
                         nm = os.path.basename(src)[:-4]
                         p_img[nm.split("-")[0]] += 1
                         if not os.path.exists(os.path.join(cikti, src.replace("/", os.sep))): eksik.append(f"PNG yok: {src}")
-                        for tx in man.get(nm, {}).get("tex", []): p_say.update(sayilar(re.sub(r"<[^>]+>", " ", html.unescape(tx))))
+                        for tx in man.get(nm, {}).get("tex", []): p_say.update(gorsel_tex_sayilari(man.get(nm, {}), tx))
                     elif x.tag == "p":
                         t = text_of(x)
                         if bolum == "Önce hatırla" and re.match(r"Soru \d+( \(Ders [^)]*\))?\.", t): p_hat += 1
@@ -2082,7 +2101,7 @@ def modul_denetle(kod):
                     if not nm.startswith(f"k{n}-"): eksik.append(f"{et}: başka konunun görseli: {nm}")
                     img[nm.split("-")[1]] += 1
                     if not os.path.exists(os.path.join(cikti, src.replace("/", os.sep))): eksik.append(f"PNG yok: {src}")
-                    for tx in man.get(nm, {}).get("tex", []): say.update(sayilar(re.sub(r"<[^>]+>", " ", html.unescape(tx))))
+                    for tx in man.get(nm, {}).get("tex", []): say.update(gorsel_tex_sayilari(man.get(nm, {}), tx))
                 elif x.tag == "li" and bolum == "Kendin yap": ali += 1
             if k.tag == "p":
                 if bolum == "Önce hatırla" and re.match(r"Soru \d+( \((Ders|Konu) [^)]*\))?\.", tt): hat += 1
@@ -2100,7 +2119,7 @@ def modul_denetle(kod):
         sec = {x.a.get("id"): x for x in find_all(d.dom, "section")}
         n_quiz = len(find_all(d.dom, "div", "quiz")); n_hat = len(find_all(d.dom, "details"))
         n_ali = len(find_all(sec["alistirma"], "li")) if "alistirma" in sec else 0
-        n_disp = len(re.findall(r"\\\[", re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)))
+        n_disp = len(re.findall(r"(?<!\\)\\\[", re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)))
         kart_disp = sum(v.get("disp", 0) for a_, v in man.items() if a_.startswith(f"k{n}-"))
         def kars(ad_, a, b):
             ok = a == b
