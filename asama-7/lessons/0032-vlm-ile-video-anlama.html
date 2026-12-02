@@ -1,0 +1,1169 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 32 — VLM ile video anlama</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0031-guncel-acik-vlmler-qwen-vl.html">← Güncel açık VLM'ler ve Qwen-VL ailesi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0033-mekanistik-yorumlanabilirlik.html">Mekanistik yorumlanabilirliğe giriş →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 8 · Ders 32 / 33</p>
+  <h1>VLM ile video anlama</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> videoyu kare dizisi olarak ele alır, üç örnekleme kuralını (düzgün, sabit FPS, sahne değişimi) yazarsın; token bütçesini \(T_v = \lceil k/2\rceil\cdot(H/28)(W/28)\) ile hesaplayıp bağlam ve KV belleğiyle karşılaştırırsın; iki karelik 3B yamayı, havuzlamayı ve token birleştirmeyi gerçek görsel token'larda ölçersin; Qwen2.5-VL'nin M-RoPE zaman kimliğini mutlak zamana nasıl hizaladığını ve Qwen3-VL'nin metin damgasını doğrularsın; bir video ölçütünün gerçekten zaman gerektirip gerektirmediğini kör ve tek kare tabanıyla sınarsın; uzun videoda pencere taraması ve kare sorgusuyla olay aratırsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0031): Qwen2.5-VL bir 252×336 görüntüyü kaç görsel token'a çevirir? Yama ve birleştirme adımlarını say.</summary>
+  <p>\(252/28 = 9\), \(336/28 = 12\). 14 piksellik yama ızgarası \(18\times24 = 432\); 2×2 birleştirme sonrası \(9\times12 = 108\) token. Görsel token sayısı görüntü boyutundan çıkar; sabit değildir.</p></details>
+  <details><summary>Soru 2 (Ders 0031): M-RoPE bir görüntü token'ına hangi \((t,h,w)\) kimliğini verir? Metin token'ına?</summary>
+  <p>Görüntüde \(t\) sabittir, \(h\) satırı, \(w\) sütunu sayar (Qwen2-VL §2.1). Metinde üç bileşen aynıdır; M-RoPE bu durumda 1B RoPE'ye eşdeğerdir. Her modalite, öncekinin en büyük kimliğinin bir fazlasından başlar.</p></details>
+  <details><summary>Soru 3 (Ders 0013): GQA'da KV önbellek token başına kaç bayt tutar?</summary>
+  <p>\(2\cdot L\cdot H_{kv}\cdot d_h\) eleman, eleman başına 2 bayt (bfloat16). Qwen2.5-VL-3B: \(2\cdot36\cdot2\cdot128\cdot2 = 36\,864\) bayt/token. Bu derste video token'larının belleği bu sayıyla çarpılır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Bir görüntü yüzlerce token eder. Bir video, görüntülerin zamanla çarpımıdır. Üç sorun çıkar:</p>
+  <ul>
+    <li><strong>Bütçe.</strong> 10 dakikalık video, 2 FPS'te 1200 kare eder. Kare başına 256 token ile 300 binin üstünde token çıkar; bağlam 32 768'dir. Videoyu <em>seçerek</em> ya da <em>sıkıştırarak</em> sığdırmak gerekir.</li>
+    <li><strong>Zaman.</strong> Kareler sıralı gelir; sıra ve süre bilgisi konum kimliğinden gelir. Kimlik kare sayısına bağlıysa, 1 FPS ile 4 FPS'te aynı olay farklı görünür. Model "ne zaman" sorusuna güvenle cevap veremez.</li>
+    <li><strong>Ölçüt geçerliliği.</strong> Video ölçütlerinin birçok sorusu tek karedeki bir nesneyle ya da metin önselleriyle çözülür. Doğruluk yükselse bile modelin zamanı anladığı sonucu çıkmaz. Kör (görüntüsüz) ve tek kare taban çizgisi olmadan ölçütü okuma.</li>
+  </ul>
+  <p>Bu ders, kod içinde çalışan bir 3B modelle (4-bit) bu üç soruyu ölçer. Sonuçlar küçük ve sentetik bir test setindedir; sınırları "Çıktıyı okumak" bölümünde yazılıdır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Video, \(f\) kare/saniyelik bir \(N\) kare dizisidir; \(i\). karenin zamanı \(t_i = i/f\). VLM bu diziyi görüntü token'ları olarak okur. Üç kol vardır:</p>
+  <p>Ön koşul: Ders 0031 (Qwen2-VL ve Qwen2.5-VL). Video kodlayıcılarını (VideoMAE, V-JEPA 2) Aşama 5, Ders 0035 anlatır; çözme ve kare hattı Aşama 8, Ders 0024-0025'tedir. Burada kodlayıcı hazır alınır, kare seçimi ve token bütçesi ölçülür.</p>
+  <ul>
+    <li><strong>Hangi kareleri al?</strong> Düzgün, sabit FPS ya da sahne değişimine göre. Çok az kare olayı kaçırır; çok kare bütçeyi aşar.</li>
+    <li><strong>Karelerden kaç token çıkar?</strong> İki kare tek 3B yamada birleşir (token yarıya iner). Havuzlama ve komşu token birleştirme ek tasarruf verir.</li>
+    <li><strong>Zamanı modele nasıl söyle?</strong> Qwen2-VL: kare sayacı. Qwen2.5-VL: mutlak zamana hizalı M-RoPE kimliği. Qwen3-VL: metin olarak yazılmış damga (<code>&lt;1.2 seconds&gt;</code>).</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 700 230" role="img" aria-label="Video hattı: video, örnekleme, 3B yama, görü kodlayıcı ve 2x2 birleştirme, dil modeli; örnek sayılarla">
+<defs><marker id="ok32a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="6" y="40" width="94" height="62" rx="6"/><text x="53" y="62" text-anchor="middle">video</text><text class="kucuk soluk" x="53" y="78" text-anchor="middle">N = 795 kare</text><text class="kucuk soluk" x="53" y="92" text-anchor="middle">f = 10 FPS</text>
+<path class="cizgi" d="M100,71 L122,71" marker-end="url(#ok32a)"/>
+<rect class="zemin3" x="122" y="40" width="104" height="62" rx="6"/><text x="174" y="60" text-anchor="middle">örnekleme</text><text class="kucuk soluk" x="174" y="76" text-anchor="middle">k kare, k çift</text><text class="kucuk soluk" x="174" y="90" text-anchor="middle">252×336</text>
+<path class="cizgi" d="M226,71 L248,71" marker-end="url(#ok32a)"/>
+<rect class="zemin3" x="248" y="40" width="104" height="62" rx="6"/><text x="300" y="60" text-anchor="middle">3B yama</text><text class="kucuk soluk" x="300" y="76" text-anchor="middle">2 kare × 14 × 14</text><text class="kucuk soluk" x="300" y="90" text-anchor="middle">⌈k/2⌉ ızgara</text>
+<path class="cizgi" d="M352,71 L374,71" marker-end="url(#ok32a)"/>
+<rect class="zemin1" x="374" y="40" width="104" height="62" rx="6"/><text x="426" y="60" text-anchor="middle">ViT + 2×2</text><text class="kucuk soluk" x="426" y="76" text-anchor="middle">ızgara başına</text><text class="kucuk soluk" x="426" y="90" text-anchor="middle">9 × 12 = 108</text>
+<path class="cizgi" d="M478,71 L500,71" marker-end="url(#ok32a)"/>
+<rect class="zemin2" x="500" y="40" width="192" height="62" rx="6"/><text x="596" y="60" text-anchor="middle">LLM (Qwen2.5-3B)</text><text class="kucuk soluk" x="596" y="76" text-anchor="middle">M-RoPE (t, h, w)</text><text class="kucuk soluk" x="596" y="90" text-anchor="middle">t = zamana hizalı kimlik</text>
+<text class="kucuk" x="6" y="140">Örnek: k = 8 → 4 ızgara × 108 = 432 video token'ı (+25 metin/özel token = 457, çıktıda doğrulandı).</text>
+<text class="kucuk" x="6" y="162">Örnek: k = 128 → 64 ızgara × 108 = 6912 (+25 = 6937 token); KV 0,256 GB.</text>
+<text class="kucuk soluk" x="6" y="192">Sarı: dönüşüm. Mavi: görü kodlayıcı. Turuncu: dil modeli.</text>
+<text class="kucuk soluk" x="6" y="210">Bütçe kolları: k (örnekleme), çözünürlük (H, W), zamansal birleştirme (2), havuzlama.</text>
+</svg>
+<figcaption>Şekil 1. Video hattı (Qwen2-VL §2.1 "Unified Image and Video Understanding"; Qwen2.5-VL §2.1.2). İki ardışık kare tek ızgaraya girer; token sayısı kare sayısının yarısı kadar ızgara ile belirlenir.</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 700 250" role="img" aria-label="Zaman kimliği: 1, 2 ve 4 FPS için ızgara zaman kimlikleri; kimlik saniyenin iki katıdır">
+<text class="kucuk" x="6" y="18">Qwen2.5-VL zaman kimliği (tokens_per_second = 2): kimlik = 2 × (ızgaranın ilk karesinin saniyesi)</text>
+<line class="cizgi" x1="60" y1="60" x2="680" y2="60"/><line class="cizgi" x1="60" y1="120" x2="680" y2="120"/><line class="cizgi" x1="60" y1="180" x2="680" y2="180"/>
+<text class="kucuk" x="6" y="64">1 FPS</text><text class="kucuk" x="6" y="124">2 FPS</text><text class="kucuk" x="6" y="184">4 FPS</text>
+<circle class="zemin1" cx="60" cy="60" r="6"/><circle class="zemin1" cx="200" cy="60" r="6"/><circle class="zemin1" cx="340" cy="60" r="6"/><circle class="zemin1" cx="480" cy="60" r="6"/>
+<text class="kucuk" x="60" y="46" text-anchor="middle">0</text><text class="kucuk" x="200" y="46" text-anchor="middle">4</text><text class="kucuk" x="340" y="46" text-anchor="middle">8</text><text class="kucuk" x="480" y="46" text-anchor="middle">12</text>
+<circle class="zemin2" cx="60" cy="120" r="6"/><circle class="zemin2" cx="130" cy="120" r="6"/><circle class="zemin2" cx="200" cy="120" r="6"/><circle class="zemin2" cx="270" cy="120" r="6"/><circle class="zemin2" cx="340" cy="120" r="6"/><circle class="zemin2" cx="410" cy="120" r="6"/><circle class="zemin2" cx="480" cy="120" r="6"/>
+<text class="kucuk" x="60" y="106" text-anchor="middle">0</text><text class="kucuk" x="130" y="106" text-anchor="middle">2</text><text class="kucuk" x="200" y="106" text-anchor="middle">4</text><text class="kucuk" x="270" y="106" text-anchor="middle">6</text><text class="kucuk" x="340" y="106" text-anchor="middle">8</text><text class="kucuk" x="410" y="106" text-anchor="middle">10</text><text class="kucuk" x="480" y="106" text-anchor="middle">12</text>
+<circle class="zemin3" cx="60" cy="180" r="6"/><circle class="zemin3" cx="95" cy="180" r="6"/><circle class="zemin3" cx="130" cy="180" r="6"/><circle class="zemin3" cx="165" cy="180" r="6"/><circle class="zemin3" cx="200" cy="180" r="6"/><circle class="zemin3" cx="235" cy="180" r="6"/><circle class="zemin3" cx="270" cy="180" r="6"/><circle class="zemin3" cx="305" cy="180" r="6"/><circle class="zemin3" cx="340" cy="180" r="6"/><circle class="zemin3" cx="375" cy="180" r="6"/><circle class="zemin3" cx="410" cy="180" r="6"/><circle class="zemin3" cx="445" cy="180" r="6"/><circle class="zemin3" cx="480" cy="180" r="6"/>
+<text class="kucuk" x="60" y="166" text-anchor="middle">0</text><text class="kucuk" x="200" y="166" text-anchor="middle">4</text><text class="kucuk" x="340" y="166" text-anchor="middle">8</text><text class="kucuk" x="480" y="166" text-anchor="middle">12</text>
+<text class="kucuk" x="60" y="208" text-anchor="middle">0 s</text><text class="kucuk" x="200" y="208" text-anchor="middle">2 s</text><text class="kucuk" x="340" y="208" text-anchor="middle">4 s</text><text class="kucuk" x="480" y="208" text-anchor="middle">6 s</text>
+<text class="kucuk soluk" x="6" y="236">Üç satır da aynı saniyeye aynı kimliği verir: 2 s → 4, 4 s → 8, 6 s → 12 (çıktı, Bölüm 4b). Qwen2-VL'de kimlik ızgara sayacı olurdu.</text>
+</svg>
+<figcaption>Şekil 2. Zamana hizalı M-RoPE kimliği (Qwen2.5-VL §2.1.3, Şekil 1). FPS değişince noktalar sıklaşır; kimlik-saniye oranı sabit kalır. Model kimlik farkından süreyi okur.</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 700 200" role="img" aria-label="Uzun video hattı: 10 saniyelik pencerelerde evet/hayır taraması, aday pencerede kare sorgusu, olay aralığı">
+<defs><marker id="ok32c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="6" y="30" width="120" height="56" rx="6"/><text x="66" y="54" text-anchor="middle">79,5 s video</text><text class="kucuk soluk" x="66" y="72" text-anchor="middle">795 kare, 10 FPS</text>
+<path class="cizgi" d="M126,58 L150,58" marker-end="url(#ok32c)"/>
+<rect class="zemin3" x="150" y="30" width="150" height="56" rx="6"/><text x="225" y="50" text-anchor="middle">pencere taraması</text><text class="kucuk soluk" x="225" y="66" text-anchor="middle">8 pencere × 10 kare</text><text class="kucuk soluk" x="225" y="80" text-anchor="middle">"var mı?" evet/hayır</text>
+<path class="cizgi" d="M300,58 L324,58" marker-end="url(#ok32c)"/>
+<rect class="zemin1" x="324" y="30" width="150" height="56" rx="6"/><text x="399" y="50" text-anchor="middle">aday pencere</text><text class="kucuk soluk" x="399" y="66" text-anchor="middle">[50, 60) s</text><text class="kucuk soluk" x="399" y="80" text-anchor="middle">20 kare (0,5 s adım)</text>
+<path class="cizgi" d="M474,58 L498,58" marker-end="url(#ok32c)"/>
+<rect class="zemin2" x="498" y="30" width="194" height="56" rx="6"/><text x="595" y="50" text-anchor="middle">kare sorgusu</text><text class="kucuk soluk" x="595" y="66" text-anchor="middle">her kare ayrı: "var mı?"</text><text class="kucuk soluk" x="595" y="80" text-anchor="middle">ilk-son evet → [52, 57] s</text>
+<text class="kucuk" x="6" y="124">Çıktı: 20 kareden 10'u evet → aralık [52,0, 57,0] s, IoU 1,000.</text>
+<text class="kucuk" x="6" y="146">Doğrudan "ne zaman?" cevabı: '13.6 - 18.9' → IoU 0,000. Tek geçiş: '13.0 - 18.0' → IoU 0,000.</text>
+<text class="kucuk soluk" x="6" y="176">Hat 7,8 s, tek geçiş 1,7 s sürdü: bu modelde hız doğruluğu satın almadı.</text>
+</svg>
+<figcaption>Şekil 3. Gözetim videosunda olay arama hattı (Bölüm 8 çıktısı). Önce ucuz yerel eleme, sonra yalnız adayda kare düzeyinde sorgu.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Video ve zaman damgası (kod: bölüm 1)</h3>
+  <p>\(N\) kare, \(f\) FPS: süre \(D = N/f\); \(i\). karenin (0 tabanlı) zamanı \(t_i = i/f\). Kod: <code>vtest.avi</code>, \(N = 795\), \(f = 10\), \(D = 79{,}5\) s; PyAV (FFmpeg) ve OpenCV aynı 795 kareyi verir, ortalama piksel farkı 0. Video çözme uzun videoda darboğazdır (Qwen2-VL'nin eğitim altyapısı bölümü, çözme darboğazını anar); bu yüzden sonraki adımlar <em>çözmeden önce</em> hangi karelerin gerektiğini seçer.</p>
+
+  <h3>2. Üç örnekleme kuralı</h3>
+  <p><strong>Düzgün (k kare).</strong> Diziyi \(k\) eşit parçaya böl, her parçanın orta karesini al:</p>
+  \[ i_j = \left\lfloor \frac{(j + \tfrac12)\,N}{k} \right\rfloor,\quad j = 0,\dots,k-1. \]
+  <p>Aralık \(N/k\) karedir; olay süresi bu aralıktan kısaysa kaçabilir.</p>
+  <p><strong>Sabit FPS (\(f_s\)).</strong> Adım \(a = f/f_s\) kare; \(m = \lfloor N f_s / f\rfloor\) kare alınır, \(i_j = \lfloor j\,a\rfloor\). 3B yama iki kare ister; kare sayısı çift olmalıdır (kod çifte kırpar). Tek sayıda kare verilirse işlemci son kareyi tekrarlar (k = 9 → 5 ızgara).</p>
+  <p><strong>Sahne değişimi.</strong> Her karenin renk histogramı \(h_t\) (HSV, 30×32 kutu, toplamı 1). Ardışık fark (toplam değişim uzaklığı):</p>
+  \[ d_t = \tfrac12\sum_b |h_t(b) - h_{t-1}(b)| \in [0, 1]. \]
+  <p>\(d_t > \tau\) ise yeni sahne başlar (burada \(\tau = 0{,}4\)); her sahneden bir anahtar kare alınır. Aynı histogramda \(d = 0\), ayrık histogramda \(d = 1\).</p>
+
+  <h3>3. Token bütçesi (Qwen2-VL §2.1; Qwen2.5-VL §2.1.2; kod: <code>video_token_sayisi</code>)</h3>
+  <p>Ardışık iki kare bir <em>zamansal yama</em> oluşturur (3B evrişim, derinlik 2; Qwen2-VL §2.1 "Unified Image and Video Understanding"). Yama kenarı \(p = 14\), birleştirme \(m = 2\), zamansal birleştirme 2. \(k\) kare, \(H\times W\) (28'in katı):</p>
+  \[ g_t = \lceil k/2\rceil,\qquad T_v = g_t\cdot\frac{H}{pm}\cdot\frac{W}{pm} = \lceil k/2\rceil\cdot\frac{H}{28}\cdot\frac{W}{28}. \]
+  <p>Dizinin toplam uzunluğu \(T = T_v + T_{\text{metin}}\); <code>&lt;|vision_start|&gt;</code>, <code>&lt;|vision_end|&gt;</code>, sistem istemi ve soru birlikte bu çalışmada 25 token tutar (ölçüldü: 133 = 108 + 25). Bağlam sınırı \(C\) için koşul \(T \le C\). Üç kol: \(k\) küçült, \((H,W)\) küçült, ya da toplamı sınırla. Qwen2-VL eğitimde video başına 16 384 token sınırı koyar (§2.1); Qwen2.5-VL değerlendirmede en çok 768 kare ve 24 576 token kullanır (video ölçütleri bölümü). Kare başına 64 token (224×224) için \(384\cdot64 = 24\,576\): iki sınır aynı kareye denk gelir.</p>
+  <p><strong>KV belleği.</strong> GQA ile token başına \(b = 2\cdot L\cdot H_{kv}\cdot d_h\cdot 2\) bayt; 3B: \(L = 36\), \(H_{kv} = 2\), \(d_h = 128\) → \(b = 36\,864\) bayt. \(T\) token için \(\text{KV} = T\,b\). 24 576 token: \(905\,969\,664\) bayt \(= 0{,}844\) GiB.</p>
+  <p><strong>Dikkatin karesel terimi ne zaman baskın olur?</strong> Token başına parametre FLOP'u \(2N\); nedensel dikkatin token başına FLOP'u yaklaşık \(2MdT\) (\(M\) katman, \(d\) gizli boyut; ortalama bağlam \(T/2\), skor ve değer toplama için \(2\times2\)). Eşitlik \(N = M d T\) → \(T^\ast = N/(Md)\). Ölçülen \(N = 2{,}775\cdot10^9\), \(M = 36\), \(d = 2048\): \(T^\ast = 37\,632\). Bu uzunluğun altında ön doldurma süresi büyük ölçüde \(T\) ile doğrusaldır (Bölüm 7 ölçümü bunu doğrular).</p>
+
+  <h3>4. Zamansal sıkıştırma: 3B yama (kod: bölüm 3a)</h3>
+  <p>Görü kodlayıcının yama gömmesi bir 3B evrişimdir: ölçülen çekirdek şekli \((1280, 3, 2, 14, 14)\). \(x_0, x_1\) iki karenin \(3\times14\times14\) yamaları, \(W_0, W_1\) çekirdeğin iki zaman dilimi ise:</p>
+  \[ y = W_0 x_0 + W_1 x_1 \quad(\text{bir ızgara vektörü}). \]
+  <p>Görüntü iki özdeş kare olarak girer (\(x_0 = x_1 = x\)): \(y = (W_0 + W_1)x\), yani 2B evrişimdir. Kod bunu doğrular: göreli fark \(5{,}48\cdot10^{-7}\) (float32 yuvarlama). Video için \(x_0 \ne x_1\): \(y = \tfrac12(W_0+W_1)(x_0+x_1) + \tfrac12(W_0-W_1)(x_0-x_1)\); model iki kare arasındaki farkı \(W_0 - W_1\) ile okuyabilir. Ölçülen \(\|W_0 - W_1\|/\|W_0 + W_1\| = 0{,}026\): fark kanalı küçük ama sıfır değil. Sonuç: \(k\) kare \(\lceil k/2\rceil\) ızgara olur; token ve görü kodlayıcı maliyeti yarıya iner.</p>
+
+  <h3>5. Havuzlama ve token birleştirme (kod: bölüm 3b)</h3>
+  <p>Ek tasarruf için iki yol. <strong>Havuzlama:</strong> her ızgarada \(2\times2\) ortalama; \(g_h\times g_w\) ızgara \(\lceil g_h/2\rceil\lceil g_w/2\rceil\) olur. 9×12 için \(5\times6 = 30\) (tavan yuvarlama); 16 ızgara için \(16\cdot30 = 480\) (1728'den). <strong>Token birleştirme:</strong> aynı konumda komşu ızgara token'ları için</p>
+  \[ \cos(z_{j,r,c}, z_{j-1,r,c}) = \frac{z_{j,r,c}\cdot z_{j-1,r,c}}{\|z_{j,r,c}\|\,\|z_{j-1,r,c}\|} > 0{,}9 \]
+  <p>ise token atılır (hareketsiz bölge). Kalan token sayısı içeriğe bağlıdır: statik kamerada çok, kesmeli videoda az atılır. Bu derste ikisi de gerçek görsel token'larla ölçülür; modeli bu azaltmayla çalıştırmadık, yalnız ne kadar yedek olduğu ölçüldü.</p>
+
+  <h3>6. LLaVA-Video: SlowFast görsel token dağıtımı (kavram)</h3>
+  <p>Kavram: aynı bütçeyi eşit dağıtmak yerine iki akışa böl. <em>Yavaş</em> akış az kare alır, kare başına çok token verir (ayrıntı). <em>Hızlı</em> akış çok kare alır, kare başına az token verir (havuzlanmış; hareket). \(n_s\) yavaş kare, \(p_s\) token; \(n_f\) hızlı kare, \(p_f\) token ise</p>
+  \[ T_v = n_s\,p_s + n_f\,p_f \le B. \]
+  <p>Örnek (bu dersin kendi sayıları, makaleden değil): \(B = 4096\); yavaş \(n_s = 8,\ p_s = 256\) → 2048; hızlı \(n_f = 64,\ p_f = 32\) → 2048; toplam 4096. Aynı bütçeyle tek tip dağıtım \(4096/256 = 16\) kare verir; SlowFast 72 kare görür. LLaVA-Video makalesi (LLaVA-Video-178K sentetik video talimat verisi, SlowFast) bu derste okunan kaynak metinler arasında yok; yukarısı yalnız kavramdır, makale sayıları doğrulanmadı.</p>
+
+  <h3>7. Mutlak zamana hizalı M-RoPE (Qwen2.5-VL §2.1.2-2.1.3; kod: bölüm 4b)</h3>
+  <p>Qwen2-VL'de video için zamansal kimlik her kareyle artar (§2.1); Qwen2.5-VL bunun kare sayısına bağlı kalmasını sorun sayar (§2.1.3) ve kimliği saniyeye hizalar. Uygulama: ızgara \(j\) (iki kare), \(t_j = 2j/f\) saniyede başlar (\(f\): örnekleme hızı). <code>tokens_per_second</code> \(= s_0 = 2\):</p>
+  \[ \text{id}_t(j) = \left\lfloor j\cdot2\cdot s_0 / f\right\rfloor = \lfloor s_0\,t_j \rfloor,\qquad t_j = 2j / f. \]
+  <p>Kimlik farkı \(\Delta\text{id} = s_0\Delta t\) olduğundan, RoPE'nin göreli konum özelliği (Ders 0005) gereği dikkat puanı <em>saniye farkına</em> bağlıdır: açı \((n-m)\theta_i = s_0\,\Delta t\,\theta_i\). 1, 2 ve 4 FPS'te aynı iki olay aynı kimlik farkına sahiptir; model olayın hızını ve süresini kimlik aralıklarından öğrenir (§2.1.2: modelin zamanın temposunu kimlik aralıklarından anlaması). Ölçüm: 1 FPS → \([0,4,8,12]\), 2 FPS → \([0,2,4,6,\dots]\), 4 FPS → \([0,1,2,3,\dots]\); kimlik/\(s_0\) = ızgaranın ilk karesinin saniyesi. Tamsayıya yuvarlama hatası en çok \(1/s_0 = 0{,}5\) s'dir.</p>
+  <p><strong>FPS verilmezse:</strong> işlemci \(f = 24\) varsayar; \(\text{id}_t(j) = \lfloor 4j/24\rfloor = \lfloor j/6\rfloor\) → \([0,0,0,0,0,0,1,1]\). Zaman bozulur (Hata 1).</p>
+
+  <h3>8. Zaman aralığı yerelleştirme çıktısı ve ölçüsü</h3>
+  <p>Model cevabı "başlangıç, bitiş" saniyeleri olarak yazar; Qwen2.5-VL'nin video yerelleştirme verisi saniye tabanlı ve saat-dakika-saniye-kare (hmsf) biçimli damgalar içerir (§2.2.1 "Video Data"). Ölçüt: kesişim/birleşim,</p>
+  \[ \text{IoU}([a,b],[c,d]) = \frac{I}{(b-a) + (d-c) - I},\qquad I = \max(0,\ \min(b,d) - \max(a,c)), \]
+  <p>ve mIoU, örneklerin IoU ortalamasıdır. Qwen2.5-VL-72B, Charades-STA'da mIoU 50,9 bildirir (video ölçütleri bölümü). Taban çizgileri modelsizdir: bütün klibi vermek ya da klibin ortasına sabit 3 s koymak.</p>
+
+  <h3>9. Qwen3-VL: metin tabanlı zaman damgası (kod: bölüm 4a)</h3>
+  <p>Qwen3-VL zamanı konum kimliğine değil <em>metne</em> yazar: her zamansal ızgaranın görsel token'larından önce <code>&lt;t seconds&gt;</code> yazılır. \(t\), ızgaradaki iki karenin zamanlarının ortalamasıdır:</p>
+  \[ t_g = \tfrac12\left(\frac{i_{2g}}{f_s} + \frac{i_{2g+1}}{f_s}\right). \]
+  <p>2 FPS örneklemde \(t_0 = (0 + 0{,}5)/2 = 0{,}25\), \(t_1 = 1{,}25\); damga tek ondalıkla yazıldığından <code>&lt;0.2 seconds&gt;</code>, <code>&lt;1.2 seconds&gt;</code> görünür (0,25 ve 1,25 ikilik gösterimde tamdır ve çifte doğru yuvarlanır; kod <code>transformers</code> ile aynı çıktıyı verir). Bu ayrıntı <code>transformers</code> uygulamasından doğrulandı; Qwen3-VL makalesi bu derste okunan kaynak metinler arasında değil. Maliyet: damga başına 6–9 metin token'ı (ölçüldü: <code>&lt;0.2 seconds&gt;</code> 6, <code>&lt;12.5 seconds&gt;</code> 7, <code>&lt;1234.5 seconds&gt;</code> 9). 384 ızgarada \(\approx 384\cdot7 = 2688\) token; bu 24 576'nın %10,9'u eder. Karşılığında zaman, dil modelinin yazı yeteneğiyle doğrudan okunur; ek konum kimliği gerekmez.</p>
+
+  <h3>10. Uzun video stratejileri</h3>
+  <ul>
+    <li><strong>Kayan pencere.</strong> Süre \(D\), pencere \(w\) s, adım \(s\): \(\lceil (D - w)/s\rceil + 1\) pencere. Her pencere ayrı ön doldurma. Toplam maliyet \(\approx\) pencere sayısı \(\times\ c(T_w)\); \(T_w\) küçük olduğundan karesel terim yok, ama pencereler arası bağlam taşınmaz.</li>
+    <li><strong>Önce kare altyazısı, sonra özetleme.</strong> Her kare (ya da pencere) için kısa metin üret; metinleri LLM'e ver. Görsel ayrıntı kaybolur, ama metin uzun bağlama sığar.</li>
+    <li><strong>Geri getirme ile kare seçimi.</strong> Soru ve kare gömmelerini (SigLIP, Ders 0028) karşılaştır; en benzer \(m\) kareyi VLM'e ver. Bölüm 8 bu fikrin evet/hayır sürümünü kullanır: pencere → aday → kare.</li>
+  </ul>
+
+  <h3>11. Ölçütler ve ölçüt geçerliliği</h3>
+  <p><strong>Video-MME</strong> (kısa videodan saatliğe; Qwen2-VL Tablo 4, altyazısız/altyazılı: 72B 71,2/77,8; 7B 63,3/69,0; 2B 55,6/60,4). <strong>MVBench</strong> (Tablo 4: 72B 73,6; 7B 67,0; 2B 63,2). İkisinin tasarımı bu derste okunan metinlerde ayrıntılı değildir; yalnız Qwen tablolarındaki sayılar anılır. Geçerlilik sınaması bizim ölçümümüzdür: soru türü \(\tau\) için</p>
+  \[ \Delta_\tau = \text{acc}_\tau(k{=}16) - \text{acc}_\tau(\text{tek kare}). \]
+  <p>\(\Delta_\tau \approx 0\) ise o tür zamana bakmıyordur. Kör taban, şanstan yüksek çıkabilir: 4 seçenekli soruda şans 0,25'tir, ama anahtarda en sık harf 13/32 ise "hep o harfi söyle" 0,406 verir. Doğru taban, şans ile bu sabit-cevap önselinin büyüğüdür. \(n = 8\) soruluk bir türde standart hata \(\sqrt{p(1-p)/8}\), \(p = 0{,}5\) için 0,177'dir; küçük farklar gürültüdür.</p>
+
+  <h3>12. Ön doldurma gecikmesi ve bellek</h3>
+  <p>\(T \ll T^\ast\) iken ön doldurma süresi \(\approx a + c\,T\). Ölçülen \(c\) (k ≥ 16 uyumu) çalıştırmadan çalıştırmaya 0,31 ile 0,35 ms/token arasında oynadı (GPU paylaşımı). Bellek artışı: son çalıştırmada 1,322 GB / 6937 token \(\approx 0{,}19\) MB/token. KV tek başına 36 864 B/token \(= 0{,}037\) MB/token; geri kalanı ara etkinleşmelerdir.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>A. Düzgün örnekleme (\(N = 795\), \(k = 8\))</h3>
+  <p>\(N/k = 99{,}375\). \(j = 0\): \(0{,}5\cdot99{,}375 = 49{,}69 \to 49\), \(t = 4{,}9\) s. \(j = 1\): \(1{,}5\cdot99{,}375 = 149{,}06 \to 149\), 14,9 s. \(j = 2\): \(248{,}44 \to 248\), 24,8 s. \(j = 7\): \(7{,}5\cdot99{,}375 = 745{,}31 \to 745\), 74,5 s. Kod: [49, 149, 248, 347, 447, 546, 645, 745]. Aralık \(\approx 9{,}9\) s: 5 saniyelik bir olay iki örnek arasına düşebilir.</p>
+  <h3>B. Sabit FPS (\(f = 10\), \(f_s = 2\))</h3>
+  <p>\(a = 5\); \(m = \lfloor 795\cdot2/10\rfloor = 159\); \(i_j = 5j\): 0, 5, 10, 15, …, 790. Çifte kırpınca 158 kare. <code>transformers</code> <code>sample_frames(fps=2)</code> de 158 kare verir; son indeksi 789'dur (benim kuralım kırpılmış 158 karede 785 verir; HF'nin indeks kuralını bu derste türetmedim, fark \(\le 0{,}4\) s).</p>
+  <h3>C. Sahne değişimi (250 karelik montaj)</h3>
+  <p>Montaj: vtest 0–99, babun görüntüsünde kayan kırpma 50 kare (100–149), vtest 400–499. Gerçek kesmeler 100 ve 150. Sahne içi en büyük \(d = 0{,}048\); kesmelerde \(d = 0{,}822\) ve \(0{,}866\); eşik 0,4: kesmeler tam [100, 150] bulunur. Sahne başına anahtar kare [0, 100, 150] (3 kare). Düzgün \(k = 3\): \(\lfloor0{,}5\cdot250/3\rfloor = 41\), \(\lfloor1{,}5\cdot83{,}33\rfloor = 125\), \(\lfloor2{,}5\cdot83{,}33\rfloor = 208\) → [41, 125, 208]: sahne sınırlarına duyarsız, hiçbiri sahne başı değil.</p>
+  <h3>D. Token ve bellek (252×336)</h3>
+  <p>\(k = 8\): \(\lceil8/2\rceil = 4\) ızgara; \(252/28 = 9\), \(336/28 = 12\) → 108 token/ızgara; \(T_v = 432\). Yama ızgarası \([4, 18, 24]\): \(4\cdot18\cdot24 = 1728\) yama, \(1728/4 = 432\). Dizi \(432 + 25 = 457\). KV: \(457\cdot36\,864 = 16\,846\,848\) B \(= 0{,}017\) GB (çıktı 0,017). \(k = 9\): \(\lceil9/2\rceil = 5\) → 540. \(k = 128\): 64 ızgara \(\cdot108 = 6912\); \(+25 = 6937\); KV \(6937\cdot36\,864 \approx 0{,}256\) GB.</p>
+  <h3>E. Bütçe tablosu (2 FPS, 768 kare tavanı, 32K bağlam)</h3>
+  <p>60 s: 120 kare. 448×448 → \(448/28 = 16\), \(16^2 = 256\)/ızgara; 60 ızgara → 15 360 (sığar). 224×224 → 64; 3840 (sığar). 600 s: 1200 kare tavana (768) iner; 448² → \(384\cdot256 = 98\,304\) (sığmaz); 224² → \(384\cdot64 = 24\,576\) (sığar). 3600 s: aynı 768 karelik tavan; saatte yalnız 768 kare (\(\approx 4{,}7\) s aralık) görülür. KV (24 576 token): \(0{,}844\) GiB.</p>
+  <h3>F. Zaman kimliği (2 FPS, 16 kare)</h3>
+  <p>8 ızgara; \(\text{id}(j) = \lfloor j\cdot2\cdot2/2\rfloor = 2j\): 0, 2, 4, 6, 8, 10, 12, 14. Saniye \(= 2j/2 = j\): ızgara \(j\) kare \(2j\) ve \(2j+1\) içerir; ilk karenin zamanı \(2j/2 = j\) s. 1 FPS (8 kare, 4 ızgara): \(\lfloor j\cdot4/1\rfloor = 4j\) → 0, 4, 8, 12 → 0, 2, 4, 6 s. Ölçülen en büyük zamansal kimlik: 27 (1 FPS), 29 (2 FPS), 30 (4 FPS); bunlar ofset 15 + son göreli kimlik (\(12\), \(14\), \(15\)). Videodan sonraki ilk metin token'ının konumu üç durumda da 28: <code>&lt;|vision_end|&gt;</code> 27'dir; metin \(h\)/\(w\) kapsamını izler (\(15 + 11 = 26\) en büyük sütun kimliği), ölçeklenmiş zaman kimliğini izlemez. Bu yüzden 4 FPS'te en büyük zaman kimliği (30) metin konumundan (28) büyüktür; bu gözlem uygulamanın davranışıdır, makaleden türetilmedi.</p>
+  <h3>G. Havuzlama ve birleştirme (vtest, 2 FPS)</h3>
+  <p>Kod, vtest'in ilk 16 saniyesinden 2 FPS ile 32 kare alır: 16 ızgara. Her ızgara \(9\times12 = 108\); \(16\cdot108 = 1728\). Havuz: \(16\cdot5\cdot6 = 480\). Birleştirme (\(\cos > 0{,}9\)): 15 komşu ızgara çifti \(\times\ 108\) konum = 1620 karşılaştırma; 1728 − 515 = 1213 token atıldı, 515 kaldı (%30). Montajda 965 (%56) kaldı: kesme komşu benzerliğini düşürür (medyan 0,873, %10'luk dilim 0,243; statik kamerada 0,980 ve 0,686).</p>
+  <h3>H. Sıra sorusu neden tek karede 0/8?</h3>
+  <p>"Hangi renkli kare önce görünür" sorusunda ilk kare \(t_1 \in [5, 30)\) karede başlar ve 10 kare sürer; ikincisi \(t_2 \in [45, 65)\). Tek kare 40. karedir (4,0 s): ilki en geç 39'da biter, ikincisi en erken 45'te başlar. Tek karede renkli kare yoktur; model sabit bir harf seçer ve 8/8 yanlış çıkar. 16 karede (0,5 s adım) iki kare de görünür: 7/8.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod</h2>
+  <p>Dosya: <code>asama-7/kod/0032_video_vlm.py</code>. Model: <code>Qwen/Qwen2.5-VL-3B-Instruct</code>; dil blokları 4-bit NF4, görü kodlayıcı ve <code>lm_head</code> bfloat16 (ağırlık 2,42 GB). Video: <code>asama-4/veri/opencv/vtest.avi</code> (768×576, 10 FPS, 795 kare; 252×336'ya küçültülür). Üretim açgözlü; tohum 32. Tek çalıştırma 2–3 dakika (GPU kilidi bekleme hariç); tepe ayrılan bellek 5,38 GB.</p>
+  <ul>
+    <li>Bölüm 1: PyAV ve OpenCV ile kare çıkarma; düzgün, sabit FPS, sahne değişimi (<code>duzgun_indeks</code>, <code>sabit_fps_indeks</code>, <code>sahne_farki</code>).</li>
+    <li>Bölüm 2: <code>video_token_sayisi</code>; her satırda formül, işlemcinin <code>video_grid_thw</code> çıktısıyla karşılaştırılır; bütçe tablosu; KV belleği.</li>
+    <li>Bölüm 3-4: 3B yama eşdeğerliği, havuzlama, birleştirme; Qwen3-VL damgası; Qwen2.5-VL zaman kimliği (HF <code>get_rope_index</code> ile birebir).</li>
+    <li>Bölüm 5: 32 soruluk sentetik test (sıra, yön, sayma, statik); kör, tek kare ve \(k \in \{2,4,8,16,32\}\).</li>
+    <li>Bölüm 6-8: zaman aralığı yerelleştirme (IoU, taban çizgileri); ön doldurma gecikmesi ve bellek; olay arama hattı.</li>
+    <li>Her bölüm <code>kontrol(...)</code> ile bir koşulu doğrular; koşul tutmazsa betik durur.</li>
+  </ul>
+<pre><code>"""Ders 0032 — VLM ile video anlama.
+
+Çalıştırma (depo kökünden, GPU kilidi ve bellek kapısıyla):
+    python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe asama-7/kod/0032_video_vlm.py &gt; asama-7/kod/cikti/0032_cikti.txt
+Model: Qwen/Qwen2.5-VL-3B-Instruct, dil kısmı 4-bit NF4, görü kodlayıcı bf16. Tepe bellek 6 GB altında.
+Video: asama-4/veri/opencv/vtest.avi (795 kare, 10 FPS, 768x576). Tohum sabit (32).
+Çıktı: kod/cikti/0032_cikti.txt ve 0032_*.png. "--yalniz-cpu" bayrağı model yüklenmeden önce durur (1, 2, 4a).
+"""
+import math
+import platform
+import re
+import sys
+import time
+import warnings
+from pathlib import Path
+
+import av
+import cv2
+import matplotlib
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import bitsandbytes  # noqa: E402
+import transformers  # noqa: E402
+from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration  # noqa: E402
+from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor  # noqa: E402
+from transformers.video_utils import VideoMetadata  # noqa: E402
+
+warnings.filterwarnings("ignore")
+transformers.logging.set_verbosity_error()
+
+KOK = Path(__file__).resolve().parents[2]
+VIDEO = KOK / "asama-4" / "veri" / "opencv" / "vtest.avi"
+BABUN = KOK / "asama-4" / "veri" / "opencv" / "baboon.jpg"
+CIKTI = Path(__file__).resolve().parent / "cikti"
+MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
+TOHUM = 32
+H, W = 252, 336          # 28'in katı: 9 x 12 birleşik token / ızgara
+VIDEO_TOKEN_ID = 151656  # &lt;|video_pad|&gt;
+
+
+def kontrol(ad, kosul, ayrinti=""):
+    """Doğrulama satırı yazar; koşul tutmazsa betiği durdurur."""
+    print(f"  [{'TAMAM' if kosul else 'HATA'}] {ad}{(' — ' + ayrinti) if ayrinti else ''}")
+    if not kosul:
+        sys.exit(1)
+
+
+def baslik(metin):
+    print(f"\n=== {metin} ===")
+
+
+# ---------------------------------------------------------------------------
+# 1. Kare çıkarma ve örnekleme
+# ---------------------------------------------------------------------------
+def pyav_oku(yol, boyut=(W, H)):
+    """FFmpeg (PyAV) ile bütün kareleri çözer; küçültülmüş RGB kare ve zaman damgası döndürür."""
+    kareler, zaman = [], []
+    with av.open(str(yol)) as kap:
+        akis = kap.streams.video[0]
+        fps = float(akis.average_rate)
+        for kare in kap.decode(akis):
+            rgb = kare.to_ndarray(format="rgb24")
+            kareler.append(cv2.resize(rgb, boyut, interpolation=cv2.INTER_AREA))
+            zaman.append(float(kare.pts * akis.time_base))
+    return np.stack(kareler), np.array(zaman), fps
+
+
+def iki_okuyucu_karsilastir(yol):
+    """PyAV ve OpenCV'yi aynı anda kare kare okur; kare sayısını ve piksel farkını döndürür."""
+    kap = av.open(str(yol))
+    cap = cv2.VideoCapture(str(yol))
+    n, en_fark = 0, 0.0
+    for kare in kap.decode(video=0):
+        ok, bgr = cap.read()
+        if not ok:
+            break
+        a = kare.to_ndarray(format="rgb24").astype(np.int16)
+        b = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.int16)
+        en_fark = max(en_fark, float(np.abs(a - b).mean()))
+        n += 1
+    kalan = 0
+    while cap.read()[0]:
+        kalan += 1
+    fps_cv = cap.get(cv2.CAP_PROP_FPS)
+    cap.release()
+    kap.close()
+    return n, kalan, en_fark, fps_cv
+
+
+def duzgun_indeks(n, k):
+    """Düzgün örnekleme: n kareyi k eşit parçaya böl, her parçanın orta karesini al."""
+    return np.floor((np.arange(k) + 0.5) * n / k).astype(int)
+
+
+def sabit_fps_indeks(n, f, fs):
+    """Sabit FPS örnekleme: f FPS'lik videodan fs FPS ile kare al (ilk kare 0)."""
+    adim = f / fs
+    m = int(math.floor(n / adim))
+    return np.floor(np.arange(m) * adim).astype(int)
+
+
+def histogram(kare):
+    hsv = cv2.cvtColor(kare, cv2.COLOR_RGB2HSV)
+    h = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256]).ravel()
+    return h / h.sum()
+
+
+def sahne_farki(kareler):
+    """Ardışık kareler arasında histogram toplam değişim uzaklığı: d_t = 1/2 * sum |h_t - h_{t-1}|."""
+    hs = [histogram(k) for k in kareler]
+    return np.array([0.0] + [0.5 * np.abs(hs[t] - hs[t - 1]).sum() for t in range(1, len(hs))])
+
+
+def montaj(kareler):
+    """Bilinen kesme noktalı test videosu: vtest 0-99, babun görüntüsünde kayan kırpma 50 kare, vtest 400-499."""
+    babun = cv2.cvtColor(cv2.imread(str(BABUN)), cv2.COLOR_BGR2RGB)
+    orta = []
+    for i in range(50):
+        x = 20 + 2 * i
+        orta.append(cv2.resize(babun[60:60 + 300, x:x + 400], (W, H), interpolation=cv2.INTER_AREA))
+    return np.concatenate([kareler[0:100], np.stack(orta), kareler[400:500]]), [100, 150]
+
+
+# ---------------------------------------------------------------------------
+# 2. Token bütçesi
+# ---------------------------------------------------------------------------
+def video_token_sayisi(k, h, w, yama=14, birlestir=2, zaman=2):
+    """Qwen2/2.5-VL: k kare, h x w (28'in katı) -&gt; LLM'e giren video token sayısı (özel token'lar hariç)."""
+    gt = math.ceil(k / zaman)
+    return gt * (h // (yama * birlestir)) * (w // (yama * birlestir))
+
+
+def butce_tablosu():
+    print("  süre(s)  FPS  kare  çözünürlük  token/ızgara  video token  32K'ya sığar mı")
+    for sure in (60, 600, 3600):
+        for (h, w) in ((448, 448), (224, 224)):
+            k = min(768, int(sure * 2))
+            k -= k % 2
+            n = video_token_sayisi(k, h, w)
+            print(f"  {sure:7d}  {2:3d}  {k:4d}  {h}x{w}     {(h // 28) * (w // 28):5d}      {n:9d}   "
+                  f"{'evet' if n &lt;= 32768 else 'hayır'}")
+
+
+# ---------------------------------------------------------------------------
+# 4. Zaman kimlikleri
+# ---------------------------------------------------------------------------
+def qwen25_zaman_kimligi(gt, saniye_izgara, tps=2):
+    """Qwen2.5-VL: ızgara j'nin zaman kimliği = floor(j * tps * saniye_izgara) (video başlangıcına göre)."""
+    return np.floor(np.arange(gt) * tps * saniye_izgara + 1e-9).astype(int)
+
+
+def qwen3_damga(indeksler, fps, birlestir=2):
+    """Qwen3-VL metin damgası: her iki karelik grubun ilk ve son karesinin zaman ortalaması."""
+    t = [i / fps for i in indeksler]
+    return [(t[i] + t[i + birlestir - 1]) / 2 for i in range(0, len(t), birlestir)]
+
+
+# ---------------------------------------------------------------------------
+# 5-8. Model yardımcıları
+# ---------------------------------------------------------------------------
+def model_yukle():
+    nic = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                             bnb_4bit_compute_dtype=torch.bfloat16, llm_int8_skip_modules=["visual", "lm_head"])
+    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        MODEL, quantization_config=nic, dtype=torch.bfloat16, device_map="cuda:0", attn_implementation="sdpa")
+    model.eval()
+    islemci = AutoProcessor.from_pretrained(MODEL)
+    return model, islemci
+
+
+def girdi_kur(islemci, soru, video=None, fps=None, goruntu=None):
+    """Sohbet şablonu + video ya da görüntü. Video önceden örneklenmiş karelerdir; fps örnekleme hızıdır."""
+    icerik = []
+    if video is not None:
+        icerik.append({"type": "video"})
+    if goruntu is not None:
+        icerik.append({"type": "image"})
+    icerik.append({"type": "text", "text": soru})
+    metin = islemci.apply_chat_template([{"role": "user", "content": icerik}],
+                                        add_generation_prompt=True, tokenize=False)
+    ek = {}
+    if video is not None:
+        k = len(video)
+        ek.update(videos=[np.ascontiguousarray(video)], do_sample_frames=False, cap_pixels_per_frame=False,
+                  video_metadata=[VideoMetadata(total_num_frames=k, fps=fps, frames_indices=list(range(k)))])
+    if goruntu is not None:
+        ek["images"] = [goruntu]
+    return islemci(text=[metin], return_tensors="pt", **ek).to("cuda:0")
+
+
+@torch.no_grad()
+def uret(model, islemci, girdi, n):
+    cikti = model.generate(**girdi, max_new_tokens=n, do_sample=False)
+    return islemci.batch_decode(cikti[:, girdi["input_ids"].shape[1]:], skip_special_tokens=True)[0].strip()
+
+
+def harf(cevap):
+    m = re.search(r"\b([ABCD])\b", cevap)
+    return m.group(1) if m else (cevap[:1].upper() if cevap else "?")
+
+
+def iou(a, b):
+    ic = max(0.0, min(a[1], b[1]) - max(a[0], b[0]))
+    bir = (a[1] - a[0]) + (b[1] - b[0]) - ic
+    return ic / bir if bir &gt; 0 else 0.0
+
+
+def aralik_ayikla(cevap):
+    s = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", cevap)]
+    return (min(s[0], s[1]), max(s[0], s[1])) if len(s) &gt;= 2 else None
+
+
+RENK = {"red": (230, 30, 30), "blue": (30, 60, 230), "green": (30, 200, 30), "yellow": (240, 220, 20)}
+
+
+def kare_ciz(k, renk, x, y, a=44):
+    cv2.rectangle(k, (x, y), (x + a, y + a), RENK[renk], -1)
+
+
+def test_seti(kareler, rng):
+    """32 klip (8 s, 80 kare, 10 FPS): 4 soru türü x 8. Her klip vtest'ten rastgele bir kesit + çizim."""
+    klipler = []
+    secenek = {
+        "sira": "Which colored square appears first in the video? A) red B) blue C) green D) yellow",
+        "yon": "In which direction does the yellow circle move? A) left to right B) right to left "
+               "C) top to bottom D) bottom to top",
+        "sayi": "How many separate times does a green square appear in the video? A) 1 B) 2 C) 3 D) 4",
+        "statik": "What color is the rectangle in the top-left corner? A) red B) green C) blue D) yellow",
+    }
+    for tur in ("sira", "yon", "sayi", "statik"):
+        for i in range(8):
+            bas = int(rng.integers(0, len(kareler) - 80))
+            v = kareler[bas:bas + 80].copy()
+            if tur == "sira":
+                ilk = "red" if i % 2 == 0 else "blue"
+                ikinci = "blue" if ilk == "red" else "red"
+                t1 = int(rng.integers(5, 30))      # 0,5-3,0 s
+                t2 = int(rng.integers(45, 65))     # 4,5-6,5 s
+                for (t, r) in ((t1, ilk), (t2, ikinci)):
+                    x, y = int(rng.integers(20, W - 70)), int(rng.integers(20, H - 70))
+                    for j in range(t, t + 10):
+                        kare_ciz(v[j], r, x, y)
+                cevap = "A" if ilk == "red" else "B"
+            elif tur == "yon":
+                sag = i % 2 == 0
+                y = int(rng.integers(40, H - 40))
+                for j in range(80):
+                    x = 30 + int((W - 60) * j / 79)
+                    cv2.circle(v[j], (x if sag else W - x, y), 20, RENK["yellow"], -1)
+                cevap = "A" if sag else "B"
+            elif tur == "sayi":
+                n = [1, 2, 3][i % 3]
+                baslar = {1: [30], 2: [10, 50], 3: [5, 35, 65]}[n]
+                for t in baslar:
+                    t = t + int(rng.integers(0, 4))
+                    x, y = int(rng.integers(20, W - 70)), int(rng.integers(20, H - 70))
+                    for j in range(t, min(80, t + 8)):
+                        kare_ciz(v[j], "green", x, y)
+                cevap = "ABC"[n - 1]
+            else:
+                r = ["red", "green", "blue", "yellow"][i % 4]
+                for j in range(80):
+                    cv2.rectangle(v[j], (8, 8), (88, 68), RENK[r], -1)
+                cevap = "ABCD"[i % 4]
+            klipler.append({"tur": tur, "video": v, "soru": secenek[tur] + "\nAnswer with the option letter only.",
+                            "cevap": cevap})
+    return klipler
+
+
+def olay_klibi(kareler, rng):
+    """16 s (160 kare) klip; kırmızı kare [s, e] aralığında görünür (0,5 s adımlı)."""
+    bas = int(rng.integers(0, len(kareler) - 160))
+    v = kareler[bas:bas + 160].copy()
+    s = 0.5 * int(rng.integers(2, 20))          # 1,0-9,5 s
+    e = s + 0.5 * int(rng.integers(4, 11))      # 2-5 s sürer
+    x, y = int(rng.integers(20, W - 70)), int(rng.integers(20, H - 70))
+    for j in range(int(round(s * 10)), int(round(e * 10))):
+        kare_ciz(v[j], "red", x, y)
+    return v, (s, e)
+
+
+ZAMAN_SORUSU = ("Locate the time interval in which the red square is visible. "
+                "Answer with two numbers in seconds, start and end, e.g. '2.0 - 5.5'.")
+
+
+@torch.no_grad()
+def prefill_olc(model, girdi, tekrar=3):
+    """Görü kodlayıcı + dil modeli ön doldurma süresi (ms, medyan) ve tepe bellek artışı (GB)."""
+    sureler = []
+    taban = torch.cuda.memory_allocated()
+    tepe_guncelle()
+    torch.cuda.reset_peak_memory_stats()
+    for _ in range(tekrar):
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        model(**girdi, logits_to_keep=1, use_cache=True)
+        torch.cuda.synchronize()
+        sureler.append(1000 * (time.perf_counter() - t0))
+    tepe = (torch.cuda.max_memory_allocated() - taban) / 1e9
+    tepe_guncelle()
+    return float(np.median(sureler)), tepe
+
+
+TEPE = {"ayrilan": 0}
+
+
+def tepe_guncelle():
+    """Süreç boyunca PyTorch'un ayırdığı (reserved) en büyük belleği tutar; ölçüm sıfırlamalarından etkilenmez."""
+    TEPE["ayrilan"] = max(TEPE["ayrilan"], torch.cuda.max_memory_reserved())
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    torch.manual_seed(TOHUM)
+    rng = np.random.default_rng(TOHUM)
+    CIKTI.mkdir(exist_ok=True)
+    print(f"Python {platform.python_version()} | torch {torch.__version__} | transformers {transformers.__version__} | "
+          f"bitsandbytes {bitsandbytes.__version__} | av {av.__version__} | OpenCV {cv2.__version__}")
+    print(f"GPU: {torch.cuda.get_device_name(0)}")
+    t_bas = time.time()
+
+    # ------------------------------------------------------------------ 1
+    baslik("1. Kare çıkarma: FFmpeg (PyAV) ve OpenCV")
+    n_av, kalan_cv, fark, fps_cv = iki_okuyucu_karsilastir(VIDEO)
+    print(f"  PyAV kare: {n_av}, OpenCV fazladan kare: {kalan_cv}, en büyük ortalama piksel farkı: {fark:.3f}")
+    kontrol("iki okuyucu aynı sayıda kare verir", kalan_cv == 0 and n_av == 795, f"{n_av} kare")
+    kontrol("iki okuyucunun kareleri aynı (ortalama mutlak fark &lt; 1 gri düzey)", fark &lt; 1.0, f"{fark:.3f}")
+    kareler, zaman, fps = pyav_oku(VIDEO)
+    print(f"  FPS = {fps}, süre = {len(kareler) / fps:.1f} s, küçültülmüş kare {kareler.shape}")
+    kontrol("zaman damgası t_i = i / f", np.allclose(zaman, np.arange(len(zaman)) / fps), f"t_1 = {zaman[1]:.3f} s")
+
+    baslik("1b. Örnekleme: düzgün, sabit FPS, sahne değişimi")
+    i8 = duzgun_indeks(len(kareler), 8)
+    print(f"  düzgün k=8 indeks: {i8.tolist()}")
+    print(f"  zaman (s):         {[round(x, 1) for x in (i8 / fps).tolist()]}")
+    kontrol("düzgün indeks elle örnekle aynı", i8.tolist() == [49, 149, 248, 347, 447, 546, 645, 745])
+    i2 = sabit_fps_indeks(len(kareler), fps, 2)
+    cift = len(i2) - len(i2) % 2
+    isl = AutoProcessor.from_pretrained(MODEL)
+    hf_ind = isl.video_processor.sample_frames(metadata=VideoMetadata(total_num_frames=795, fps=10.0), fps=2)
+    print(f"  sabit 2 FPS: {len(i2)} kare (ilk {i2[:4].tolist()}, son {i2[-1]}), çift sayıya kırpılmış {cift}")
+    print(f"  transformers sample_frames(fps=2): {len(hf_ind)} kare, son indeks {int(hf_ind[-1])}")
+    kontrol("sabit FPS kare sayısı = floor(N * fs / f), çifte kırpılınca işlemciyle aynı",
+            len(i2) == 159 and cift == len(hf_ind) == 158)
+
+    mt, kesme = montaj(kareler)
+    d = sahne_farki(mt)
+    esik = 0.4
+    bulunan = [int(t) for t in np.where(d &gt; esik)[0]]
+    ic = np.delete(d, kesme + [0])
+    print(f"  montaj: {len(mt)} kare, gerçek kesme {kesme}, bulunan {bulunan}")
+    print(f"  sahne içi en büyük d = {ic.max():.3f}, kesmelerde d = {[round(float(d[t]), 3) for t in kesme]}, eşik {esik}")
+    kontrol("sahne değişimi kesmeleri tam bulur", bulunan == kesme)
+    anahtar = [0] + bulunan
+    print(f"  sahne başına anahtar kare: {anahtar} -&gt; 3 sahne, 3 kare (düzgün k=3 olsaydı: "
+          f"{duzgun_indeks(len(mt), 3).tolist()})")
+    fig, ax = plt.subplots(figsize=(8, 3))
+    ax.plot(d, lw=1.2, color="#1f77b4")
+    ax.axhline(esik, color="#d62728", ls="--", lw=1, label=f"eşik {esik}")
+    for t in kesme:
+        ax.axvline(t, color="#7f7f7f", ls=":", lw=1)
+    ax.set_xlabel("kare indeksi (10 FPS)")
+    ax.set_ylabel("histogram farkı d_t")
+    ax.set_title("Sahne değişimi: ardışık kare HSV histogram farkı")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0032_sahne_degisimi.png", dpi=120)
+    plt.close(fig)
+
+    # ------------------------------------------------------------------ 2
+    baslik("2. Token bütçesi hesaplayıcı")
+    for (k, h, w) in ((2, 252, 336), (8, 252, 336), (9, 252, 336), (16, 448, 448), (32, 224, 224), (6, 476, 840)):
+        v = rng.integers(0, 255, (k, h, w, 3), dtype=np.uint8)
+        metin = isl.apply_chat_template([{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": "?"}]}],
+                                        add_generation_prompt=True, tokenize=False)
+        o = isl(text=[metin], videos=[v], do_sample_frames=False, cap_pixels_per_frame=False, return_tensors="pt",
+                video_metadata=[VideoMetadata(total_num_frames=k, fps=2.0, frames_indices=list(range(k)))])
+        gercek = int((o["input_ids"] == VIDEO_TOKEN_ID).sum())
+        formul = video_token_sayisi(k, h, w)
+        print(f"  k={k:2d} {h}x{w}: ızgara {o['video_grid_thw'][0].tolist()}, formül {formul}, işlemci {gercek}")
+        kontrol(f"k={k} {h}x{w} formül = işlemci", formul == gercek)
+    butce_tablosu()
+    piksel = 24576 * 2 // 768 * 28 * 28
+    print(f"  768 kare ve 24576 token: ızgara başına {24576 * 2 // 768} token -&gt; en çok {piksel} piksel "
+          f"= {int(math.isqrt(piksel))}^2")
+    kontrol("768 kare / 24576 token sınırı 224x224 kareye denk", piksel == 224 * 224)
+    kv_token = 2 * 36 * 2 * 128 * 2
+    print(f"  KV önbellek (36 katman, 2 KV başlığı, d_h=128, bf16): {kv_token} bayt/token; "
+          f"24576 token -&gt; {24576 * kv_token / 2**30:.3f} GiB")
+
+    # ------------------------------------------------------------------ 4 (CPU kısmı)
+    baslik("4a. Qwen3-VL metin zaman damgası")
+    ind = sabit_fps_indeks(80, 10, 2)
+    bizim = qwen3_damga(ind.tolist(), 10.0)
+    onlarin = Qwen3VLProcessor._calculate_timestamps(None, ind.tolist(), 10.0, 2)
+    print(f"  8 s klip, 2 FPS, indeks {ind.tolist()}")
+    print("  " + "".join(f"&lt;{t:.1f} seconds&gt;" for t in bizim[:4]) + " ...")
+    kontrol("damga formülü transformers ile aynı", np.allclose(bizim, onlarin))
+    for damga in ("&lt;0.2 seconds&gt;", "&lt;12.5 seconds&gt;", "&lt;1234.5 seconds&gt;"):
+        print(f"  {damga!r}: {len(isl.tokenizer(damga)['input_ids'])} metin token'ı")
+
+    if "--yalniz-cpu" in sys.argv:
+        return
+    # ------------------------------------------------------------------ model
+    baslik("Model yükleme")
+    model, isl = model_yukle()
+    print(f"  ağırlık belleği: {torch.cuda.memory_allocated() / 1e9:.2f} GB "
+          f"(dil modeli 4-bit NF4, görü kodlayıcı bf16)")
+    cfg = model.config
+    kv_cfg = 2 * cfg.text_config.num_hidden_layers * cfg.text_config.num_key_value_heads * \
+        (cfg.text_config.hidden_size // cfg.text_config.num_attention_heads) * 2
+    kontrol("KV bayt/token yapılandırmadan aynı", kv_cfg == kv_token, f"{kv_cfg}")
+    tc = cfg.text_config
+    dh = tc.hidden_size // tc.num_attention_heads
+    katman = 2 * tc.hidden_size ** 2 + 2 * tc.hidden_size * tc.num_key_value_heads * dh + 3 * tc.hidden_size * tc.intermediate_size
+    n_dil = tc.num_hidden_layers * katman
+    n_gorsel = sum(p_.numel() for p_ in model.model.visual.parameters())
+    print(f"  dil modeli: M={tc.num_hidden_layers}, d={tc.hidden_size}, d_ff={tc.intermediate_size}, "
+          f"gömme dışı matris parametresi N = {n_dil / 1e9:.3f} milyar; görü kodlayıcı {n_gorsel / 1e6:.1f} milyon")
+    print(f"  2NT = 2MdT^2 eşitliği: T = N / (M d) = {n_dil / (tc.num_hidden_layers * tc.hidden_size):.0f} token")
+    tps = cfg.vision_config.tokens_per_second
+    print(f"  tokens_per_second = {tps}, temporal_patch_size = {cfg.vision_config.temporal_patch_size}")
+
+    # ------------------------------------------------------------------ 3
+    baslik("3a. Zamansal 3B yama: görüntü = iki özdeş kare")
+    Wp = model.model.visual.patch_embed.proj.weight.detach().float().cpu()   # (1280, 3, 2, 14, 14)
+    print(f"  patch_embed çekirdeği: {tuple(Wp.shape)}")
+    o = isl(text=[isl.apply_chat_template([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "?"}]}],
+                                          add_generation_prompt=True, tokenize=False)],
+            images=[kareler[100]], return_tensors="pt")
+    pv = o["pixel_values"].float().reshape(-1, 3, 2, 14, 14)
+    kontrol("işlemci görüntüyü iki özdeş kareye çoğaltır", float((pv[:, :, 0] - pv[:, :, 1]).abs().max()) == 0.0)
+    uc_b = pv.reshape(len(pv), -1) @ Wp.reshape(1280, -1).T
+    iki_b = pv[:, :, 0].reshape(len(pv), -1) @ (Wp[:, :, 0] + Wp[:, :, 1]).reshape(1280, -1).T
+    gor = (uc_b - iki_b).abs().max() / uc_b.abs().max()
+    oran = float((Wp[:, :, 0] - Wp[:, :, 1]).norm() / (Wp[:, :, 0] + Wp[:, :, 1]).norm())
+    print(f"  3B çarpım ile (W0+W1) 2B çarpım arasındaki göreli fark: {gor:.2e}")
+    print(f"  ||W0 - W1|| / ||W0 + W1|| = {oran:.3f} (iki zaman dilimi farklı ağırlık taşır)")
+    kontrol("3B yama, özdeş karelerde (W0+W1) ile 2B yamaya eşit", gor &lt; 1e-5)
+
+    baslik("3b. Havuzlama ve token birleştirme (gerçek görsel token'lar)")
+
+    @torch.no_grad()
+    def ozellik(video, fs):
+        g = girdi_kur(isl, "?", video=video, fps=fs)
+        z = model.model.get_video_features(g["pixel_values_videos"], g["video_grid_thw"]).pooler_output[0]
+        t, gh, gw = g["video_grid_thw"][0].tolist()
+        return z.float().reshape(t, gh // 2, gw // 2, -1)
+
+    sahneler = {"vtest (sabit kamera)": kareler[sabit_fps_indeks(160, 10, 2)],
+                "montaj (iki kesme)": mt[sabit_fps_indeks(len(mt), 10, 2)][:32]}
+    for ad, v in sahneler.items():
+        z = ozellik(v, 2.0)
+        t, gh, gw, dd = z.shape
+        hav = F.avg_pool2d(z.permute(0, 3, 1, 2), 2, ceil_mode=True)
+        cos = F.cosine_similarity(z[1:], z[:-1], dim=-1)          # (t-1, gh, gw)
+        esik_c = 0.9
+        tut = t * gh * gw - int((cos &gt; esik_c).sum())
+        print(f"  {ad}: {t} ızgara x {gh}x{gw} = {t * gh * gw} token; 2x2 havuz -&gt; "
+              f"{t * hav.shape[2] * hav.shape[3]} token")
+        print(f"     komşu ızgara kosinüs benzerliği: medyan {cos.median():.3f}, %10 {cos.quantile(0.1):.3f}; "
+              f"birleştirme (cos &gt; {esik_c}) sonrası {tut} token ({100 * tut / (t * gh * gw):.0f}%)")
+        if ad.startswith("vtest"):
+            kontrol("2x2 havuz token sayısı t * ceil(9/2) * ceil(12/2)", t * hav.shape[2] * hav.shape[3] == t * 5 * 6)
+
+    # ------------------------------------------------------------------ 4
+    baslik("4b. M-RoPE zaman kimliği mutlak zamana hizalı (Qwen2.5-VL)")
+    for fs in (1, 2, 4):
+        ind = sabit_fps_indeks(80, 10, fs)
+        g = girdi_kur(isl, "?", video=kareler[ind], fps=float(fs))
+        pos, _ = model.model.get_rope_index(g["input_ids"], g["mm_token_type_ids"],
+                                            video_grid_thw=g["video_grid_thw"],
+                                            second_per_grid_ts=g["second_per_grid_ts"])
+        maske = g["input_ids"][0] == VIDEO_TOKEN_ID
+        zt = pos[0, 0, maske].cpu().numpy()
+        bas0 = int(zt.min())
+        izgara = zt.reshape(int(g["video_grid_thw"][0, 0]), -1)[:, 0] - bas0
+        bizim = qwen25_zaman_kimligi(len(izgara), 2.0 / fs, tps)
+        sure = izgara / tps
+        print(f"  {fs} FPS: {len(ind)} kare, {len(izgara)} ızgara, saniye/ızgara {float(g['second_per_grid_ts'][0]):.1f}, "
+              f"zaman kimliği {izgara.tolist()[:6]}{' ...' if len(izgara) &gt; 6 else ''} -&gt; saniye {sure.tolist()[:6]}")
+        kontrol(f"{fs} FPS: kimlik = floor(j * tps * 2 / fps) ve kimlik / tps = ızgaranın ilk karesinin zamanı",
+                izgara.tolist() == bizim.tolist() and np.allclose(sure, ind[::2] / 10.0))
+        son = int(np.where(maske.cpu().numpy())[0].max())
+        print(f"     video token'larının en büyük zaman kimliği {int(zt.max())}; vision_end sonrası ilk metin "
+              f"konumu {pos[:, 0, son + 2].tolist()}")
+    ind = sabit_fps_indeks(80, 10, 2)
+    metin = isl.apply_chat_template([{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": "?"}]}],
+                                    add_generation_prompt=True, tokenize=False)
+    o = isl(text=[metin], videos=[kareler[ind]], do_sample_frames=False, cap_pixels_per_frame=False,
+            return_tensors="pt")
+    yanlis = qwen25_zaman_kimligi(int(o["video_grid_thw"][0, 0]), float(o["second_per_grid_ts"][0]), tps)
+    print(f"  metadata verilmezse: saniye/ızgara {float(o['second_per_grid_ts'][0]):.4f} "
+          f"(işlemci 24 FPS varsayar), zaman kimliği {yanlis.tolist()}")
+
+    # ------------------------------------------------------------------ 5
+    baslik("5. Kısa video soru-cevap: kör, tek kare, k kare")
+    klipler = test_seti(kareler, rng)
+    kayit = {}
+    ayarlar = ["kör", "tek kare"] + [f"k={k}" for k in (2, 4, 8, 16, 32)]
+    for ayar in ayarlar:
+        dogru = {"sira": 0, "yon": 0, "sayi": 0, "statik": 0}
+        cevaplar = []
+        for kl in klipler:
+            if ayar == "kör":
+                g = girdi_kur(isl, kl["soru"])
+            elif ayar == "tek kare":
+                g = girdi_kur(isl, kl["soru"], goruntu=kl["video"][40])
+            else:
+                k = int(ayar[2:])
+                g = girdi_kur(isl, kl["soru"], video=kl["video"][duzgun_indeks(80, k)], fps=k / 8.0)
+            c = harf(uret(model, isl, g, 4))
+            cevaplar.append(c)
+            dogru[kl["tur"]] += int(c == kl["cevap"])
+        kayit[ayar] = dogru
+        toplam = sum(dogru.values())
+        dag = {h: cevaplar.count(h) for h in "ABCD"}
+        print(f"  {ayar:8s}: sıra {dogru['sira']}/8, yön {dogru['yon']}/8, sayı {dogru['sayi']}/8, "
+              f"statik {dogru['statik']}/8 | toplam {toplam}/32 = {toplam / 32:.3f} | cevap dağılımı {dag}")
+    kor = sum(kayit["kör"].values()) / 32
+    zamanli = {t: kayit["k=16"][t] / 8 for t in kayit["k=16"]}
+    tek = {t: kayit["tek kare"][t] / 8 for t in kayit["tek kare"]}
+    print(f"  zaman payı (k=16 - tek kare): " +
+          ", ".join(f"{t} {zamanli[t] - tek[t]:+.3f}" for t in zamanli))
+    anahtar = [kl["cevap"] for kl in klipler]
+    sabit = max(anahtar.count(h) for h in "ABCD") / 32   # her soruya aynı harfi veren en iyi sabit cevap
+    print(f"  en iyi sabit cevap oranı (harf önsel dağılımı) = {sabit:.3f}")
+    kontrol("kör taban çizgisi sabit-cevap önselinin +0,05 payı içinde", kor &lt;= sabit + 0.05, f"{kor:.3f}")
+    kontrol("statik soru tek kareyle çözülür (&gt;= 7/8)", kayit["tek kare"]["statik"] &gt;= 7)
+    kontrol("zaman soruları (sıra + yön) tek karede şans düzeyinde kalır (&lt;= 10/16)",
+            kayit["tek kare"]["sira"] + kayit["tek kare"]["yon"] &lt;= 10)
+    kontrol("k=16'da sıra + yön doğruluğu tek kareden en az 4 soru yüksek",
+            kayit["k=16"]["sira"] + kayit["k=16"]["yon"] &gt;= kayit["tek kare"]["sira"] + kayit["tek kare"]["yon"] + 4)
+
+    # ------------------------------------------------------------------ 6
+    baslik("6. Zaman aralığı yerelleştirme (temporal grounding)")
+    olaylar = [olay_klibi(kareler, rng) for _ in range(8)]
+    miou = {}
+    n_ayrisan = 0
+    for fs in (1, 2, 4):
+        ious = []
+        for v, (s, e) in olaylar:
+            ind = sabit_fps_indeks(160, 10, fs)
+            g = girdi_kur(isl, ZAMAN_SORUSU, video=v[ind], fps=float(fs))
+            cevap = uret(model, isl, g, 24)
+            tah = aralik_ayikla(cevap)
+            if fs == 2:
+                n_ayrisan += int(tah is not None)
+            ious.append(iou(tah, (s, e)) if tah else 0.0)
+            if fs == 2:
+                print(f"    gerçek [{s:.1f}, {e:.1f}] s | cevap: {cevap!r} | IoU {ious[-1]:.3f}")
+        miou[fs] = float(np.mean(ious))
+        print(f"  {fs} FPS ({len(sabit_fps_indeks(160, 10, fs))} kare): mIoU = {miou[fs]:.3f}, "
+              f"IoU &gt;= 0.5 oranı {np.mean(np.array(ious) &gt;= 0.5):.3f}")
+    # Taban çizgileri: modelsiz sabit tahminler (bütün klip; klibin ortasında 3 s)
+    tum = float(np.mean([iou((0.0, 16.0), se) for _, se in olaylar]))
+    orta = float(np.mean([iou((6.5, 9.5), se) for _, se in olaylar]))
+    print(f"  taban çizgisi: bütün klip [0, 16] mIoU = {tum:.3f}; ortada 3 s [6,5, 9,5] mIoU = {orta:.3f}")
+    kontrol("zaman aralığı cevapları ayrıştırılabilir (en az 6/8 klip, 2 FPS)", n_ayrisan &gt;= 6, f"{n_ayrisan}/8")
+
+    # ------------------------------------------------------------------ 7
+    baslik("7. Ön doldurma (prefill) gecikmesi ve bellek, kare sayısına göre")
+    olcum = []
+    for k in (2, 4, 8, 16, 32, 64, 128):
+        ind = duzgun_indeks(len(kareler), k)
+        g = girdi_kur(isl, "Describe the video.", video=kareler[ind], fps=k / 79.5)
+        n_tok = int(g["input_ids"].shape[1])
+        ms, tepe = prefill_olc(model, g)
+        kv = n_tok * kv_token / 1e9
+        olcum.append((k, n_tok, ms, tepe, kv))
+        print(f"  k={k:3d}: dizi {n_tok:5d} token, prefill {ms:7.1f} ms, tepe bellek artışı {tepe:.3f} GB, "
+              f"KV önbellek (formül) {kv:.3f} GB")
+    tok = np.array([o_[1] for o_ in olcum], float)
+    ms_ = np.array([o_[2] for o_ in olcum])
+    egim = np.polyfit(tok[3:], ms_[3:], 1)[0]
+    print(f"  k &gt;= 16 doğrusal uyum: token başına {egim:.3f} ms")
+    kontrol("prefill süresi kare sayısıyla artar", all(ms_[i] &lt; ms_[i + 1] for i in range(2, len(ms_) - 1)))
+    tepe_guncelle()
+    kontrol("tepe ayrılan bellek 6 GB altında", TEPE["ayrilan"] / 1e9 &lt; 6.0, f"{TEPE['ayrilan'] / 1e9:.2f} GB")
+
+    # ------------------------------------------------------------------ 8
+    baslik("8. Gözetim videosunda olay arama hattı")
+    uzun = kareler.copy()
+    olay = (52.0, 57.0)
+    for j in range(520, 570):
+        kare_ciz(uzun[j], "red", 250, 170)
+    pencere = 100   # 10 s
+    adaylar, satirlar = [], []
+    t0 = time.perf_counter()
+    for bas in range(0, len(uzun), pencere):
+        parca = uzun[bas:bas + pencere]
+        ind = sabit_fps_indeks(len(parca), 10, 1)
+        ind = ind[:len(ind) - len(ind) % 2]
+        g = girdi_kur(isl, "Is there a red square anywhere in this video? Answer yes or no.",
+                      video=parca[ind], fps=1.0)
+        c = uret(model, isl, g, 3).lower()
+        evet = c.startswith("yes")
+        satirlar.append((bas / 10, (bas + len(parca)) / 10, evet))
+        print(f"  pencere [{bas / 10:5.1f}, {(bas + len(parca)) / 10:5.1f}] s: {len(ind)} kare -&gt; {c!r}")
+        if evet:
+            adaylar.append(bas)
+    tahminler, dogrudan = [], []
+    for bas in adaylar:
+        parca = uzun[bas:bas + pencere]
+        # (a) modelin doğrudan zaman aralığı cevabı (Bölüm 6'daki gibi)
+        ind = sabit_fps_indeks(len(parca), 10, 2)
+        g = girdi_kur(isl, ZAMAN_SORUSU, video=parca[ind], fps=2.0)
+        c = uret(model, isl, g, 24)
+        tah = aralik_ayikla(c)
+        if tah:
+            dogrudan.append((bas / 10 + tah[0], bas / 10 + tah[1]))
+        print(f"  aday [{bas / 10:.1f} s]: doğrudan cevap {c!r} -&gt; küresel {dogrudan[-1] if tah else None}")
+        # (b) kare düzeyinde sorgu: her 0,5 s'lik kareye "kırmızı kare var mı?" (geri getirme + kare seçimi)
+        evet_t = []
+        for j in ind:
+            g = girdi_kur(isl, "Is there a red square in this image? Answer yes or no.", goruntu=parca[j])
+            if uret(model, isl, g, 3).lower().startswith("yes"):
+                evet_t.append(bas / 10 + j / 10)
+        if evet_t:
+            tahminler.append((min(evet_t), max(evet_t) + 0.5))
+        print(f"  aday [{bas / 10:.1f} s]: kare sorgusu: {len(evet_t)}/{len(ind)} kare evet -&gt; aralık "
+              f"{tahminler[-1] if evet_t else None}")
+    t_hat = time.perf_counter() - t0
+    en_iyi = max((iou(t, olay) for t in tahminler), default=0.0)
+    iou_dog = max((iou(t, olay) for t in dogrudan), default=0.0)
+    print(f"  hat: {len(satirlar)} pencere + {len(adaylar)} aday x kare sorgusu, {t_hat:.1f} s, en iyi IoU {en_iyi:.3f} "
+          f"(doğrudan aralık cevabıyla IoU {iou_dog:.3f})")
+    t0 = time.perf_counter()
+    ind = sabit_fps_indeks(len(uzun), 10, 1)
+    ind = ind[:len(ind) - len(ind) % 2]
+    g = girdi_kur(isl, ZAMAN_SORUSU, video=uzun[ind], fps=1.0)
+    c = uret(model, isl, g, 24)
+    tek_tah = aralik_ayikla(c)
+    t_tek = time.perf_counter() - t0
+    print(f"  tek geçiş: {len(ind)} kare, {int(g['input_ids'].shape[1])} token, cevap {c!r}, "
+          f"IoU {iou(tek_tah, olay) if tek_tah else 0.0:.3f}, {t_tek:.1f} s")
+    kontrol("olay penceresi [50, 60] s adaylar arasında", 500 in adaylar)
+    kontrol("pencere + kare sorgusu hattının IoU'su &gt;= 0.6", en_iyi &gt;= 0.6, f"{en_iyi:.3f}")
+
+    # ------------------------------------------------------------------ şekiller
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    ks = [2, 4, 8, 16, 32]
+    renkler = {"sira": "#1f77b4", "yon": "#ff7f0e", "sayi": "#2ca02c", "statik": "#9467bd"}
+    adlar = {"sira": "sıra", "yon": "yön", "sayi": "sayma", "statik": "statik"}
+    for t, r in renkler.items():
+        ax[0].plot(ks, [kayit[f"k={k}"][t] / 8 for k in ks], "o-", color=r, label=adlar[t])
+        ax[0].scatter([1], [kayit["tek kare"][t] / 8], color=r, marker="s")
+    ax[0].axhline(kor, color="#7f7f7f", ls="--", lw=1, label="kör (toplam)")
+    ax[0].axhline(0.25, color="#bbbbbb", ls=":", lw=1, label="şans (4 seçenek)")
+    ax[0].set_xscale("log", base=2)
+    ax[0].set_xticks([1] + ks)
+    ax[0].set_xticklabels(["tek\nkare"] + [str(k) for k in ks])
+    ax[0].set_xlabel("kare sayısı k (8 s klip)")
+    ax[0].set_ylabel("doğruluk (8 soru)")
+    ax[0].set_ylim(-0.05, 1.05)
+    ax[0].legend(fontsize=8, loc="lower right")
+    ax[0].set_title("Soru türüne göre doğruluk")
+    ax[1].plot(tok, ms_, "o-", color="#1f77b4", label="prefill süresi (ms)")
+    ax[1].set_xlabel("dizi uzunluğu (token)")
+    ax[1].set_ylabel("ms")
+    ax2 = ax[1].twinx()
+    ax2.plot(tok, [o_[3] for o_ in olcum], "s--", color="#d62728", label="tepe bellek artışı (GB)")
+    ax2.set_ylabel("GB")
+    for o_ in olcum:
+        ax[1].annotate(f"k={o_[0]}", (o_[1], o_[2]), fontsize=7, xytext=(3, -10), textcoords="offset points")
+    ax[1].set_title("Prefill gecikmesi ve bellek")
+    h1, l1 = ax[1].get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax[1].legend(h1 + h2, l1 + l2, fontsize=8, loc="upper left")
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0032_dogruluk_gecikme.png", dpi=120)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(9, 2.6))
+    for (a, b, evet) in satirlar:
+        ax.barh(1, b - a, left=a, color="#2ca02c" if evet else "#dddddd", edgecolor="white")
+    ax.barh(0.4, olay[1] - olay[0], left=olay[0], height=0.3, color="#d62728", label="gerçek olay")
+    for t in tahminler:
+        ax.barh(0, t[1] - t[0], left=t[0], height=0.3, color="#1f77b4", label="hat tahmini")
+    if tek_tah:
+        ax.barh(-0.4, tek_tah[1] - tek_tah[0], left=tek_tah[0], height=0.3, color="#ff7f0e", label="tek geçiş tahmini")
+    ax.set_yticks([1, 0.4, 0, -0.4])
+    ax.set_yticklabels(["pencere evet/hayır", "gerçek", "hat", "tek geçiş"])
+    ax.set_xlabel("zaman (s)")
+    ax.set_xlim(0, 80)
+    ax.set_title("Olay arama: 10 s pencere taraması (yeşil = evet) ve yerelleştirme")
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0032_olay_arama.png", dpi=120)
+    plt.close(fig)
+
+    tepe_guncelle()
+    print(f"\nToplam süre: {time.time() - t_bas:.0f} s; tepe ayrılan GPU belleği {TEPE['ayrilan'] / 1e9:.2f} GB")
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+  <p>Çıktı (<code>kod/cikti/0032_cikti.txt</code>, gerçek çalıştırma):</p>
+<pre class="cikti"><code>Python 3.12.10 | torch 2.15.0+cu132 | transformers 5.23.0 | bitsandbytes 0.50.2 | av 19.0.2 | OpenCV 5.1.0
+GPU: NVIDIA GeForce RTX 5070 Ti
+
+=== 1. Kare çıkarma: FFmpeg (PyAV) ve OpenCV ===
+  PyAV kare: 795, OpenCV fazladan kare: 0, en büyük ortalama piksel farkı: 0.000
+  [TAMAM] iki okuyucu aynı sayıda kare verir — 795 kare
+  [TAMAM] iki okuyucunun kareleri aynı (ortalama mutlak fark &lt; 1 gri düzey) — 0.000
+  FPS = 10.0, süre = 79.5 s, küçültülmüş kare (795, 252, 336, 3)
+  [TAMAM] zaman damgası t_i = i / f — t_1 = 0.100 s
+
+=== 1b. Örnekleme: düzgün, sabit FPS, sahne değişimi ===
+  düzgün k=8 indeks: [49, 149, 248, 347, 447, 546, 645, 745]
+  zaman (s):         [4.9, 14.9, 24.8, 34.7, 44.7, 54.6, 64.5, 74.5]
+  [TAMAM] düzgün indeks elle örnekle aynı
+  sabit 2 FPS: 159 kare (ilk [0, 5, 10, 15], son 790), çift sayıya kırpılmış 158
+  transformers sample_frames(fps=2): 158 kare, son indeks 789
+  [TAMAM] sabit FPS kare sayısı = floor(N * fs / f), çifte kırpılınca işlemciyle aynı
+  montaj: 250 kare, gerçek kesme [100, 150], bulunan [100, 150]
+  sahne içi en büyük d = 0.048, kesmelerde d = [0.822, 0.866], eşik 0.4
+  [TAMAM] sahne değişimi kesmeleri tam bulur
+  sahne başına anahtar kare: [0, 100, 150] -&gt; 3 sahne, 3 kare (düzgün k=3 olsaydı: [41, 125, 208])
+
+=== 2. Token bütçesi hesaplayıcı ===
+  k= 2 252x336: ızgara [1, 18, 24], formül 108, işlemci 108
+  [TAMAM] k=2 252x336 formül = işlemci
+  k= 8 252x336: ızgara [4, 18, 24], formül 432, işlemci 432
+  [TAMAM] k=8 252x336 formül = işlemci
+  k= 9 252x336: ızgara [5, 18, 24], formül 540, işlemci 540
+  [TAMAM] k=9 252x336 formül = işlemci
+  k=16 448x448: ızgara [8, 32, 32], formül 2048, işlemci 2048
+  [TAMAM] k=16 448x448 formül = işlemci
+  k=32 224x224: ızgara [16, 16, 16], formül 1024, işlemci 1024
+  [TAMAM] k=32 224x224 formül = işlemci
+  k= 6 476x840: ızgara [3, 34, 60], formül 1530, işlemci 1530
+  [TAMAM] k=6 476x840 formül = işlemci
+  süre(s)  FPS  kare  çözünürlük  token/ızgara  video token  32K'ya sığar mı
+       60    2   120  448x448       256          15360   evet
+       60    2   120  224x224        64           3840   evet
+      600    2   768  448x448       256          98304   hayır
+      600    2   768  224x224        64          24576   evet
+     3600    2   768  448x448       256          98304   hayır
+     3600    2   768  224x224        64          24576   evet
+  768 kare ve 24576 token: ızgara başına 64 token -&gt; en çok 50176 piksel = 224^2
+  [TAMAM] 768 kare / 24576 token sınırı 224x224 kareye denk
+  KV önbellek (36 katman, 2 KV başlığı, d_h=128, bf16): 36864 bayt/token; 24576 token -&gt; 0.844 GiB
+
+=== 4a. Qwen3-VL metin zaman damgası ===
+  8 s klip, 2 FPS, indeks [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75]
+  &lt;0.2 seconds&gt;&lt;1.2 seconds&gt;&lt;2.2 seconds&gt;&lt;3.2 seconds&gt; ...
+  [TAMAM] damga formülü transformers ile aynı
+  '&lt;0.2 seconds&gt;': 6 metin token'ı
+  '&lt;12.5 seconds&gt;': 7 metin token'ı
+  '&lt;1234.5 seconds&gt;': 9 metin token'ı
+
+=== Model yükleme ===
+  ağırlık belleği: 2.42 GB (dil modeli 4-bit NF4, görü kodlayıcı bf16)
+  [TAMAM] KV bayt/token yapılandırmadan aynı — 36864
+  dil modeli: M=36, d=2048, d_ff=11008, gömme dışı matris parametresi N = 2.775 milyar; görü kodlayıcı 335.4 milyon
+  2NT = 2MdT^2 eşitliği: T = N / (M d) = 37632 token
+  tokens_per_second = 2, temporal_patch_size = 2
+
+=== 3a. Zamansal 3B yama: görüntü = iki özdeş kare ===
+  patch_embed çekirdeği: (1280, 3, 2, 14, 14)
+  [TAMAM] işlemci görüntüyü iki özdeş kareye çoğaltır
+  3B çarpım ile (W0+W1) 2B çarpım arasındaki göreli fark: 5.48e-07
+  ||W0 - W1|| / ||W0 + W1|| = 0.026 (iki zaman dilimi farklı ağırlık taşır)
+  [TAMAM] 3B yama, özdeş karelerde (W0+W1) ile 2B yamaya eşit
+
+=== 3b. Havuzlama ve token birleştirme (gerçek görsel token'lar) ===
+  vtest (sabit kamera): 16 ızgara x 9x12 = 1728 token; 2x2 havuz -&gt; 480 token
+     komşu ızgara kosinüs benzerliği: medyan 0.980, %10 0.686; birleştirme (cos &gt; 0.9) sonrası 515 token (30%)
+  [TAMAM] 2x2 havuz token sayısı t * ceil(9/2) * ceil(12/2)
+  montaj (iki kesme): 16 ızgara x 9x12 = 1728 token; 2x2 havuz -&gt; 480 token
+     komşu ızgara kosinüs benzerliği: medyan 0.873, %10 0.243; birleştirme (cos &gt; 0.9) sonrası 965 token (56%)
+
+=== 4b. M-RoPE zaman kimliği mutlak zamana hizalı (Qwen2.5-VL) ===
+  1 FPS: 8 kare, 4 ızgara, saniye/ızgara 2.0, zaman kimliği [0, 4, 8, 12] -&gt; saniye [0.0, 2.0, 4.0, 6.0]
+  [TAMAM] 1 FPS: kimlik = floor(j * tps * 2 / fps) ve kimlik / tps = ızgaranın ilk karesinin zamanı
+     video token'larının en büyük zaman kimliği 27; vision_end sonrası ilk metin konumu [28, 28, 28]
+  2 FPS: 16 kare, 8 ızgara, saniye/ızgara 1.0, zaman kimliği [0, 2, 4, 6, 8, 10] ... -&gt; saniye [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+  [TAMAM] 2 FPS: kimlik = floor(j * tps * 2 / fps) ve kimlik / tps = ızgaranın ilk karesinin zamanı
+     video token'larının en büyük zaman kimliği 29; vision_end sonrası ilk metin konumu [28, 28, 28]
+  4 FPS: 32 kare, 16 ızgara, saniye/ızgara 0.5, zaman kimliği [0, 1, 2, 3, 4, 5] ... -&gt; saniye [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+  [TAMAM] 4 FPS: kimlik = floor(j * tps * 2 / fps) ve kimlik / tps = ızgaranın ilk karesinin zamanı
+     video token'larının en büyük zaman kimliği 30; vision_end sonrası ilk metin konumu [28, 28, 28]
+  metadata verilmezse: saniye/ızgara 0.0833 (işlemci 24 FPS varsayar), zaman kimliği [0, 0, 0, 0, 0, 0, 1, 1]
+
+=== 5. Kısa video soru-cevap: kör, tek kare, k kare ===
+  kör     : sıra 4/8, yön 4/8, sayı 3/8, statik 2/8 | toplam 13/32 = 0.406 | cevap dağılımı {'A': 24, 'B': 8, 'C': 0, 'D': 0}
+  tek kare: sıra 0/8, yön 4/8, sayı 3/8, statik 8/8 | toplam 15/32 = 0.469 | cevap dağılımı {'A': 12, 'B': 8, 'C': 2, 'D': 10}
+  k=2     : sıra 3/8, yön 4/8, sayı 6/8, statik 8/8 | toplam 21/32 = 0.656 | cevap dağılımı {'A': 18, 'B': 7, 'C': 2, 'D': 5}
+  k=4     : sıra 2/8, yön 4/8, sayı 3/8, statik 8/8 | toplam 17/32 = 0.531 | cevap dağılımı {'A': 10, 'B': 14, 'C': 2, 'D': 6}
+  k=8     : sıra 6/8, yön 4/8, sayı 2/8, statik 8/8 | toplam 20/32 = 0.625 | cevap dağılımı {'A': 14, 'B': 13, 'C': 3, 'D': 2}
+  k=16    : sıra 7/8, yön 4/8, sayı 3/8, statik 8/8 | toplam 22/32 = 0.688 | cevap dağılımı {'A': 16, 'B': 11, 'C': 3, 'D': 2}
+  k=32    : sıra 7/8, yön 4/8, sayı 3/8, statik 8/8 | toplam 22/32 = 0.688 | cevap dağılımı {'A': 16, 'B': 11, 'C': 3, 'D': 2}
+  zaman payı (k=16 - tek kare): sira +0.875, yon +0.000, sayi +0.000, statik +0.000
+  en iyi sabit cevap oranı (harf önsel dağılımı) = 0.406
+  [TAMAM] kör taban çizgisi sabit-cevap önselinin +0,05 payı içinde — 0.406
+  [TAMAM] statik soru tek kareyle çözülür (&gt;= 7/8)
+  [TAMAM] zaman soruları (sıra + yön) tek karede şans düzeyinde kalır (&lt;= 10/16)
+  [TAMAM] k=16'da sıra + yön doğruluğu tek kareden en az 4 soru yüksek
+
+=== 6. Zaman aralığı yerelleştirme (temporal grounding) ===
+  1 FPS (16 kare): mIoU = 0.048, IoU &gt;= 0.5 oranı 0.000
+    gerçek [8.0, 12.5] s | cevap: 'The red square is visible between 13.5 and 17.8 seconds.' | IoU 0.000
+    gerçek [6.5, 10.0] s | cevap: 'The red square is visible from 1.8 to 3.4 seconds.' | IoU 0.000
+    gerçek [2.5, 7.5] s | cevap: 'The red square is visible from 1.3 to 4.6 seconds.' | IoU 0.339
+    gerçek [7.5, 12.0] s | cevap: 'The red square is visible from 14.0 to 19.5 seconds.' | IoU 0.000
+    gerçek [7.0, 10.0] s | cevap: '13.0 - 18.0' | IoU 0.000
+    gerçek [5.5, 10.5] s | cevap: 'The red square is visible from 14.0 to 19.5 seconds.' | IoU 0.000
+    gerçek [9.0, 11.0] s | cevap: 'The red square is visible between 13.5 and 17.8 seconds.' | IoU 0.000
+    gerçek [3.0, 6.0] s | cevap: '13.0 - 16.0' | IoU 0.000
+  2 FPS (32 kare): mIoU = 0.042, IoU &gt;= 0.5 oranı 0.000
+  4 FPS (64 kare): mIoU = 0.047, IoU &gt;= 0.5 oranı 0.000
+  taban çizgisi: bütün klip [0, 16] mIoU = 0.238; ortada 3 s [6,5, 9,5] mIoU = 0.380
+  [TAMAM] zaman aralığı cevapları ayrıştırılabilir (en az 6/8 klip, 2 FPS) — 8/8
+
+=== 7. Ön doldurma (prefill) gecikmesi ve bellek, kare sayısına göre ===
+  k=  2: dizi   133 token, prefill   123.8 ms, tepe bellek artışı 0.098 GB, KV önbellek (formül) 0.005 GB
+  k=  4: dizi   241 token, prefill   139.6 ms, tepe bellek artışı 0.110 GB, KV önbellek (formül) 0.009 GB
+  k=  8: dizi   457 token, prefill   177.3 ms, tepe bellek artışı 0.135 GB, KV önbellek (formül) 0.017 GB
+  k= 16: dizi   889 token, prefill   295.0 ms, tepe bellek artışı 0.186 GB, KV önbellek (formül) 0.033 GB
+  k= 32: dizi  1753 token, prefill   553.1 ms, tepe bellek artışı 0.331 GB, KV önbellek (formül) 0.065 GB
+  k= 64: dizi  3481 token, prefill  1058.0 ms, tepe bellek artışı 0.661 GB, KV önbellek (formül) 0.128 GB
+  k=128: dizi  6937 token, prefill  2155.3 ms, tepe bellek artışı 1.322 GB, KV önbellek (formül) 0.256 GB
+  k &gt;= 16 doğrusal uyum: token başına 0.308 ms
+  [TAMAM] prefill süresi kare sayısıyla artar
+  [TAMAM] tepe ayrılan bellek 6 GB altında — 5.38 GB
+
+=== 8. Gözetim videosunda olay arama hattı ===
+  pencere [  0.0,  10.0] s: 10 kare -&gt; 'no.'
+  pencere [ 10.0,  20.0] s: 10 kare -&gt; 'no.'
+  pencere [ 20.0,  30.0] s: 10 kare -&gt; 'no.'
+  pencere [ 30.0,  40.0] s: 10 kare -&gt; 'no.'
+  pencere [ 40.0,  50.0] s: 10 kare -&gt; 'no.'
+  pencere [ 50.0,  60.0] s: 10 kare -&gt; 'yes.'
+  pencere [ 60.0,  70.0] s: 10 kare -&gt; 'no.'
+  pencere [ 70.0,  79.5] s: 8 kare -&gt; 'no.'
+  aday [50.0 s]: doğrudan cevap '13.6 - 18.9' -&gt; küresel (63.6, 68.9)
+  aday [50.0 s]: kare sorgusu: 10/20 kare evet -&gt; aralık (np.float64(52.0), np.float64(57.0))
+  hat: 8 pencere + 1 aday x kare sorgusu, 7.8 s, en iyi IoU 1.000 (doğrudan aralık cevabıyla IoU 0.000)
+  tek geçiş: 78 kare, 4270 token, cevap '13.0 - 18.0', IoU 0.000, 1.7 s
+  [TAMAM] olay penceresi [50, 60] s adaylar arasında
+  [TAMAM] pencere + kare sorgusu hattının IoU'su &gt;= 0.6 — 1.000
+
+Toplam süre: 134 s; tepe ayrılan GPU belleği 5.38 GB</code></pre>
+  <h3>Çıktıyı okumak</h3>
+  <ul>
+    <li><strong>Kare çıkarma (Bölüm 1).</strong> PyAV ve OpenCV 795 kare, fark 0,000. Düzgün \(k=8\) indeksleri elle hesapla aynı. Sabit 2 FPS: 159 kare, çifte kırpınca 158; HF de 158. Sahne farkı: sahne içi 0,048, kesmede 0,822 ve 0,866; eşik 0,4 ile kesmeler tam bulunur.</li>
+    <li><strong>Token bütçesi (Bölüm 2).</strong> Altı yapılandırmada formül işlemciyle aynı. 768 kare ve 24 576 token sınırı, 224×224 kareye denk. 600 s'lik videoda 448² sığmaz (98 304), 224² sığar (24 576). KV 24 576 token için 0,844 GiB.</li>
+    <li><strong>Zamansal yama (Bölüm 3a).</strong> İşlemci görüntüyü iki özdeş kareye çoğaltır; 3B ile \((W_0+W_1)\) 2B çarpım farkı \(5{,}48\cdot10^{-7}\). \(\|W_0 - W_1\|/\|W_0 + W_1\| = 0{,}026\).</li>
+    <li><strong>Havuzlama ve birleştirme (Bölüm 3b).</strong> Statik kamerada komşu ızgara benzerliği medyan 0,980; 1728 token birleştirmeyle 515'e (%30) iner. Kesmeli montajda medyan 0,873 ve 965 token (%56) kalır. Havuz her iki durumda 480'dir. <em>Bu azaltmaların doğruluğa etkisini ölçmedik;</em> yalnız yedek miktarı ölçüldü.</li>
+    <li><strong>Zaman kimliği (Bölüm 4b).</strong> Üç FPS'te elle formül HF ile birebir; kimlik/2 = ızgara saniyesi. FPS verilmezse kimlikler [0,0,0,0,0,0,1,1] (24 FPS varsayımı).</li>
+    <li><strong>Soru-cevap (Bölüm 5).</strong> Kör 13/32 = 0,406; en iyi sabit cevap oranı da 0,406: kör taban "model görmeden bilir" değil, harf önselidir (şans 0,25 değil). Statik soru tek karede 8/8 (kör 2/8): görüntü gerekir, zaman gerekmez. Sıra sorusu tek karede 0/8, \(k=16\)'da 7/8 (\(\Delta = +0{,}875\)); yön ve sayma \(\Delta = 0\). Toplamın 0,469'dan 0,688'e çıkışı yalnız sıra türünden gelir; yön sorusu her ayarda 4/8: model hareket yönünü ayıramıyor. Sayma 2/8–6/8 arasında dalgalanır (n = 8, gürültü); \(k=2\)'de sıra 3/8, \(k=4\)'te 2/8 gibi tekdüze olmayan noktalar da gürültüdür.</li>
+    <li><strong>Yerelleştirme (Bölüm 6).</strong> 1, 2 ve 4 FPS'te mIoU 0,048; 0,042; 0,047. Hiçbir örnekte IoU \(\ge 0{,}5\) yok. Cevaplar 16 s'lik klibi aşan saniyeler yazıyor (ör. "13.5 ile 17.8"). Taban çizgileri daha iyi: bütün klip 0,238; ortada 3 s 0,380. Bu 3B 4-bit modelde doğrudan zaman aralığı cevabı kullanılamaz; makaledeki 72B'nin Charades-STA'daki 50,9'u buraya taşınamaz.</li>
+    <li><strong>Gecikme (Bölüm 7).</strong> Dizi 133'ten 6937 token'a çıkınca ön doldurma 123,8 ms'den 2155,3 ms'ye, tepe bellek artışı 0,098'den 1,322 GB'a çıktı. k ≥ 16 için token başına 0,308 ms (doğrusal; \(T^\ast = 37\,632\)'nin çok altı). Süreler paylaşılan GPU'da ölçüldü; çalıştırmadan çalıştırmaya %10-15 oynar.</li>
+    <li><strong>Olay arama (Bölüm 8).</strong> Sekiz pencerenin yalnız [50, 60) evet dedi (gerçek olay [52, 57]). Aday pencerede kare sorgusu 20 kareden 10'una evet dedi: aralık [52,0, 57,0]; IoU 1,000. Aynı aday için doğrudan aralık cevabı '13.6 - 18.9' → küresel (63,6, 68,9), IoU 0,000. Tek geçiş de IoU 0,000. Hat 7,8 s, tek geçiş 1,7 s. (Kodda aralık uçları <code>np.float64</code> olarak basılmıştır; sayılar 52,0 ve 57,0'dır.) Bu klibin tek bir olayı var; bir örnektir.</li>
+  </ul>
+  <img src="../kod/cikti/0032_sahne_degisimi.png" alt="Montaj videosunda ardışık kare histogram farkı ve bulunan kesmeler" style="max-width:100%;height:auto">
+  <p class="soluk">Şekil 4. Sahne değişimi: ardışık kare histogram farkı \(d_t\). Kesmelerde sıçrama (0,82 ve 0,87), sahne içinde 0,05 altı.</p>
+  <img src="../kod/cikti/0032_dogruluk_gecikme.png" alt="Soru türüne göre doğruluk ve kare sayısı; prefill süresi ve bellek, dizi uzunluğuna göre" style="max-width:100%;height:auto">
+  <p class="soluk">Şekil 5. Sol: tür başına doğruluk (kare işareti: tek kare). Yalnız sıra türü kare sayısıyla yükselir; statik tek karede çözülür. Sağ: ön doldurma süresi ve bellek, dizi uzunluğuyla doğrusal.</p>
+  <img src="../kod/cikti/0032_olay_arama.png" alt="Pencere taraması, gerçek olay, hat tahmini ve tek geçiş tahmini zaman çizelgesinde" style="max-width:100%;height:auto">
+  <p class="soluk">Şekil 6. Olay arama. Yeşil: "var" diyen pencere. Kırmızı: gerçek olay. Mavi: pencere + kare sorgusu hattı. Turuncu: tek geçiş cevabı.</p>
+  <div class="kutu ozet"><span class="etiket">Sınırlar: bu sonucu abartma</span>(1) Test seti sentetiktir: vtest üzerine çizilmiş renkli kareler ve daireler; gerçek video dağılımını temsil etmez. (2) Her tür 8 soru; tek tohum; yön ve sayma sonuçları gürültü düzeyindedir. (3) Model 3B ve 4-bit; yerelleştirme başarısızlığının nedenini (boyut, nicemleme ya da istem biçimi) ayırmadık. Düz gri zeminde büyük kareyle yapılan bir ön denemede üç istem biçimi 0,01–0,15 mIoU verdi (bu ön deneme çıktı dosyasında yok). (4) Birleştirme ve havuzlama yalnız ölçüldü, doğruluğa etkisi ölçülmedi. (5) LLaVA-Video, Qwen3-VL, Video-MME ve MVBench'in birincil metinleri bu derste okunmadı; yalnız Qwen2-VL ve Qwen2.5-VL metinlerindeki sayılar ve <code>transformers</code> uygulaması kullanıldı. (6) Süre ölçümleri paylaşılan GPU'da; küçük farkları yorumlama. (7) Kare sorgusu hattı bu kolay sentetik olayda (büyük, parlak kırmızı kare) çalıştı; gerçek gözetim videosunda aynı başarı beklenmez.</div>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Örnekleme hızını (FPS) işlemciye söylememek</span>Belirti: zaman soruları rastgele cevaplanır, zaman kimlikleri başa yığılır. Neden: <code>video_metadata</code> yoksa işlemci 24 FPS varsayar; zaman kimlikleri \(\lfloor j/6\rfloor\) olur: [0,0,0,0,0,0,1,1]. Çözüm: örneklediğin kareler için gerçek <code>fps</code> değerini <code>VideoMetadata</code> ile ver (kod: <code>girdi_kur</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Ölçütte kör ve tek kare tabanı ölçmemek</span>Belirti: "doğruluk 0,69; model zamanı anlıyor". Neden: bu derste 0,469 tek karede ve 0,406 kör (harf önselinde) çıktı; kazanç yalnız sıra türündeydi, yön ve saymada yoktu. Çözüm: türe göre \(\Delta_\tau\) hesapla; kör taban için en iyi sabit cevap oranını da ver.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Küçük modelin zaman aralığı cevabına güvenmek</span>Belirti: cevap biçimi doğru ("13.0 - 18.0"), ama sayılar klibi aşar. Neden: 3B 4-bit modelde mIoU 0,04–0,05; "ortada 3 s" gibi sabit tahmin 0,380 alır. Çözüm: modelsiz taban çizgisini her zaman yanına koy; zaman için pencere ya da kare düzeyinde sorgu kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Düzgün örneklemeyle kısa olayı kaçırmak</span>Belirti: "videoda olay yok". Neden: 79,5 s'de 8 kare, aralık 9,9 s; kısa olay iki örnek arasında kalabilir. Çözüm: sahne değişimi ya da yoğun pencere taraması; olayın en kısa süresi örnekleme aralığından büyük olmalı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Token bütçesini kare sayısıyla hesaplamak</span>Belirti: bellek ve bağlam hesabı iki kat fazla. Neden: iki kare tek ızgaraya girer; \(T_v = \lceil k/2\rceil\cdot\) ızgara başına token. Tek sayıda kare son kareyi tekrarlar (k = 9 → 540, 486 değil). Çözüm: <code>video_grid_thw</code> değerini oku, kendi formülünle karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Zaman kimliğinin metin konumunu da ölçeklediğini sanmak</span>Belirti: 4 FPS'te en büyük zaman kimliği 30, sonraki metin 28. Neden: Qwen2.5-VL'de zaman kimliği saniyeye göre ölçeklenir; metin konumu \(h\)/\(w\) kapsamından devam eder. Çözüm: kendi üretim döngünde <code>position_ids</code>'i <code>get_rope_index</code> ile kur; <code>arange</code> kullanma.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Qwen2.5-VL'ye 2 dakikalık video 2 FPS ve kare başına 224×224 ile verilir. Kaç video token'ı?</p>
+    <button>15 360</button>
+    <button>7680</button>
+    <button>3840</button>
+    <button>30 720</button>
+    <p class="aciklama">Doğru: 240 kare, \(\lceil240/2\rceil = 120\) ızgara; \(224/28 = 8\), \(8^2 = 64\) token/ızgara; \(120\cdot64 = 7680\). 15 360 kare sayısıyla (240·64) hesaplamaktır, zamansal birleştirmeyi unutur. 3840, 60 saniyenin değeridir. 30 720, 448×448 karenin değeridir (\(120\cdot256\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Qwen2.5-VL, 1 FPS'te örneklenmiş videoda (<code>tokens_per_second</code> = 2) 4. ızgaranın (\(j = 3\)) zaman kimliği nedir?</p>
+    <button>3</button>
+    <button>6</button>
+    <button>12</button>
+    <button>24</button>
+    <p class="aciklama">Doğru: \(\lfloor 3\cdot2\cdot2/1\rfloor = 12\). Izgara 3, 6. saniyede başlar; kimlik \(= 2\cdot6 = 12\). 3 Qwen2-VL'nin kare sayacıdır. 6 saniyenin kendisidir. 24, \(s_0\) ile iki kez çarpmaktır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Bir ölçüt kör 0,41, tek kare 0,47, 16 kare 0,69 veriyor. Türe göre bakınca zaman payı yalnız "sıra" türünde (+0,875), diğerlerinde 0. Doğru çıkarım hangisi?</p>
+    <button>Toplam kazanç tek bir türden geliyor; zaman gerektiren soruların payı türe bölünerek ayrı raporlanmalı.</button>
+    <button>Model zamanı genel olarak anlıyor; 0,69 bunu kanıtlar.</button>
+    <button>Kör taban 0,41 &gt; 0,25 olduğundan ölçüt bozuk; atılmalı.</button>
+    <button>Tek kare 0,47 olduğundan 16 kare gereksiz.</button>
+    <p class="aciklama">Doğru: kazanç sıra türünden; yön ve sayma 16 karede de tek kareyle aynı. İkinci seçenek toplam doğruluğa dayanır. Üçüncüde 0,41 harf önselidir (en iyi sabit cevap 0,406), ölçüt bozuk değil; tabanı doğru koymak gerekir. Dördüncüde tek kare sıra türünde 0/8'dir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. 16 ızgara × (9×12) token. 2×2 ortalama havuzla (tavan yuvarlama) kaç token kalır?</p>
+    <button>432</button>
+    <button>480</button>
+    <button>540</button>
+    <button>1728</button>
+    <p class="aciklama">Doğru: \(\lceil9/2\rceil\lceil12/2\rceil = 5\cdot6 = 30\); \(16\cdot30 = 480\). 432 yuvarlamasız bölmedir (\(1728/4\)); 9 tek olduğundan satır sayısı 4,5 çıkar ve tavan alınır. 540, k = 9 için hesaplanan değerdir (5 ızgara × 108); havuzla ilgisi yok. 1728 havuzsuz değerdir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">5. Olay aramada pencere + kare sorgusu hattı 7,8 s ve IoU 1,000; tek geçiş 1,7 s ve IoU 0,000. Hangisi doğrudur?</p>
+    <button>Tek geçiş her durumda daha iyidir; hız belirleyicidir.</button>
+    <button>Hat yavaş olduğundan tek geçişe tercih edilmez.</button>
+    <button>İkisi eşdeğerdir; fark gürültüdür.</button>
+    <button>Hat yaklaşık 4,6 kat yavaştır ama bu klipte doğru cevap yalnız ondadır; hız doğruluğun yanında ikinci sıradadır.</button>
+    <p class="aciklama">Doğru: \(7{,}8/1{,}7 = 4{,}6\). Tek geçiş hızlı ama kullanılamaz bir cevap (IoU 0) verdi; yanlış cevabın hızı değer taşımaz. Tek klip olduğu için genelleme yapma; yalnız bu modelde ve bu klipte geçerli.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Token bütçesi.</strong> 5 dakikalık (300 s) video 1 FPS'te örneklenir; kare 336×504. (a) Izgara başına token ve toplam video token'ı. (b) 3B için KV belleği (GiB). (c) 2 FPS'e çıkarılırsa 32 768 bağlama sığar mı? Kare 224×336 yapılırsa?
+      <details><summary>Cevap</summary><p>(a) \(336/28 = 12\), \(504/28 = 18\) → \(216\) token/ızgara. 300 kare → 150 ızgara; \(T_v = 150\cdot216 = 32\,400\). (b) \(32\,400\cdot36\,864 = 1{,}194\cdot10^9\) B \(= 1{,}112\) GiB. (c) 2 FPS: 600 kare, 300 ızgara; \(300\cdot216 = 64\,800 > 32\,768\): sığmaz. 224×336: \(8\cdot12 = 96\) token/ızgara; \(300\cdot96 = 28\,800 \le 32\,768\): sığar (metin ve özel token için 3968 token boşluk kalır). KV \(= 0{,}989\) GiB. Not: (a)'daki 32 400 de sınırın altındadır ama metin payı için yalnız 368 token bırakır.</p></details></li>
+    <li><strong>Zaman kimliği.</strong> Video 3 FPS'te örneklenmiş, 12 kare, <code>tokens_per_second</code> = 2. (a) Her ızgaranın zaman kimliği. (b) Kimlik/2'nin ızgaranın gerçek ilk-kare saniyesinden en büyük sapması. (c) Qwen2-VL'de kimlikler ne olurdu?
+      <details><summary>Cevap</summary><p>(a) 6 ızgara; \(\lfloor j\cdot2\cdot2/3\rfloor = \lfloor4j/3\rfloor\): 0, 1, 2, 4, 5, 6. (b) Gerçek ilk-kare saniyesi \(2j/3\): 0; 0,667; 1,333; 2; 2,667; 3,333. Kimlik/2: 0; 0,5; 1; 2; 2,5; 3. Sapma 0; 0,167; 0,333; 0; 0,167; 0,333 → en çok 0,333 s \(< 1/s_0 = 0{,}5\) s. (c) Kare sayacı: 0, 1, 2, 3, 4, 5.</p></details></li>
+    <li><strong>Ön doldurma tahmini.</strong> Çıktıdan: k = 64 → 3481 token, 1058,0 ms; k = 128 → 6937 token, 2155,3 ms. (a) Doğrusal eğim (ms/token). (b) k = 256 için dizi uzunluğu (ızgara başına 108 token, +25) ve tahmini ön doldurma süresi. (c) KV belleği. (d) Doğrusal tahmin ne zaman bozulur?
+      <details><summary>Cevap</summary><p>(a) \((2155{,}3 - 1058{,}0)/(6937 - 3481) = 1097{,}3/3456 = 0{,}3175\) ms/token. (b) 256 kare → 128 ızgara \(\cdot108 = 13\,824\); \(+25 = 13\,849\). Süre \(\approx 2155{,}3 + 0{,}3175\cdot(13\,849 - 6937) = 4349{,}9\) ms \(\approx 4{,}35\) s. (c) \(13\,849\cdot36\,864 = 0{,}511\) GB. (d) Karesel terim \(T^\ast = N/(Md) \approx 37\,632\) token civarında parametre maliyetine eşitlenir; ondan sonra doğrusal tahmin eksik kalır. Bu bir ekstrapolasyondur, ölçülmedi.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Video ölçütün zamanı ölçüyor mu? Kör ve tek kare tabanıyla bir sınama". Üç şekil: (1) Şekil 5'in sol paneli (tür başına doğruluk), (2) Şekil 2'deki zaman kimliği çizgileri, (3) Şekil 6'daki olay arama çizelgesi. Ana mesaj: toplam doğruluk yerine \(\Delta_\tau\).</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2409.12191">Wang ve ark. — Qwen2-VL: Enhancing Vision-Language Model's Perception of the World at Any Resolution (2024)</a>. §2.1 M-RoPE (zaman kimliği her karede artar) ve "Unified Image and Video Understanding" (2 kare/saniye, derinliği 2 olan 3B evrişim, görüntü = iki özdeş kare, video başına 16 384 token); §3.2.6 ve Tablo 4 video ölçütleri (MVBench, Video-MME); §3.3.2 M-RoPE ablasyonu ve uzunluk ekstrapolasyonu (16K eğitim, 80K çıkarım).</li>
+    <li><a href="https://arxiv.org/abs/2502.13923">Bai ve ark. — Qwen2.5-VL Technical Report (2025)</a>. §2.1.2 "Native Dynamic Resolution and Frame Rate": dinamik FPS ve mutlak zaman kodlaması; §2.1.3: mutlak zamana hizalı MRoPE; §2.2.1 "Video Data" (saniye ve hmsf biçimli yerelleştirme verisi); video ölçütleri bölümü, Tablo 8 (Charades-STA mIoU, en çok 768 kare, 24 576 token).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 32, şu adımı anlamadım". Elle örnek A, D ve F'yi kâğıtta bir kez kendin hesapla; sonra kodun çıktısıyla karşılaştır.</p>
+</section>
+
+<nav class="alt">
+  <a href="0031-guncel-acik-vlmler-qwen-vl.html">← Güncel açık VLM'ler ve Qwen-VL ailesi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0033-mekanistik-yorumlanabilirlik.html">Mekanistik yorumlanabilirliğe giriş →</a>
+</nav>
+
+</main>
+</body>
+</html>

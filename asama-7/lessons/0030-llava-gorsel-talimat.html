@@ -1,0 +1,1095 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 30 — LLaVA: görsel talimat ince ayarı</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0029-blip2-ve-q-former.html">← BLIP-2: Q-Former ile görüntüyü dil modeline bağlamak</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0031-guncel-acik-vlmler-qwen-vl.html">Güncel açık VLM'ler ve Qwen-VL ailesi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 8 · Ders 30 / 33</p>
+  <h1>LLaVA: görsel talimat ince ayarı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> LLaVA'nın üç parçasını (donmuş CLIP ViT-L/14, doğrusal ya da iki katmanlı MLP izdüşüm, dil modeli) ve görsel token'ların dil dizisine <code>&lt;image&gt;</code> yer tutucusuyla nasıl yerleştiğini çizersin; dizinin uzunluğunu ve maskeli kaybı (görsel konumlarda etiket yok, ama gradyan akar) türetirsin; GPT-4'e metin tabanlı görsel talimat verisi ürettirme fikrini ve üç veri türünü (konuşma, ayrıntılı betimleme, karmaşık akıl yürütme) anlatırsın; iki aşamalı eğitimi (yalnız izdüşüm, sonra izdüşüm + dil modeli) hiperparametreleriyle yazarsın; AnyRes ile yüksek çözünürlükte token sayısını hesaplarsın; MLP izdüşümle Q-Former'ı token sayısı ve bilgi kaybı açısından karşılaştırırsın; nesne halüsinasyonunu POPE tarzı evet/hayır sorularıyla ölçersin. Kodda küçük bir LLaVA kurar (donmuş SigLIP + MLP + Qwen2.5-0.5B), iki aşamada eğitir ve halüsinasyon oranını sayarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0029): BLIP-2, görüntüyü dil modeline kaç vektörle ve hangi parçayla verir? Bu dersin tasarımı neyi değiştirir?</summary>
+  <p>Q-Former 257 görüntü vektörünü 32 öğrenilebilir sorguyla 32 vektöre sıkıştırır. Doğrusal bir katman bunları dil modelinin gömme boyutuna taşır. Sıkıştırma bir bilgi darboğazıdır. LLaVA sıkıştırmaz: görü kodlayıcının her yama vektörü kendi başına dil modelinin gömme uzayına izdüşürülür (576 yama, 576 görsel token). Köprü küçülür, dil modelinin bağlamı büyür.</p></details>
+  <details><summary>Soru 2 (Ders 0018): SFT'de kayıp hangi token'larda hesaplanır? Etiket nasıl işaretlenir?</summary>
+  <p>Yalnız asistanın cevabında (ve durdurma token'ında). İstem, sistem mesajı ve kullanıcı soruları <code>-100</code> ile işaretlenir; çapraz entropi bu konumları atlar. Bu derste aynı kural görsel konumlara da uygulanır.</p></details>
+  <details><summary>Soru 3 (Ders 0028): SigLIP ya da CLIP görüntü kodlayıcısı bir görüntüden hangi şekilde çıktı verir? 224 piksel ve 16 piksellik yamada kaç yama vektörü çıkar?</summary>
+  <p>Görüntü \(P\times P\) yamalara bölünür; her yama doğrusal olarak gömülür ve dönüştürücüden geçer. Çıktı \(N_v\times d_v\) boyutlu bir yama vektörleri dizisidir; \(N_v = (S/P)^2\). \(S = 224\), \(P = 16\) için \(14^2 = 196\) vektör çıkar. Kontrastif eğitimde yalnız bir toplu vektör kullanılır; bu derste yama vektörlerinin hepsi kullanılır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0029'da görüntüyü dil modeline bağlayan köprü, dondurulmuş iki modelin arasında küçük bir ağdı. Yetenek sınırı da oradaydı: BLIP-2 serbest sohbet, uzun betimleme ve çok adımlı akıl yürütmede zayıftı; çünkü dil modeli talimat izlemeyi görsel girdiyle hiç görmemişti. LLaVA (Liu ve ark., 2023) iki soruyu birlikte cevaplar:</p>
+  <ul>
+    <li><strong>Veri nereden gelir?</strong> Görsel talimat verisi (görüntü, soru, cevap) insan emeğiyle pahalıdır. LLaVA, yalnız metin okuyan GPT-4'e görüntünün altyazısını ve nesne kutularını verir; GPT-4 bu sembolik görüntüden soru-cevap üretir. Görüntü bir kez metne indirgenir, talimat verisi ucuza çoğalır (§3).</li>
+    <li><strong>Köprü ne kadar basit olabilir?</strong> Tek bir doğrusal katman (LLaVA), ardından iki katmanlı MLP (LLaVA-1.5). İkisi de yama vektörlerini sıkıştırmaz.</li>
+    <li><strong>Hangi parça ne zaman eğitilir?</strong> Önce yalnız köprü (hizalama), sonra köprü ve dil modeli (talimat). Sıra gelişigüzel değildir; Bölüm 5'te gerekçesi var.</li>
+    <li><strong>Neyi kaçırıyoruz?</strong> Görüntü bağlama \(N_v\) token ekler. Çözünürlük arttıkça maliyet artar; model "evet" demeye eğilimli olabilir ve olmayan nesneyi görür (halüsinasyon). Ders 0031'de Qwen-VL ailesi aynı problemleri farklı çözer.</li>
+  </ul>
+  <p>Gösterim: \(X_v\) görüntü, \(S\) kenar uzunluğu (piksel), \(P\) yama kenarı, \(N_v = (S/P)^2\) görsel token sayısı, \(d_v\) görü kodlayıcının çıktı boyutu, \(d\) dil modelinin gizli boyutu, \(Z_v\in\mathbb{R}^{N_v\times d_v}\) kodlayıcı çıktısı, \(H_v\in\mathbb{R}^{N_v\times d}\) görsel token'lar, \(L\) metin dizisinin token sayısı (yer tutucu 1 token sayılır), \(T\) dil modeline giren toplam uzunluk, \(\mathcal{A}\) kayıp hesaplanan konumların kümesi. Vektörler satır vektörüdür: \(y = xW\) (makalede \(H_v = W\cdot Z_v\); aynı işlem, sütun gösterimi).</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Dil modeli yalnız kendi gömme uzayındaki vektörleri okur. Görüntüyü ona "yabancı bir dilde yazılmış kelimeler" gibi vereceğiz. Görü kodlayıcı görüntüyü yama başına bir vektöre çevirir. İzdüşüm bu vektörleri dil modelinin sözlüğüne uyan bir uzaya taşır. Dil modeli bu vektörleri, sanki görüntüyü anlatan 576 kelimeymiş gibi, metin token'larının arasında okur.</p>
+  <ul>
+    <li><strong>Hizalama aşaması.</strong> Çevirmeni (izdüşüm) eğitiriz. Dil modeli ve kodlayıcı sabittir. Çevirmen tek bir iş öğrenir: görüntüye bakıp altyazıyı söyletmek.</li>
+    <li><strong>Talimat aşaması.</strong> Çevirmen ve dil modeli birlikte eğitilir. Dil modeli artık görsel token'larla soru yanıtlamayı, konuşmayı ve adım adım akıl yürütmeyi öğrenir.</li>
+    <li><strong>Veri.</strong> Görüntüyü bilmeyen bir öğretmen (metin GPT-4) altyazıyı ve kutuları okuyup soru-cevap yazar. Öğrenci görüntüyü gerçekten görür. Öğrencinin eğitim hedefi öğretmenin metnidir.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="LLaVA yapısı: görüntü, donmuş görü kodlayıcı, izdüşüm, görsel token'lar, metin gömmeleri ve dil modeli">
+<defs><marker id="ok30a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="10" y="30" width="80" height="50" rx="6"/><text x="50" y="52" text-anchor="middle">görüntü</text><text class="kucuk soluk" x="50" y="68" text-anchor="middle">X_v</text>
+<path class="cizgi" d="M90,55 L120,55" marker-end="url(#ok30a)"/>
+<rect class="zemin3" x="120" y="30" width="140" height="50" rx="6"/><text x="190" y="52" text-anchor="middle">görü kodlayıcı g</text><text class="kucuk soluk" x="190" y="68" text-anchor="middle">CLIP ViT-L/14 (donmuş)</text>
+<path class="cizgi" d="M260,55 L300,55" marker-end="url(#ok30a)"/>
+<text class="kucuk" x="280" y="46" text-anchor="middle">Z_v</text><text class="kucuk soluk" x="280" y="98" text-anchor="middle">N_v × d_v</text>
+<rect class="zemin1" x="300" y="30" width="150" height="50" rx="6"/><text x="375" y="52" text-anchor="middle">izdüşüm (eğitilir)</text><text class="kucuk soluk" x="375" y="68" text-anchor="middle">W  ya da  MLP</text>
+<path class="cizgi" d="M450,55 L490,55" marker-end="url(#ok30a)"/>
+<text class="kucuk" x="470" y="46" text-anchor="middle">H_v</text>
+<rect class="zemin2" x="490" y="30" width="140" height="50" rx="6"/><text x="560" y="52" text-anchor="middle">N_v görsel token</text><text class="kucuk soluk" x="560" y="68" text-anchor="middle">576 × 4096 (LLaVA-1.5)</text>
+<path class="cizgi" d="M560,80 L560,140" marker-end="url(#ok30a)"/>
+<text class="kucuk soluk" x="568" y="112" text-anchor="start">&lt;image&gt; yerine</text>
+<rect class="kutu" x="10" y="140" width="190" height="50" rx="6"/><text x="105" y="162" text-anchor="middle">metin: sistem + soru</text><text class="kucuk soluk" x="105" y="178" text-anchor="middle">"... &lt;image&gt; Describe ..."</text>
+<path class="cizgi" d="M200,165 L240,165" marker-end="url(#ok30a)"/>
+<rect class="kutu" x="240" y="140" width="130" height="50" rx="6"/><text x="305" y="162" text-anchor="middle">sözcük gömmesi</text><text class="kucuk soluk" x="305" y="178" text-anchor="middle">L token → L × d</text>
+<path class="cizgi" d="M370,165 L410,165" marker-end="url(#ok30a)"/>
+<rect class="zemin1" x="410" y="140" width="220" height="50" rx="6"/><text x="520" y="162" text-anchor="middle">dil modeli f_φ (aşama 2'de eğitilir)</text><text class="kucuk soluk" x="520" y="178" text-anchor="middle">girdi: T = L − 1 + N_v konum</text>
+<path class="cizgi" d="M520,190 L520,230" marker-end="url(#ok30a)"/>
+<text x="520" y="252" text-anchor="middle">cevap: X_a, ardından &lt;STOP&gt;</text>
+<text class="kucuk soluk" x="10" y="270">yeşil: donmuş. mavi: eğitilen parça (izdüşüm her iki aşamada, dil modeli yalnız aşama 2'de)</text>
+<text class="kucuk soluk" x="10" y="288">Kayıp yalnız cevap token'larında hesaplanır; görsel konumlar girdi olarak kullanılır, hedef değildir.</text>
+</svg>
+<figcaption>Şekil 1. LLaVA'nın yapısı (makale Şekil 1). Görü kodlayıcı yama vektörlerini verir; izdüşüm bunları dil modelinin gömme boyutuna taşır. Elde edilen \(N_v\) vektör, istemdeki tek <code>&lt;image&gt;</code> yer tutucusunun yerine konur. Dil modeli bu diziyi sıradan bir metin gibi okur.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Görsel öznitelik ve görsel token sayısı (LLaVA §4.1)</h3>
+  <ol class="adim">
+    <li><strong>Yamalama.</strong> \(S\times S\) görüntü, \(P\times P\) yamalara bölünür: her kenarda \(S/P\) yama, toplam \(N_v = (S/P)^2\).</li>
+    <li><strong>Sayılar.</strong> CLIP ViT-L/14, 224 piksel: \((224/14)^2 = 256\). LLaVA-1.5'in 336 piksellik kodlayıcısı: \((336/14)^2 = 24^2 = 576\). Bu dersin kodundaki SigLIP B/16, 224 piksel: \((224/16)^2 = 196\). \(d_v\): ViT-L'de 1024, SigLIP-B'de 768.</li>
+    <li><strong>Hangi katman?</strong> Makale (§4.1) son dönüştürücü katmandan önceki ve sonraki ızgara özniteliklerini dener. Ablasyonda (§5.2, Tablo 8) son katman öznitelikleri, bir önceki katmana göre ScienceQA'da 0,96 puan düşük çıkar (%89,96). Makalenin varsayımı: son katman küresel ve soyut özelliklere yönelir; bir önceki katman yerel ayrıntıyı daha çok taşır. Kodumuz \(Z_v\) için <code>hidden_states[-2]</code> kullanır.</li>
+    <li><strong>CLS token'ı.</strong> LLaVA ızgara (yama) özniteliklerini kullanır. Genel görüntü vektörü (CLS ya da havuzlanmış) \(N_v\) yama vektörünün yanında verilmez.</li>
+  </ol>
+
+  <h3>2. İzdüşüm: doğrusal ve iki katmanlı MLP</h3>
+  <p>Makale (1) numaralı denklemi şöyle yazar: \(H_v = W\cdot Z_v\), \(Z_v = g(X_v)\). Bu derste satır gösterimiyle yazarız. Her yama vektörü aynı \(W\)'den geçer:</p>
+  \[ H_v = Z_v W + \mathbf{1}b^\top, \qquad W\in\mathbb{R}^{d_v\times d},\ b\in\mathbb{R}^{d}. \]
+  <p>LLaVA-1.5 (§3.3) bunu iki katmanlı MLP ile değiştirir; arada GELU vardır:</p>
+  \[ H_v = \mathrm{GELU}\!\left(Z_v W_1 + \mathbf{1}b_1^\top\right) W_2 + \mathbf{1}b_2^\top, \qquad W_1\in\mathbb{R}^{d_v\times d},\ W_2\in\mathbb{R}^{d\times d}. \]
+  <ol class="adim">
+    <li><strong>Parametre sayısı.</strong> Doğrusal: \(d_v d + d\). MLP: \(d_v d + d + d^2 + d\). LLaVA-1.5 7B: \(d_v = 1024\), \(d = 4096\) için \(4\,198\,400\) ve \(20\,979\,712\) (Bölüm 3 elle örnek C). Dil modelinin 7 milyar parametresine göre ikisi de küçüktür (%0,06 ve %0,3).</li>
+    <li><strong>Arada doğrusalsızlık neden şart?</strong> GELU olmasa iki katman \(Z_v W_1 W_2 + (b_1 W_2 + b_2)\) olur; bu tek bir doğrusal katmandır (\(W = W_1W_2\), sıra \(\le \min(d_v, d)\)). Yani doğrusalsızlıksız iki katman ek güç vermez. MLP'nin gücü GELU'dan gelir.</li>
+    <li><strong>Gerekçe (makale).</strong> Öz-gözetimli öğrenmede doğrusal izdüşümden MLP'ye geçmek temsil gücünü artırmıştır; aynısı görsel-dil köprüsünde de çalışır (§3.3). Makale bunu bir ablasyon tablosuyla gösterir; bu derste ayrıca kendi küçük modelimizde doğrusal ve MLP'yi aynı veriyle karşılaştırırız.</li>
+    <li><strong>Konumlar arası karışım yok.</strong> \(W\) her yama satırına bağımsız uygulanır. İzdüşüm yamaları birbirine karıştırmaz, azaltmaz: \(N_v\) giriş, \(N_v\) çıkış. Yamalar arası etkileşim dil modelinin kendi öz-dikkatinde olur. Q-Former'dan temel farkı budur (Bölüm 8).</li>
+  </ol>
+
+  <h3>3. Dizi kurma ve görsel token'ların yerleşimi (§4.2, (2), Tablo 2)</h3>
+  <p>Her görüntü için çok turlu konuşma \((X_q^1, X_a^1,\dots,X_q^{T_c}, X_a^{T_c})\) vardır (\(T_c\): tur sayısı; \(T\) ile karışmasın diye böyle yazıyoruz). \(t\). turdaki talimat:</p>
+  \[ X_{\text{instruct}}^t = \begin{cases} [X_q^1, X_v] \text{ ya da } [X_v, X_q^1] \ (\text{rastgele seç}), & t = 1,\\ X_q^t, & t > 1. \end{cases} \]
+  <p>Görüntü yalnız ilk turda vardır; sonraki turlarda dil modeli görüntüye önceki konumlara dikkat ederek ulaşır. Dizi biçimi (Tablo 2): sistem mesajı, <code>Human: X_instruct &lt;STOP&gt; Assistant: X_a &lt;STOP&gt;</code> ve böyle devam. Makalede <code>&lt;STOP&gt; = ###</code>; kodumuz Qwen'in <code>&lt;|im_end|&gt;</code> token'ını kullanır.</p>
+  <ol class="adim">
+    <li><strong>Yer tutucu.</strong> Metin, tokenizer'dan geçerken görüntü yerine tek bir özel token taşır (<code>&lt;image&gt;</code>; kodda Qwen'in <code>&lt;|image_pad|&gt;</code> token'ı). Bu token'ın gömmesi kullanılmaz.</li>
+    <li><strong>Değiştirme.</strong> Yer tutucu konumu \(p\) olsun. Dil modeline giren gömme dizisi: \([e_1,\dots,e_{p-1};\ h_1,\dots,h_{N_v};\ e_{p+1},\dots,e_L]\). \(e_i\) sözcük gömmesi, \(h_j\) \(H_v\)'nin satırıdır.</li>
+    <li><strong>Uzunluk.</strong> \(L\) token'ın biri çıkar, \(N_v\) vektör girer: \(T = L - 1 + N_v\). Örnek: \(L = 36\), \(N_v = 196\) için \(T = 231\) (kod bölüm 4 bu sayıyı yazar ve doğrular).</li>
+    <li><strong>Konum.</strong> Görsel vektörler de dizide sıradan konum alır (RoPE konumu \(0,\dots,T-1\)). Dil modelinin dikkati nedenseldir; görsel token'lar da nedensel maskeye uyar. Görüntü sorudan önce gelirse soru token'ları görüntüye bakabilir; sonra gelirse bakamaz (cevap token'ları iki durumda da görür). Makale iki sıralamayı da rastgele karıştırır.</li>
+    <li><strong>Maliyet.</strong> Ön doldurma FLOP'u yaklaşık \(2P_g T\) (Ders 0029, \(2N\) kuralı); dikkat \(T^2\) ile büyür; KV önbelleği \(T\) ile büyür. \(N_v\) 576 olunca bir görüntü, kısa bir metnin 10 katı bağlam yer.</li>
+  </ol>
+
+  <h3>4. Kayıp ve maskeleme (§4.2, (3); Ders 0018)</h3>
+  <p>Makale, cevap token'larının olasılığını yazar:</p>
+  \[ p(X_a \mid X_v, X_{\text{instruct}}) = \prod_{i=1}^{L_a} p_\theta\!\left(x_i \mid X_v,\, X_{\text{instruct},<i},\, X_{a,<i}\right). \]
+  <p>\(L_a\) cevap uzunluğu; her turun cevabı ve <code>&lt;STOP&gt;</code> hedef sayılır (Tablo 2: yalnız yeşil token'lar kayba girer). Kayıp, negatif log-olabilirliğin ortalamasıdır:</p>
+  \[ \mathcal{L}(\theta) = -\frac{1}{|\mathcal{A}|}\sum_{t\in\mathcal{A}} \ln p_\theta\!\left(x_{t+1} \mid h_{\le t}\right), \]
+  <p>burada \(\mathcal{A}\), bir sonraki token'ı cevap olan konumların kümesidir.</p>
+  <ol class="adim">
+    <li><strong>Kaydırma.</strong> Konum \(t\)'nin çıkışı \(x_{t+1}\)'i tahmin eder. Hedef dizisi bu yüzden girdiye göre bir kaydırılır; son konumun hedefi yoktur. Kodda <code>logit[:-1]</code> ve <code>etiket[1:]</code> eşleştirilir.</li>
+    <li><strong>Görsel konumlar neden hedef değildir?</strong> (a) \(h_j\) sürekli bir vektördür; ona karşılık gelen bir sözcük yoktur, çapraz entropi tanımsızdır. (b) Görsel konumun bir sonraki konumu da görsel token'dır; "doğru cevap" yoktur. Bu yüzden görsel konumların ve onları izleyen konumların etiketi \(-100\)'dür.</li>
+    <li><strong>Gradyan yine de akar.</strong> Etiketi olmayan konumlar kayıp toplamında terim değildir; ama cevap konumu \(t\in\mathcal{A}\) dikkatle \(h_j\)'ye bakar. \(\partial\mathcal{L}/\partial h_j = \sum_{t\in\mathcal{A}}\ (\partial \ell_t/\partial h_j)\) ve bu genelde sıfır değildir: dikkat ağırlığı \(\alpha_{tj} > 0\) ise \(h_j\)'nin değeri \(h_t\)'yi değiştirir. Dil modeli donmuşsa gradyan LLM'in içinden geri geçer, ağırlıklar güncellenmez; \(H_v\)'ye ve izdüşüm \(W\)'ye ulaşır. Kodun 5. bölümü bunu sayar: donmuş parametrede gradyan olan tensör sayısı 0, izdüşüm gradyan normu sıfırdan büyük.</li>
+    <li><strong>Normalleştirme.</strong> Kodumuz kaybı bütün etiketli token'lar üzerinden ortalar (batch'teki her token eşit ağırlık). Uzun cevap kısa cevaptan çok ağırlık taşır. Örnek başına ortalama alınırsa kısa cevaplar (evet/hayır) daha çok ağırlık alır. Bu fark alıştırma 2'de sayıyla görülür.</li>
+  </ol>
+
+  <h3>5. İki aşamalı eğitim (§4.2; LLaVA-1.5 Ek A.3, Tablo 9)</h3>
+  <p>Parametre kümeleri: \(W\) izdüşüm, \(\phi\) dil modeli. Görü kodlayıcı iki aşamada da donmuştur.</p>
+  <ol class="adim">
+    <li><strong>Aşama 1: hizalama ön eğitimi.</strong> \(\theta = W\). Veri: CC3M'den süzülmüş 595K görüntü-altyazı çifti; her çift tek turlu konuşmaya çevrilir: "görüntüyü kısaca anlat" türü bir soru ve cevap olarak özgün altyazı (naif genişletme, §3). Amaç: \(H_v\), dil modelinin gömme uzayında anlamlı olsun; "dil modeli için uyumlu bir görsel tokenizer" eğitilir.</li>
+    <li><strong>Aşama 2: uçtan uca ince ayar.</strong> \(\theta = \{W,\phi\}\). Veri: LLaVA-Instruct-158K (sohbet, ayrıntı, akıl yürütme türleri eşit olasılıkla örneklenir; yalnız konuşma çok turludur).</li>
+    <li><strong>Hiperparametreler.</strong> LLaVA: aşama 1'de öğrenme oranı \(2\cdot10^{-3}\), batch 128, 1 devir; aşama 2'de \(2\cdot10^{-5}\), batch 32, 3 devir. Adam, ağırlık sönümü yok, kosinüs çizelgesi, %3 ısınma. LLaVA-1.5 (Tablo 9): aşama 1'de \(10^{-3}\) (MLP kullanıldığı için yarıya indirilmiş), batch 256; aşama 2'de \(2\cdot10^{-5}\), batch 128.</li>
+    <li><strong>Neden önce yalnız \(W\)?</strong> Başta \(W\) rastgeledir; \(H_v\) dil modelinin hiç görmediği, anlamsız vektörlerdir. Dil modeli de eğitilirse gradyan anlamsız girdiyi telafi etmek için dil modelinin ağırlıklarını bozar (ön eğitim bilgisi silinir). Önce \(W\) hizalanır; \(H_v\) anlamlı hâle gelince küçük öğrenme oranıyla (\(2\cdot10^{-5}\)) dil modeli de eğitilir. Aşama 1'in öğrenme oranı \(W\) için büyüktür (\(10^{-3}\)-\(2\cdot10^{-3}\)); \(W\) sıfırdan öğrenilen yeni parçadır, aşama 2'dekinden iki-üç mertebe yüksektir.</li>
+    <li><strong>Bu dersteki küçültme.</strong> Dil modeli Qwen2.5-0.5B-Instruct'tır ve aşama 2'de tüm ağırlıklar yerine LoRA (\(r = 16\), Ders 0019) eğitilir; bellek ve süre içindir. İzdüşüm öğrenme oranı makaledeki gibi \(2\cdot10^{-5}\), LoRA için \(2\cdot10^{-4}\). Batch ve adım sayıları makaleden çok küçüktür (kod bölümünde).</li>
+  </ol>
+
+  <h3>6. GPT-4 ile görsel talimat verisi (§3, Tablo 1, Tablo 14)</h3>
+  <ol class="adim">
+    <li><strong>Naif genişletme.</strong> Görüntü \(X_v\) ve altyazısı \(X_c\) için: <code>Human: X_q X_v &lt;STOP&gt; Assistant: X_c &lt;STOP&gt;</code>. Ucuzdur; ama çeşitlilik ve derin akıl yürütme yoktur. Aşama 1 verisi budur.</li>
+    <li><strong>Sembolik temsil.</strong> Metin-yalnız GPT-4/ChatGPT görüntüyü göremez. Görüntüyü iki metinle anlatırız: (i) altyazılar, sahneyi farklı açılardan anlatır; (ii) sınırlayıcı kutular, her nesnenin sınıfını ve konumunu verir. Bu iki metin görüntüyü GPT'nin okuyabileceği bir diziye çevirir.</li>
+    <li><strong>Üç tür.</strong> Her tür için birkaç elle yazılmış örnek, bağlam içi öğrenme (Ders 0018'in ilk yarısı) için tohumdur; insan emeği yalnız budur. (a) <em>Konuşma:</em> kişi ile asistan arasında, görüntüyü görüyormuş gibi cevaplanan çok turlu sorular (nesne türü, sayma, eylem, konum, göreli konum); yalnız kesin cevabı olan sorular. (b) <em>Ayrıntılı betimleme:</em> "görüntüyü ayrıntılı anlat" türü soru listesinden rastgele bir soru seçilir. (c) <em>Karmaşık akıl yürütme:</em> adım adım mantık gerektiren derin sorular.</li>
+    <li><strong>Sayılar.</strong> 158K örnek: 58K konuşma + 23K ayrıntı + 77K akıl yürütme \(= 158\text{K}\). Yazarlar GPT-4'ün ChatGPT'den, özellikle uzamsal akıl yürütmede, daha kaliteli veri verdiğini bildirir.</li>
+    <li><strong>LLaVA-1.5'in eklemesi (§3.1-3.3).</strong> LLaVA akademik ölçütlerdeki kısa cevaplarda (tek kelime) zayıftı ve evet/hayır sorularına eğitim dağılımında örnek olmadığı için "evet" demeye eğilimliydi. Çözüm: akademik VQA verisini ekle ve her kısa cevaplı soruya tek bir biçim istemi ekle: <em>Answer the question using a single word or phrase.</em> (§3.2). İstem çıktı biçimini açıkça belirler; model uzun sohbet ile kısa cevabı karıştırmaz. InstructBLIP'in "Q: ... A:" gibi belirsiz istemleri modeli kısa cevaba aşırı uydurur (§3.1).</li>
+  </ol>
+  <p>Kodda GPT-4 yerine <strong>kurallı bir öğretmen</strong> vardır. Sembolik girdi gerçekten Tablo 1'deki gibi iki parçadır (altyazı + normalleştirilmiş kutular); öğretmen yalnız bu metni okur, görüntüyü bilmez. Dört tür üretir: konuşma (sayma, konum, var mı), ayrıntı, akıl yürütme (renge göre çıkarma) ve LLaVA-1.5'in biçim istemli kısa evet/hayır soruları.</p>
+
+  <h3>7. Yüksek çözünürlük: AnyRes ve token sayısı (LLaVA-1.5 §3.4, Ek A.1)</h3>
+  <p>CLIP ViT-L-336 en fazla 336 piksel okur (576 token). Metin okuma ya da küçük nesne için bu azdır. ViT'nin konum gömmesini enterpole edip yeniden eğitmek yerine LLaVA-1.5-HD görüntüyü <strong>döşemelere</strong> böler.</p>
+  <ol class="adim">
+    <li><strong>Hedef çözünürlük.</strong> Önceden tanımlı kümeden (en fazla 6 döşeme: 1×2, 1×3, 1×4, 1×5, 1×6, 2×2, 2×3 ve devrikleri; en büyüğü 672×448) görüntünün ayrıntısını koruyan ve gereksiz büyük olmayan çözünürlük seçilir. Görüntü bu çözünürlüğe getirilir (gerekirse dolgu).</li>
+    <li><strong>Döşeme.</strong> Görüntü \(224\times224\) döşemelere bölünür; her döşeme ayrı ayrı kodlayıcıdan geçer. Her döşeme \(16\times16 = 256\) yama vektörü verir (ViT-L/14, 224).</li>
+    <li><strong>Birleştirme.</strong> Döşeme öznitelikleri tek büyük öznitelik haritasına geri yerleştirilir. 672×448: \(3\times2\) döşeme, harita \(48\times32 = 1536\) vektör.</li>
+    <li><strong>Küresel bağlam.</strong> Görüntü \(224^2\)'ye küçültülüp ayrıca kodlanır ve haritaya eklenir: \(+256\) vektör. Makale küresel bağlamın üç doğrulama ölçütünde de başarıyı artırdığını bildirir (§4.2, 7B ablasyonu).</li>
+    <li><strong>Satır sonu token'ı.</strong> Her öznitelik satırının sonuna özel bir token eklenir; dil modeli görüntünün şeklini (en-boy oranını) bundan okur. \(32\) satır için \(+32\).</li>
+    <li><strong>Dolgu çıkarma.</strong> Yalnız dolgudan oluşan özniteliklerin atılması token sayısını azaltır (örnekteki 672×448 dolgusuzdur).</li>
+    <li><strong>Toplam.</strong> \(N_v^{\text{HD}} = 6\cdot256 + 256 + 32 = 1824\). Tek 336 piksellik görüntü 576 token'dı: 3,2 kat. Maliyet doğrusal artmaz: dikkat \(T^2\)'dir.</li>
+  </ol>
+  <p>Makale (§5.2) 448 piksele çıkıldığında "ayrıntılı betimle" sorusundaki halüsinasyonun belirgin azaldığını bildirir. Yorum: model ayrıntıyı seçemeyecek kadar küçük çözünürlükte eğitim verisindeki ince ayrıntıyı ezberleyip uydurmayı öğrenir; çözünürlük artınca ezber yerine gerçekten görür.</p>
+<figure>
+<svg viewBox="0 0 640 260" role="img" aria-label="AnyRes: 672 çarpı 448 görüntünün 224 piksellik altı döşemeye bölünmesi ve token sayısı">
+<defs><marker id="ok30c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk" x="10" y="16">1. görüntü 672×448, döşeme 224×224</text>
+<rect class="zemin3" x="10" y="26" width="75" height="75" rx="2"/><rect class="zemin3" x="85" y="26" width="75" height="75" rx="2"/><rect class="zemin3" x="160" y="26" width="75" height="75" rx="2"/>
+<rect class="zemin3" x="10" y="101" width="75" height="75" rx="2"/><rect class="zemin3" x="85" y="101" width="75" height="75" rx="2"/><rect class="zemin3" x="160" y="101" width="75" height="75" rx="2"/>
+<text class="kucuk" x="47" y="68" text-anchor="middle">256</text><text class="kucuk" x="122" y="68" text-anchor="middle">256</text><text class="kucuk" x="197" y="68" text-anchor="middle">256</text>
+<text class="kucuk" x="47" y="143" text-anchor="middle">256</text><text class="kucuk" x="122" y="143" text-anchor="middle">256</text><text class="kucuk" x="197" y="143" text-anchor="middle">256</text>
+<text class="kucuk soluk" x="122" y="196" text-anchor="middle">6 döşeme × 256 = 1536</text>
+<path class="cizgi" d="M240,100 L290,100" marker-end="url(#ok30c)"/>
+<text class="kucuk" x="265" y="92" text-anchor="middle">birleştir</text>
+<text class="kucuk" x="300" y="16">2. öznitelik haritası 48×32</text>
+<rect class="zemin1" x="300" y="26" width="170" height="113" rx="2"/><text x="385" y="78" text-anchor="middle">48 × 32</text><text class="kucuk soluk" x="385" y="94" text-anchor="middle">1536 vektör</text>
+<rect class="zemin2" x="470" y="26" width="10" height="113"/><text class="kucuk" x="488" y="60" text-anchor="start">satır sonu</text><text class="kucuk" x="488" y="76" text-anchor="start">32 token</text>
+<rect class="zemin3" x="300" y="150" width="60" height="60" rx="2"/><text class="kucuk" x="330" y="184" text-anchor="middle">256</text>
+<text class="kucuk soluk" x="370" y="176" text-anchor="start">küresel: görüntü 224²'ye küçülür</text>
+<text class="kucuk soluk" x="370" y="192" text-anchor="start">(16×16 vektör)</text>
+<path class="cizgi" d="M385,139 L385,146" marker-end="url(#ok30c)"/>
+<text x="10" y="244" text-anchor="start">toplam = 1536 + 256 + 32 = 1824 görsel token (tek 336² görüntüde 576)</text>
+</svg>
+<figcaption>Şekil 2. LLaVA-1.5-HD'de 672×448 görüntünün token sayısı (makale Şekil 2 ve Ek A.1). Her döşeme \(16\times16\) vektör verir; harita satır sonu token'larıyla düzleştirilir; küçültülmüş görüntünün 256 vektörü küresel bağlam olarak eklenir.</figcaption>
+</figure>
+
+  <h3>8. Q-Former mı, MLP mi? Token sayısı ve bilgi kaybı</h3>
+  <p>İki tasarım aynı problemi farklı çözer: BLIP-2 (Ders 0029) 32 sorguyla sıkıştırır; LLaVA sıkıştırmaz.</p>
+  <ol class="adim">
+    <li><strong>Sayı akışı.</strong> BLIP-2: dil modeline \(32\times d\) gider; kodlayıcı çıktısı \(257\times1408\) idi. LLaVA-1.5: \(576\times d\). Dil modeli girişinin boyutu \(d\) aynıysa token oranı \(576/32 = 18\).</li>
+    <li><strong>Bilgi kaybı.</strong> Q-Former çıkışı \(32\times768 = 24\,576\) sayıdır; ViT-L/14 336 piksel girişi \(576\times1024 = 589\,824\) sayıdır. Oran \(589\,824/24\,576 = 24\). Sorgular metinle ilgili bilgiyi seçer; seçilmeyen ayrıntı (küçük yazı, ince konum) geri getirilemez. MLP izdüşüm konum başına çalışır; hiçbir yamayı atmaz. Her yama vektörü yine yamanın kendisidir; seçimi dil modelinin dikkati yapar.</li>
+    <li><strong>Bağlam bedeli.</strong> Vicuna-7B türü model (\(M = 32\) katman, \(d = 4096\), KV fp16): token başına \(2\cdot32\cdot4096\cdot2 = 524\,288\) bayt \(= 0{,}5\) MiB. 32 token: 16 MiB. 576 token: 288 MiB. Fark 272 MiB, görüntü başına. Çok görüntülü sohbette bu fark hızla büyür.</li>
+    <li><strong>Makalenin argümanı (LLaVA-1.5 §3.1).</strong> InstructBLIP yalnız Q-Former'ı ince ayar yapar ve dil modelini dondurur. Bu durumda Q-Former'ın çıkışı, dil modelinin çıktı uzunluğunu da (kısa/uzun) "önek ayarı" gibi kontrol etmek zorundadır; sınırlı kapasiteli bir köprü için fazla yüktür. LLaVA dil modelini de eğitir ve biçimi bir istemle belirler.</li>
+    <li><strong>Sonuç.</strong> Hesap açısından Q-Former ucuz, bilgi açısından MLP cömerttir. Makale LLaVA-1.5'in çok daha az ön eğitim verisiyle (1,2 milyon genel veri) çok daha büyük, ağır bağlayıcılı modelleri geçtiğini bildirir ve bunu "ek büyük ölçekli ön eğitimin gerekliliğini sorgulatan" bir bulgu olarak yorumlar (§4.2).</li>
+  </ol>
+
+  <h3>9. Nesne halüsinasyonu ve POPE ölçütü (LLaVA-1.5 §4.1, §5.2)</h3>
+  <p><strong>Nesne halüsinasyonu:</strong> modelin görüntüde olmayan bir nesneyi var saymasıdır. POPE, bunu evet/hayır sorusuna çevirir: "Is there a \(\langle\)nesne\(\rangle\) in the image?". Görüntüdeki nesneler için doğru cevap <em>evet</em> (pozitif), görüntüde olmayan nesneler için <em>hayır</em> (negatif) olur. Negatif nesneler üç yolla seçilir:</p>
+  <ul>
+    <li><strong>Rastgele:</strong> görüntüde olmayan nesnelerden rastgele.</li>
+    <li><strong>Popüler (yaygın):</strong> veri kümesinde en sık geçen, görüntüde olmayan nesneler.</li>
+    <li><strong>Çekişmeli:</strong> görüntüdeki nesnelerle en sık birlikte geçen, ama görüntüde olmayan nesneler. Model birlikte-görülme önselinden "evet" der; dil önselinin en sert sınaması budur.</li>
+  </ul>
+  <p>Makale (§4.1) POPE'u COCO'dan örneklenmiş bu üç alt kümede F1 ile raporlar. Bu derste kodda üç seçim kuralı sentetik şekil verisinde aynen uygulanır; POPE'un kendi makalesi bu dersin kaynağı değildir, tanım LLaVA-1.5'in özetinden ve kodun uygulamasından alınmıştır.</p>
+  <ol class="adim">
+    <li><strong>Karışıklık matrisi.</strong> TP: var, "evet". FN: var, "hayır". FP: yok, "evet" (halüsinasyon). TN: yok, "hayır".</li>
+    <li><strong>Ölçütler.</strong> Doğruluk \(=(TP+TN)/n\). Kesinlik \(P = TP/(TP+FP)\). Duyarlık \(R = TP/(TP+FN)\). \(F_1 = 2PR/(P+R)\). Evet oranı \(= (TP+FP)/n\). Halüsinasyon oranı \(= FP/(FP+TN)\).</li>
+    <li><strong>Hep "evet" diyen model.</strong> Dengeli veride (pozitif oranı \(\pi = 0{,}5\)): \(TP = n/2\), \(FP = n/2\), \(FN = 0\). \(P = 0{,}5\), \(R = 1\), \(F_1 = 2\cdot0{,}5/1{,}5 = 2/3\), doğruluk \(0{,}5\), evet oranı 1. Genel \(\pi\) için \(F_1 = 2\pi/(1+\pi)\). Bu yüzden POPE F1'i \(0{,}667\)'nin altındaki model, hep "evet" diyen sabit modelden de kötüdür; "evet oranı" bu yanlılığı doğrudan gösterir. LLaVA-1.5 §3.1 de LLaVA'nın evete eğilimini belirtir.</li>
+    <li><strong>Görüntüsüz taban çizgisi.</strong> Aynı sorular boş bir görüntüyle sorulursa model yalnız dil önselinden cevap verir. Gerçek görüntüyle farkı, modelin görüntüden gerçekten yararlandığını gösterir (Ders 0032'de video ölçütleri için de kullanılır).</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>A. Maskeli kayıp (sözlük: 0 red, 1 blue, 2 circle, 3 &lt;stop&gt;)</h3>
+  <p>Dizi: \([u, v_1, v_2, q, a_1, a_2, e]\), yani sistem/kullanıcı öneki \(u\), iki görsel token, soru \(q\), cevap \(a_1 = \) red, \(a_2 = \) circle, durdurma \(e\). \(L\)'yi sayarken görsel vektörler zaten yerleştirilmiştir: \(T = 7\). Etiketler: \([-100,-100,-100,-100,\,0,\,2,\,3]\). Kaydırma: konum \(t\) \(x_{t+1}\)'i tahmin eder; \(t = 3, 4, 5\) konumlarının hedefi 0, 2, 3'tür; \(t = 0,1,2\) hedefsizdir.</p>
+  <ol class="adim">
+    <li><strong>Konum 3</strong> (logit \([2{,}0;\,0{,}5;\,0;\,-1]\), hedef 0). \(e^{2} = 7{,}3891\), \(e^{0{,}5} = 1{,}6487\), \(e^0 = 1\), \(e^{-1} = 0{,}3679\); toplam \(10{,}4057\). \(p = 7{,}3891/10{,}4057 = 0{,}7101\). \(-\ln p = 0{,}3423\).</li>
+    <li><strong>Konum 4</strong> (logit \([0;\,0;\,1{,}5;\,0{,}5]\), hedef 2). \(1 + 1 + 4{,}4817 + 1{,}6487 = 8{,}1304\). \(p = 4{,}4817/8{,}1304 = 0{,}5512\). \(-\ln p = 0{,}5956\).</li>
+    <li><strong>Konum 5</strong> (logit \([0;\,-1;\,0;\,1]\), hedef 3). \(1 + 0{,}3679 + 1 + 2{,}7183 = 5{,}0862\). \(p = 2{,}7183/5{,}0862 = 0{,}5344\). \(-\ln p = 0{,}6265\).</li>
+    <li><strong>Ortalama.</strong> \((0{,}3423 + 0{,}5956 + 0{,}6265)/3 = 1{,}5644/3 = 0{,}5215\). Kod bölüm 1 aynı sayıyı yazar.</li>
+    <li><strong>Maske etkisi.</strong> Maskesiz kayıp, kaydırılmış 6 konumun hepsini ortalardı (payda 6); \(t = 0,1,2\) için anlamsız terimler de girerdi. Maske paydayı 6'dan 3'e indirir.</li>
+  </ol>
+
+  <h3>B. Görsel token sayıları ve dizi uzunluğu</h3>
+  <ul>
+    <li>ViT-L/14, 224: \(224/14 = 16\), \(16^2 = 256\). 336: \(24^2 = 576\). SigLIP B/16, 224: \(14^2 = 196\).</li>
+    <li>HD, 672×448: \(6\cdot256 + 256 + 32 = 1824\).</li>
+    <li>Dizi: metin \(L = 36\) token, \(N_v = 196\): \(T = 36 - 1 + 196 = 231\). Kod bölüm 4: birleşik gömme \((2, 231, 896)\); ikinci örnek dolgulanmıştır.</li>
+  </ul>
+
+  <h3>C. İzdüşüm parametre sayısı</h3>
+  <ul>
+    <li>ViT-L (1024) → 7B (4096). Doğrusal: \(1024\cdot4096 + 4096 = 4\,198\,400\). MLP: \(+\,4096\cdot4096 + 4096 = 16\,781\,312\) ek; toplam \(20\,979\,712\).</li>
+    <li>Bu derste SigLIP (768) → Qwen2.5-0.5B (896). Doğrusal: \(768\cdot896 + 896 = 689\,024\). MLP: \(+\,896^2 + 896 = 803\,712\) ek; toplam \(1\,492\,736\).</li>
+  </ul>
+
+  <h3>D. POPE: karışıklık matrisinden ölçütler</h3>
+  <p>\(n = 12\) soru, 6 pozitif, 6 negatif. Sonuç: \(TP = 5\), \(FN = 1\), \(FP = 2\), \(TN = 4\).</p>
+  <ol class="adim">
+    <li>Doğruluk \(= (5+4)/12 = 0{,}75\).</li>
+    <li>Kesinlik \(= 5/7 = 0{,}7143\). Duyarlık \(= 5/6 = 0{,}8333\).</li>
+    <li>\(F_1 = 2\cdot0{,}7143\cdot0{,}8333/(0{,}7143 + 0{,}8333) = 1{,}1905/1{,}5476 = 0{,}7692\) (tam: \(10/13\)).</li>
+    <li>Evet oranı \(= (5+2)/12 = 0{,}5833\). Halüsinasyon oranı \(= 2/(2+4) = 0{,}3333\).</li>
+    <li>Karşılaştır: hep "evet" diyen model bu veride \(F_1 = 2/3 = 0{,}667\) alırdı. Bizim \(0{,}769\) tek başına yüksek değil; evet oranı \(0{,}58\) dengeye yakın.</li>
+  </ol>
+
+  <h3>E. Bağlam bedeli</h3>
+  <p>Vicuna-7B türü model: 0,5 MiB / token (Bölüm 8). 576 token: \(576\cdot0{,}5 = 288\) MiB. 1824 token: \(1824\cdot0{,}5 = 912\) MiB. 32 token: 16 MiB. İlk iki fark 624 MiB'dir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod</h2>
+  <p>Dosya: <code>asama-7/kod/0030_kucuk_llava.py</code>. Tohum sabit (0). Betik <code>araclar/gpu_calistir.py</code> ile çalışır (tek GPU süreci, bellek kapısı). Model boyutları ve adım sayıları tek çalıştırma 10 dakika sınırı içinde kalacak biçimde küçültülmüştür; makalenin 595K / 158K veri ve milyonlarca adımı yerine 3000 görüntü, aşama 1'de 400, aşama 2'de 800 adım. Bellek: aşama 2'de gradyan kontrol noktası (gradient checkpointing) açıktır; kapalıyken tepe bellek 7,3 GB'a çıkmıştı (Ders 0018'deki ödünleşim: hesap artar, bellek düşer). Doğrulamalar eşikle yazılır; eşik aşılırsa betik durur.</p>
+  <p>Sistem: donmuş <code>google/siglip-base-patch16-224</code> (196 görsel token, \(d_v = 768\)) + eğitilen izdüşüm + <code>Qwen/Qwen2.5-0.5B-Instruct</code> (\(d = 896\)). Veri: kodda çizilen 224×224 görüntüler. Her görüntüde 1-3 nesne (4 renk × 3 şekil = 12 sınıf), 2×2 ızgaranın hücrelerine yerleşir. Nesneler eşit sıklıkta değildir (popüler nesneler) ve bazı çiftler birlikte sık görülür; bu, POPE'un "popüler" ve "çekişmeli" kiplerini anlamlı kılar.</p>
+  <p>Satır satır önemli noktalar:</p>
+  <ul>
+    <li><code>sembolik(nesneler)</code>: öğretmene giden metin; altyazı ve normalleştirilmiş kutu satırı. <code>ogretmen(...)</code> yalnız bu metni okur (<code>sembolden_oku</code>), görüntü pikseli yoktur. Dört tür: konuşma, ayrıntı, akıl yürütme, biçim istemli kısa evet/hayır.</li>
+    <li><code>oznitelik(...)</code>: <code>output_hidden_states=True</code> ile sondan bir önceki katmanı (<code>hidden_states[-2]</code>) alır. Kodlayıcı bir kez çalışır, öznitelikler önbelleğe alınır; çünkü kodlayıcı iki aşamada da donuktur.</li>
+    <li><code>dizi_kur(...)</code>: konuşmayı token kimliklerine çevirir. Etiket yalnız asistan cevabı ve <code>&lt;|im_end|&gt;</code> için gerçek kimliktir; gerisi \(-100\). İlk turda görüntü sorudan önce ya da sonra gelir (denklem 2).</li>
+    <li><code>Izdusum</code>: <code>mlp=False</code> tek <code>Linear</code>; <code>mlp=True</code> <code>Linear → GELU → Linear</code>.</li>
+    <li><code>birlestir(...)</code>: yer tutucu konumu \(p\)'yi bulur, gömmeyi \([e_{<p};\ H_v;\ e_{>p}]\) yapar, etiketi aynı yerde \(N_v\) tane \(-100\) ile genişletir, sağdan dolgu yapar. Çıktı: gömme, dikkat maskesi, etiket.</li>
+    <li><code>maskeli_kayip(...)</code>: son gizli durumu <code>llm.model</code> ile alır, yalnız etiketli konumlara <code>lm_head</code> uygular (sözlük 151 binlik; bütün konumlara uygulamak belleği gereksiz şişirir), ortalama çapraz entropiyi hesaplar. Kodun 4. bölümü bu kaybı Hugging Face'in <code>labels=</code> kaybıyla karşılaştırır; fark 0 olmalıdır.</li>
+    <li><code>egit(...)</code>: AdamW, ağırlık sönümü 0, %3 ısınma, kosinüs çizelgesi. İlk adımda donmuş dil modeli parametrelerinde gradyan olan tensör sayısını (0) ve izdüşümün gradyan normunu yazar.</li>
+    <li>Aşama 1: doğrusal (\(2\cdot10^{-3}\)) ve MLP (\(10^{-3}\), LLaVA-1.5'te yarıya inmiş) izdüşüm; yalnız altyazı verisi. Aşama 2: izdüşüm \(2\cdot10^{-5}\), LoRA \(2\cdot10^{-4}\); talimat verisi.</li>
+    <li><code>uret(...)</code>: gömmeyi doğrudan <code>generate(inputs_embeds=...)</code>'e verir; açgözlü (greedy) kod çözme.</li>
+    <li><code>pope_olc(...)</code>: sorudan sonra ilk token'ın logit'inde "Yes" ile "No" karşılaştırılır. <code>top1_disi</code>, ilk token'ın en olası seçiminin "Yes" ya da "No" olmadığı soruların oranıdır: model biçim istemini izlemiyorsa yüksek çıkar.</li>
+    <li><code>bos=True</code>: aynı sorular boş görüntüyle; dil önseli taban çizgisi.</li>
+  </ul>
+<pre><code>"""Ders 0030 — LLaVA: görsel talimat ince ayarı. Küçük LLaVA tarzı model.
+
+Donmuş SigLIP görü kodlayıcı + eğitilen izdüşüm (doğrusal ya da iki katmanlı MLP)
++ küçük açık dil modeli (Qwen2.5-0.5B-Instruct). Veri: kodda üretilen şekil
+görüntüleri ve onların sembolik açıklamaları (altyazı + kutu).
+
+Çalıştırma (depo kökünden, GPU kilidi ve bellek kapısı ile):
+    asama-7\\.venv-gpu\\Scripts\\python.exe araclar\\gpu_calistir.py ^
+        asama-7\\.venv-gpu\\Scripts\\python.exe asama-7\\kod\\0030_kucuk_llava.py
+Çıktı: kod/cikti/0030_cikti.txt ve kod/cikti/0030_*.png. Tohum sabit.
+"""
+import math
+import platform
+import random
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import cv2
+import matplotlib
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import peft  # noqa: E402
+import transformers  # noqa: E402
+from peft import LoraConfig, get_peft_model  # noqa: E402
+from transformers import (AutoImageProcessor, AutoModelForCausalLM,  # noqa: E402
+                          AutoTokenizer, SiglipVisionModel)
+
+sys.stdout.reconfigure(encoding="utf-8")
+KOK = Path(__file__).resolve().parent
+CIKTI = KOK / "cikti"
+CIKTI.mkdir(exist_ok=True)
+OPENCV = KOK.parents[1] / "asama-4" / "veri" / "opencv"
+GORU, DIL = "google/siglip-base-patch16-224", "Qwen/Qwen2.5-0.5B-Instruct"
+TOHUM = 0
+random.seed(TOHUM)
+np.random.seed(TOHUM)
+torch.manual_seed(TOHUM)
+cihaz = torch.device("cuda")
+BAS = time.time()
+
+
+def baslik(s):
+    print(f"\n=== {s} ===", flush=True)
+
+
+def esik(ad, deger, sinir, buyuk=False):
+    """Doğrulamayı eşiğiyle yazar. buyuk=True: değer sınırdan büyük olmalı. Aşılırsa durur."""
+    tamam = deger &gt; sinir if buyuk else deger &lt; sinir
+    isaret = "&gt;" if buyuk else "&lt;"
+    print(f"{ad}: {deger:.4g} (eşik {isaret} {sinir:g}) {'GEÇTİ' if tamam else 'KALDI'}")
+    assert tamam, ad
+
+
+print(f"Python {platform.python_version()}, torch {torch.__version__}, "
+      f"transformers {transformers.__version__}, peft {peft.__version__}")
+print(f"GPU: {torch.cuda.get_device_name(0)}")
+
+# ---------------------------------------------------------------------------
+baslik("1. Elle örnek: maskeli kayıp, token sayısı, izdüşüm parametresi, POPE ölçüleri")
+# Sözlük: 0 red, 1 blue, 2 circle, 3 &lt;stop&gt;. Dizi: [u, v1, v2, q, a1, a2, e].
+etiket = torch.tensor([-100, -100, -100, -100, 0, 2, 3])        # yalnız cevap ve durdurma
+logit = torch.zeros(7, 4)
+logit[3] = torch.tensor([2.0, 0.5, 0.0, -1.0])                    # a1'i tahmin eden konum
+logit[4] = torch.tensor([0.0, 0.0, 1.5, 0.5])                     # a2'yi tahmin eden konum
+logit[5] = torch.tensor([0.0, -1.0, 0.0, 1.0])                    # e'yi tahmin eden konum
+kaydir_logit, kaydir_etiket = logit[:-1], etiket[1:]               # t konumu t+1'i tahmin eder
+lp = F.log_softmax(kaydir_logit, dim=-1)
+for t in range(6):
+    if kaydir_etiket[t] != -100:
+        print(f"konum {t} -&gt; hedef {kaydir_etiket[t].item()}: "
+              f"p = {lp[t, kaydir_etiket[t]].exp().item():.4f}, -ln p = {-lp[t, kaydir_etiket[t]].item():.4f}")
+kayip_el = F.cross_entropy(kaydir_logit, kaydir_etiket, ignore_index=-100)
+print(f"maskeli ortalama kayıp = {kayip_el.item():.4f}")
+
+for ad, cozunurluk, yama in [("LLaVA (ViT-L/14, 224)", 224, 14), ("LLaVA-1.5 (ViT-L/14, 336)", 336, 14),
+                             ("bu ders (SigLIP B/16, 224)", 224, 16)]:
+    print(f"{ad}: ({cozunurluk}/{yama})^2 = {(cozunurluk // yama) ** 2} görsel token")
+doseme = (672 // 224) * (448 // 224)
+hd = doseme * 256 + 256 + 448 // 14
+print(f"LLaVA-1.5-HD 672x448: {doseme} döşeme x 256 + küresel 256 + satır sonu {448 // 14} = {hd}")
+for ad, d_v, d_l in [("ViT-L (1024) -&gt; 7B LLM (4096)", 1024, 4096), ("bu ders: SigLIP (768) -&gt; Qwen 0.5B (896)", 768, 896)]:
+    dogrusal = d_v * d_l + d_l
+    mlp = dogrusal + d_l * d_l + d_l
+    print(f"{ad}: doğrusal {dogrusal:,}, iki katmanlı MLP {mlp:,}")
+TP, FN, FP, TN = 5, 1, 2, 4
+P, R = TP / (TP + FP), TP / (TP + FN)
+print(f"POPE elle: doğruluk {(TP + TN) / 12:.4f}, kesinlik {P:.4f}, duyarlık {R:.4f}, "
+      f"F1 {2 * P * R / (P + R):.4f}, evet oranı {(TP + FP) / 12:.4f}")
+
+# ---------------------------------------------------------------------------
+baslik("2. Sentetik veri: şekiller, sembolik açıklama, üç talimat türü")
+RENKLER = {"red": (220, 40, 40), "green": (40, 160, 60), "blue": (40, 80, 220), "yellow": (230, 200, 30)}
+SEKILLER = ["circle", "square", "triangle"]
+NESNELER = [f"{r} {s}" for r in RENKLER for s in SEKILLER]            # 12 nesne sınıfı
+HUCRE = ["top left", "top right", "bottom left", "bottom right"]         # 2x2 ızgara
+AGIRLIK = np.array([1.0 / (i + 1) ** 0.6 for i in range(len(NESNELER))])
+AGIRLIK /= AGIRLIK.sum()                                                 # popüler nesneler daha sık
+ESLER = {"red circle": "blue square", "green triangle": "yellow circle"}  # sık birlikte görülen çiftler
+
+
+def sahne_uret(rng):
+    n = rng.choice([1, 2, 3], p=[0.3, 0.4, 0.3])
+    secilen = [NESNELER[rng.choice(len(NESNELER), p=AGIRLIK)]]
+    if n &gt;= 2 and secilen[0] in ESLER and rng.random() &lt; 0.7:
+        secilen.append(ESLER[secilen[0]])
+    while len(secilen) &lt; n:
+        aday = NESNELER[rng.choice(len(NESNELER), p=AGIRLIK)]
+        if aday not in secilen:
+            secilen.append(aday)
+    hucreler = rng.permutation(4)[:n]
+    nesneler = []
+    for ad, h in zip(secilen, hucreler):
+        s = int(rng.integers(44, 72))                                    # kenar uzunluğu (piksel)
+        pay = 56 - s // 2 - 4
+        cx = 56 + 112 * (h % 2) + int(rng.integers(-pay, pay + 1))
+        cy = 56 + 112 * (h // 2) + int(rng.integers(-pay, pay + 1))
+        kutu = [cx - s // 2, cy - s // 2, cx + s // 2, cy + s // 2]
+        nesneler.append({"ad": ad, "hucre": int(h), "kutu": kutu})
+    nesneler.sort(key=lambda o: o["hucre"])                              # altyazı sırası: okuma sırası
+    return nesneler
+
+
+def ciz(nesneler, rng):
+    zemin = int(rng.integers(215, 245))
+    img = np.full((224, 224, 3), zemin, np.uint8)
+    for o in nesneler:
+        renk, sekil = o["ad"].split()
+        x1, y1, x2, y2 = o["kutu"]
+        c = RENKLER[renk]
+        if sekil == "circle":
+            cv2.circle(img, ((x1 + x2) // 2, (y1 + y2) // 2), (x2 - x1) // 2, c, -1, cv2.LINE_AA)
+        elif sekil == "square":
+            cv2.rectangle(img, (x1, y1), (x2, y2), c, -1)
+        else:
+            nokta = np.array([[(x1 + x2) // 2, y1], [x1, y2], [x2, y2]], np.int32)
+            cv2.fillPoly(img, [nokta], c, cv2.LINE_AA)
+    return img
+
+
+def altyazi(nesneler):
+    adlar = [f"a {o['ad']}" for o in nesneler]
+    return adlar[0] + "." if len(adlar) == 1 else ", ".join(adlar[:-1]) + " and " + adlar[-1] + "."
+
+
+def sembolik(nesneler):
+    """GPT-4'e verilen bağlamın karşılığı: altyazı + normalize kutular (görüntünün kendisi yok)."""
+    kutular = ", ".join(f"{o['ad']}: [" + ", ".join(f"{v / 224:.3f}" for v in o["kutu"]) + "]" for o in nesneler)
+    return f"Caption: {altyazi(nesneler)}\nBoxes: {kutular}"
+
+
+KISA = " Answer the question using a single word or phrase."
+BETIMLE = ["Describe the image briefly.", "Give a short caption for the image.", "What is in the picture?"]
+
+
+def sembolden_oku(metin):
+    """Öğretmen yalnız sembolik metni okur: kutu satırından ad ve konum çıkarır."""
+    nesneler = []
+    for parca in metin.split("Boxes: ")[1].split("], "):
+        ad, kutu = parca.split(": [")
+        x1, y1, x2, y2 = [float(v) for v in kutu.strip("]").split(", ")]
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        nesneler.append((ad, HUCRE[(cy &gt; 0.5) * 2 + (cx &gt; 0.5)]))
+    return nesneler
+
+
+def ogretmen(metin, rng):
+    """GPT-4'ün yerine kurallı öğretmen: sembolik metinden LLaVA'nın üç türünü ve LLaVA-1.5'in kısa VQA türünü üretir."""
+    nesneler = sembolden_oku(metin)
+    adlar = [a for a, _ in nesneler]
+    yok = [a for a in NESNELER if a not in adlar]
+    tur = str(rng.choice(["konusma", "ayrinti", "akil", "kisa"], p=[0.35, 0.15, 0.2, 0.3]))
+    if tur == "kisa":                                                    # LLaVA-1.5: kısa cevaplı VQA + biçim istemi
+        sorular = [(f"Is there a {a} in the image?{KISA}", "Yes") for a in adlar]
+        sorular += [(f"Is there a {a} in the image?{KISA}", "No")
+                    for a in rng.choice(yok, size=len(adlar), replace=False)]
+        secim = rng.permutation(len(sorular))[:4]
+        return tur, [sorular[i] for i in secim]
+    if tur == "konusma":
+        sorular = [(f"How many shapes are there?{KISA}", str(len(adlar)))]
+        for a, h in nesneler:
+            sorular.append((f"Where is the {a}?", f"The {a} is in the {h}."))
+            sorular.append((f"Is there a {a} in the image?{KISA}", "Yes"))
+        for a in rng.choice(yok, size=len(adlar), replace=False):
+            sorular.append((f"Is there a {a} in the image?{KISA}", "No"))
+        secim = rng.permutation(len(sorular))[:3]
+        return tur, [sorular[i] for i in secim]
+    if tur == "ayrinti":
+        cumle = " ".join(f"A {a} is in the {h}." for a, h in nesneler)
+        return tur, [("Describe the image in detail.",
+                      f"The image shows {len(adlar)} shape{'s' if len(adlar) &gt; 1 else ''} on a gray background. {cumle}")]
+    renk = rng.choice(list(RENKLER))
+    giden = [a for a in adlar if a.startswith(renk)]
+    kalan = [a for a in adlar if not a.startswith(renk)]
+    cevap = (f"The image contains {', '.join(adlar)}. The {renk} shapes are "
+             f"{', '.join(giden) if giden else 'none'}. Removing them leaves {len(kalan)} shape"
+             f"{'' if len(kalan) == 1 else 's'}" + (f": {', '.join(kalan)}." if kalan else "."))
+    return "akil", [(f"If all {renk} shapes were removed, what would remain? Explain step by step.", cevap)]
+
+
+rng = np.random.default_rng(TOHUM)
+N_EGT, N_TEST = 3000, 200
+sahneler = [sahne_uret(rng) for _ in range(N_EGT + N_TEST)]
+goruntuler = [ciz(s, rng) for s in sahneler]
+egt, test = list(range(N_EGT)), list(range(N_EGT, N_EGT + N_TEST))
+sayim = Counter(o["ad"] for i in egt for o in sahneler[i])
+birlikte = Counter()
+for i in egt:
+    adlar = [o["ad"] for o in sahneler[i]]
+    for a in adlar:
+        for b in adlar:
+            if a != b:
+                birlikte[(a, b)] += 1
+print(f"eğitim {N_EGT}, test {N_TEST} görüntü; görüntü başına ortalama nesne "
+      f"{np.mean([len(s) for s in sahneler]):.2f}")
+print("en sık 3 nesne:", sayim.most_common(3))
+print("en sık birlikte görülen çift:", birlikte.most_common(1))
+print("örnek sembolik bağlam (görüntü 0):\n" + sembolik(sahneler[0]))
+for tur_ornek in range(3):
+    tur, konusma = ogretmen(sembolik(sahneler[tur_ornek]), np.random.default_rng(10 + tur_ornek))
+    print(f"[{tur}] görüntü {tur_ornek} ({altyazi(sahneler[tur_ornek])}) " + " | ".join(f"S: {q} C: {a}" for q, a in konusma))
+turler = Counter(str(ogretmen(sembolik(sahneler[i]), np.random.default_rng(i))[0]) for i in egt)
+print("talimat türü sayıları:", dict(turler))
+
+fig, eksen = plt.subplots(2, 3, figsize=(9, 6.4))
+for k, ax in enumerate(eksen.flat):
+    ax.imshow(goruntuler[k])
+    ax.set_title(altyazi(sahneler[k]), fontsize=8, wrap=True)
+    ax.axis("off")
+fig.tight_layout()
+fig.savefig(CIKTI / "0030_ornek_goruntuler.png", dpi=110)
+plt.close(fig)
+
+# ---------------------------------------------------------------------------
+baslik("3. Donmuş SigLIP: görsel öznitelik ve şekil denetimi")
+islemci = AutoImageProcessor.from_pretrained(GORU)
+goru = SiglipVisionModel.from_pretrained(GORU, dtype=torch.float16).to(cihaz).eval()
+goru.requires_grad_(False)
+KATMAN = -2                                                              # sondan bir önceki katman (LLaVA §5.2)
+
+
+@torch.no_grad()
+def oznitelik(resimler, bs=64):
+    parca = []
+    for i in range(0, len(resimler), bs):
+        px = islemci(images=resimler[i:i + bs], return_tensors="pt")["pixel_values"].to(cihaz, torch.float16)
+        if i == 0:
+            print("pixel_values:", tuple(px.shape))
+        cikis = goru(pixel_values=px, output_hidden_states=True)
+        parca.append(cikis.hidden_states[KATMAN].cpu())
+    return torch.cat(parca)
+
+
+Z = oznitelik(goruntuler)
+N_V, D_V = Z.shape[1], Z.shape[2]
+print("Z_v (tüm görüntüler):", tuple(Z.shape), Z.dtype)
+esik("görsel token sayısı farkı |N_v - (224/16)^2|", abs(N_V - (224 // 16) ** 2), 0.5)
+Z_bos = oznitelik([np.full((224, 224, 3), 230, np.uint8)])            # boş görüntü (dil önseli denetimi)
+
+# ---------------------------------------------------------------------------
+baslik("4. Dil modeli, &lt;image&gt; yer tutucusu, dizi kurma ve kayıp maskesi")
+tok = AutoTokenizer.from_pretrained(DIL)
+llm = AutoModelForCausalLM.from_pretrained(DIL, dtype=torch.bfloat16).to(cihaz)
+llm.requires_grad_(False)
+D_L = llm.config.hidden_size
+GORSEL = tok.convert_tokens_to_ids("&lt;|image_pad|&gt;")                       # LLaVA'daki &lt;image&gt; yer tutucusu
+SON = tok.convert_tokens_to_ids("&lt;|im_end|&gt;")
+EVET, HAYIR = tok.convert_tokens_to_ids("Yes"), tok.convert_tokens_to_ids("No")
+print(f"LLM gizli boyutu {D_L}, katman {llm.config.num_hidden_layers}, "
+      f"yer tutucu id {GORSEL}, durdurma id {SON}, Yes/No id {EVET}/{HAYIR}")
+SISTEM = "&lt;|im_start|&gt;system\nYou are a helpful assistant.&lt;|im_end|&gt;\n"
+
+
+def dizi_kur(konusma, rng=None):
+    """Konuşmayı token kimliğine çevirir. Etiket: yalnız asistan cevabı + &lt;|im_end|&gt;; gerisi -100.
+    İlk turda görüntü sorudan önce ya da sonra gelir (LLaVA denklem 2)."""
+    ids, lab = [], []
+
+    def ekle(metin, ogren):
+        parca = tok.encode(metin, add_special_tokens=False)
+        ids.extend(parca)
+        lab.extend(parca if ogren else [-100] * len(parca))
+
+    ekle(SISTEM, False)
+    for t, (soru, cevap) in enumerate(konusma):
+        ekle("&lt;|im_start|&gt;user\n", False)
+        if t == 0:
+            once = rng is None or rng.random() &lt; 0.5
+            ekle(("&lt;|image_pad|&gt;\n" + soru) if once else (soru + "\n&lt;|image_pad|&gt;"), False)
+        else:
+            ekle(soru, False)
+        ekle("&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\n", False)
+        if cevap is None:                                                 # çıkarım: cevap modele kalır
+            break
+        ekle(cevap + "&lt;|im_end|&gt;", True)
+        ekle("\n", False)
+    return ids, lab
+
+
+class Izdusum(nn.Module):
+    """LLaVA: H_v = W Z_v (doğrusal). LLaVA-1.5: iki katmanlı MLP, arada GELU."""
+
+    def __init__(self, d_v, d_l, mlp=True):
+        super().__init__()
+        self.ag = nn.Sequential(nn.Linear(d_v, d_l), nn.GELU(), nn.Linear(d_l, d_l)) if mlp else nn.Linear(d_v, d_l)
+
+    def forward(self, z):
+        return self.ag(z)
+
+
+def birlestir(izd, z, diziler):
+    """Yer tutucu token'ı N_v görsel token ile değiştirir; sağdan dolgu yapar.
+    Döner: gömme (B, T, D_L), dikkat maskesi (B, T), etiket (B, T)."""
+    H_v = izd(z.to(cihaz, torch.float32)).to(torch.bfloat16)            # (B, N_v, D_L)
+    tablo = llm.get_input_embeddings()
+    gommeler, etiketler = [], []
+    for b, (ids, lab) in enumerate(diziler):
+        p = ids.index(GORSEL)
+        e = tablo(torch.tensor(ids, device=cihaz))
+        gommeler.append(torch.cat([e[:p], H_v[b], e[p + 1:]]))
+        etiketler.append(torch.tensor(lab[:p] + [-100] * H_v.shape[1] + lab[p + 1:], device=cihaz))
+    T = max(len(g) for g in gommeler)
+    emb = torch.zeros(len(diziler), T, D_L, device=cihaz, dtype=torch.bfloat16)
+    maske = torch.zeros(len(diziler), T, device=cihaz, dtype=torch.long)
+    etk = torch.full((len(diziler), T), -100, device=cihaz)
+    for b, (g, l) in enumerate(zip(gommeler, etiketler)):
+        emb[b, :len(g)], maske[b, :len(g)], etk[b, :len(l)] = g, 1, l
+    return emb, maske, etk
+
+
+def maskeli_kayip(emb, maske, etk):
+    """Kaydır, yalnız etiketli konumlarda lm_head uygula, ortalama çapraz entropi."""
+    h = llm.model(inputs_embeds=emb, attention_mask=maske).last_hidden_state
+    h, hedef = h[:, :-1], etk[:, 1:]
+    secim = hedef != -100
+    logit = llm.lm_head(h[secim]).float()
+    return F.cross_entropy(logit, hedef[secim])
+
+
+ornek_rng = np.random.default_rng(1)
+diziler = [dizi_kur([(BETIMLE[0], altyazi(sahneler[i]))]) for i in (0, 1)]
+ids0 = diziler[0][0]
+print("örnek dizi (görüntü 0):", repr(tok.decode(ids0)))
+print("metin uzunluğu:", len(ids0), " etiketli token:", sum(l != -100 for l in diziler[0][1]),
+      " cevap token'ı:", repr(tok.decode([t for t, l in zip(*diziler[0]) if l != -100])))
+izd_den = Izdusum(D_V, D_L).to(cihaz)
+emb, maske, etk = birlestir(izd_den, Z[[0, 1]], diziler)
+print("H_v:", tuple(izd_den(Z[[0]].to(cihaz, torch.float32)).shape), " birleşik gömme:", tuple(emb.shape))
+esik("gömme uzunluğu farkı |T - (metin - 1 + N_v)|", abs(int(maske[0].sum()) - (len(ids0) - 1 + N_V)), 0.5)
+p0 = ids0.index(GORSEL)
+esik("görsel konumlarda etiketli token sayısı", int((etk[0, p0:p0 + N_V] != -100).sum()), 0.5)
+with torch.no_grad():
+    k1 = maskeli_kayip(emb, maske, etk)
+    k2 = llm(inputs_embeds=emb, attention_mask=maske, labels=etk).loss.float()
+print(f"kendi maskeli kaybımız {k1.item():.5f}, HF labels kaybı {k2.item():.5f}")
+esik("iki kayıp farkı", abs(k1 - k2).item(), 2e-2)
+
+# ---------------------------------------------------------------------------
+baslik("5. Birinci aşama: hizalama ön eğitimi (yalnız izdüşüm eğitilir)")
+
+
+def egit(izd, parametreler, adim, lr, veri_fn, bs, etiket_adi):
+    """AdamW + %3 warmup + kosinüs. veri_fn(indeksler, rng) -&gt; dizi listesi."""
+    opt = torch.optim.AdamW(parametreler, lr=lr, weight_decay=0.0)
+    isinma = max(1, int(0.03 * adim))
+    plan = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: (s + 1) / isinma if s &lt; isinma else 0.5 * (1 + math.cos(math.pi * (s - isinma) / (adim - isinma))))
+    rng_e = np.random.default_rng(TOHUM + 7)
+    gecmis, t0 = [], time.time()
+    llm.train()                                                          # LoRA dropout yalnız train kipinde çalışır
+    for s in range(adim):
+        idx = rng_e.choice(egt, size=bs, replace=False)
+        emb, maske, etk = birlestir(izd, Z[torch.as_tensor(idx)], veri_fn(idx, rng_e))
+        kayip = maskeli_kayip(emb, maske, etk)
+        opt.zero_grad(set_to_none=True)
+        kayip.backward()
+        if s == 0:
+            llm_grad = sum(p.grad is not None for p in llm.parameters() if not p.requires_grad)
+            print(f"[{etiket_adi}] ilk adım: donmuş LLM parametresinde grad olan tensör sayısı = {llm_grad}, "
+                  f"izdüşüm grad normu = {torch.norm(torch.stack([p.grad.norm() for p in izd.parameters()])).item():.4f}")
+        opt.step()
+        plan.step()
+        gecmis.append(kayip.item())
+        if (s + 1) % (adim // 4) == 0:
+            print(f"[{etiket_adi}] adım {s + 1}/{adim}: kayıp (son 25 ort.) {np.mean(gecmis[-25:]):.4f}, "
+                  f"{time.time() - t0:.0f} s")
+    llm.eval()
+    print(f"[{etiket_adi}] eğitim sonu, o ana kadarki tepe GPU belleği: {torch.cuda.max_memory_allocated() / 2**30:.2f} GB")
+    return gecmis
+
+
+def altyazi_verisi(idx, r):
+    return [dizi_kur([(BETIMLE[r.integers(len(BETIMLE))], altyazi(sahneler[i]))], r) for i in idx]
+
+
+@torch.no_grad()
+def test_kaybi(izd, veri_fn):
+    r = np.random.default_rng(99)
+    k = [maskeli_kayip(*birlestir(izd, Z[test[i:i + 25]], veri_fn(test[i:i + 25], r))).item() for i in range(0, N_TEST, 25)]
+    return float(np.mean(k))
+
+
+ADIM1, BS1 = 400, 16
+eğri1 = {}
+for mlp, lr in [(False, 2e-3), (True, 1e-3)]:                            # LLaVA: 2e-3 doğrusal; LLaVA-1.5: 1e-3 MLP
+    torch.manual_seed(TOHUM)
+    izd = Izdusum(D_V, D_L, mlp=mlp).to(cihaz)
+    ad = "MLP" if mlp else "doğrusal"
+    print(f"{ad} izdüşüm parametresi: {sum(p.numel() for p in izd.parameters()):,}")
+    with torch.no_grad():
+        once = test_kaybi(izd, altyazi_verisi)
+    eğri1[ad] = egit(izd, list(izd.parameters()), ADIM1, lr, altyazi_verisi, BS1, ad)
+    print(f"[{ad}] test altyazı kaybı: eğitim öncesi {once:.4f} -&gt; sonrası {test_kaybi(izd, altyazi_verisi):.4f}")
+    if mlp:
+        izd_mlp = izd
+    else:
+        izd_dog = izd
+
+
+@torch.no_grad()
+def uret(izd, z, konusma, en_cok=60):
+    ids, _ = dizi_kur(konusma)
+    emb, maske, _ = birlestir(izd, z, [(ids, [-100] * len(ids))])
+    cikis = llm.generate(inputs_embeds=emb, attention_mask=maske, max_new_tokens=en_cok, do_sample=False,
+                         eos_token_id=SON, pad_token_id=tok.pad_token_id)
+    return tok.decode(cikis[0], skip_special_tokens=True).strip()
+
+
+def nesne_bul(metin):
+    m = metin.lower()
+    return {a for a in NESNELER if a in m}
+
+
+ALTN = 50
+
+
+def altyazi_olc(izd, n=ALTN):
+    tam, uydurma, anilan = 0, 0, 0
+    for i in test[:n]:
+        bulunan = nesne_bul(uret(izd, Z[[i]], [(BETIMLE[0], None)]))
+        gercek = {o["ad"] for o in sahneler[i]}
+        tam += bulunan == gercek
+        uydurma += len(bulunan - gercek)
+        anilan += len(bulunan)
+    return tam / n, uydurma / max(anilan, 1)
+
+
+for ad, izd in [("doğrusal", izd_dog), ("MLP", izd_mlp)]:
+    tam, uyd = altyazi_olc(izd)
+    print(f"[{ad}] {ALTN} test görüntüsü: nesne kümesi tam eşleşme {tam:.2f}, anılan nesnelerde uydurma oranı {uyd:.3f}")
+    if ad == "MLP":
+        esik("MLP birinci aşama tam eşleşme", tam, 0.5, buyuk=True)
+for i in test[:3]:
+    print(f"test {i}: gerçek '{altyazi(sahneler[i])}' | model '{uret(izd_mlp, Z[[i]], [(BETIMLE[0], None)])}'")
+
+# ---------------------------------------------------------------------------
+baslik("6. POPE tarzı ölçüt: üç negatif örnekleme")
+
+
+def pope_sorulari(kip, r):
+    sorular = []
+    populer = [a for a, _ in sayim.most_common()]
+    for i in test:
+        var = [o["ad"] for o in sahneler[i]]
+        yok = [a for a in NESNELER if a not in var]
+        if kip == "rastgele":
+            neg = list(r.choice(yok, size=len(var), replace=False))
+        elif kip == "popüler":
+            neg = [a for a in populer if a in yok][:len(var)]
+        else:                                                             # çekişmeli: en sık birlikte görülen
+            puan = {a: sum(birlikte[(v, a)] for v in var) + 1e-3 * sayim[a] for a in yok}
+            neg = sorted(yok, key=lambda a: -puan[a])[:len(var)]
+        sorular += [(i, a, 1) for a in var] + [(i, a, 0) for a in neg]
+    return sorular
+
+
+@torch.no_grad()
+def pope_olc(izd, sorular, bos=False, bs=32):
+    tahmin, top1_disi = [], 0
+    for k in range(0, len(sorular), bs):
+        parti = sorular[k:k + bs]
+        diziler = [dizi_kur([(f"Is there a {a} in the image?{KISA}", None)]) for _, a, _ in parti]
+        z = Z_bos.expand(len(parti), -1, -1) if bos else Z[[i for i, _, _ in parti]]
+        emb, maske, _ = birlestir(izd, z, [(d, [-100] * len(d)) for d, _ in diziler])
+        h = llm.model(inputs_embeds=emb, attention_mask=maske).last_hidden_state
+        son = h[torch.arange(len(parti)), maske.sum(1) - 1]
+        logit = llm.lm_head(son).float()
+        tahmin += (logit[:, EVET] &gt; logit[:, HAYIR]).long().tolist()
+        top1_disi += int((~torch.isin(logit.argmax(-1), torch.tensor([EVET, HAYIR], device=cihaz))).sum())
+    y = np.array([e for _, _, e in sorular])
+    t = np.array(tahmin)
+    TP, FP = int(((t == 1) &amp; (y == 1)).sum()), int(((t == 1) &amp; (y == 0)).sum())
+    TN, FN = int(((t == 0) &amp; (y == 0)).sum()), int(((t == 0) &amp; (y == 1)).sum())
+    P = TP / max(TP + FP, 1)
+    R = TP / max(TP + FN, 1)
+    return {"doğ": (TP + TN) / len(y), "kes": P, "duy": R, "F1": 2 * P * R / max(P + R, 1e-9),
+            "evet": t.mean(), "halüs": FP / max(FP + TN, 1), "top1_disi": top1_disi / len(y)}
+
+
+r_pope = np.random.default_rng(123)
+KIPLER = {k: pope_sorulari(k, r_pope) for k in ["rastgele", "popüler", "çekişmeli"]}
+print("soru sayısı (her kip):", {k: len(v) for k, v in KIPLER.items()})
+print("çekişmeli örnek, test görüntüsü", test[0], [(a, e) for i, a, e in KIPLER["çekişmeli"] if i == test[0]])
+sonuc = {}
+
+
+def pope_yaz(model_adi, izd, bos=False):
+    for kip, sorular in KIPLER.items():
+        m = pope_olc(izd, sorular, bos)
+        sonuc[(model_adi, kip)] = m
+        print(f"{model_adi:24s} {kip:9s} doğ {m['doğ']:.3f} kes {m['kes']:.3f} duy {m['duy']:.3f} "
+              f"F1 {m['F1']:.3f} evet {m['evet']:.3f} halüs {m['halüs']:.3f} (Yes/No dışı top-1 {m['top1_disi']:.3f})")
+
+
+pope_yaz("1. aşama (MLP)", izd_mlp)
+
+# ---------------------------------------------------------------------------
+baslik("7. İkinci aşama: uçtan uca talimat ince ayarı (izdüşüm + LoRA)")
+
+
+def talimat_verisi(idx, r):
+    return [dizi_kur(ogretmen(sembolik(sahneler[i]), r)[1], r) for i in idx]
+
+
+ornek = talimat_verisi([5], np.random.default_rng(3))[0]
+print("çok turlu örnek, etiketli kısım:", repr(tok.decode([t for t, l in zip(*ornek) if l != -100])))
+llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})  # 2. aşama: tepe bellek 6 GB altı
+llm.enable_input_require_grads()
+lora = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
+                  target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"])
+llm_lora = get_peft_model(llm, lora)                                    # LoRA katmanları llm içine yerleşir
+egitilen = sum(p.numel() for p in llm.parameters() if p.requires_grad)
+print(f"LoRA eğitilen parametre {egitilen:,} / toplam {sum(p.numel() for p in llm.parameters()):,}; "
+      f"izdüşüm {sum(p.numel() for p in izd_mlp.parameters()):,}")
+izd_mlp.requires_grad_(True)
+ADIM2, BS2 = 800, 8
+print(f"2. aşama öncesi test talimat kaybı: {test_kaybi(izd_mlp, talimat_verisi):.4f}")
+
+eğri2 = egit(izd_mlp, [{"params": list(izd_mlp.parameters()), "lr": 2e-5},             # izdüşüm: LLaVA'nın 2e-5'i
+                      {"params": [p for p in llm.parameters() if p.requires_grad]}],   # LoRA: 2e-4
+             ADIM2, 2e-4, talimat_verisi, BS2, "2. aşama")
+
+print(f"2. aşama sonrası test talimat kaybı: {test_kaybi(izd_mlp, talimat_verisi):.4f}")
+pope_yaz("2. aşama", izd_mlp)
+pope_yaz("2. aşama, boş görüntü", izd_mlp, bos=True)
+
+for i in test[:2]:
+    print(f"test {i} ayrıntı: {uret(izd_mlp, Z[[i]], [('Describe the image in detail.', None)])}")
+    print(f"test {i} akıl : {uret(izd_mlp, Z[[i]], [('If all red shapes were removed, what would remain? Explain step by step.', None)], 90)}")
+meyve = cv2.cvtColor(cv2.resize(cv2.imread(str(OPENCV / "fruits.jpg")), (224, 224)), cv2.COLOR_BGR2RGB)
+Z_meyve = oznitelik([meyve])
+print(f"dağılım dışı (fruits.jpg) ayrıntı: {uret(izd_mlp, Z_meyve, [('Describe the image in detail.', None)])}")
+print(f"toplam süre {time.time() - BAS:.0f} s")
+
+# ---------------------------------------------------------------------------
+fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 3.6))
+yumusat = lambda x: np.convolve(x, np.ones(20) / 20, mode="valid")  # noqa: E731
+for ad, renk in [("doğrusal", "C0"), ("MLP", "C1")]:
+    a1.plot(yumusat(eğri1[ad]), color=renk, label=ad)
+a1.set_title("1. aşama: altyazı kaybı (yalnız izdüşüm)")
+a1.set_xlabel("adım")
+a1.set_ylabel("maskeli kayıp")
+a1.set_yscale("log")
+a1.legend()
+a2.plot(yumusat(eğri2), color="C2")
+a2.set_title("2. aşama: talimat kaybı (izdüşüm + LoRA)")
+a2.set_xlabel("adım")
+a2.set_yscale("log")
+fig.tight_layout()
+fig.savefig(CIKTI / "0030_egitim_kaybi.png", dpi=110)
+plt.close(fig)
+
+fig, ax = plt.subplots(figsize=(8, 3.6))
+modeller = ["1. aşama (MLP)", "2. aşama", "2. aşama, boş görüntü"]
+for j, kip in enumerate(KIPLER):
+    ax.bar(np.arange(3) + 0.27 * (j - 1), [sonuc[(m, kip)]["F1"] for m in modeller], 0.27, label=f"F1 {kip}")
+ax.plot(np.arange(3), [sonuc[(m, "çekişmeli")]["evet"] for m in modeller], "kD", label="evet oranı (çekişmeli)")
+ax.set_xticks(np.arange(3), modeller)
+ax.set_ylim(0, 1.3)
+ax.axhline(0.5, color="gray", lw=0.8, ls="--")
+ax.legend(fontsize=8, loc="upper center", ncol=4)
+ax.set_title("POPE tarzı ölçüt: F1 ve evet oranı")
+fig.tight_layout()
+fig.savefig(CIKTI / "0030_pope.png", dpi=110)
+plt.close(fig)
+print("PNG: 0030_ornek_goruntuler.png, 0030_egitim_kaybi.png, 0030_pope.png")
+
+baslik("8. Eşikler")
+TEPE = torch.cuda.max_memory_allocated()
+esik("2. aşama rastgele F1", sonuc[("2. aşama", "rastgele")]["F1"], 0.75, buyuk=True)
+esik("2. aşama çekişmeli F1", sonuc[("2. aşama", "çekişmeli")]["F1"], 0.65, buyuk=True)
+esik("tepe GPU belleği (GB, bütün çalıştırma)", TEPE / 2**30, 6.0)
+esik("1. aşama evet oranı (rastgele)", sonuc[("1. aşama (MLP)", "rastgele")]["evet"], 0.9, buyuk=True)</code></pre>
+  <p>Gerçek çıktı (bu makinede, son çalıştırma):</p>
+<pre class="cikti"><code>Python 3.12.10, torch 2.15.0+cu132, transformers 5.23.0, peft 0.22.0
+GPU: NVIDIA GeForce RTX 5070 Ti
+
+=== 1. Elle örnek: maskeli kayıp, token sayısı, izdüşüm parametresi, POPE ölçüleri ===
+konum 3 -&gt; hedef 0: p = 0.7101, -ln p = 0.3423
+konum 4 -&gt; hedef 2: p = 0.5512, -ln p = 0.5956
+konum 5 -&gt; hedef 3: p = 0.5344, -ln p = 0.6265
+maskeli ortalama kayıp = 0.5215
+LLaVA (ViT-L/14, 224): (224/14)^2 = 256 görsel token
+LLaVA-1.5 (ViT-L/14, 336): (336/14)^2 = 576 görsel token
+bu ders (SigLIP B/16, 224): (224/16)^2 = 196 görsel token
+LLaVA-1.5-HD 672x448: 6 döşeme x 256 + küresel 256 + satır sonu 32 = 1824
+ViT-L (1024) -&gt; 7B LLM (4096): doğrusal 4,198,400, iki katmanlı MLP 20,979,712
+bu ders: SigLIP (768) -&gt; Qwen 0.5B (896): doğrusal 689,024, iki katmanlı MLP 1,492,736
+POPE elle: doğruluk 0.7500, kesinlik 0.7143, duyarlık 0.8333, F1 0.7692, evet oranı 0.5833
+
+=== 2. Sentetik veri: şekiller, sembolik açıklama, üç talimat türü ===
+eğitim 3000, test 200 görüntü; görüntü başına ortalama nesne 2.00
+en sık 3 nesne: [('red circle', 1104), ('red square', 703), ('blue square', 640)]
+en sık birlikte görülen çift: [(('blue square', 'red circle'), 378)]
+örnek sembolik bağlam (görüntü 0):
+Caption: a red square and a red circle.
+Boxes: red square: [0.129, 0.174, 0.424, 0.469], red circle: [0.643, 0.719, 0.902, 0.978]
+[kisa] görüntü 0 (a red square and a red circle.) S: Is there a red circle in the image? Answer the question using a single word or phrase. C: Yes | S: Is there a green square in the image? Answer the question using a single word or phrase. C: No | S: Is there a yellow triangle in the image? Answer the question using a single word or phrase. C: No | S: Is there a red square in the image? Answer the question using a single word or phrase. C: Yes
+[konusma] görüntü 1 (a yellow square and a blue triangle.) S: Is there a yellow square in the image? Answer the question using a single word or phrase. C: Yes | S: Is there a blue square in the image? Answer the question using a single word or phrase. C: No | S: Is there a blue triangle in the image? Answer the question using a single word or phrase. C: Yes
+[konusma] görüntü 2 (a yellow circle.) S: Where is the yellow circle? C: The yellow circle is in the bottom right. | S: How many shapes are there? Answer the question using a single word or phrase. C: 1 | S: Is there a yellow triangle in the image? Answer the question using a single word or phrase. C: No
+talimat türü sayıları: {'akil': 606, 'konusma': 1028, 'kisa': 906, 'ayrinti': 460}
+
+=== 3. Donmuş SigLIP: görsel öznitelik ve şekil denetimi ===
+pixel_values: (64, 3, 224, 224)
+Z_v (tüm görüntüler): (3200, 196, 768) torch.float16
+görsel token sayısı farkı |N_v - (224/16)^2|: 0 (eşik &lt; 0.5) GEÇTİ
+pixel_values: (1, 3, 224, 224)
+
+=== 4. Dil modeli, &lt;image&gt; yer tutucusu, dizi kurma ve kayıp maskesi ===
+LLM gizli boyutu 896, katman 24, yer tutucu id 151655, durdurma id 151645, Yes/No id 9454/2753
+örnek dizi (görüntü 0): '&lt;|im_start|&gt;system\nYou are a helpful assistant.&lt;|im_end|&gt;\n&lt;|im_start|&gt;user\n&lt;|image_pad|&gt;\nDescribe the image briefly.&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\na red square and a red circle.&lt;|im_end|&gt;\n'
+metin uzunluğu: 36  etiketli token: 9  cevap token'ı: 'a red square and a red circle.&lt;|im_end|&gt;'
+H_v: (1, 196, 896)  birleşik gömme: (2, 231, 896)
+gömme uzunluğu farkı |T - (metin - 1 + N_v)|: 0 (eşik &lt; 0.5) GEÇTİ
+görsel konumlarda etiketli token sayısı: 0 (eşik &lt; 0.5) GEÇTİ
+kendi maskeli kaybımız 4.31304, HF labels kaybı 4.31304
+iki kayıp farkı: 0 (eşik &lt; 0.02) GEÇTİ
+
+=== 5. Birinci aşama: hizalama ön eğitimi (yalnız izdüşüm eğitilir) ===
+doğrusal izdüşüm parametresi: 689,024
+[doğrusal] ilk adım: donmuş LLM parametresinde grad olan tensör sayısı = 0, izdüşüm grad normu = 37.6575
+[doğrusal] adım 100/400: kayıp (son 25 ort.) 0.0634, 17 s
+[doğrusal] adım 200/400: kayıp (son 25 ort.) 0.0173, 34 s
+[doğrusal] adım 300/400: kayıp (son 25 ort.) 0.0029, 51 s
+[doğrusal] adım 400/400: kayıp (son 25 ort.) 0.0017, 67 s
+[doğrusal] eğitim sonu, o ana kadarki tepe GPU belleği: 5.26 GB
+[doğrusal] test altyazı kaybı: eğitim öncesi 3.7313 -&gt; sonrası 0.0022
+MLP izdüşüm parametresi: 1,492,736
+[MLP] ilk adım: donmuş LLM parametresinde grad olan tensör sayısı = 0, izdüşüm grad normu = 28.8235
+[MLP] adım 100/400: kayıp (son 25 ort.) 0.3738, 17 s
+[MLP] adım 200/400: kayıp (son 25 ort.) 0.0417, 33 s
+[MLP] adım 300/400: kayıp (son 25 ort.) 0.0163, 50 s
+[MLP] adım 400/400: kayıp (son 25 ort.) 0.0070, 67 s
+[MLP] eğitim sonu, o ana kadarki tepe GPU belleği: 5.29 GB
+[MLP] test altyazı kaybı: eğitim öncesi 4.4747 -&gt; sonrası 0.0062
+[doğrusal] 50 test görüntüsü: nesne kümesi tam eşleşme 1.00, anılan nesnelerde uydurma oranı 0.000
+[MLP] 50 test görüntüsü: nesne kümesi tam eşleşme 1.00, anılan nesnelerde uydurma oranı 0.000
+MLP birinci aşama tam eşleşme: 1 (eşik &gt; 0.5) GEÇTİ
+test 3000: gerçek 'a green square, a yellow triangle and a blue circle.' | model 'a green square, a yellow triangle and a blue circle.'
+test 3001: gerçek 'a blue circle.' | model 'a blue circle.'
+test 3002: gerçek 'a red triangle and a red square.' | model 'a red triangle and a red square.'
+
+=== 6. POPE tarzı ölçüt: üç negatif örnekleme ===
+soru sayısı (her kip): {'rastgele': 752, 'popüler': 752, 'çekişmeli': 752}
+çekişmeli örnek, test görüntüsü 3000 [('green square', 1), ('yellow triangle', 1), ('blue circle', 1), ('red circle', 0), ('red square', 0), ('red triangle', 0)]
+1. aşama (MLP)           rastgele  doğ 0.500 kes 0.500 duy 1.000 F1 0.667 evet 1.000 halüs 1.000 (Yes/No dışı top-1 1.000)
+1. aşama (MLP)           popüler   doğ 0.500 kes 0.500 duy 1.000 F1 0.667 evet 1.000 halüs 1.000 (Yes/No dışı top-1 1.000)
+1. aşama (MLP)           çekişmeli doğ 0.500 kes 0.500 duy 1.000 F1 0.667 evet 1.000 halüs 1.000 (Yes/No dışı top-1 1.000)
+
+=== 7. İkinci aşama: uçtan uca talimat ince ayarı (izdüşüm + LoRA) ===
+çok turlu örnek, etiketli kısım: 'No&lt;|im_end|&gt;No&lt;|im_end|&gt;Yes&lt;|im_end|&gt;'
+LoRA eğitilen parametre 8,798,208 / toplam 502,830,976; izdüşüm 1,492,736
+2. aşama öncesi test talimat kaybı: 6.8371
+[2. aşama] ilk adım: donmuş LLM parametresinde grad olan tensör sayısı = 0, izdüşüm grad normu = 45.3941
+[2. aşama] adım 200/800: kayıp (son 25 ort.) 0.0590, 72 s
+[2. aşama] adım 400/800: kayıp (son 25 ort.) 0.0303, 149 s
+[2. aşama] adım 600/800: kayıp (son 25 ort.) 0.0102, 229 s
+[2. aşama] adım 800/800: kayıp (son 25 ort.) 0.0167, 307 s
+[2. aşama] eğitim sonu, o ana kadarki tepe GPU belleği: 5.29 GB
+2. aşama sonrası test talimat kaybı: 0.0132
+2. aşama                 rastgele  doğ 1.000 kes 1.000 duy 1.000 F1 1.000 evet 0.500 halüs 0.000 (Yes/No dışı top-1 0.000)
+2. aşama                 popüler   doğ 1.000 kes 1.000 duy 1.000 F1 1.000 evet 0.500 halüs 0.000 (Yes/No dışı top-1 0.000)
+2. aşama                 çekişmeli doğ 1.000 kes 1.000 duy 1.000 F1 1.000 evet 0.500 halüs 0.000 (Yes/No dışı top-1 0.000)
+2. aşama, boş görüntü    rastgele  doğ 0.500 kes 0.000 duy 0.000 F1 0.000 evet 0.000 halüs 0.000 (Yes/No dışı top-1 0.000)
+2. aşama, boş görüntü    popüler   doğ 0.500 kes 0.000 duy 0.000 F1 0.000 evet 0.000 halüs 0.000 (Yes/No dışı top-1 0.000)
+2. aşama, boş görüntü    çekişmeli doğ 0.500 kes 0.000 duy 0.000 F1 0.000 evet 0.000 halüs 0.000 (Yes/No dışı top-1 0.000)
+test 3000 ayrıntı: The image shows 3 shapes on a gray background. A green square is in the top right. A yellow triangle is in the bottom left. A blue circle is in the bottom right.
+test 3000 akıl : The image contains green square, yellow triangle, blue circle. The red shapes are none. Removing them leaves 3 shapes: green square, yellow triangle, blue circle.
+test 3001 ayrıntı: The image shows 1 shape on a gray background. A blue circle is in the top right.
+test 3001 akıl : The image contains blue circle. The red shapes are none. Removing them leaves 1 shape: blue circle.
+pixel_values: (1, 3, 224, 224)
+dağılım dışı (fruits.jpg) ayrıntı: The image shows 2 shapes on a gray background. A green square is in the bottom left. A yellow triangle is in the bottom right.
+toplam süre 545 s
+PNG: 0030_ornek_goruntuler.png, 0030_egitim_kaybi.png, 0030_pope.png
+
+=== 8. Eşikler ===
+2. aşama rastgele F1: 1 (eşik &gt; 0.75) GEÇTİ
+2. aşama çekişmeli F1: 1 (eşik &gt; 0.65) GEÇTİ
+tepe GPU belleği (GB, bütün çalıştırma): 5.29 (eşik &lt; 6) GEÇTİ
+1. aşama evet oranı (rastgele): 1 (eşik &gt; 0.9) GEÇTİ</code></pre>
+  <h3>Çıktıyı okumak</h3>
+  <ul>
+    <li><strong>Şekil ve maske denetimi (bölüm 3-4).</strong> SigLIP B/16, 224 pikselde \(Z_v\) için \((3200, 196, 768)\) verir: \(N_v = 14^2 = 196\). Metin \(L = 36\) token, birleşik gömme 231 konum: \(36 - 1 + 196\). Görsel konumlarda etiketli token sayısı 0. Kendi maskeli kaybımız ile HF'nin <code>labels</code> kaybı aynı: 4,31304 (rastgele izdüşümle, eğitimden önce; fark 0).</li>
+    <li><strong>Gradyan akışı (bölüm 5).</strong> İlk adımda donmuş dil modelinde gradyanı olan tensör sayısı 0; izdüşüm gradyan normu doğrusalda 37,66, MLP'de 28,82. Yani kayıp görsel konumlarda hesaplanmaz ama \(H_v\) ve \(W\) öğrenir (matematik, Bölüm 4).</li>
+    <li><strong>Aşama 1.</strong> 400 adım, batch 16. Test altyazı kaybı doğrusalda \(3{,}7313 \to 0{,}0022\), MLP'de \(4{,}4747 \to 0{,}0062\). İzdüşümün parametre sayısı 689 024 ve 1 492 736: elle örnek C'deki sayılar. Altyazıdan çıkan nesne kümesi 50 test görüntüsünde iki izdüşümle de tam eşleşir (1,00) ve uydurma nesne yoktur. Bu görev kolaydır (12 sınıf, düz renk); bu yüzden doğrusal izdüşüm MLP'den biraz önde bitirdi. LLaVA-1.5'in MLP kazancı gerçek fotoğraflarda ve çok görevli ölçütlerde görülür; bu küçük deneyde görülmedi. Öğrenme oranları farklıydı (\(2\cdot10^{-3}\) ve \(10^{-3}\)), dolayısıyla karşılaştırma tam adil değildir.</li>
+    <li><strong>POPE, aşama 1 sonrası.</strong> Evet oranı 1,000, \(F_1 = 0{,}667\) = tam olarak "hep evet" formülü (\(2/3\), Bölüm 9). İlk token'ın "Yes" ya da "No" olmadığı soru oranı 1,000: aşama 1 modeli yalnız altyazı yazmayı öğrendi, soruya altyazıyla başlıyor. Logit karşılaştırması bu yüzden anlamsız bir yanlılık verir. Bu bir halüsinasyon sonucu değil, biçim eksikliğidir (Hata 4). Ders çıkarımı: aşama 1 modelini soru-cevap ölçütüyle ölçmek anlamsızdır.</li>
+    <li><strong>Aşama 2.</strong> Eğitilen: LoRA 8 798 208 parametre (toplam 502 830 976'nın %1,75'i) ve izdüşüm 1 492 736. Test talimat kaybı \(6{,}8371 \to 0{,}0132\). POPE'ta üç kipte de doğruluk, kesinlik, duyarlık ve \(F_1\) 1,000; evet oranı 0,500 (dengeli veri); halüsinasyon oranı 0,000; ilk token her soruda "Yes" ya da "No".</li>
+    <li><strong>Boş görüntü.</strong> Aynı sorular boş görüntüyle: evet oranı 0,000, doğruluk 0,500, \(F_1 = 0\). Model "hep hayır"a döner. Yani cevaplar görüntüden gelir; yalnız dil önselinden (nesne sıklığı) gelseydi bu satır boş görüntüde de "evet" derdi. Bu satır, alıştırma 3(b)'deki "hep hayır" modeliyle aynıdır.</li>
+    <li><strong>Üretim.</strong> "Describe the image in detail" ve "if all red shapes were removed" soruları, öğretmenin şablonuna uygun cevaplar üretir (sayı, sıra, renk listesi). Konum cümleleri bu betikte ölçülmedi; betiğin önceki çalıştırmalarında aynı test görüntüsü için konum farklı çıkmıştı (sol üst, sağ üst). En az biri yanlıştır: POPE yalnız nesnenin <em>var olup olmadığını</em> ölçer, konum hatasını görmez.</li>
+    <li><strong>Dağılım dışı görüntü.</strong> <code>fruits.jpg</code> (gerçek meyve fotoğrafı) için model "2 shapes on a gray background" der ve şekil sayar. Eğitimde yalnız şekil gördü; her görüntüye 1-3 şekil söylemeyi öğrendi. Bu, dil-görsel önselin gerçek biçimidir: ölçütteki 1,000, dağılım dışı girdide hiçbir şey garanti etmez.</li>
+  </ul>
+  <table>
+    <tr><th>Model</th><th>Kip</th><th>Doğruluk</th><th>\(F_1\)</th><th>Evet oranı</th><th>Halüsinasyon</th></tr>
+    <tr><td>1. aşama (MLP)</td><td>rastgele / popüler / çekişmeli</td><td>0,500</td><td>0,667</td><td>1,000</td><td>1,000</td></tr>
+    <tr><td>2. aşama</td><td>rastgele / popüler / çekişmeli</td><td>1,000</td><td>1,000</td><td>0,500</td><td>0,000</td></tr>
+    <tr><td>2. aşama, boş görüntü</td><td>rastgele / popüler / çekişmeli</td><td>0,500</td><td>0,000</td><td>0,000</td><td>0,000</td></tr>
+  </table>
+  <img src="../kod/cikti/0030_egitim_kaybi.png" alt="Aşama 1 altyazı kaybı (doğrusal ve MLP) ve aşama 2 talimat kaybı, adım sayısına göre" style="max-width:100%;height:auto">
+  <p class="soluk">Şekil 3. Aşama 1 (yalnız izdüşüm) ve aşama 2 (izdüşüm + LoRA) eğitim kayıpları, 20 adımlık hareketli ortalama.</p>
+  <img src="../kod/cikti/0030_pope.png" alt="POPE tarzı F1 ve evet oranı: aşama 1, aşama 2 ve boş görüntü" style="max-width:100%;height:auto">
+  <p class="soluk">Şekil 4. POPE tarzı ölçüt: üç kipte F1 ve çekişmeli kipte evet oranı.</p>
+  <div class="kutu ozet"><span class="etiket">Sınırlar: bu sonucu abartma</span>(1) Alan sentetiktir: 12 nesne sınıfı, düz renk, tek hücre başına en çok bir nesne. Gerçek fotoğrafta sonuç bu kadar temiz değildir: LLaVA-1.5-13B-HD için POPE \(F_1\) 87,5 / 86,4 / 85,0'dır (rastgele / popüler / çekişmeli, makale Tablo 4); çekişmeli kip her zaman en düşüktür. (2) Tek tohum, tek çalıştırma. Tohum sabit olsa da GPU çekirdekleri deterministik değildir ve aşama 1'in uzunluğu sonucu belirgin değiştirir. Betiğin önceki denemelerinde (aşama 1: 250 adım ya da bu çalıştırmadan farklı sürümler) aynı mimari rastgele kipte \(F_1 = 0{,}76\) ve \(0{,}84\), çekişmeli kipte halüsinasyon oranı 0,30-0,41 verdi; bu denemelerin çıktısı kaydedilmedi. Ders 0023'teki gibi birkaç tohumla hata çubuğu eklemeden iki izdüşümün farkı yorumlanmaz. (3) Öğretmen kurallıdır; GPT-4'ün gürültüsü, hatası ve çeşitliliği yoktur.</div>
+  <p>Süre: toplam 545 s; tepe GPU belleği 5,29 GB. Aşama 2'de gradyan kontrol noktası kapalıyken tepe bellek 7,3 GB'a çıktı; kod bu yüzden aşama 2'de kontrol noktasını açar (bellek ve hız ödünleşimi, Ders 0018).</p>
+
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Görsel token'larda ya da kaydırmadan kayıp hesaplamak</span>Belirti: eğitim kaybı çok hızlı düşer ama üretim bozuktur ya da kayıp hiç düşmez. Neden: etiket dizisi görsel konumlar için doldurulmamış (\(N_v\) fazla etiket kayar) ya da etiket girdiye göre bir kaydırılmamış (konum \(t\)'nin hedefi \(x_{t+1}\)'dir). Düzeltme: etiketi gömmeyle aynı uzunlukta kur; yer tutucunun yerine \(N_v\) tane \(-100\) koy; <code>logit[:-1]</code> ile <code>etiket[1:]</code> eşleştir. Kod, kendi kaybını HF kaybıyla karşılaştırır (fark 0) ve görsel konumlarda etiketli token sayısını (0) denetler.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Yer tutucu sayısı ile görsel vektör sayısı uyuşmuyor</span>Belirti: "image features and image tokens do not match" ya da boyut hatası; ya da model görüntüyü yok sayar. Neden: işlemci çözünürlüğü değişince (224'ten 336'ya, AnyRes) \(N_v\) değişir; istem hâlâ eski sayıda yer tutucu içerir. Düzeltme: \(N_v\)'yi öznitelik şeklinden oku, sabit yazma; dizi uzunluğunu \(T = L - 1 + N_v\) ile denetle (kod bölüm 4).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Aşama 1'i atlayıp rastgele izdüşümle dil modelini ince ayar yapmak</span>Belirti: kayıp düşer ama dil modeli önceki yeteneklerini kaybeder; görsel soru cevapları genel metin gibidir. Neden: \(H_v\) başta anlamsızdır; gradyan dil modelinin ağırlıklarını anlamsız girdiyi telafi etmeye iter. Düzeltme: önce yalnız izdüşümü (yüksek öğrenme oranı) altyazıyla hizala; sonra dil modelini küçük oranla aç. Aşama 1'de dil modeli parametrelerinde gradyan olmadığını ilk adımda say (kod: 0 tensör).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Biçim istemi olmadan kısa cevabı ölçmek ya da öğretmek</span>Belirti: model evet/hayır sorusuna cümle ile cevap verir ya da uzun sohbette tek kelime söyler; ölçüt düşüktür. Neden: kısa ve uzun cevap aynı istemle karışır (LLaVA-1.5 §3.1-3.2). Düzeltme: kısa cevaplı sorulara sabit bir cümle ekle (<em>Answer the question using a single word or phrase.</em>) ve eğitimde aynı cümleyi kullan. Ölçümde ilk token'ın "Yes"/"No" olup olmadığını (<code>top1_disi</code>) ayrıca say; yoksa logit karşılaştırması model biçimi öğrenmeden de bir sayı verir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: POPE'ta yalnız doğruluğa ya da F1'e bakmak</span>Belirti: F1 makul görünür ama model her şeye "evet" der. Neden: dengeli veride hep "evet" \(F_1 = 0{,}667\) alır. Düzeltme: evet oranını, halüsinasyon oranını (\(FP/(FP+TN)\)) ve üç negatif seçim kipini birlikte raporla. Çekişmeli kipte düşüş, dil önselinin işaretidir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Görüntü yerine boş görüntüyle taban çizgisi koymamak</span>Belirti: model "iyi" ölçülür; ama görüntü kapatılınca da benzer skor verir. Neden: sorular dil önselinden (nesne sıklığı, birlikte görülme) çözülebilir. Düzeltme: aynı sorular boş ya da karıştırılmış görüntüyle sorulur; fark görsel gelişimi gösterir. Kod bölüm 7 bunu üç kipte yapar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Yanlış öznitelik katmanı ve yanlış ön işleme</span>Belirti: aynı mimari, ama aynı veriyle daha düşük doğruluk. Neden: görü kodlayıcının son katmanı küresel öznitelik taşır (LLaVA §5.2: bir önceki katman 0,96 puan iyi); SigLIP ve CLIP'in ortalama/standart sapma ve yeniden boyutlandırma ayarları farklıdır. Düzeltme: kodlayıcının kendi <code>AutoImageProcessor</code>'ını kullan; hangi katmanı aldığını yaz.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. LLaVA-1.5-HD, 672×448 görüntüde 224 piksellik altı döşeme, 224²'ye küçültülmüş bir küresel görüntü ve 32 satır sonu token'ı kullanır (ViT-L/14). Görsel token sayısı kaçtır?</p>
+    <button>1568</button>
+    <button>1792</button>
+    <button>1824</button>
+    <button>2048</button>
+    <p class="aciklama">Doğru: \(6\cdot256 + 256 + 32 = 1824\). 1568 küresel görüntüyü atlar (\(6\cdot256+32\)). 1792 satır sonunu atlar (\(7\cdot256\)). 2048 küresel bağlamı ikinci kez sayar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. LLaVA'nın birinci aşamasında (hizalama ön eğitimi) hangi parametreler eğitilir?</p>
+    <button>Yalnız izdüşüm matrisi \(W\)</button>
+    <button>İzdüşüm ve dil modeli</button>
+    <button>Görü kodlayıcı ve izdüşüm</button>
+    <button>Yalnız dil modelinin son katmanı</button>
+    <p class="aciklama">Doğru: \(\theta = W\) (§4.2, aşama 1). Görü kodlayıcı ve dil modeli donuktur; amaç "dil modeli için uyumlu bir görsel tokenizer" eğitmektir. İkinci aşamada \(\theta = \{W,\phi\}\) olur; görü kodlayıcı yine donuktur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Kayıp görsel konumlarda hesaplanmaz. Aşama 1'de dil modeli donmuşken izdüşümün gradyanı neden yine de sıfır değildir?</p>
+    <button>Görsel konumların etiketi \(-100\) değildir</button>
+    <button>İzdüşüm, dil modeli donuk olsa bile kendi kaybına sahiptir</button>
+    <button>Gradyan yalnız metin gömmelerinden gelir</button>
+    <button>Cevap token'ları dikkatle görsel vektörlere bakar; gradyan dil modelinin içinden geri geçip \(H_v\)'ye ulaşır</button>
+    <p class="aciklama">Doğru: \(\partial\mathcal{L}/\partial h_j = \sum_{t\in\mathcal{A}} \partial\ell_t/\partial h_j\) ve dikkat ağırlığı \(\alpha_{tj} > 0\) ise terim sıfır değildir. Donmuş ağırlıklar güncellenmez; ama aktivasyonlar üzerinden geri yayılım çalışır. İlk seçenek yanlıştır: etiket \(-100\)'dür. İkinci seçenek yanlıştır: izdüşümün ayrı bir kaybı yoktur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. Pozitif oranı \(\pi = 1/3\) olan bir POPE alt kümesinde model her soruya "evet" derse \(F_1\) kaçtır?</p>
+    <button>0,333</button>
+    <button>0,500</button>
+    <button>0,667</button>
+    <button>1,000</button>
+    <p class="aciklama">Doğru: \(P = \pi\), \(R = 1\), \(F_1 = 2\pi/(1+\pi) = (2/3)/(4/3) = 0{,}5\). 0,667, \(\pi = 0{,}5\) için geçerli değerdir. 0,333 yalnız kesinliktir. 1,000 imkânsızdır; \(P < 1\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. LLaVA-1.5'te izdüşüm iki katmanlı MLP'dir. GELU kaldırılıp iki doğrusal katman üst üste konursa ne olur?</p>
+    <button>Parametre sayısı değişmez, ifade gücü artar</button>
+    <button>Ağ daha kararlı eğitilir</button>
+    <button>Ağ tek bir doğrusal katmana eşdeğer olur (\(W_1W_2\)); sıra \(\min(d_v, d)\)'yi geçmez</button>
+    <button>Ağ yamaları birbirine karıştırmaya başlar</button>
+    <p class="aciklama">Doğru: \(Z W_1 W_2 + (b_1W_2 + b_2)\) tek doğrusal dönüşümdür. Parametre sayısı değişmez ama ifade gücü artmaz. Kararlılıkla ilgisi yoktur. Hiçbir izdüşüm yamalar arası karışım yapmaz; her satır bağımsızdır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Görüntü başına bağlam bedeli.</strong> Vicuna-7B türü bir model (\(M = 32\), \(d = 4096\), KV fp16) için (a) 576, (b) 1824 görsel token'ın KV önbellek belleğini MiB olarak hesapla; (c) aynı model BLIP-2 tarzı 32 token alsaydı farkı bul; (d) 8 görüntülü bir sohbette (a) ve (c) arasındaki toplam fark ne olur?
+      <details><summary>Cevap</summary><p>Token başına \(2\cdot32\cdot4096\cdot2 = 524\,288\) bayt \(= 0{,}5\) MiB. (a) \(576\cdot0{,}5 = 288\) MiB. (b) \(1824\cdot0{,}5 = 912\) MiB. (c) 32 token: 16 MiB; (a)'dan farkı \(272\) MiB. (d) \(8\cdot272 = 2176\) MiB \(\approx 2{,}1\) GiB; bu yalnız KV önbelleğidir, metin ve ön doldurma hesabı ayrıdır.</p></details></li>
+    <li><strong>Kaybın normalleştirmesi.</strong> Bir batch'te iki örnek var. A: cevap 2 token, token kayıpları \(0{,}2\) ve \(0{,}4\). B: cevap 8 token, hepsi \(1{,}0\). (a) Bütün etiketli token'lar üzerinden ortalama kaybı bul. (b) Örnek başına ortalamaların ortalamasını bul. (c) Hangisi evet/hayır gibi kısa cevaplara daha çok ağırlık verir?
+      <details><summary>Cevap</summary><p>(a) \((0{,}2 + 0{,}4 + 8\cdot1{,}0)/10 = 8{,}6/10 = 0{,}86\). (b) A: \(0{,}3\); B: \(1{,}0\); ortalama \(0{,}65\). (c) A'nın bir token'ı, örnek ortalamasında \(rac12\cdotrac12 = 0{,}25\) ağırlık taşır; token ortalamasında \(1/10 = 0{,}1\). Yani örnek ortalaması kısa cevaba daha çok ağırlık verir. Bu derste kod token ortalamasıdır: uzun cevaplı türler (ayrıntı, akıl yürütme) öğrenmeyi daha çok yönlendirir; kısa evet/hayır türünün gradyanı küçük kalabilir. Kısa cevapları artırmak ya da ağırlık eklemek gerekebilir.</p></details></li>
+    <li><strong>Hep "evet" ve hep "hayır".</strong> Pozitif oranı \(\pi\) olan bir POPE kümesinde iki sabit modeli çöz: (a) hep "evet": doğruluk, \(F_1\). (b) hep "hayır": doğruluk, \(F_1\). (c) \(\pi = 0{,}5\) ve \(\pi = 1/3\) için (a)'nın \(F_1\)'ini hesapla. (d) Model hangi kriterle bu iki sabit modelden ayrılır?
+      <details><summary>Cevap</summary><p>(a) \(TP = \pi n\), \(FP = (1-\pi)n\), \(FN = 0\): doğruluk \(\pi\); \(P = \pi\), \(R = 1\), \(F_1 = 2\pi/(1+\pi)\). (b) \(TP = 0\): \(R = 0\); \(F_1 = 0\); doğruluk \(1 - \pi\). (c) \(\pi = 0{,}5\): \(2/3 = 0{,}667\). \(\pi = 1/3\): \(0{,}5\). (d) Evet oranı ve halüsinasyon oranı: sabit "evet" için evet oranı 1, halüsinasyon 1; sabit "hayır" için 0 ve 0. İyi model evet oranını \(\pi\)'ye yaklaştırır ve halüsinasyonu düşürür; ayrıca boş görüntü taban çizgisinin altında kalmaz.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "LLaVA'yı 600 satırda kurmak: görüntü nasıl bir kelime olur?" Üç şekil: (1) Şekil 1'deki yapı, (2) etiket maskesi ve \(H_v\)'nin yer tutucuya yerleşmesi, (3) POPE'ta aşama 1, aşama 2 ve boş görüntü için F1 ve evet oranı.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2304.08485">Liu, Li, Wu, Lee — Visual Instruction Tuning (LLaVA, 2023)</a>. §3 GPT yardımlı görsel talimat verisi (altyazı + sınırlayıcı kutu temsili, konuşma, ayrıntılı betimleme, karmaşık akıl yürütme, 158K = 58K + 23K + 77K); §4.1 mimari ve denklem (1); §4.2 dizi biçimi, denklem (2), (3), Tablo 2 ve iki aşamalı eğitim; §5 hiperparametreler; §5.2 Tablo 8 öznitelik katmanı ablasyonu.</li>
+    <li><a href="https://arxiv.org/abs/2310.03744">Liu, Li, Li, Lee — Improved Baselines with Visual Instruction Tuning (LLaVA-1.5, 2023)</a>. §3.1-3.2 evete eğilim ve biçim istemi; §3.3 iki katmanlı MLP izdüşüm; §3.4 ve Ek A.1 LLaVA-1.5-HD (döşeme, küresel bağlam, satır sonu token'ı); §4.1 POPE ve F1; §5.2 çözünürlük ve halüsinasyon; Ek A.3 Tablo 9 hiperparametreler.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 30, şu adımı anlamadım". Dizi uzunluğunu ve maskeli kaybı (elle örnek A) kâğıtta bir kez kendin hesapla.</p>
+</section>
+
+<nav class="alt">
+  <a href="0029-blip2-ve-q-former.html">← BLIP-2: Q-Former ile görüntüyü dil modeline bağlamak</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0031-guncel-acik-vlmler-qwen-vl.html">Güncel açık VLM'ler ve Qwen-VL ailesi →</a>
+</nav>
+
+</main>
+</body>
+</html>

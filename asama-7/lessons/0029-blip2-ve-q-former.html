@@ -1,0 +1,852 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 29 — BLIP-2: Q-Former ile görüntüyü dil modeline bağlamak</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0028-clip-ve-siglip-kayiplari.html">← CLIP ve SigLIP kayıpları</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0030-llava-gorsel-talimat.html">LLaVA: görsel talimat ince ayarı →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 8 · Ders 29 / 33</p>
+  <h1>BLIP-2: Q-Former ile görüntüyü dil modeline bağlamak</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> donmuş bir görü kodlayıcıyı donmuş bir dil modeline bağlayan Q-Former'ın yapısını (32 öğrenilebilir sorgu, ortak öz-dikkat, iki blokta bir çapraz dikkat) çizersin; birinci aşamanın üç kaybını (ITC, ITM, ITG) ve üç dikkat maskesini yazar, maskelerin neden farklı olduğunu bir bağımlılık lemmasıyla ispatlarsın; sorgular üzerindeki \(\max\)'ın ve ortalamanın gradyanını türetirsin; zor negatif seçimini olasılıkla kurarsın; ikinci aşamada doğrusal izdüşümün yumuşak istem olarak nasıl bağlandığını, yalnız kod çözücü ve kodlayıcı-kod çözücü dil modelleri için farkını açıklarsın; Transformers ile önceden eğitilmiş BLIP-2'de altyazı ve soru-cevap çalıştırır, Q-Former çıkış şeklini denetler ve 32 token'a sabitlemenin bedelini sayıyla ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0028): \(B\) çiftlik bir batch'te CLIP'in simetrik kontrastif kaybı nasıl yazılır? Logit ölçeği \(t\) neyi değiştirir?</summary>
+  <p>Gömmeler L2 ile normalleştirilir. Benzerlik matrisi \(S_{ij} = x_i^\top y_j\) (\(B\times B\)). Logit \(t\,S_{ij}\). Satırlarda (görüntüden metne) ve sütunlarda (metinden görüntüye) softmax alınır. Doğru sınıf köşegendir. Kayıp iki çapraz entropinin ortalamasıdır: \(L = \tfrac12\big(L_{\text{g}\to\text{m}} + L_{\text{m}\to\text{g}}\big)\). \(t\) ters sıcaklıktır: büyüdükçe softmax keskinleşir. Bu derste ITC kaybı aynı yapıyı kullanır; tek fark benzerliğin 32 sorgu üzerinden \(\max\) ile alınmasıdır.</p></details>
+  <details><summary>Soru 2 (Ders 0004): Nedensel maske dikkat skoruna nasıl uygulanır? Maskeli bir hücrenin softmax ağırlığı kaç olur?</summary>
+  <p>Skor matrisine toplanan bir maske \(A\) kullanılır: izinli hücrede 0, yasak hücrede \(-\infty\). Softmax'ta \(e^{-\infty} = 0\) olur; yasak konumun ağırlığı tam sıfırdır. Nedensel maskede \(i\). satır yalnız \(j \le i\) sütunlarına bakar (alt üçgen). Bu derste aynı mekanizmayla üç farklı maske kuracağız.</p></details>
+  <details><summary>Soru 3 (Ders 0018): SFT'de kayıp neden yalnız asistan token'larında hesaplanır? Etiket nasıl işaretlenir?</summary>
+  <p>Amaç, istem verildiğinde cevabı üretmeyi öğretmektir; istemi tahmin etmek amaç değildir. İstem konumlarının etiketi <code>-100</code> yapılır; çapraz entropi bu konumları atlar ve ortalamaya katmaz. BLIP-2'nin ikinci aşamasında aynı fikir kullanılır: 32 görsel konumun etiketi yoktur, kayıp yalnız metin token'larında hesaplanır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Görü-dil ön eğitimi (vision-language pre-training, VLP) uçtan uca yapılırsa pahalıdır. Görü kodlayıcı da dil modeli de eğitilir. Model büyüdükçe maliyet hızla artar. Öte yandan iki güçlü hazır parça vardır: önceden eğitilmiş bir görü kodlayıcı (ör. CLIP ya da EVA-CLIP'in ViT'si) ve önceden eğitilmiş bir büyük dil modeli (LLM). BLIP-2'nin sorusu şudur: ikisini de <strong>dondurup</strong> yalnız aradaki küçük bir köprüyü eğitsek yeter mi?</p>
+  <ul>
+    <li><strong>Hesap ve bellek.</strong> Donmuş parçaların gradyanı ve eniyileyici durumu tutulmaz. BLIP-2 ViT-g + OPT-2.7B'de 3,8 milyar parametrenin yalnız 107 milyonu eğitilir (makale Tablo 2).</li>
+    <li><strong>Felaket unutma (catastrophic forgetting).</strong> Dil modeli dondurulunca dil yeteneği bozulmaz. Görüntüye bağlanan bilgi yalnız köprüden gelir.</li>
+    <li><strong>Bağlam maliyeti.</strong> Dil modeline verilen her görsel token, ön doldurma (prefill) hesabına ve KV önbelleğe eklenir. ViT-g bir görüntüden 257 vektör üretir. BLIP-2 bunu 32 vektöre indirir.</li>
+    <li><strong>Sonraki dersler.</strong> Ders 0030'da LLaVA köprüyü bir MLP ile kurar ve 576 görsel token kullanır. İki tasarımın karşılaştırması 32 token'ın bedelini anlamayı gerektirir.</li>
+  </ul>
+  <p>Gösterim: \(K\) sorgu sayısı (BLIP-2'de 32), \(T\) metin token sayısı, \(B\) batch boyutu, \(N_v\) görü kodlayıcının çıktı vektör sayısı (ViT-g'de 257), \(d_v\) görü boyutu (ViT-g'de 1408), \(d_q\) Q-Former boyutu (768), \(d\) dil modelinin gizli boyutu (OPT-2.7B'de 2560), \(M\) katman sayısı, \(t\) logit ölçeği (ters sıcaklık, Ders 0028 ile aynı). Vektörler satır vektörüdür: \(y = xW\). Kayıp \(L\) ile yazılır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Görü kodlayıcıyı bir fotoğrafçı, dil modelini de görmeyen ama çok iyi konuşan bir yazar gibi düşün. Fotoğrafçı 257 parçalık ayrıntılı bir rapor verir. Yazar bu raporun dilini bilmez. Araya 32 kişilik bir <strong>muhabir ekibi</strong> koyarız. Her muhabir sabit bir soru taşır (öğrenilebilir sorgu). Muhabirler fotoğrafçının raporuna bakar (çapraz dikkat), birbiriyle konuşur (öz-dikkat) ve 32 kısa not yazar. Bir çevirmen (doğrusal izdüşüm) notları yazarın diline çevirir. Yazar notları cümlenin başında okur ve metni sürdürür.</p>
+  <ul>
+    <li>Muhabir sayısı sabittir. Görüntü büyüse de not sayısı 32'dir. Bu bir <strong>bilgi darboğazı (information bottleneck)</strong>dır.</li>
+    <li>Muhabirlere önce metinle ilgili olanı seçmeyi öğretiriz (birinci aşama: üç kayıp). Sonra notları yazara okutup yazarın doğru metni üretmesini sağlarız (ikinci aşama).</li>
+    <li>Fotoğrafçı ve yazar hiç değişmez. Yalnız muhabirler ve çevirmen eğitilir.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 640 270" role="img" aria-label="BLIP-2 genel yapısı: donmuş görü kodlayıcı, Q-Former, doğrusal izdüşüm ve donmuş dil modeli">
+<defs><marker id="ok29a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="10" y="40" width="90" height="50" rx="6"/><text x="55" y="62" text-anchor="middle">görüntü</text><text class="kucuk soluk" x="55" y="78" text-anchor="middle">224×224</text>
+<path class="cizgi" d="M100,65 L130,65" marker-end="url(#ok29a)"/>
+<rect class="zemin3" x="130" y="40" width="120" height="50" rx="6"/><text x="190" y="62" text-anchor="middle">ViT-g (donmuş)</text><text class="kucuk soluk" x="190" y="78" text-anchor="middle">39 katman</text>
+<path class="cizgi" d="M250,65 L300,65" marker-end="url(#ok29a)"/>
+<text class="kucuk" x="275" y="56" text-anchor="middle">X</text><text class="kucuk soluk" x="275" y="104" text-anchor="middle">257×1408</text>
+<rect class="zemin1" x="300" y="30" width="150" height="70" rx="6"/><text x="375" y="52" text-anchor="middle">Q-Former (eğitilir)</text><text class="kucuk" x="375" y="70" text-anchor="middle">32 öğrenilebilir sorgu</text><text class="kucuk soluk" x="375" y="86" text-anchor="middle">12 katman, d = 768</text>
+<path class="cizgi" d="M450,65 L490,65" marker-end="url(#ok29a)"/>
+<text class="kucuk" x="470" y="56" text-anchor="middle">Z</text><text class="kucuk soluk" x="470" y="104" text-anchor="middle">32×768</text>
+<rect class="zemin1" x="490" y="40" width="130" height="50" rx="6"/><text x="555" y="62" text-anchor="middle">FC (eğitilir)</text><text class="kucuk soluk" x="555" y="78" text-anchor="middle">768 → 2560</text>
+<path class="cizgi" d="M555,90 L555,150" marker-end="url(#ok29a)"/>
+<text class="kucuk" x="563" y="118" text-anchor="start">H: 32×2560</text>
+<text class="kucuk soluk" x="563" y="132" text-anchor="start">yumuşak istem</text>
+<rect class="zemin3" x="220" y="150" width="400" height="50" rx="6"/><text x="420" y="172" text-anchor="middle">OPT-2.7B dil modeli (donmuş)</text><text class="kucuk soluk" x="420" y="188" text-anchor="middle">girdi: [H₁ … H₃₂ ; metin token'ları]</text>
+<rect class="kutu" x="10" y="150" width="170" height="50" rx="6"/><text x="95" y="172" text-anchor="middle">metin istemi</text><text class="kucuk soluk" x="95" y="188" text-anchor="middle">"Question: … Answer:"</text>
+<path class="cizgi" d="M180,175 L220,175" marker-end="url(#ok29a)"/>
+<path class="cizgi" d="M420,200 L420,230" marker-end="url(#ok29a)"/>
+<text x="420" y="250" text-anchor="middle">üretilen metin (ör. "oranges and apples")</text>
+<text class="kucuk soluk" x="10" y="20">yeşil: donmuş, mavi: eğitilen</text>
+</svg>
+<figcaption>Şekil 1. BLIP-2'nin ikinci aşamadaki yapısı (makale Şekil 3, üst). Donmuş ViT-g 257 vektör verir. Q-Former 32 sorguyla bunları 32 vektöre sıkıştırır. FC katmanı bunları dil modelinin gömme boyutuna taşır. Dil modeli bu 32 vektörü metnin önüne eklenmiş token gömmeleri gibi okur. Şekil boyutları bu derste kullanılan Salesforce/blip2-opt-2.7b modelinden alınmıştır.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Donmuş kodlayıcı + donmuş dil modeli: eğitim maliyeti</h3>
+  <p>Parçalar: görü kodlayıcı \(E_v\) (\(P_v\) parametre), köprü \(Q\) (\(P_q\)), dil modeli \(G\) (\(P_g\)). Eğitimde bir parametrenin bellek bedeli, karışık duyarlıkta AdamW ile yaklaşık 16 bayttır: ağırlık, gradyan ve iki moment (Ders 0018'deki hesap). Donmuş parametre yalnız ağırlık olarak durur (fp16'da 2 bayt) ve gradyan almaz.</p>
+  <ol class="adim">
+    <li><strong>Uçtan uca.</strong> Eğitim durumu \(\approx 16\,(P_v + P_q + P_g)\) bayt.</li>
+    <li><strong>BLIP-2.</strong> Eğitim durumu \(\approx 16\,P_q + 2\,(P_v + P_g)\) bayt. Geri geçiş donmuş dil modelinin içinden yine geçer: gradyan, dil modelinin girdisindeki 32 vektöre ulaşmalıdır. Ama donmuş ağırlıkların gradyanı hesaplanmaz ve saklanmaz.</li>
+    <li><strong>Sayılar.</strong> ViT-g + OPT-2.7B'de \(P_q \approx 107\) milyon, toplam 3,8 milyar (Tablo 2). Kod bölümü 4 tam sayımı verir: eğitim durumu yaklaşık 1,6 GiB'a karşı 55,8 GiB.</li>
+    <li><strong>Hesap.</strong> Makale (§3.4): en büyük model (ViT-g + FlanT5-XXL) tek bir 16×A100 (40G) makinesinde birinci aşamayı 6 günden kısa, ikinci aşamayı 3 günden kısa sürede bitirir. Donmuş modeller fp16'ya (FlanT5'te bfloat16) çevrilir; makale 32 bitle farkı görmez.</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: maliyet</span>Eğitilen parametre toplamın yaklaşık %2,8'idir. Eniyileyici belleği bu orana iner; ileri geçiş hesabı ise donmuş modellerden yine geçer.</div>
+
+  <h3>2. Görsel token sayısı ve bağlam maliyeti</h3>
+  <p>Görsel token, dil modelinin girdisinde metin token'ı gibi bir konum kaplar. \(n\) görsel token için:</p>
+  <ol class="adim">
+    <li><strong>Ön doldurma FLOP'u.</strong> Token başına yaklaşık \(2P_g\) FLOP (Ders 0007, \(2N\) kuralı). \(n\) token: \(\approx 2P_g\,n\). Dikkat terimi \(T^2\) ile büyür; kısa dizide küçüktür.</li>
+    <li><strong>KV önbellek.</strong> Her katman, her token için bir \(K\) ve bir \(V\) vektörü (\(d\) boyut) saklar (Ders 0013). fp16'da token başına \(2\cdot M\cdot d\cdot 2\) bayt.</li>
+    <li><strong>OPT-2.7B.</strong> \(M = 32\), \(d = 2560\): \(2\cdot32\cdot2560\cdot2 = 327\,680\) bayt \(= 0{,}3125\) MiB / token.</li>
+    <li><strong>Karşılaştırma.</strong> 32 sorgu: 10 MiB. ViT-g'nin 257 vektörü doğrudan verilseydi: 80,3 MiB. Oran 257/32 ≈ 8.</li>
+  </ol>
+  <p>Görüntü başına sabit ve küçük token sayısı, çok görüntülü sohbette ve uzun metinde bağlamı korur. Bedeli Bölüm 11'de.</p>
+
+  <h3>3. Q-Former'ın yapısı (§3.1)</h3>
+  <p>Q-Former, aynı öz-dikkat katmanlarını paylaşan iki alt dönüştürücüden oluşur:</p>
+  <ul>
+    <li><strong>Görüntü dönüştürücüsü.</strong> Girdisi \(K = 32\) öğrenilebilir sorgu vektörüdür: \(Q_0 \in \mathbb{R}^{K\times d_q}\), \(d_q = 768\). Sorgular model parametresidir.</li>
+    <li><strong>Metin dönüştürücüsü.</strong> Girdisi metin token'larının gömmesidir. Hem metin kodlayıcı hem metin kod çözücü olarak çalışır; rolünü dikkat maskesi belirler.</li>
+  </ul>
+  <p>Bir katmanın hesabı (\(l = 1,\dots,12\)). \(H^{(l-1)} = [H_Q; H_T] \in \mathbb{R}^{(K+T)\times d_q}\) birleşik dizidir:</p>
+  <ol class="adim">
+    <li><strong>Ortak öz-dikkat.</strong> Bütün dizi tek bir öz-dikkattan geçer; maske \(A\) etkileşimi sınırlar:
+    \[ \mathrm{SA}(H) = \mathrm{softmax}\!\left(\frac{(HW_Q)(HW_K)^\top}{\sqrt{d_h}} + A\right) HW_V, \qquad A_{ij} \in \{0, -\infty\}. \]
+    Sorgular birbirleriyle ve maske izin verirse metinle bu katmanda konuşur.</li>
+    <li><strong>Çapraz dikkat (yalnız sorgular, iki blokta bir).</strong> Görüntü vektörleri \(X \in \mathbb{R}^{N_v\times d_v}\) donmuş kodlayıcıdan gelir. Sorgu Q-Former'dan, anahtar ve değer görüntüden:
+    \[ \mathrm{CA}(H_Q, X) = \mathrm{softmax}\!\left(\frac{(H_QW_Q')(XW_K')^\top}{\sqrt{d_h}}\right) XW_V', \qquad W_K', W_V' \in \mathbb{R}^{d_v\times d_q}. \]
+    Skor matrisi \(K\times N_v = 32\times257\)'dir. Metin token'ları görüntüye <em>doğrudan</em> bakamaz. Çapraz dikkat 12 katmanın 6'sında vardır (makale: "inserted every other transformer block"; HF yapılandırmasında <code>cross_attention_frequency = 2</code>).</li>
+    <li><strong>FFN.</strong> Konum bazlı FFN. HF uygulamasında sorgu ve metin konumları için ayrı FFN ağırlıkları vardır (<code>intermediate_query</code> ve <code>intermediate</code>).</li>
+    <li><strong>İlklendirme.</strong> Öz-dikkat ve FFN ağırlıkları BERT<sub>base</sub>'den gelir; çapraz dikkat rastgele ilklendirilir. Toplam 188M parametre.</li>
+  </ol>
+  <p>Çıkış \(Z = H_Q^{(12)} \in \mathbb{R}^{32\times768}\)'dir. ViT-L/14'ün çıktısı \(257\times1024\)'tür (§3.1). Sayı oranı \(\tfrac{257\cdot1024}{32\cdot768} = 10{,}7\); ViT-g için \(\tfrac{257\cdot1408}{32\cdot768} = 14{,}7\). \(Z\)'nin boyu girdi çözünürlüğünden bağımsızdır: daha büyük görüntü \(N_v\)'yi büyütür, \(K\)'yı değiştirmez.</p>
+  <p>Bu yapı, Aşama 5, Ders 0019'daki DETR'in nesne sorgularına benzer: sabit sayıda öğrenilebilir vektör, çapraz dikkatle görüntüden okur. Farkı, sorguların bir nesneyi değil metinle ilgili görsel bilgiyi toplamasıdır.</p>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="Q-Former katmanının içi: ortak öz-dikkat, sorgular için çapraz dikkat, iki ayrı FFN">
+<defs><marker id="ok29b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="ince" x="150" y="40" width="470" height="230" rx="8" stroke-dasharray="5 4"/>
+<text class="kucuk soluk" x="610" y="58" text-anchor="end">× 12 katman</text>
+<text x="290" y="300" text-anchor="middle">öğrenilebilir sorgular Q (32×768)</text>
+<text x="520" y="300" text-anchor="middle">metin token'ları (T×768)</text>
+<path class="cizgi" d="M290,285 L290,240" marker-end="url(#ok29b)"/>
+<path class="cizgi" d="M520,285 L520,240" marker-end="url(#ok29b)"/>
+<rect class="zemin1" x="200" y="205" width="400" height="35" rx="6"/>
+<text x="400" y="227" text-anchor="middle">ortak öz-dikkat (maske A: ITC / ITM / ITG)</text>
+<path class="cizgi" d="M290,205 L290,170" marker-end="url(#ok29b)"/>
+<path class="cizgi" d="M520,205 L520,110" marker-end="url(#ok29b)"/>
+<rect class="zemin2" x="200" y="135" width="180" height="35" rx="6"/>
+<text x="290" y="152" text-anchor="middle">çapraz dikkat</text>
+<text class="kucuk soluk" x="290" y="165" text-anchor="middle">yalnız sorgular, 2 blokta 1</text>
+<path class="cizgi" d="M290,135 L290,110" marker-end="url(#ok29b)"/>
+<rect class="kutu" x="200" y="75" width="180" height="35" rx="6"/>
+<text x="290" y="97" text-anchor="middle">FFN (sorgu)</text>
+<rect class="kutu" x="430" y="75" width="180" height="35" rx="6"/>
+<text x="520" y="97" text-anchor="middle">FFN (metin)</text>
+<path class="cizgi" d="M290,75 L290,25" marker-end="url(#ok29b)"/>
+<path class="cizgi" d="M520,75 L520,25" marker-end="url(#ok29b)"/>
+<text class="kucuk" x="300" y="20" text-anchor="start">Z (32×768): ITC, ITM, FC</text>
+<text class="kucuk" x="530" y="20" text-anchor="start">[CLS]: ITC; token: ITG</text>
+<rect class="zemin3" x="10" y="135" width="120" height="35" rx="6"/>
+<text x="70" y="152" text-anchor="middle">X (257×1408)</text>
+<text class="kucuk soluk" x="70" y="165" text-anchor="middle">donmuş ViT-g</text>
+<path class="cizgi" d="M130,152 L200,152" marker-end="url(#ok29b)"/>
+<text class="kucuk soluk" x="165" y="145" text-anchor="middle">K, V</text>
+</svg>
+<figcaption>Şekil 2. Bir Q-Former katmanı (makale Şekil 2, sol). Sorgular ve metin aynı öz-dikkat katmanını paylaşır; aralarındaki etkileşimi maske belirler. Görüntüye yalnız sorgular bakar (çapraz dikkat). Metin görsel bilgiyi ancak öz-dikkatte sorgular üzerinden alabilir. Artık bağlantılar ve LayerNorm çizilmedi.</figcaption>
+</figure>
+
+  <h3>4. Üç dikkat maskesi</h3>
+  <p>Birleşik dizide ilk \(K\) konum sorgu (kümesi \(\mathcal{Q}\)), sonraki \(T\) konum metindir (\(T_1,\dots,T_T\)). İzin matrisi \(P \in \{0,1\}^{(K+T)\times(K+T)}\): \(P_{ij} = 1\) ise \(i\). konum \(j\). konuma bakabilir. Eklenen maske \(A_{ij} = 0\) (\(P_{ij} = 1\)) ya da \(-\infty\) (\(P_{ij} = 0\)). Üç maske (makale Şekil 2, sağ):</p>
+  <ol class="adim">
+    <li><strong>Tek kipli (uni-modal), ITC için.</strong> \(P_{ij} = 1 \iff\) \(i, j\) ikisi de sorgu ya da ikisi de metin. İzinli hücre: \(K^2 + T^2\).</li>
+    <li><strong>İki yönlü (bi-directional), ITM için.</strong> \(P_{ij} = 1\) her \(i, j\) için. İzinli hücre: \((K+T)^2\).</li>
+    <li><strong>Çok kipli nedensel (multimodal causal), ITG için.</strong> Sorgu satırı: yalnız sorgular. Metin satırı \(T_s\): bütün sorgular ve \(T_r\), \(r \le s\). İzinli hücre: \(K^2 + TK + \tfrac{T(T+1)}{2}\). Bu, UniLM'nin maskesine benzer (§3.2).</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 640 210" role="img" aria-label="K=2 sorgu ve T=3 metin için üç dikkat maskesi">
+<text x="95.0" y="22" text-anchor="middle">tek kipli (ITC)</text>
+<text class="kucuk soluk" x="95.0" y="38" text-anchor="middle">13 / 25 hücre izinli</text>
+<text class="kucuk soluk" x="51.0" y="47" text-anchor="middle">Q1</text>
+<text class="kucuk soluk" x="35" y="65.0" text-anchor="end">Q1</text>
+<text class="kucuk soluk" x="73.0" y="47" text-anchor="middle">Q2</text>
+<text class="kucuk soluk" x="35" y="87.0" text-anchor="end">Q2</text>
+<text class="kucuk soluk" x="95.0" y="47" text-anchor="middle">T1</text>
+<text class="kucuk soluk" x="35" y="109.0" text-anchor="end">T1</text>
+<text class="kucuk soluk" x="117.0" y="47" text-anchor="middle">T2</text>
+<text class="kucuk soluk" x="35" y="131.0" text-anchor="end">T2</text>
+<text class="kucuk soluk" x="139.0" y="47" text-anchor="middle">T3</text>
+<text class="kucuk soluk" x="35" y="153.0" text-anchor="end">T3</text>
+<rect class="zemin1" x="40" y="50" width="20" height="20"/>
+<rect class="zemin1" x="62" y="50" width="20" height="20"/>
+<rect class="ince" x="84" y="50" width="20" height="20"/>
+<rect class="ince" x="106" y="50" width="20" height="20"/>
+<rect class="ince" x="128" y="50" width="20" height="20"/>
+<rect class="zemin1" x="40" y="72" width="20" height="20"/>
+<rect class="zemin1" x="62" y="72" width="20" height="20"/>
+<rect class="ince" x="84" y="72" width="20" height="20"/>
+<rect class="ince" x="106" y="72" width="20" height="20"/>
+<rect class="ince" x="128" y="72" width="20" height="20"/>
+<rect class="ince" x="40" y="94" width="20" height="20"/>
+<rect class="ince" x="62" y="94" width="20" height="20"/>
+<rect class="zemin1" x="84" y="94" width="20" height="20"/>
+<rect class="zemin1" x="106" y="94" width="20" height="20"/>
+<rect class="zemin1" x="128" y="94" width="20" height="20"/>
+<rect class="ince" x="40" y="116" width="20" height="20"/>
+<rect class="ince" x="62" y="116" width="20" height="20"/>
+<rect class="zemin1" x="84" y="116" width="20" height="20"/>
+<rect class="zemin1" x="106" y="116" width="20" height="20"/>
+<rect class="zemin1" x="128" y="116" width="20" height="20"/>
+<rect class="ince" x="40" y="138" width="20" height="20"/>
+<rect class="ince" x="62" y="138" width="20" height="20"/>
+<rect class="zemin1" x="84" y="138" width="20" height="20"/>
+<rect class="zemin1" x="106" y="138" width="20" height="20"/>
+<rect class="zemin1" x="128" y="138" width="20" height="20"/>
+<path class="cizgi" d="M83,48 L83,160" stroke="#d9822b"/>
+<path class="cizgi" d="M38,93 L150,93" stroke="#d9822b"/>
+<text class="kucuk soluk" x="95.0" y="178" text-anchor="middle">dolu = bakabilir</text>
+<text x="300.0" y="22" text-anchor="middle">iki yönlü (ITM)</text>
+<text class="kucuk soluk" x="300.0" y="38" text-anchor="middle">25 / 25 hücre izinli</text>
+<text class="kucuk soluk" x="256.0" y="47" text-anchor="middle">Q1</text>
+<text class="kucuk soluk" x="240" y="65.0" text-anchor="end">Q1</text>
+<text class="kucuk soluk" x="278.0" y="47" text-anchor="middle">Q2</text>
+<text class="kucuk soluk" x="240" y="87.0" text-anchor="end">Q2</text>
+<text class="kucuk soluk" x="300.0" y="47" text-anchor="middle">T1</text>
+<text class="kucuk soluk" x="240" y="109.0" text-anchor="end">T1</text>
+<text class="kucuk soluk" x="322.0" y="47" text-anchor="middle">T2</text>
+<text class="kucuk soluk" x="240" y="131.0" text-anchor="end">T2</text>
+<text class="kucuk soluk" x="344.0" y="47" text-anchor="middle">T3</text>
+<text class="kucuk soluk" x="240" y="153.0" text-anchor="end">T3</text>
+<rect class="zemin1" x="245" y="50" width="20" height="20"/>
+<rect class="zemin1" x="267" y="50" width="20" height="20"/>
+<rect class="zemin1" x="289" y="50" width="20" height="20"/>
+<rect class="zemin1" x="311" y="50" width="20" height="20"/>
+<rect class="zemin1" x="333" y="50" width="20" height="20"/>
+<rect class="zemin1" x="245" y="72" width="20" height="20"/>
+<rect class="zemin1" x="267" y="72" width="20" height="20"/>
+<rect class="zemin1" x="289" y="72" width="20" height="20"/>
+<rect class="zemin1" x="311" y="72" width="20" height="20"/>
+<rect class="zemin1" x="333" y="72" width="20" height="20"/>
+<rect class="zemin1" x="245" y="94" width="20" height="20"/>
+<rect class="zemin1" x="267" y="94" width="20" height="20"/>
+<rect class="zemin1" x="289" y="94" width="20" height="20"/>
+<rect class="zemin1" x="311" y="94" width="20" height="20"/>
+<rect class="zemin1" x="333" y="94" width="20" height="20"/>
+<rect class="zemin1" x="245" y="116" width="20" height="20"/>
+<rect class="zemin1" x="267" y="116" width="20" height="20"/>
+<rect class="zemin1" x="289" y="116" width="20" height="20"/>
+<rect class="zemin1" x="311" y="116" width="20" height="20"/>
+<rect class="zemin1" x="333" y="116" width="20" height="20"/>
+<rect class="zemin1" x="245" y="138" width="20" height="20"/>
+<rect class="zemin1" x="267" y="138" width="20" height="20"/>
+<rect class="zemin1" x="289" y="138" width="20" height="20"/>
+<rect class="zemin1" x="311" y="138" width="20" height="20"/>
+<rect class="zemin1" x="333" y="138" width="20" height="20"/>
+<path class="cizgi" d="M288,48 L288,160" stroke="#d9822b"/>
+<path class="cizgi" d="M243,93 L355,93" stroke="#d9822b"/>
+<text class="kucuk soluk" x="300.0" y="178" text-anchor="middle">dolu = bakabilir</text>
+<text x="505.0" y="22" text-anchor="middle">nedensel (ITG)</text>
+<text class="kucuk soluk" x="505.0" y="38" text-anchor="middle">16 / 25 hücre izinli</text>
+<text class="kucuk soluk" x="461.0" y="47" text-anchor="middle">Q1</text>
+<text class="kucuk soluk" x="445" y="65.0" text-anchor="end">Q1</text>
+<text class="kucuk soluk" x="483.0" y="47" text-anchor="middle">Q2</text>
+<text class="kucuk soluk" x="445" y="87.0" text-anchor="end">Q2</text>
+<text class="kucuk soluk" x="505.0" y="47" text-anchor="middle">T1</text>
+<text class="kucuk soluk" x="445" y="109.0" text-anchor="end">T1</text>
+<text class="kucuk soluk" x="527.0" y="47" text-anchor="middle">T2</text>
+<text class="kucuk soluk" x="445" y="131.0" text-anchor="end">T2</text>
+<text class="kucuk soluk" x="549.0" y="47" text-anchor="middle">T3</text>
+<text class="kucuk soluk" x="445" y="153.0" text-anchor="end">T3</text>
+<rect class="zemin1" x="450" y="50" width="20" height="20"/>
+<rect class="zemin1" x="472" y="50" width="20" height="20"/>
+<rect class="ince" x="494" y="50" width="20" height="20"/>
+<rect class="ince" x="516" y="50" width="20" height="20"/>
+<rect class="ince" x="538" y="50" width="20" height="20"/>
+<rect class="zemin1" x="450" y="72" width="20" height="20"/>
+<rect class="zemin1" x="472" y="72" width="20" height="20"/>
+<rect class="ince" x="494" y="72" width="20" height="20"/>
+<rect class="ince" x="516" y="72" width="20" height="20"/>
+<rect class="ince" x="538" y="72" width="20" height="20"/>
+<rect class="zemin1" x="450" y="94" width="20" height="20"/>
+<rect class="zemin1" x="472" y="94" width="20" height="20"/>
+<rect class="zemin1" x="494" y="94" width="20" height="20"/>
+<rect class="ince" x="516" y="94" width="20" height="20"/>
+<rect class="ince" x="538" y="94" width="20" height="20"/>
+<rect class="zemin1" x="450" y="116" width="20" height="20"/>
+<rect class="zemin1" x="472" y="116" width="20" height="20"/>
+<rect class="zemin1" x="494" y="116" width="20" height="20"/>
+<rect class="zemin1" x="516" y="116" width="20" height="20"/>
+<rect class="ince" x="538" y="116" width="20" height="20"/>
+<rect class="zemin1" x="450" y="138" width="20" height="20"/>
+<rect class="zemin1" x="472" y="138" width="20" height="20"/>
+<rect class="zemin1" x="494" y="138" width="20" height="20"/>
+<rect class="zemin1" x="516" y="138" width="20" height="20"/>
+<rect class="zemin1" x="538" y="138" width="20" height="20"/>
+<path class="cizgi" d="M493,48 L493,160" stroke="#d9822b"/>
+<path class="cizgi" d="M448,93 L560,93" stroke="#d9822b"/>
+<text class="kucuk soluk" x="505.0" y="178" text-anchor="middle">dolu = bakabilir</text>
+</svg>
+<figcaption>Şekil 3. \(K = 2\) sorgu, \(T = 3\) metin token'ı için üç maske. Satır bakan konum, sütun bakılan konum. Turuncu çizgiler sorgu ve metin bloklarını ayırır. ITC'de çapraz bloklar kapalı; ITM'de hepsi açık; ITG'de sorgu satırları metne kapalı, metin satırları sorgulara açık ve metin bloğu alt üçgen.</figcaption>
+</figure>
+  <p><strong>Bağımlılık lemması.</strong> Maskenin "neye sızar" sorusunu kesin cevaplamak için şu lemmayı kullanırız.</p>
+  <p><em>Varsayımlar.</em> (i) Her katmanda konum \(i\)'nin çıkışı yalnız \(N(i) = \{j : P_{ij} = 1\}\) konumlarının o katmana girişine, kendi girişine ve (yalnız sorgu ise) \(X\)'e bağlıdır. Öz-dikkat bunu sağlar: yasak sütunun ağırlığı tam 0'dır. FFN, LayerNorm ve artık bağlantı konum bazlıdır. (ii) Köşegen izinlidir: \(i \in N(i)\). Üç maskede de öyledir. (iii) Bütün katmanlar aynı maskeyi kullanır.</p>
+  <p><em>Lemma.</em> Bir konum kümesi \(S\) <strong>kapalı</strong> olsun: \(i \in S \Rightarrow N(i) \subseteq S\). Bu durumda her \(l\) için \(i \in S\) konumunun \(l\). katman çıkışı yalnız \(S\)'deki konumların girdilerine (ve \(S\) sorgu içeriyorsa \(X\)'e) bağlıdır.</p>
+  <p><em>İspat (katman sayısı üzerinde tümevarım).</em></p>
+  <ol class="adim">
+    <li><strong>Taban, \(l = 0\).</strong> \(h_i^{(0)}\) konum \(i\)'nin girdisidir; \(i \in S\).</li>
+    <li><strong>Varsayım.</strong> \(l-1\) için doğru olsun: her \(j \in S\) için \(h_j^{(l-1)}\) yalnız \(S\)'nin girdilerine bağlı.</li>
+    <li><strong>Adım.</strong> \(i \in S\) al. Varsayım (i)'den \(h_i^{(l)}\), \(\{h_j^{(l-1)} : j \in N(i)\}\)'e ve \(X\)'e bağlıdır. Kapalılıktan \(N(i) \subseteq S\). Tümevarım varsayımıyla her \(h_j^{(l-1)}\) yalnız \(S\)'nin girdilerine bağlıdır. Bağımlılıkların bileşimi yine \(S\) içinde kalır. \(\blacksquare\)</li>
+  </ol>
+  <p><em>Uygulama.</em></p>
+  <ul>
+    <li><strong>ITC.</strong> \(\mathcal{Q}\) kapalıdır (sorgu satırı yalnız sorgulara açık). Metin kümesi de kapalıdır. Sonuç: \(Z\) metne bağlı değildir; metin gömmesi \(X\)'e bağlı değildir. İki temsil birbirinden habersiz hesaplanır. Kontrast bu yüzden "bilgi sızıntısı" olmadan ölçülür (§3.2: "to avoid information leak").</li>
+    <li><strong>ITG.</strong> \(\mathcal{Q}\) kapalıdır. Her \(s\) için \(S_s = \mathcal{Q} \cup \{T_1,\dots,T_s\}\) kapalıdır: \(T_r\) (\(r \le s\)) satırı \(\mathcal{Q} \cup \{T_1,\dots,T_r\} \subseteq S_s\)'ye açıktır. Sonuç: \(T_s\)'nin çıkışı \(T_{s+1},\dots\)'e bağlı değildir. Tahmin geleceği görmez. \(X\) metne yalnız sorgular üzerinden ulaşır.</li>
+    <li><strong>ITG'de sorgular neden metne bakamaz?</strong> Sorgu satırı metne açık olsaydı \(\mathcal{Q}\) kapalı olmazdı. En küçük kapalı küme bütün metni içerirdi. İki katmanda yol: \(T_{s+1} \to\) sorgu (katman 1) \(\to T_s\) (katman 2). Gelecek token sorgular üzerinden sızar. Kod bölümü 2 bunu sayıyla gösterir.</li>
+    <li><strong>ITM.</strong> Bütün dizi tek kapalı kümedir. Sorgular metni, metin sorguları görür. Hedef bir etikettir (eşleşir/eşleşmez), metnin kendisi değildir; görmek sızıntı sayılmaz. Tam kaynaşma (fusion) burada istenir.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç: maskeler</span>Maske, hangi bilginin hangi çıkışa ulaşabileceğini belirler. ITC: iki taraf kapalı. ITG: sorgular kapalı, metin nedensel. ITM: tam açık. Üç kayıp aynı parametreleri paylaşır ama üç ayrı ileri geçiş ister.</div>
+
+  <h3>5. Görüntü-metin kontrastı (ITC)</h3>
+  <p>Batch'te \(B\) çift olsun. Görüntü \(i\)'nin sorgu çıktıları \(z_{i1},\dots,z_{iK}\); metin \(j\)'nin temsili \(y_j\) ([CLS] token'ının çıktısı). İkisi de izdüşüm ve L2 normalizasyondan geçer. \(Z\) tek vektör değildir; makale benzerliği şöyle tanımlar (§3.2): her sorgu çıktısıyla \(y_j\)'nin benzerliğini al, en büyüğünü seç.</p>
+  \[ S_{ij} = \max_{k=1,\dots,K} z_{ik}^\top y_j, \qquad L_{\text{ITC}} = \frac12\left[\frac1B\sum_{i=1}^{B} -\ln\frac{e^{tS_{ii}}}{\sum_{j} e^{tS_{ij}}} + \frac1B\sum_{j=1}^{B} -\ln\frac{e^{tS_{jj}}}{\sum_{i} e^{tS_{ij}}}\right]. \]
+  <p>Köşeli ayracın içi Ders 0028'deki simetrik InfoNCE'dir. Negatifler batch içinden gelir. BLIP'teki momentum kuyruğu kullanılmaz: donmuş kodlayıcı sayesinde GPU başına daha çok örnek sığar (§3.2).</p>
+  <p><strong>\(\max\)'ın gradyanı.</strong> Kontrastif kısmın \(S\)'ye göre türevi Ders 0028'de türetildi:</p>
+  \[ \frac{\partial L_{\text{ITC}}}{\partial S_{ij}} = \frac{t}{2B}\Big[\big(p^{\text{g}\to\text{m}}_{ij} - \delta_{ij}\big) + \big(p^{\text{m}\to\text{g}}_{ij} - \delta_{ij}\big)\Big], \]
+  <p>burada \(p^{\text{g}\to\text{m}}_{ij}\) satır softmax'ı, \(p^{\text{m}\to\text{g}}_{ij}\) sütun softmax'ıdır. Yeni olan \(\max\)'tır.</p>
+  <ol class="adim">
+    <li><strong>Tanım.</strong> \(a_k = z_{ik}^\top y_j\), \(S_{ij} = \max_k a_k\), \(k^\ast = \arg\max_k a_k\). En büyüğün tek olduğunu varsay: \(a_{k^\ast} > a_k\) (\(k \ne k^\ast\)).</li>
+    <li><strong>Yerel eşitlik.</strong> \(a\) sürekli değişir. Aralık \(\epsilon = a_{k^\ast} - \max_{k\ne k^\ast} a_k > 0\)'dır. \(a\)'daki her bileşen \(\epsilon/2\)'den az değişirse \(k^\ast\) yine en büyüktür. Bu komşulukta \(S_{ij} = a_{k^\ast}\).</li>
+    <li><strong>Türev.</strong> Komşulukta eşit olan iki fonksiyonun türevi eşittir: \(\partial S_{ij}/\partial a_k = \mathbb{1}[k = k^\ast]\).</li>
+    <li><strong>Zincir kuralı.</strong> \(\partial a_k/\partial z_{ik} = y_j\). Bütün metinler üzerinden topla:
+    \[ \frac{\partial L_{\text{ITC}}}{\partial z_{ik}} = \sum_{j=1}^{B} \frac{\partial L_{\text{ITC}}}{\partial S_{ij}}\,\mathbb{1}\big[k = k^\ast(i,j)\big]\, y_j. \]</li>
+    <li><strong>Eşitlik durumu.</strong> İki sorgu eşit en büyükse \(\max\) türevlenemez; alt gradyan (subgradient) kullanılır. PyTorch'un <code>max</code>'ı gradyanı seçtiği tek indise verir.</li>
+  </ol>
+  <p>Sonuç: ITC gradyanı bir metin için yalnız "kazanan" sorguya gider. Hiçbir metin için kazanmayan sorgu ITC'den gradyan almaz. O sorgu ITM ve ITG'den öğrenir. Bu, sorguların farklı bilgilere uzmanlaşmasına yer açar.</p>
+
+  <h3>6. Görüntü-metin eşleştirme (ITM) ve zor negatif seçimi</h3>
+  <p>ITM ikili sınıflandırmadır: çift eşleşir mi? İki yönlü maskeyle her sorgu çıktısı \(z_k\) metni de görür. İki sınıflı doğrusal baş \(W \in \mathbb{R}^{d_q\times2}\), \(b \in \mathbb{R}^2\). Makale (§3.2): her sorgu bir logit verir; logit'lerin ortalaması eşleşme skorudur.</p>
+  \[ \ell_k = z_kW + b \in \mathbb{R}^2, \qquad \bar\ell = \frac1K\sum_{k=1}^{K}\ell_k, \qquad L_{\text{ITM}} = -\ln\mathrm{softmax}(\bar\ell)_c, \]
+  <p>\(c = 1\) eşleşen, \(c = 0\) eşleşmeyen çift.</p>
+  <ol class="adim">
+    <li><strong>Softmax-CE türevi.</strong> \(\partial L/\partial\bar\ell = p - e_c\); \(p = \mathrm{softmax}(\bar\ell)\), \(e_c\) birim vektör (Aşama 3'teki türetme).</li>
+    <li><strong>Ortalamanın türevi.</strong> \(\partial\bar\ell/\partial\ell_k = \tfrac1K I\).</li>
+    <li><strong>Zincir.</strong> \(\partial L/\partial\ell_k = \tfrac1K(p - e_c)\). Her sorgu aynı payı alır. ITC'nin \(\max\)'ından farklı olarak bütün sorgular öğrenir.</li>
+  </ol>
+  <p><strong>Neden zor negatif?</strong> Eşleşmeyen çift için \(L = -\ln(1 - p_1)\) ve logit'e göre gradyan büyüklüğü \(p_1\)'dir. Rastgele seçilen negatif çoğunlukla bariz yanlıştır: model \(p_1 \approx 0\) verir. Kayıp da gradyan da sıfıra yakındır; örnek bir şey öğretmez. Makale, Li ve ark.'nın (2021; 2022) zor negatif madenciliği (hard negative mining) stratejisini kullanır (§3.2). O çalışmalardaki kural: ITC benzerliği yüksek ama eşleşmeyen çiftleri daha sık seç.</p>
+  <ol class="adim">
+    <li><strong>Olasılık.</strong> Görüntü \(i\) için negatif metin \(j \ne i\) şu olasılıkla örneklenir:
+    \[ \pi_i(j) = \frac{e^{tS_{ij}}}{\sum_{r\ne i} e^{tS_{ir}}}, \qquad j \ne i. \]
+    Bu, satır softmax'ının köşegeni sıfırlanıp yeniden normalleştirilmiş hâlidir. Simetrik olarak her metin için bir negatif görüntü seçilir.</li>
+    <li><strong>Neden örnekleme, neden en büyüğü değil?</strong> Hep en benzer negatifi seçmek, verideki yanlış etiketli (aslında eşleşen) çiftleri sürekli seçer. Örnekleme zor olanı tercih eder ama çeşitliliği korur.</li>
+    <li><strong>ITM batch'i.</strong> \(B\) pozitif, \(B\) negatif görüntü-metin, \(B\) negatif metin-görüntü çifti: \(3B\) örnek.</li>
+  </ol>
+  <p>Makale formülü yazmaz; yalnız kaynağı anar. Yukarıdaki olasılık o kaynakların yöntemidir. Bu derste "Li ve ark. stratejisi" diye anılır.</p>
+
+  <h3>7. Görüntüye dayalı metin üretimi (ITG)</h3>
+  <p>Metin \(w_1,\dots,w_T\). Olasılık zincir kuralıyla (Aşama 1'deki olasılık kuralı) çarpanlara ayrılır:</p>
+  \[ p(w_{1:T}\mid I) = \prod_{s=1}^{T} p\big(w_s \mid w_{\lt s}, Z(I)\big), \qquad L_{\text{ITG}} = -\sum_{s=1}^{T}\ln p\big(w_s \mid w_{\lt s}, Z(I)\big). \]
+  <ol class="adim">
+    <li><strong>[DEC] token'ı.</strong> İlk metin token'ı [CLS] yerine yeni bir [DEC] token'ıdır; kod çözme görevini işaret eder (§3.2).</li>
+    <li><strong>Maske.</strong> Çok kipli nedensel maske (Bölüm 4). Lemma: \(T_s\)'nin çıkışı yalnız \(\mathcal{Q}\)'ya ve \(T_{\le s}\)'ye bağlıdır.</li>
+    <li><strong>Darboğaz.</strong> Metin token'ı görüntüye doğrudan bakamaz (yapı, Bölüm 3). Üretim için gereken görsel bilgi önce sorgulara girmelidir. Bu kayıp, sorguları "metnin bütün bilgisini" yakalamaya zorlar (§3.2).</li>
+  </ol>
+  <p><strong>Birleşik eğitim.</strong> Makale üç amacı birlikte eniyiler (§3.2: "jointly optimize three pre-training objectives"). Üç kaybın toplamı alınır; makale ayrı ağırlık vermez. Her kayıp kendi maskesiyle ayrı ileri geçiş ister: ITC için sorgu ve metin ayrı ayrı, ITM için \(3B\) çift, ITG için bir geçiş. Tablo 6: ITG eklenince erişim sonuçları da iyileşir; ITG sorguları metinle ilgili görsel bilgiye yöneltir.</p>
+
+  <h3>8. İkinci aşama: dil modeline yumuşak istem</h3>
+  <p>Birinci aşamada eğitilmiş Q-Former (donmuş görü kodlayıcıyla birlikte) donmuş bir dil modeline bağlanır (§3.3).</p>
+  <ol class="adim">
+    <li><strong>Doğrusal izdüşüm.</strong> \(H = ZW_P + b_P\), \(W_P \in \mathbb{R}^{d_q\times d}\). OPT-2.7B'de \(768\times2560\); parametre \(768\cdot2560 + 2560 = 1\,968\,640\).</li>
+    <li><strong>Öne ekleme.</strong> Dil modelinin girdisi \([H_1,\dots,H_{32};\, e(w_1),\dots,e(w_T)]\); \(e\) dil modelinin token gömmesidir. \(H\) satırları gerçek bir token'a karşılık gelmez. Sözlükte olmayan, sürekli değerli <strong>yumuşak istem (soft prompt)</strong>dir (§3.3: "soft visual prompts").</li>
+    <li><strong>Gradyan yolu.</strong> Kayıp dil modelinin çıkışındadır. Gradyan donmuş dil modelinin içinden \(H\)'ye, oradan \(W_P\)'ye ve Q-Former'a akar. Dil modeli ağırlıkları değişmez.</li>
+    <li><strong>Neden birinci aşama gerekli?</strong> Q-Former zaten "dille ilgili" görsel bilgiyi çıkarmayı öğrenmiştir. Dil modelinin hizalama yükü azalır. Şekil 5: birinci aşama atlanınca sıfır atışlı VQAv2 doğruluğu iki dil modeli türünde de belirgin düşer; OPT'de eğitim ilerledikçe performans çöker (felaket unutma).</li>
+  </ol>
+  <p><strong>İki dil modeli türü (Şekil 3, §3.3):</strong></p>
+  <ul>
+    <li><strong>Yalnız kod çözücü (ör. OPT).</strong> Dil modelleme kaybı: dil modeli \(H\) ile koşullanır ve metnin tamamını üretir. Kayıp yalnız metin konumlarında hesaplanır; 32 görsel konumun etiketi yoktur (Ders 0018'deki maskeleme).</li>
+    <li><strong>Kodlayıcı-kod çözücü (ör. FlanT5).</strong> Önek dil modelleme (prefix language modeling) kaybı. Metin ikiye bölünür. \(H\) ve önek metin kodlayıcıya girer; sonek metin kod çözücünün hedefidir. Kodlayıcı \(H\) ve öneki iki yönlü dikkatle okur; kod çözücü yalnız soneki üretir.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç: ikinci aşama</span>Köprünün dil modeline söylediği her şey 32 sürekli vektördür. Bu vektörler, dil modelinin metin gömme uzayına bir FC katmanıyla taşınır. Dil modeli değişmez.</div>
+
+  <h3>9. Sıfır atışlı altyazı ve görsel soru-cevap</h3>
+  <p>Sıfır atış (zero-shot): ince ayar yok; yalnız istem değişir (§4.1).</p>
+  <ul>
+    <li><strong>Altyazı.</strong> İstemsiz: dil modeli yalnız \(H\)'yi görür ve metni sürdürür. COCO ince ayarında başlangıç istemi "a photo of" kullanılır (§4.2).</li>
+    <li><strong>VQA istemi.</strong> OPT için "Question: {} Answer:", FlanT5 için "Question: {} Short answer:".</li>
+    <li><strong>Kod çözme.</strong> Işın araması (beam search, Ders 0012), ışın genişliği 5, uzunluk cezası (length penalty) \(-1\).</li>
+  </ul>
+  <p><strong>Uzunluk cezası \(-1\) ne yapar?</strong> HF'nin ışın puanı \(\mathrm{puan} = \dfrac{\sum_{s}\ln p(w_s\mid\cdot)}{n^{\alpha}}\), \(n\) dizi uzunluğu.</p>
+  <ol class="adim">
+    <li>\(\alpha = -1\) için \(\mathrm{puan} = n\cdot\sum_s \ln p\).</li>
+    <li>\(\sum_s \ln p \lt 0\)'dır ve token eklendikçe azalır. \(n\) ile çarpmak, uzun dizinin puanını daha da düşürür.</li>
+    <li>Sonuç: kısa cevaplar tercih edilir. VQA'nın insan etiketleri kısadır ("2", "yes", "red"); makale bu ayarı bu yüzden kullanır (§4.1).</li>
+  </ol>
+  <p><strong>Makaledeki sonuçlar (Tablo 2, sıfır atış VQAv2 test-dev).</strong> ViT-g + OPT-2.7B: 52,3. ViT-g + FlanT5-XXL: 65,0. Flamingo80B: 56,3. BLIP-2, Flamingo80B'yi 8,7 puan geçer ve 54 kat az eğitilen parametre kullanır. Daha güçlü görü kodlayıcı ya da daha güçlü dil modeli sonucu iyileştirir. Talimatla eğitilmiş FlanT5, denetimsiz eğitilmiş OPT'yi VQA'da geçer.</p>
+
+  <h3>10. Birinci aşama ile ikinci aşamanın ayarları (§3.4)</h3>
+  <ul>
+    <li>Veri: 129M görüntü (COCO, Visual Genome, CC3M, CC12M, SBU, LAION400M'den 115M). Web görüntülerine CapFilt ile sentetik altyazı: BLIP<sub>large</sub> 10 altyazı üretir; CLIP ViT-L/14 benzerliğiyle sıralanır; en iyi iki altyazı tutulur.</li>
+    <li>Görü kodlayıcı: CLIP ViT-L/14 ya da EVA-CLIP ViT-g/14. Son katman atılır; sondan ikinci katmanın çıktısı kullanılır.</li>
+    <li>Adım: birinci aşama 250k, ikinci aşama 80k. AdamW, \(\beta_1 = 0{,}9\), \(\beta_2 = 0{,}98\), ağırlık sönümü 0,05; kosinüs çizelgesi, tepe öğrenme oranı \(10^{-4}\), 2k adım warmup. Görüntü 224×224.</li>
+  </ul>
+
+  <h3>11. 32 token'a sabitlemenin bedeli</h3>
+  <ol class="adim">
+    <li><strong>Sayı sınırı.</strong> \(Z\) en çok \(32\cdot768 = 24\,576\) sayı taşır; ViT-g çıktısı \(361\,856\) sayıdır. Bilgi 14,7 kat sıkışır. Q-Former neyi tutacağını seçmek zorundadır.</li>
+    <li><strong>Seçimin ölçütü.</strong> Birinci aşama kayıpları "metinle ilgili" bilgiyi ödüllendirir. Metin, web altyazısıdır. Altyazılar küçük nesneleri, sayıları ve yazıyı nadiren söyler. Sorgular bu ayrıntıyı tutmayı öğrenmez.</li>
+    <li><strong>Çözünürlük.</strong> Girdi 224×224, yama 14 piksel: 16×16 ızgara. Bir harf 224 pikselde birkaç piksele inerse yamaların içinde kaybolur. Sorgular bunu geri getiremez.</li>
+    <li><strong>Soruya göre okuma.</strong> VQA ince ayarında soru token'ları Q-Former'a da verilir; sorgular öz-dikkatte soruyu görür ve çapraz dikkati ilgili bölgeye yönlendirir (§4.3). Sıfır atışlı kullanımda bu yoktur: sorgular soru ne olursa olsun aynı 32 vektörü üretir.</li>
+    <li><strong>Bağlam içi öğrenme yok (§5).</strong> Ön eğitim verisinde her örnek tek görüntü-metin çiftidir. Birkaç örnekli (few-shot) VQA istemi sonucu iyileştirmez.</li>
+  </ol>
+  <p>Kod bölümü 6, aynı sözcüğü üç boyutta yazar ve modele okutur. Ders 0030'daki LLaVA 576 yama token'ını doğrudan verir; Ders 0031'deki Qwen2-VL token sayısını çözünürlüğe göre değiştirir. İkisi de bu bedele farklı cevaplardır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: bedel</span>32 token bağlamı ucuz tutar. Ama sıkıştırma, soru bilinmeden yapılır ve altyazının önemsediği bilgiyi tutar. İnce ayrıntı, sayma ve metin okuma bu yüzden zayıftır.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>A. Maskelerin hücre sayısı (\(K = 2\), \(T = 3\))</h3>
+  <ul>
+    <li>Tek kipli: \(K^2 + T^2 = 4 + 9 = 13\) / 25.</li>
+    <li>İki yönlü: \((K+T)^2 = 25\) / 25.</li>
+    <li>Nedensel: \(K^2 + TK + \tfrac{T(T+1)}{2} = 4 + 6 + 6 = 16\) / 25. Satır satır: Q1 2, Q2 2, T1 3, T2 4, T3 5; toplam 16.</li>
+    <li>Gerçek boyut, \(K = 32\), \(T = 20\): tek kipli \(1024 + 400 = 1424\); iki yönlü \(52^2 = 2704\); nedensel \(1024 + 640 + 210 = 1874\).</li>
+  </ul>
+
+  <h3>B. ITC: sorgular üzerinde \(\max\) (\(B = 2\), \(K = 2\), \(d = 2\), \(t = 10\))</h3>
+  <p>Birim vektörler. Görüntü 1: \(z_{11} = (1; 0)\), \(z_{12} = (0{,}6; 0{,}8)\). Görüntü 2: \(z_{21} = (0; 1)\), \(z_{22} = (-0{,}6; 0{,}8)\). Metinler: \(y_1 = (0{,}8; 0{,}6)\), \(y_2 = (0; 1)\).</p>
+  <ol class="adim">
+    <li><strong>Sorgu-metin çarpımları.</strong> \(z_{11}^\top y_1 = 0{,}8\); \(z_{12}^\top y_1 = 0{,}48 + 0{,}48 = 0{,}96\). \(z_{11}^\top y_2 = 0\); \(z_{12}^\top y_2 = 0{,}8\). \(z_{21}^\top y_1 = 0{,}6\); \(z_{22}^\top y_1 = -0{,}48 + 0{,}48 = 0\). \(z_{21}^\top y_2 = 1\); \(z_{22}^\top y_2 = 0{,}8\).</li>
+    <li><strong>\(\max\).</strong> \(S = \begin{pmatrix} 0{,}96 & 0{,}8\\ 0{,}6 & 1 \end{pmatrix}\). Kazananlar: görüntü 1'de iki metin için de \(z_{12}\); görüntü 2'de iki metin için de \(z_{21}\). \(z_{11}\) ve \(z_{22}\) hiç kazanmaz.</li>
+    <li><strong>Logit.</strong> \(tS = \begin{pmatrix} 9{,}6 & 8\\ 6 & 10 \end{pmatrix}\).</li>
+    <li><strong>Satır kayıpları.</strong> İki sınıfta \(-\ln\frac{e^a}{e^a+e^b} = \ln(1 + e^{-(a-b)})\). Satır 1: \(\ln(1 + e^{-1{,}6}) = 0{,}183901\). Satır 2: \(\ln(1 + e^{-4}) = 0{,}018150\). Ortalama \(0{,}101025\).</li>
+    <li><strong>Sütun kayıpları.</strong> Sütun 1 (\(9{,}6\) ve \(6\)): \(\ln(1 + e^{-3{,}6}) = 0{,}026957\). Sütun 2 (\(8\) ve \(10\)): \(\ln(1 + e^{-2}) = 0{,}126928\). Ortalama \(0{,}076943\).</li>
+    <li><strong>Kayıp.</strong> \(L_{\text{ITC}} = \tfrac12(0{,}101025 + 0{,}076943) = 0{,}088984\).</li>
+    <li><strong>Softmax'lar.</strong> Satır: \(p^{\text{g}\to\text{m}} = \begin{pmatrix} 0{,}832018 & 0{,}167982\\ 0{,}017986 & 0{,}982014 \end{pmatrix}\). Sütun: \(p^{\text{m}\to\text{g}} = \begin{pmatrix} 0{,}973403 & 0{,}119203\\ 0{,}026597 & 0{,}880797 \end{pmatrix}\).</li>
+    <li><strong>\(\partial L/\partial S\).</strong> Katsayı \(\tfrac{t}{2B} = 2{,}5\). \((1,1)\): \(2{,}5\,(-0{,}167982 - 0{,}026597) = -0{,}486447\). \((1,2)\): \(2{,}5\,(0{,}167982 + 0{,}119203) = 0{,}717961\). \((2,1)\): \(2{,}5\,(0{,}017986 + 0{,}026597) = 0{,}111458\). \((2,2)\): \(2{,}5\,(-0{,}017986 - 0{,}119203) = -0{,}342973\).</li>
+    <li><strong>Sorgu gradyanları.</strong> \(\partial L/\partial z_{12} = -0{,}486447\,y_1 + 0{,}717961\,y_2 = (-0{,}389157;\; -0{,}291868 + 0{,}717961) = (-0{,}389157; 0{,}426093)\). \(\partial L/\partial z_{21} = 0{,}111458\,y_1 - 0{,}342973\,y_2 = (0{,}089166; -0{,}276098)\). \(\partial L/\partial z_{11} = \partial L/\partial z_{22} = 0\).</li>
+  </ol>
+
+  <h3>C. ITM: sorgu ortalaması (\(K = 2\))</h3>
+  <p>Sorgu logit'leri (eşleşmez, eşleşir): \(\ell_1 = (0{,}5; 2{,}5)\), \(\ell_2 = (1{,}5; 0{,}5)\). Çift eşleşiyor (\(c = 1\)).</p>
+  <ol class="adim">
+    <li>\(\bar\ell = \big(\tfrac{0{,}5+1{,}5}{2}; \tfrac{2{,}5+0{,}5}{2}\big) = (1; 1{,}5)\).</li>
+    <li>\(p_1 = \sigma(1{,}5 - 1) = \sigma(0{,}5) = 0{,}622459\).</li>
+    <li>\(L_{\text{ITM}} = -\ln 0{,}622459 = 0{,}474077\).</li>
+    <li>\(p - e_1 = (0{,}377541; -0{,}377541)\). Her sorgu: \(\tfrac12(p - e_1) = (0{,}188771; -0{,}188771)\). Birinci sorgu tek başına "eşleşir" demişti; ikinci "eşleşmez" demişti. İkisi de aynı gradyanı alır.</li>
+  </ol>
+
+  <h3>D. Zor negatif olasılığı (\(B = 3\))</h3>
+  <p>Görüntü 1'in benzerlik satırı \(S_{1\cdot} = (0{,}9; 0{,}7; 0{,}2)\); pozitif metin 1.</p>
+  <ol class="adim">
+    <li>\(t = 2\): \(e^{1{,}4}\) ve \(e^{0{,}4}\). \(\pi_1(2) = \frac{1}{1 + e^{-1}} = 0{,}731059\); \(\pi_1(3) = 0{,}268941\).</li>
+    <li>\(t = 10\): \(e^{7}\) ve \(e^{2}\). \(\pi_1(2) = \frac{1}{1 + e^{-5}} = 0{,}993307\); \(\pi_1(3) = 0{,}006693\). Logit ölçeği büyüdükçe seçim en zor negatife yığılır.</li>
+    <li>Gradyan büyüklüğü (eşleşmeyen çift, logit farkı \(\bar\ell_1 - \bar\ell_0\)): kolay negatifte fark \(-4\): \(p_1 = 0{,}017986\), kayıp 0,018150. Zor negatifte fark \(0{,}5\): \(p_1 = 0{,}622459\), kayıp 0,974077. Zor negatif yaklaşık 35 kat büyük gradyan verir.</li>
+  </ol>
+
+  <h3>E. Darboğaz ve bağlam sayıları</h3>
+  <ul>
+    <li>ViT-g çıktısı \(257\times1408 = 361\,856\) sayı; \(Z\): \(24\,576\). Oran 14,72.</li>
+    <li>KV önbellek / token: \(2\cdot32\cdot2560\cdot2 = 327\,680\) bayt \(= 0{,}3125\) MiB. 32 token: 10,0 MiB. 257 token: 80,3 MiB. 576 token (LLaVA-1.5): 180 MiB.</li>
+    <li>İzdüşüm: \(768\cdot2560 + 2560 = 1\,968\,640\) parametre. Q-Former'ın yanında küçüktür.</li>
+  </ul>
+  <p>Kod bölümü 1, 3 ve 6 bütün bu sayıları aynı değerlerle verir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod</h2>
+  <p>Dosya: <code>asama-7/kod/0029_blip2_qformer.py</code>. Tohum sabit. 1-3. bölümler CPU'da, float64 ile çalışır. 4-6. bölümler GPU'da, önceden eğitilmiş <code>Salesforce/blip2-opt-2.7b</code> ile çalışır. Bellek için yalnız dil modeli 4-bit NF4'e nicemlenir (Ders 0020); ViT-g, Q-Former ve izdüşüm fp16/fp32 kalır. Betik <code>araclar/gpu_calistir.py</code> ile çalıştırılır (tek GPU süreci, bellek kapısı). Her doğrulama eşiğiyle yazılır; eşik aşılırsa betik durur.</p>
+  <p>Satır satır önemli noktalar:</p>
+  <ul>
+    <li><code>dikkat_maskeleri(K, T)</code>: üç maskeyi mantıksal (bool) matris olarak kurar; <code>True</code> "bakabilir" demektir. <code>q[:, None] &amp; q[None, :]</code> sorgu-sorgu bloğunu, <code>torch.tril</code> metin bloğundaki nedenselliği verir.</li>
+    <li><code>nn.MultiheadAttention</code>'da <code>attn_mask=True</code> "bakamaz" demektir. Bu yüzden <code>attn_mask=~izin</code> verilir. Bu ters anlam sık bir hata kaynağıdır (Hata 2).</li>
+    <li><code>MiniQFormerKatman</code>: ortak öz-dikkat, yalnız sorgu konumlarına çapraz dikkat (<code>capraz(self.n2(q), X, X)</code>: sorgu Q-Former'dan, anahtar ve değer görüntüden), sorgu ve metin için iki ayrı FFN. HF'deki gibi çift indisli katmanlarda çapraz dikkat vardır.</li>
+    <li>Sızıntı testi: yalnız T4 değiştirilir ya da yalnız görüntü değiştirilir; çıkışların farkı ölçülür. Lemmanın öngördüğü farklar tam 0 olmalıdır.</li>
+    <li><code>sorgu_ben.max(dim=2)</code>: ITC benzerliği; <code>argmax_k</code> kazanan sorguyu verir. <code>Z.grad</code> seçilmeyen sorgularda tam 0 olmalıdır.</li>
+    <li><code>torch.multinomial(w, ...)</code>: zor negatifi köşegeni sıfırlanmış softmax'tan örnekler.</li>
+    <li><code>BitsAndBytesConfig(..., llm_int8_skip_modules=[...])</code>: listedeki modüller nicemlenmez. <code>Blip2ForConditionalGeneration</code> Q-Former'ı ve sorguları fp32 tutar (<code>_keep_in_fp32_modules</code>); kod çıktıyı izdüşümden önce fp16'ya çevirir.</li>
+    <li>4-bit tensörlerde <code>numel</code> paketli sayıyı verir (iki 4-bit değer bir bayt). Dil modelinin tam sayısı bu yüzden <code>torch.device("meta")</code> üzerinde kurulan boş bir <code>OPTForCausalLM</code>'den alınır.</li>
+    <li><code>islemci(images=..., text=...)</code>: istemin başına 32 görüntü yer tutucu token'ı ekler. Model bu konumların gömmesini \(H\) ile değiştirir (<code>get_placeholder_mask</code>).</li>
+    <li><code>model.get_image_features(...).pooler_output</code>: \(H\)'yi verir. Kod aynı şeyi elle kurar: <code>vision_model</code> → <code>qformer(query_embeds=..., encoder_hidden_states=X)</code> → <code>language_projection</code>.</li>
+    <li><code>generate(..., num_beams=5, length_penalty=-1.0)</code>: makalenin VQA ayarı. Altyazı açgözlü (greedy) kod çözmeyle alınır.</li>
+  </ul>
+<p>Çalıştırma (depo kökünden):</p>
+<pre><code>asama-7\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe asama-7\kod\0029_blip2_qformer.py &gt; asama-7\kod\cikti\0029_cikti.txt</code></pre>
+<p>Dosyadaki ana parçalar, satır numaralarıyla, dosyadakiyle aynıdır:</p>
+<pre><code># --- 1. Üç maske (satır 84-101) ---
+def dikkat_maskeleri(K, T):
+    """[sorgular; metin] dizisi için üç öz-dikkat maskesi. True: i. konum j. konuma bakabilir.
+
+    Satır = bakan konum (sorgu ya da metin), sütun = bakılan konum.
+    İlk K konum öğrenilebilir sorgulardır, sonraki T konum metin token'larıdır.
+    """
+    n = K + T
+    q = torch.zeros(n, dtype=torch.bool)
+    q[:K] = True                                    # sorgu konumları
+    t = ~q                                          # metin konumları
+    # ITC: tek kipli. Sorgu yalnız sorguya, metin yalnız metne bakar.
+    tek_kipli = (q[:, None] &amp; q[None, :]) | (t[:, None] &amp; t[None, :])
+    # ITM: iki yönlü. Herkes herkese bakar.
+    iki_yonlu = torch.ones(n, n, dtype=torch.bool)
+    # ITG: çok kipli nedensel. Sorgu yalnız sorguya; metin bütün sorgulara ve kendinden öncekilere.
+    nedensel_metin = torch.tril(torch.ones(n, n, dtype=torch.bool))
+    nedensel = (q[:, None] &amp; q[None, :]) | (t[:, None] &amp; q[None, :]) | (t[:, None] &amp; t[None, :] &amp; nedensel_metin)
+    return {"tek_kipli (ITC)": tek_kipli, "iki_yonlu (ITM)": iki_yonlu, "nedensel (ITG)": nedensel}
+
+# --- 2. Küçük Q-Former katmanı (satır 145-171) ---
+class MiniQFormerKatman(nn.Module):
+    """Ortak öz-dikkat + (yalnız sorgular için) çapraz dikkat + iki ayrı FFN (sorgu ve metin)."""
+
+    def __init__(self, d, h, capraz):
+        super().__init__()
+        self.h = h
+        self.oz = nn.MultiheadAttention(d, h, batch_first=True, dtype=torch.float64)
+        self.capraz = nn.MultiheadAttention(d, h, batch_first=True, dtype=torch.float64) if capraz else None
+        self.ffn_sorgu = nn.Sequential(nn.Linear(d, 4 * d, dtype=torch.float64), nn.GELU(),
+                                       nn.Linear(4 * d, d, dtype=torch.float64))
+        self.ffn_metin = nn.Sequential(nn.Linear(d, 4 * d, dtype=torch.float64), nn.GELU(),
+                                       nn.Linear(4 * d, d, dtype=torch.float64))
+        self.n1 = nn.LayerNorm(d, dtype=torch.float64)
+        self.n2 = nn.LayerNorm(d, dtype=torch.float64)
+        self.n3 = nn.LayerNorm(d, dtype=torch.float64)
+
+    def forward(self, x, X_goruntu, izin, K):
+        # nn.MultiheadAttention'da attn_mask=True "bakamaz" demektir; bizim maskemizin tersi.
+        a, _ = self.oz(self.n1(x), self.n1(x), self.n1(x), attn_mask=~izin)
+        x = x + a
+        q, t = x[:, :K], x[:, K:]
+        if self.capraz is not None and K &gt; 0:
+            c, _ = self.capraz(self.n2(q), X_goruntu, X_goruntu)   # sorgu: Q-Former, anahtar/değer: görüntü
+            q = q + c
+        q = q + self.ffn_sorgu(self.n3(q))
+        t = t + self.ffn_metin(self.n3(t))
+        return torch.cat([q, t], dim=1)
+
+# --- 2. Sızıntı denetimi (çekirdek) (satır 205-218) ---
+goruntu_b = goruntu + torch.randn_like(goruntu)
+mk = dikkat_maskeleri(Kq, Tq)
+with torch.no_grad():
+    for ad, izin in mk.items():
+        y0 = mq(goruntu, metin, izin)
+        y_t = mq(goruntu, metin_b, izin)                    # metin değişti
+        y_g = mq(goruntu_b, metin, izin)                    # görüntü değişti
+        d_sorgu_metin = (y0[:, :Kq] - y_t[:, :Kq]).abs().max().item()
+        d_metin_gor = (y0[:, Kq:] - y_g[:, Kq:]).abs().max().item()
+        d_onceki = (y0[:, Kq:Kq + 3] - y_t[:, Kq:Kq + 3]).abs().max().item()   # T1..T3
+        print(f"[{ad}] T4 değişince sorgu çıktısı farkı {d_sorgu_metin:.3e}; "
+              f"T1..T3 farkı {d_onceki:.3e}; görüntü değişince metin çıktısı farkı {d_metin_gor:.3e}")
+        if ad.startswith("tek"):
+            denetle("  ITC: metin sorgulara sızmıyor", d_sorgu_metin, 1e-12)
+
+# --- 3a. ITC: sorgular üzerinde max (satır 245-272) ---
+sorgu_ben = torch.einsum("ikd,jd-&gt;ijk", Z, Y)          # [görüntü i, metin j, sorgu k]
+print("sorgu-metin benzerlikleri z_ik . y_j:")
+for i in range(2):
+    for j in range(2):
+        print(f"  görüntü {i + 1}, metin {j + 1}: {sorgu_ben[i, j].tolist()}")
+S, argmax_k = sorgu_ben.max(dim=2)
+print("S = max_k (görüntü x metin):", S.detach().tolist(), " seçilen sorgu (1'den):", (argmax_k + 1).tolist())
+logit = t_olcek * S
+hedef = torch.arange(2)
+l_i2t = F.cross_entropy(logit, hedef, reduction="none")
+l_t2i = F.cross_entropy(logit.t(), hedef, reduction="none")
+L_itc = (l_i2t.mean() + l_t2i.mean()) / 2
+print(f"görüntü-&gt;metin satır kayıpları: {[round(v, 6) for v in l_i2t.tolist()]}  ortalama {l_i2t.mean().item():.6f}")
+print(f"metin-&gt;görüntü sütun kayıpları: {[round(v, 6) for v in l_t2i.tolist()]}  ortalama {l_t2i.mean().item():.6f}")
+print(f"L_ITC = {L_itc.item():.6f}")
+el_itc = 0.5 * (0.5 * (math.log1p(math.exp(-1.6)) + math.log1p(math.exp(-4.0)))
+                + 0.5 * (math.log1p(math.exp(-3.6)) + math.log1p(math.exp(-2.0))))
+denetle("elle formül ile fark", abs(L_itc.item() - el_itc), 1e-12)
+L_itc.backward()
+print("dL/dZ (görüntü 1):", [[round(v, 6) for v in r] for r in Z.grad[0].tolist()])
+print("dL/dZ (görüntü 2):", [[round(v, 6) for v in r] for r in Z.grad[1].tolist()])
+secilmeyen = []
+for i in range(2):
+    for k in range(2):
+        if k not in argmax_k[i].tolist():
+            secilmeyen.append(Z.grad[i, k].abs().max().item())
+print(f"hiçbir metin için seçilmeyen sorgu sayısı: {len(secilmeyen)}")
+denetle("seçilmeyen sorguların gradyanı (max yalnız kazanana geçer)", max(secilmeyen), 0.0)
+
+# --- 4. Parametre sayımı (satır 380-390) ---
+def say(mod):
+    return sum(p.numel() for p in mod.parameters())
+
+
+n_vit = say(model.vision_model)
+n_qf = say(model.qformer)
+n_sorgu = model.query_tokens.numel()
+n_izd = say(model.language_projection)
+with torch.device("meta"):
+    n_lm = say(OPTForCausalLM(tc))              # 4-bit tensörler paketli sayılır; tam sayıyı meta modelden al
+egitilen = n_qf + n_sorgu + n_izd
+
+# --- 4. Elle hesap ve get_image_features (satır 407-415) ---
+with torch.no_grad():
+    pv = girdi.pixel_values.to(aygit, torch.float16)
+    X = model.vision_model(pixel_values=pv).last_hidden_state
+    Q = model.query_tokens.expand(1, -1, -1)
+    Zq = model.qformer(query_embeds=Q, encoder_hidden_states=X,
+                       encoder_attention_mask=torch.ones(X.shape[:2], dtype=torch.long, device=aygit)
+                       ).last_hidden_state
+    H = model.language_projection(Zq.to(torch.float16))
+    hazir = model.get_image_features(pixel_values=pv).pooler_output
+
+# --- 5. Üretim işlevi (satır 440-449) ---
+def uret(resim, istem=None, isin=1, uzunluk_cezasi=1.0, en_cok=30):
+    g = islemci(images=resim, text=istem or "", return_tensors="pt")      # boş istem: yalnız 32 yer tutucu + BOS
+    g = {k: (v.to(aygit, torch.float16) if v.dtype == torch.float32 else v.to(aygit)) for k, v in g.items()}
+    n = g["input_ids"].shape[1]
+    with torch.no_grad():
+        cikti = model.generate(**g, max_new_tokens=en_cok, num_beams=isin, length_penalty=uzunluk_cezasi,
+                               do_sample=False)
+    if cikti.shape[1] &gt; n and torch.equal(cikti[0, :n], g["input_ids"][0]):
+        cikti = cikti[:, n:]                                       # istemi at, yalnız yeni token'lar
+    return islemci.batch_decode(cikti, skip_special_tokens=True)[0].strip()
+
+# --- 6a. KV önbellek ve FLOP (satır 503-508) ---
+kv_token = 2 * M_lm * d_lm * 2                         # K ve V, her katman, d boyut, 2 bayt
+print(f"KV önbellek / token = 2 * M * d * 2 bayt = 2*{M_lm}*{d_lm}*2 = {kv_token:,} bayt = {kv_token / 2**20:.4f} MiB")
+for ad, n in [("BLIP-2 sorguları", 32), ("ViT-g yamaları doğrudan (256+1)", yama + 1),
+              ("ViT-L/14 336 piksel (24x24)", 576)]:
+    print(f"  {ad:34s}: {n:4d} token, KV {n * kv_token / 2**20:7.2f} MiB, ön doldurma ~2N*n = "
+          f"{2 * n_lm * n / 1e12:.3f} TFLOP")</code></pre>
+  <p>Gerçek çıktı (bu makinede, son çalıştırma):</p>
+<pre class="cikti"><code>Python 3.12.10, torch 2.15.0+cu132, transformers 5.23.0
+
+=== 1. Üç dikkat maskesi (K = 2 sorgu, T = 3 metin token'ı) ===
+tek_kipli (ITC): izinli hücre = 13 / 25
+       Q1  Q2  T1  T2  T3
+   Q1   1   1   .   .   .
+   Q2   1   1   .   .   .
+   T1   .   .   1   1   1
+   T2   .   .   1   1   1
+   T3   .   .   1   1   1
+iki_yonlu (ITM): izinli hücre = 25 / 25
+       Q1  Q2  T1  T2  T3
+   Q1   1   1   1   1   1
+   Q2   1   1   1   1   1
+   T1   1   1   1   1   1
+   T2   1   1   1   1   1
+   T3   1   1   1   1   1
+nedensel (ITG): izinli hücre = 16 / 25
+       Q1  Q2  T1  T2  T3
+   Q1   1   1   .   .   .
+   Q2   1   1   .   .   .
+   T1   1   1   1   .   .
+   T2   1   1   1   1   .
+   T3   1   1   1   1   1
+K=2, T=3 tek kipli sayım K^2+T^2: 13 = 13 GEÇTİ
+K=2, T=3 iki yönlü sayım (K+T)^2: 25 = 25 GEÇTİ
+K=2, T=3 nedensel sayım K^2+TK+T(T+1)/2: 16 = 16 GEÇTİ
+K=32, T=20 tek kipli sayım K^2+T^2: 1424 = 1424 GEÇTİ
+K=32, T=20 iki yönlü sayım (K+T)^2: 2704 = 2704 GEÇTİ
+K=32, T=20 nedensel sayım K^2+TK+T(T+1)/2: 1874 = 1874 GEÇTİ
+
+=== 2. Sızıntı denetimi: küçük Q-Former (K=4, T=6, d=16, M=4 katman, 2'si çapraz dikkatli) ===
+[tek_kipli (ITC)] T4 değişince sorgu çıktısı farkı 0.000e+00; T1..T3 farkı 5.827e-01; görüntü değişince metin çıktısı farkı 0.000e+00
+  ITC: metin sorgulara sızmıyor: 0.00e+00 (eşik 1e-12) GEÇTİ
+  ITC: görüntü metne sızmıyor: 0.00e+00 (eşik 1e-12) GEÇTİ
+[iki_yonlu (ITM)] T4 değişince sorgu çıktısı farkı 2.793e-01; T1..T3 farkı 3.288e-01; görüntü değişince metin çıktısı farkı 5.973e-02
+  ITM: her yön açık (iki fark da &gt; 0 olmalı): True
+[nedensel (ITG)] T4 değişince sorgu çıktısı farkı 0.000e+00; T1..T3 farkı 0.000e+00; görüntü değişince metin çıktısı farkı 7.390e-02
+  ITG: metin sorgulara sızmıyor: 0.00e+00 (eşik 1e-12) GEÇTİ
+  ITG: T4 önceki token'lara (T1..T3) sızmıyor: 0.00e+00 (eşik 1e-12) GEÇTİ
+  ITG: görüntü metne sorgular üzerinden ulaşıyor (fark &gt; 0 olmalı): True
+Yanlış maske (sorgular metne bakabiliyor, metin-metin nedensel): T4 değişince T1..T3 farkı 1.348e-01 -&gt; sızıntı var: True
+
+=== 3a. ITC elle örnek: B=2 görüntü, K=2 sorgu, d=2 ===
+sorgu-metin benzerlikleri z_ik . y_j:
+  görüntü 1, metin 1: [0.8, 0.96]
+  görüntü 1, metin 2: [0.0, 0.8]
+  görüntü 2, metin 1: [0.6, 0.0]
+  görüntü 2, metin 2: [1.0, 0.8]
+S = max_k (görüntü x metin): [[0.96, 0.8], [0.6, 1.0]]  seçilen sorgu (1'den): [[2, 2], [1, 1]]
+görüntü-&gt;metin satır kayıpları: [0.183901, 0.01815]  ortalama 0.101025
+metin-&gt;görüntü sütun kayıpları: [0.026957, 0.126928]  ortalama 0.076943
+L_ITC = 0.088984
+elle formül ile fark: 6.94e-17 (eşik 1e-12) GEÇTİ
+dL/dZ (görüntü 1): [[0.0, 0.0], [-0.389157, 0.426093]]
+dL/dZ (görüntü 2): [[0.089166, -0.276098], [0.0, 0.0]]
+hiçbir metin için seçilmeyen sorgu sayısı: 2
+seçilmeyen sorguların gradyanı (max yalnız kazanana geçer): 0.00e+00 (eşik 0) GEÇTİ
+
+=== 3b. ITM elle örnek: K=2 sorgu, sınıf logit'leri (eşleşmez, eşleşir) ===
+ortalama logit: [1.0, 1.5]  p(eşleşir) = 0.622459  L_ITM = 0.474077
+dL/d(sorgu logit'i): [[0.18877, -0.18877], [0.18877, -0.18877]]
+her sorgunun gradyanı (p - y)/K: 2.78e-17 (eşik 1e-15) GEÇTİ
+
+=== 3c. Zor negatif seçimi: B=3, benzerlik satırı (görüntü 1) [0.9, 0.7, 0.2] ===
+t=2: negatif olasılıkları (metin 2, metin 3) = [0.731059, 0.268941]
+t=10: negatif olasılıkları (metin 2, metin 3) = [0.993307, 0.006693]
+t=2, 200 000 örnek: frekans (metin 2, metin 3) = [0.7307, 0.2693]
+frekans ile olasılık farkı: 3.54e-04 (eşik 0.005) GEÇTİ
+kolay negatif: p(eşleşir)=0.017986, kayıp=0.018150, |dL/dlogit|=0.017986
+zor negatif: p(eşleşir)=0.622459, kayıp=0.974077, |dL/dlogit|=0.622459
+
+=== 3d. Küçük modelde üç kayıp (B=4, aynı parametreler, üç maske) ===
+ITC metin kolu: sorgulu ve sorgusuz [CLS] çıktısı farkı: 8.88e-16 (eşik 1e-12) GEÇTİ
+L_ITC = 2.0732 (rastgele model; ln B = 1.3863)
+L_ITM = 0.7060 (ln 2 = 0.6931)
+L_ITG = 4.3113 (ln V = 3.9120)
+toplam kayıp 7.0905; sorgu parametresine gradyan normu 1.1788
+
+=== 4. BLIP-2 (Salesforce/blip2-opt-2.7b): şekil ve parametre denetimi ===
+bitsandbytes 0.50.2
+GPU: NVIDIA GeForce RTX 5070 Ti
+yükleme süresi: 22.6 s; yüklemeden sonra GPU belleği 3.81 GiB
+num_query_tokens = 32; Q-Former: 12 katman, d = 768, 12 başlık, cross_attention_frequency = 2, encoder_hidden_size = 1408
+çapraz dikkatli katmanlar: [0, 2, 4, 6, 8, 10] (6 / 12)
+görü kodlayıcı: 39 katman, d = 1408, görüntü 224, yama 14; dil modeli: opt, 32 katman, d = 2560, V = 50304
+ViT-g: 985,952,256  Q-Former: 105,137,664  sorgular: 24,576 (= 32 x 768)  izdüşüm: 1,968,640  OPT-2.7B: 2,651,678,720
+izdüşüm parametresi 768*2560 + 2560: 1968640 = 1968640 GEÇTİ
+ikinci aşamada eğitilen (Q-Former + sorgular + izdüşüm): 107,130,880 = 107.1M (makale Tablo 2: 107M)
+toplam: 3.74B (makale Tablo 2: 3.8B); eğitilen oranı 0.0286
+AdamW eğitim durumu, parametre başına 16 bayt: yalnız Q-Former+izdüşüm: 1.6 GiB
+AdamW eğitim durumu, parametre başına 16 bayt: uçtan uca (hepsi): 55.8 GiB
+pixel_values: (1, 3, 224, 224); input_ids: (1, 44); görüntü yer tutucu token sayısı: 32
+yer tutucu sayısı = num_query_tokens: 32 = 32 GEÇTİ
+görü çıktısı X: (1, 257, 1408)  (yama 224/14 = 16; 256 + 1 [CLS] = 257)
+sorgular: (1, 32, 768)  Q-Former çıktısı Z: (1, 32, 768) (torch.float32)  izdüşüm H: (1, 32, 2560) (torch.float16)
+X şekli: (1, 257, 1408) = (1, 257, 1408) GEÇTİ
+Z şekli: (1, 32, 768) = (1, 32, 768) GEÇTİ
+H şekli: (1, 32, 2560) = (1, 32, 2560) GEÇTİ
+elle hesap ile get_image_features farkı: 0.00e+00 (eşik 0.001) GEÇTİ
+sıkıştırma: X 257x1408 = 361,856 sayı; Z 32x768 = 24,576 sayı; oran 14.72
+364x364 girdi: X (1, 677, 1408) -&gt; Z (1, 32, 768) (sorgu sayısı girdiden bağımsız)
+
+=== 5. Sıfır atışlı altyazı (istemsiz, açgözlü) ve VQA ("Question: {} Answer:", ışın 5, uzunluk cezası -1) ===
+[fruits.jpg] 512x480 altyazı: a blue plate with fruit on it
+    S: what fruits are in the picture?  C: oranges, kiwi, and cabbage
+    S: how many apples are there?  C: two
+[messi5.jpg] 548x342 altyazı: lionel messi fc barcelona fc barcelona fc barcelona fc barcelona fc barcelona fc barcelona f
+    S: what sport is being played?  C: soccer
+    S: what color is the player's shirt?  C: red
+[baboon.jpg] 512x512 altyazı: a close up of a mandrill's face
+    S: what animal is this?  C: baboon
+    S: what color is its nose?  C: red
+[vtest.avi kare 300] 768x576 altyazı: a group of people walking on a road
+    S: where was this picture taken?  C: it was taken in the UK
+    S: how many people are in the picture?  C: 1
+4 altyazı + 8 soru süresi: 3.9 s
+
+=== 6a. Görsel token sayısı ve dil modelindeki bağlam maliyeti (OPT-2.7B, fp16 KV) ===
+KV önbellek / token = 2 * M * d * 2 bayt = 2*32*2560*2 = 327,680 bayt = 0.3125 MiB
+  BLIP-2 sorguları                  :   32 token, KV   10.00 MiB, ön doldurma ~2N*n = 0.170 TFLOP
+  ViT-g yamaları doğrudan (256+1)   :  257 token, KV   80.31 MiB, ön doldurma ~2N*n = 1.363 TFLOP
+  ViT-L/14 336 piksel (24x24)       :  576 token, KV  180.00 MiB, ön doldurma ~2N*n = 3.055 TFLOP
+
+=== 6b. Yazı okuma: aynı sözcük üç boyutta (448x448 tuval, işlemci 224'e küçültür) ===
+harf yüksekliği  95 px (224'te  47.5 px, yama 14 px): cevap = 'monday'; doğru mu: True
+harf yüksekliği  32 px (224'te  16.0 px, yama 14 px): cevap = 'monday'; doğru mu: True
+harf yüksekliği  12 px (224'te   6.0 px, yama 14 px): cevap = ''; doğru mu: False
+
+Tepe GPU belleği (max_memory_allocated): 3.95 GiB
+tepe bellek GiB (6'nın altında olmalı): 3.95e+00 (eşik 6) GEÇTİ
+Grafikler: 0029_maskeler.png, 0029_altyazi_vqa.png, 0029_yazi_okuma.png</code></pre>
+  <p>Çıktının okunuşu (sayılar yukarıdaki çıktıdan):</p>
+  <ul>
+    <li><strong>Bölüm 1, maskeler.</strong> \(K=2, T=3\): izinli hücre ITC 13, ITM 25, ITG 16 (toplam 25). Altı sayım eşitliği de geçti: \(K=2, T=3\) için 13, 25, 16; \(K=32, T=20\) için 1424, 2704, 1874. Formüller \(K^2+T^2\), \((K+T)^2\), \(K^2+TK+T(T+1)/2\) sayılarla birebir tutuyor.</li>
+    <li><strong>Bölüm 2, sızıntı.</strong> ITC: T4 değişince sorgu farkı 0, görüntü değişince metin farkı 0 (eşik \(10^{-12}\)). ITG: T4 değişince sorgu farkı 0 ve T1..T3 farkı 0; görüntü değişince metin farkı \(7{,}390	imes10^{-2}\) (görüntü metne yalnız sorgular üzerinden ulaşıyor). ITM: iki yön de açık (fark \(2{,}793	imes10^{-1}\) ve \(5{,}973	imes10^{-2}\)). Yanlış maskede (sorgular metne bakıyor, metin-metin nedensel) T1..T3 farkı \(1{,}348	imes10^{-1}\): gelecek token sızıyor.</li>
+    <li><strong>Bölüm 3a, ITC.</strong> \(S = [[0{,}96;\ 0{,}8],[0{,}6;\ 1{,}0]]\), \(L_{\mathrm{ITC}} = 0{,}088984\); elle formülle fark \(6{,}94	imes10^{-17}\). Hiçbir metin için seçilmeyen 2 sorgunun gradyanı tam 0: \(\max\) gradyanı yalnız kazanana geçirir.</li>
+    <li><strong>Bölüm 3b, ITM.</strong> Ortalama logit \([1{,}0;\ 1{,}5]\), \(p = 0{,}622459\), \(L_{\mathrm{ITM}} = 0{,}474077\). Her sorgunun gradyanı \((p-y)/K\) (fark \(2{,}78	imes10^{-17}\)).</li>
+    <li><strong>Bölüm 3c, zor negatif.</strong> \(t=2\): negatif olasılıkları \(0{,}731\) ve \(0{,}269\); \(t=10\): \(0{,}993\) ve \(0{,}007\). 200 000 örnekte frekans \(0{,}7307\) ve \(0{,}2693\). Kolay negatifte \(|dL/d\mathrm{logit}| = 0{,}018\), zor negatifte \(0{,}622\).</li>
+    <li><strong>Bölüm 3d, üç kayıp.</strong> Rastgele modelde \(L_{\mathrm{ITC}} = 2{,}0732\) (\(\ln B = 1{,}3863\)), \(L_{\mathrm{ITM}} = 0{,}7060\) (\(\ln 2 = 0{,}6931\)), \(L_{\mathrm{ITG}} = 4{,}3113\) (\(\ln V = 3{,}9120\)); toplam 7,0905.</li>
+    <li><strong>Bölüm 4, BLIP-2.</strong> 32 sorgu; Q-Former 12 katman, çapraz dikkat katmanları 0, 2, 4, 6, 8, 10 (6 / 12). Parametreler: ViT-g 985 952 256; Q-Former 105 137 664; sorgular 24 576; izdüşüm 1 968 640; OPT-2.7B 2 651 678 720. İkinci aşamada eğitilen 107 130 880 (107,1M; makale 107M). Toplam 3,74B (makale 3,8B); eğitilen oran 0,0286. AdamW durumu (parametre başına 16 bayt): yalnız Q-Former ve izdüşüm 1,6 GiB, uçtan uca 55,8 GiB.</li>
+    <li><strong>Şekiller.</strong> \(X\): (1, 257, 1408); \(Z\): (1, 32, 768); \(H\): (1, 32, 2560). Elle hesapla <code>get_image_features</code> farkı 0. Sıkıştırma oranı 14,72. 364x364 girdide \(X\) (1, 677, 1408) olur, \(Z\) (1, 32, 768) kalır.</li>
+    <li><strong>Bölüm 5, altyazı ve VQA.</strong> Dört altyazının biri bozuk: messi5.jpg için istemsiz açgözlü kod çözme "fc barcelona" öbeğini tekrarlıyor. Cevaplar kısa; "how many apples are there?" için "two", vtest karesinde "how many people" için "1". Sonuçlar doğruluk ölçümü değil, tek örnek gözlemidir. 4 altyazı ve 8 soru 3,9 s sürdü.</li>
+    <li><strong>Bölüm 6a.</strong> KV önbellek 327 680 bayt = 0,3125 MiB / token. 32 token 10,00 MiB; 257 token 80,31 MiB; 576 token 180,00 MiB. Ön doldurma: 0,170; 1,363; 3,055 TFLOP.</li>
+    <li><strong>Bölüm 6b, yazı okuma.</strong> 224 pikselde harf yüksekliği 47,5 ve 16,0 px iken cevap "monday" (doğru). 6,0 px iken (yama 14 px) cevap boş ve yanlış. Üç boyutluk tek denemedir; eşik değil, eğilim gösterir.</li>
+    <li><strong>Bellek.</strong> Yükleme sonrası GPU 3,81 GiB, tepe 3,95 GiB (eşik 6, geçti). Yükleme 22,6 s.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: ITG'de sorguların metne bakmasına izin vermek</span>Belirti: eğitim kaybı hızla düşer ama üretim kötüdür; model gelecek token'ı "görerek" tahmin eder. Neden: sorgu satırları metne açık kalır; gelecek token sorgular üzerinden iki katmanda geçmiş token'lara ulaşır (Bölüm 4, kod bölümü 2: fark 0 yerine pozitif). Düzeltme: sorgu satırlarını metin sütunlarına kapat; T4 değişince T1..T3 çıkışının değişmediğini test et.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Maskenin anlamını ters çevirmek</span>Belirti: model hiçbir şey öğrenmez ya da çıkışta NaN görülür. Neden: kendi maskende <code>True</code> "bakabilir" demektir; <code>nn.MultiheadAttention</code>'da <code>True</code> "bakamaz", <code>F.scaled_dot_product_attention</code>'da ise <code>True</code> "bakabilir" demektir. Ters maske bütün satırı kapatırsa softmax 0/0 verir. Düzeltme: her API için anlamı belgeden doğrula; küçük bir sızıntı testi yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Q-Former'ı fp16'ya zorlamak ya da 4-bit'e nicemlemek</span>Belirti: altyazı anlamsızlaşır ya da çıkışta inf/NaN görülür. Neden: HF, Q-Former'ı ve sorguları fp32 tutar (<code>_keep_in_fp32_modules</code>). Nicemleme yapılandırmasıyla bunları da sıkıştırmak, 107M'lik küçük ama hassas köprüyü bozar; kazanç da küçüktür. Düzeltme: yalnız dil modelini nicemle; <code>llm_int8_skip_modules</code> listesine görü modelini, Q-Former'ı ve izdüşümü ekle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: İstemi elle kurup görüntü yer tutucularını unutmak</span>Belirti: "Image features and image tokens do not match" hatası ya da görüntüyü yok sayan cevaplar. Neden: Transformers 5'te işlemci istemin başına 32 görüntü token'ı ekler; model \(H\)'yi bu konumlara yazar. <code>input_ids</code>'i yalnız tokenizer'la kurmak bu konumları atlar. Düzeltme: girdiyi <code>AutoProcessor</code> ile kur; <code>(input_ids == image_token_id).sum()</code> değerinin 32 olduğunu denetle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: VQA'da varsayılan kod çözmeyi kullanmak</span>Belirti: cevaplar uzar, soru yeniden yazılır ya da cümle tamamlanmaz; VQA doğruluğu düşer. Neden: makalenin ayarı ışın 5, uzunluk cezası \(-1\) ve "Question: {} Answer:" istemidir. Pozitif uzunluk cezası uzun cevabı ödüllendirir. Düzeltme: makale ayarını kullan; <code>max_new_tokens</code>'ı kısa tut.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: ITC'de sorguların ortalamasını almak</span>Belirti: erişim (retrieval) doğruluğu beklenenden düşüktür. Neden: makale \(\max\) kullanır; ortalama, metinle ilgisiz sorguların benzerliğini de karıştırır ve sorguların uzmanlaşmasını engeller. Düzeltme: \(S_{ij} = \max_k z_{ik}^\top y_j\). ITM'de ise logit ortalaması doğrudur; iki kaybı karıştırma.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. ITG maskesinde \(K = 32\), \(T = 10\). Kaç hücre izinlidir?</p>
+    <button>1124</button>
+    <button>1764</button>
+    <button>1399</button>
+    <button>1344</button>
+    <p class="aciklama">Doğru: \(K^2 + TK + \tfrac{T(T+1)}{2} = 1024 + 320 + 55 = 1399\). 1124 tek kipli maskedir (\(1024 + 100\)). 1764 iki yönlü maskedir (\(42^2\)). 1344 metin-metin bloğunu bütünüyle atlar (\(1024 + 320\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. ITC'de bir görüntünün 32 sorgusundan biri, batch'teki hiçbir metin için \(\max\)'ı vermiyor. O sorgunun ITC'den aldığı gradyan nedir?</p>
+    <button>Tam sıfır; o sorgu ITM ve ITG'den öğrenir</button>
+    <button>Diğer sorguların gradyanının 1/32'si</button>
+    <button>Kazanan sorguyla aynı</button>
+    <button>Negatif metinlerin ortalaması yönünde</button>
+    <p class="aciklama">Doğru: \(\partial S_{ij}/\partial a_k = \mathbb{1}[k = k^\ast]\). Hiç kazanmayan sorgunun bütün terimleri sıfırdır. 1/32 payı ITM'nin ortalamasına aittir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. ITG maskesinde sorgu satırları metne açılırsa ne olur?</p>
+    <button>Hiçbir şey; metin zaten nedenseldir</button>
+    <button>Yalnız ITC kaybı bozulur</button>
+    <button>Sorgular görüntüye bakamaz olur</button>
+    <button>Gelecek token sorgular üzerinden geçmiş token'lara sızar</button>
+    <p class="aciklama">Doğru: \(\mathcal{Q}\) artık kapalı değildir. İki katmanlı yol: \(T_{s+1}\) → sorgu → \(T_s\). Metin-metin bloğunun nedensel olması bu yolu kapatmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. Bir dil modelinde \(M = 32\), \(d = 4096\), KV fp16. BLIP-2 tarzı 32 görsel token ile LLaVA-1.5 tarzı 576 görsel token'ın KV önbellek farkı yaklaşık kaçtır?</p>
+    <button>8,5 MiB</button>
+    <button>272 MiB</button>
+    <button>544 MiB</button>
+    <button>136 MiB</button>
+    <p class="aciklama">Doğru: token başına \(2\cdot32\cdot4096\cdot2 = 524\,288\) bayt \(= 0{,}5\) MiB. Fark \(544\cdot0{,}5 = 272\) MiB. 544 MiB, \(K\) ve \(V\)'nin ikisini ayrıca ikiyle çarpmaktır; 136 MiB ise yalnız \(K\)'yı sayar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. FlanT5 gibi kodlayıcı-kod çözücü bir dil modeliyle ikinci aşamada \(H\) nereye verilir?</p>
+    <button>Kod çözücünün girdisine, hedef metnin önüne</button>
+    <button>Kodlayıcının çapraz dikkat katmanlarına anahtar olarak</button>
+    <button>Kodlayıcıya, önek metinle birlikte; sonek kod çözücünün hedefidir</button>
+    <button>Dil modelinin çıkış başına sapma olarak</button>
+    <p class="aciklama">Doğru: önek dil modelleme (§3.3). \(H\) ve önek metin kodlayıcıya girer; kod çözücü soneki üretir. Yalnız kod çözücü modelde (OPT) ise \(H\) metnin önüne eklenir ve metnin tamamı üretilir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Q-Former parametresini kâğıtta say.</strong> BERT<sub>base</sub> katmanı: öz-dikkat \(4d^2 + 4d\), LayerNorm \(2d\), FFN \(2\cdot d\cdot4d + 4d + d\), LayerNorm \(2d\); \(d = 768\). OPT sürümünde metin FFN'i yoktur (<code>use_qformer_text_input = False</code>): her katmanda tek (sorgu) FFN'i vardır. Altı katmana çapraz dikkat ekle: \(W_Q'\): \(d\times d\), \(W_K', W_V'\): \(d_v\times d\) (\(d_v = 1408\)), \(W_O'\): \(d\times d\), sapmalar ve bir LayerNorm. 12 katmanı ve Q-Former'ın girişindeki LayerNorm'u (sorgulara uygulanır, \(2d\)) topla. Kodun 4. bölümündeki Q-Former sayısıyla karşılaştır.
+      <details><summary>Cevap</summary><p>Öz-dikkat: \(4\cdot589\,824 + 4\cdot768 = 2\,362\,368\); LayerNorm 1536. FFN: \(2\cdot768\cdot3072 + 3072 + 768 = 4\,722\,432\); LayerNorm 1536. Katman: \(7\,087\,872\). Çapraz dikkat: \(2\cdot768^2 + 2\cdot1408\cdot768 + 4\cdot768 + 1536 = 1\,179\,648 + 2\,162\,688 + 3072 + 1536 = 3\,346\,944\). Toplam: \(12\cdot7\,087\,872 + 6\cdot3\,346\,944 + 1536 = 85\,054\,464 + 20\,081\,664 + 1536 = 105\,137\,664\). Sorgular \(32\cdot768 = 24\,576\) ve izdüşüm 1 968 640 eklenince \(107\,130\,880\): Tablo 2'deki 107M. Kod çıktısındaki Q-Former sayısı bu toplamla aynı olmalıdır; değilse farkı hangi modülün verdiğini <code>named_parameters()</code> ile bul.</p></details></li>
+    <li><strong>ITC'de \(\max\) yerine yumuşak \(\max\).</strong> \(S_{ij}^{(\beta)} = \tfrac1\beta\ln\sum_k e^{\beta z_{ik}^\top y_j}\) tanımla. (a) \(\beta \to \infty\)'da \(S^{(\beta)} \to \max\) olduğunu göster. (b) \(\partial S^{(\beta)}/\partial a_k\)'yı türet. (c) Elle örnek B'de \(\beta = 10\) ile \(S_{11}^{(\beta)}\)'yi ve iki sorgunun gradyan payını hesapla.
+      <details><summary>Cevap</summary><p>(a) \(m = \max_k a_k\) olsun. \(e^{\beta m} \le \sum_k e^{\beta a_k} \le K e^{\beta m}\). Logaritma alıp \(\beta\)'ya böl: \(m \le S^{(\beta)} \le m + \tfrac{\ln K}{\beta}\). \(\beta \to \infty\)'da sağ taraf \(m\)'ye gider. (b) \(\partial S^{(\beta)}/\partial a_k = \dfrac{e^{\beta a_k}}{\sum_r e^{\beta a_r}} = \mathrm{softmax}(\beta a)_k\). Bütün sorgular pay alır; pay \(\beta\) ile kazanana yığılır. (c) \(a = (0{,}8; 0{,}96)\): \(e^{8} = 2980{,}96\), \(e^{9{,}6} = 14\,764{,}78\); toplam 17 745,74; \(\ln = 9{,}7840\); \(S^{(10)} = 0{,}97840\) (\(\max = 0{,}96\), fark \(\le \ln 2/10 = 0{,}0693\)). Paylar: \(z_{11}\): 0,1680; \(z_{12}\): 0,8320.</p></details></li>
+    <li><strong>Kendi görüntünde darboğazı sına.</strong> Kodun 6. bölümünü değiştir: <code>sudoku.png</code> görüntüsünde "Question: what number is in the top left cell? Answer:" sor. Sonra görüntünün sol üst çeyreğini kırpıp aynı soruyu sor. İki cevabı karşılaştır ve Bölüm 11'deki üç nedenden hangisinin etkili olduğunu yaz.
+      <details><summary>Cevap</summary><p>Tam görüntüde rakamlar 224 piksele küçülünce birkaç piksel yüksekliğe iner; model büyük olasılıkla yanlış ya da genel bir cevap verir. Kırpınca her rakam yaklaşık 4 kat büyür; okuma şansı artar. Kırpma \(K\)'yı değiştirmez; yalnız çözünürlük sorununu hafifletir. Kırpılmış görüntüde de hata sürerse neden sorguların altyazıya göre seçtiği bilgidir (madde 2). Sonucu kendi çıktınla yaz; cevap modele göre değişir.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "32 muhabir: BLIP-2'nin Q-Former'ı bir görüntüyü dil modeline nasıl anlatır?" Üç şekil: (1) Şekil 1'deki donmuş-eğitilen parçalar, (2) Şekil 3'teki üç maske ve kapalı küme fikri, (3) yazı okuma denemesinin üç görüntüsü ve cevapları.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2301.12597">Li, Li, Savarese, Hoi — BLIP-2: Bootstrapping Language-Image Pre-training with Frozen Image Encoders and Large Language Models (2023)</a>. §3.1 Q-Former yapısı (32 sorgu, 768 boyut, 188M, BERT<sub>base</sub> ilklendirmesi, iki blokta bir çapraz dikkat, \(32\times768\) ve \(257\times1024\)); §3.2 ITC (sorgular üzerinde en büyük benzerlik, batch içi negatifler), ITG ([DEC] token'ı, çok kipli nedensel maske), ITM (sorgu logit ortalaması, zor negatif madenciliği); Şekil 2 maskeler; §3.3 ve Şekil 3 ikinci aşama (FC izdüşüm, yumuşak görsel istem, OPT ve FlanT5); §3.4 veri, CapFilt, ayarlar; §4.1 sıfır atışlı VQA istemleri ve kod çözme, Tablo 2, Şekil 5; §4.2 altyazı ince ayarı; §4.3 soruya koşullu Q-Former; Tablo 6; §5 sınırlar. Makalede numaralı denklem yoktur; formüller bölüm metninden kurulmuştur.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 29, şu adımı anlamadım". Lemmayı üç maske için kâğıtta bir kez kendin uygula.</p>
+</section>
+
+<nav class="alt">
+  <a href="0028-clip-ve-siglip-kayiplari.html">← CLIP ve SigLIP kayıpları</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0030-llava-gorsel-talimat.html">LLaVA: görsel talimat ince ayarı →</a>
+</nav>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 28 — CLIP ve SigLIP kayıpları</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0027-proje-rag-ve-arac-cagiran-ajan.html">← Proje: RAG ve araç çağıran ajan</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0029-blip2-ve-q-former.html">BLIP-2: Q-Former ile görüntüyü dil modeline bağlamak →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 8 · Ders 28 / 33</p>
+  <h1>CLIP ve SigLIP kayıpları</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> CLIP'in simetrik kontrastif kaybını \(B\times B\) benzerlik matrisinin satır ve sütun softmax'ı olarak yazarsın; gradyanını, L2 normalizasyonunun Jacobian'ını ve logit ölçeği \(t\)'nin türevini adım adım türetirsin; \(t\)'nin neden sınırsız büyümek istediğini ve 100'de neden kesildiğini ispatlarsın; kaybın \(\ln B\) tavanını ve dağıtık eğitimde all-gather maliyetini hesaplarsın. SigLIP'in sigmoid kaybını ikili sınıflandırma olarak türetir, sapmanın en iyi başlangıç değerini \(b^* = -\ln(B-1)\) diye bulur ve \(-10\) seçimini bununla açıklarsın; parçalı (chunked) hesabın bellek ve iletişim kazancını gösterirsin. İki kaybı PyTorch'ta yazar, gradyanları sonlu farkla denetler, parçalı kaybın tam kayba eşit olduğunu ve iki kaybın bellek ile süresini \(B = 32\)'den 4096'ya ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 5, Ders 0011): InfoNCE kaybı \(L_{\mathrm{NCE}}\) ile karşılıklı bilgi \(I(X;Y)\) arasındaki eşitsizlik nedir? Sağ taraf neden en çok \(\ln N\)'dir?</summary>
+  <p>\(I(X;Y) \ge \ln N - L_{\mathrm{NCE}}\). \(N\) aday arasından doğruyu seçen softmax olasılığı 1'i geçmez; bu yüzden \(L_{\mathrm{NCE}} \ge 0\) ve sağ taraf en çok \(\ln N\) olur. Bu derste \(N\) yerine batch boyutu \(B\) gelir; sınırın ispatı o derstedir, burada yalnız sonucunu kullanırız.</p></details>
+  <details><summary>Soru 2 (Aşama 5, Ders 0008): ViT bir görüntüden tek bir vektörü nasıl çıkarır?</summary>
+  <p>Görüntü yamalara bölünür; her yama doğrusal izdüşümle bir token olur; başa bir sınıf token'ı ([CLS]) eklenir; konum gömmesi toplanır; Transformer blokları uygulanır. Son katmanda [CLS] token'ının çıktısı (ya da yama token'larının ortalaması) görüntünün temsilidir. CLIP'in görüntü kodlayıcısı bu vektörü kullanır.</p></details>
+  <details><summary>Soru 3 (Aşama 3, Ders 0029): DDP'de her adımda cihazlar arasında ne iletilir? Bu iletişim batch boyutuna bağlı mıdır?</summary>
+  <p>Her cihaz kendi mini-batch'inde gradyanı hesaplar; sonra gradyanlar all-reduce ile ortalanır. İletilen veri parametre sayısı kadardır; batch boyutundan bağımsızdır. Bu derste kontrastif kaybın buna ek bir iletişim istediğini göreceğiz: gömmelerin kendisi, ve bu iletişim batch boyutuyla büyür.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p><a href="../../asama-5/lessons/0022-clip-siglip.html">Aşama 5, Ders 0022</a>'de CLIP ve SigLIP'i hazır model olarak <em>kullandık</em>: sıfır atış sınıflandırma, istem şablonu. Bu derste onları eğiten <em>kayıpları</em> türetiriz. Ön koşullar: <a href="../../asama-5/lessons/0008-oz-dikkat-ve-vit.html">Aşama 5, Ders 0008</a> (ViT), <a href="../../asama-5/lessons/0011-kontrastif-ogrenme-simclr.html">Aşama 5, Ders 0011</a> (InfoNCE), <a href="../../asama-3/lessons/0029-cok-gpu-ddp.html">Aşama 3, Ders 0029</a> (DDP). Sebepler:</p>
+  <ul>
+    <li><strong>Sonraki dersler bu kayıplara dayanır.</strong> BLIP-2'nin ilk aşamasındaki görüntü-metin kontrastı (Ders 0029) aynı kayıptır. LLaVA (Ders 0030) ve güncel açık VLM'ler (Ders 0031) görü kodlayıcı olarak CLIP ya da SigLIP kullanır.</li>
+    <li><strong>Ölçek kararları kayıptan çıkar.</strong> CLIP 32 768'lik batch ile eğitildi. Bu batch'in belleği ve iletişimi kaybın biçiminden gelir. SigLIP'in bütün katkısı bu biçimi değiştirmektir.</li>
+    <li><strong>Sınırlar kayıptan çıkar.</strong> Kontrastif modellerin sayamaması ve sözcük sırasına duyarsızlığı, kaybın neyi ödüllendirdiğiyle açıklanır.</li>
+  </ul>
+  <p>Gösterim. \(B\) batch boyutu (makalelerde \(N\) ya da \(|\mathcal{B}|\)). \(d\) ortak gömme boyutu (CLIP'te \(d_e\)). \(x_i, y_i \in \mathbb{R}^d\): \(i\). görüntünün ve \(i\). metnin <em>normalize</em> gömmesi (SigLIP makalesinin harfleri). \(s_{ij} = x_i^\top y_j\) kosinüs benzerliği; \(S = XY^\top\) benzerlik matrisi. \(t = e^{t'}\) logit ölçeği; \(t'\) öğrenilen sayıdır. \(\ell_{ij}\) logit. \(z_{ij} \in \{+1, -1\}\) SigLIP etiketi. \(L\) kayıp. \(\sigma(u) = 1/(1+e^{-u})\). \(D\) cihaz sayısı, \(p = B/D\) cihaz başına batch (SigLIP makalesi buna \(b\) der; biz \(b\)'yi sapmaya ayırdık).</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir batch'te \(B\) görüntü ve onların \(B\) altyazısı var. Bütün görüntüleri ve bütün altyazıları aynı uzaya göm. Her görüntüyü her altyazıyla karşılaştır: \(B\times B\)'lik bir tablo çıkar. Doğru eşler köşegendedir. Gerisi yanlış eşlerdir.</p>
+  <ul>
+    <li><strong>CLIP</strong> her satıra "bu görüntünün altyazısı hangisi?" diye <em>\(B\) seçenekli bir sınav</em> sorar. Her sütuna da tersini sorar. Cevap softmax'tır: satırın bütün hücreleri birbiriyle yarışır.</li>
+    <li><strong>SigLIP</strong> her hücreye ayrı ayrı "bu ikisi eş mi?" diye <em>evet/hayır</em> sorar. Hücreler yarışmaz. Satırı ya da sütunu toplamaya gerek yoktur.</li>
+  </ul>
+  <p>Bu fark küçük görünür. Ama softmax bütün satırı ister; satır da bütün batch'in metin gömmelerini ister. Dağıtık eğitimde bu, her cihazın her cihazın gömmesini toplaması demektir. Sigmoid'de hücreler bağımsızdır; tablo parça parça hesaplanabilir.</p>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="İki kodlayıcı, ortak uzay ve B çarpı B benzerlik matrisi; CLIP satır ve sütun softmax'ı, SigLIP hücre başına sigmoid">
+<defs><marker id="ok28a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="zemin3" x="10" y="40" width="110" height="34" rx="6"/><text x="65" y="62" text-anchor="middle">B görüntü</text>
+<rect class="zemin2" x="10" y="200" width="110" height="34" rx="6"/><text x="65" y="222" text-anchor="middle">B altyazı</text>
+<path class="cizgi" d="M120,57 L140,57" marker-end="url(#ok28a)"/>
+<path class="cizgi" d="M120,217 L140,217" marker-end="url(#ok28a)"/>
+<rect class="kutu" x="140" y="40" width="110" height="34" rx="6"/><text x="195" y="62" text-anchor="middle">ViT + W_i</text>
+<rect class="kutu" x="140" y="200" width="110" height="34" rx="6"/><text x="195" y="222" text-anchor="middle">Transformer + W_t</text>
+<path class="cizgi" d="M250,57 L270,57" marker-end="url(#ok28a)"/>
+<path class="cizgi" d="M250,217 L270,217" marker-end="url(#ok28a)"/>
+<rect class="zemin1" x="270" y="40" width="70" height="34" rx="6"/><text x="305" y="62" text-anchor="middle">/‖·‖</text>
+<rect class="zemin1" x="270" y="200" width="70" height="34" rx="6"/><text x="305" y="222" text-anchor="middle">/‖·‖</text>
+<text class="kucuk" x="305" y="92" text-anchor="middle">x₁ … x_B</text>
+<text class="kucuk" x="305" y="252" text-anchor="middle">y₁ … y_B</text>
+<path class="cizgi" d="M340,57 L380,110" marker-end="url(#ok28a)"/>
+<path class="cizgi" d="M340,217 L380,180" marker-end="url(#ok28a)"/>
+<text class="kucuk soluk" x="390" y="30" text-anchor="start">ℓ_ij = t·x_iᵀy_j (+ b)</text>
+<rect class="kutu" x="390" y="80" width="30" height="30"/><rect class="kutu" x="420" y="80" width="30" height="30"/><rect class="kutu" x="450" y="80" width="30" height="30"/><rect class="kutu" x="480" y="80" width="30" height="30"/>
+<rect class="kutu" x="390" y="110" width="30" height="30"/><rect class="kutu" x="420" y="110" width="30" height="30"/><rect class="kutu" x="450" y="110" width="30" height="30"/><rect class="kutu" x="480" y="110" width="30" height="30"/>
+<rect class="kutu" x="390" y="140" width="30" height="30"/><rect class="kutu" x="420" y="140" width="30" height="30"/><rect class="kutu" x="450" y="140" width="30" height="30"/><rect class="kutu" x="480" y="140" width="30" height="30"/>
+<rect class="kutu" x="390" y="170" width="30" height="30"/><rect class="kutu" x="420" y="170" width="30" height="30"/><rect class="kutu" x="450" y="170" width="30" height="30"/><rect class="kutu" x="480" y="170" width="30" height="30"/>
+<rect class="zemin3" x="390" y="80" width="30" height="30"/><rect class="zemin3" x="420" y="110" width="30" height="30"/><rect class="zemin3" x="450" y="140" width="30" height="30"/><rect class="zemin3" x="480" y="170" width="30" height="30"/>
+<text class="kucuk" x="405" y="99" text-anchor="middle">+</text><text class="kucuk" x="435" y="129" text-anchor="middle">+</text><text class="kucuk" x="465" y="159" text-anchor="middle">+</text><text class="kucuk" x="495" y="189" text-anchor="middle">+</text>
+<text class="kucuk soluk" x="450" y="72" text-anchor="middle">metin j →</text>
+<text class="kucuk soluk" x="384" y="145" text-anchor="end">görüntü i</text>
+<path class="s1" d="M386,95 L514,95"/>
+<path class="s2" d="M465,76 L465,204"/>
+<text class="kucuk" x="520" y="99" text-anchor="start">satır softmax</text>
+<text class="kucuk" x="520" y="113" text-anchor="start">(görüntü → metin)</text>
+<text class="kucuk" x="465" y="220" text-anchor="middle">sütun softmax (metin → görüntü)</text>
+<text class="kucuk" x="450" y="260" text-anchor="middle">CLIP: her satır ve her sütun B seçenekli sınav</text>
+<text class="kucuk" x="450" y="280" text-anchor="middle">SigLIP: her hücre ayrı ikili soru, z = +1 köşegen, −1 diğerleri</text>
+<text class="kucuk soluk" x="450" y="305" text-anchor="middle">B pozitif, B² − B negatif çift</text>
+</svg>
+<figcaption>Şekil 1. İki kodlayıcı, aynı \(d\) boyutlu uzaya izdüşüm ve L2 normalizasyon. Benzerlik tablosunun köşegeni (yeşil) doğru eşlerdir. CLIP her satırda (mavi) ve her sütunda (turuncu) softmax alır; SigLIP her hücreyi bağımsız bir ikili sınıflandırma olarak puanlar.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Kurgu: iki kodlayıcı, ortak uzay, L2 normalizasyon</h3>
+  <p>CLIP ("Learning Transferable Visual Models From Natural Language Supervision", Radford ve ark. 2021) iki ayrı ağ eğitir (§2.4):</p>
+  <ul>
+    <li><strong>Görüntü kodlayıcı (image encoder)</strong>: ResNet ya da ViT. ViT'te [CLS] çıktısı alınır (Aşama 5, Ders 0008). Boyut \(d_i\).</li>
+    <li><strong>Metin kodlayıcı (text encoder)</strong>: 12 katmanlı, 512 genişlikli, 8 başlı Transformer; maskeli öz-dikkat; BPE sözlüğü 49 152; en çok 76 token. Metnin temsili son katmandaki [EOS] token'ının çıktısıdır; LayerNorm'dan geçer. Boyut \(d_t\).</li>
+    <li><strong>Doğrusal izdüşüm</strong>: \(W_i \in \mathbb{R}^{d_i\times d}\), \(W_t \in \mathbb{R}^{d_t\times d}\). Makale doğrusal olmayan izdüşüm başlığını (SimCLR'daki gibi) denemiş, fark görmemiş; yalnız doğrusal izdüşüm kullanır (§2.3).</li>
+  </ul>
+  <p>Şekil 3'teki sözde kod (CLIP §2.3) gömmeyi şöyle kurar: \(x_i = \dfrac{f(I_i)W_i}{\|f(I_i)W_i\|_2}\), \(y_i = \dfrac{g(T_i)W_t}{\|g(T_i)W_t\|_2}\). İkisi de birim küre üzerindedir: <strong>ortak gömme uzayı (joint embedding space)</strong>. Bir görüntü ile bir metnin benzerliği \(s_{ij} = x_i^\top y_j \in [-1, 1]\), yani kosinüs benzerliğidir.</p>
+  <p><strong>Neden normalize?</strong> Üç sebep:</p>
+  <ol class="adim">
+    <li><strong>Ölçek tek bir yerde.</strong> Normalize edilmezse logit \(\|u\|\,\|v\|\cos\theta\) olur. Model kaybı düşürmek için yalnız normları büyütebilir; yön öğrenmez. Normalizasyon normu kayıptan çıkarır. Logitlerin aralığını yalnız \(t\) belirler: \(\ell_{ij} = t\,s_{ij} \in [-t, t]\).</li>
+    <li><strong>Sıfır atış kullanımı.</strong> Sınıf metinlerinin gömmeleri birim vektördür; sınıflandırıcı "L2-normalize girdili, L2-normalize ağırlıklı, sapmasız" bir lojistik regresyondur (CLIP §3.1.2).</li>
+    <li><strong>Gradyan normu değiştirmez.</strong> Aşağıda ispat ediyoruz.</li>
+  </ol>
+  <p><strong>Önerme (normalizasyonun Jacobian'ı).</strong> \(u \ne 0\), \(r = \|u\|\), \(\hat u = u/r\). O zaman \(\dfrac{\partial \hat u}{\partial u} = \dfrac{1}{r}\big(I - \hat u\hat u^\top\big)\). Kayıp \(L\) için \(\nabla_u L = \dfrac{1}{r}\big(I - \hat u\hat u^\top\big)\nabla_{\hat u} L\).</p>
+  <ol class="adim">
+    <li><strong>Normun türevi.</strong> \(r = (\sum_k u_k^2)^{1/2}\). Zincir kuralı: \(\partial r/\partial u_l = \tfrac12(\sum_k u_k^2)^{-1/2}\cdot 2u_l = u_l/r\).</li>
+    <li><strong>Bölümün türevi.</strong> \(\hat u_k = u_k/r\). Bölüm kuralı: \(\dfrac{\partial \hat u_k}{\partial u_l} = \dfrac{\delta_{kl}}{r} - \dfrac{u_k}{r^2}\dfrac{\partial r}{\partial u_l} = \dfrac{\delta_{kl}}{r} - \dfrac{u_k u_l}{r^3}\).</li>
+    <li><strong>Matris yazımı.</strong> \(u_k u_l/r^3 = \hat u_k\hat u_l/r\). Demek ki Jacobian \(\tfrac1r(I - \hat u\hat u^\top)\). Matris simetriktir.</li>
+    <li><strong>Geri yayılım.</strong> Zincir kuralı: \(\nabla_u L = J^\top\nabla_{\hat u}L = \tfrac1r(I - \hat u\hat u^\top)\nabla_{\hat u}L\). \(\blacksquare\)</li>
+  </ol>
+  <p>\(I - \hat u\hat u^\top\), \(\hat u\)'ya dik düzleme izdüşümdür. Sonuç: \(\hat u^\top\nabla_u L = 0\). Gradyanın \(u\) yönünde bileşeni yoktur; gradyan inişi yalnız yönü döndürür. \(1/r\) çarpanı da büyük normlu vektörün daha yavaş döndüğünü söyler. Kodun 2. bölümü bu formülü autograd ile karşılaştırır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: kurgu</span>İki kodlayıcı + doğrusal izdüşüm + L2 normalizasyon. \(s_{ij} = x_i^\top y_j \in [-1, 1]\). Logit aralığını yalnız \(t\) belirler. Normalizasyonun gradyanı \(\tfrac1r(I - \hat u\hat u^\top)\) ile yöne izdüşer.</div>
+
+  <h3>2. Benzerlik matrisi ve simetrik kontrastif kayıp</h3>
+  <p>Logit matrisi \(\ell_{ij} = t\,x_i^\top y_j\), yani \(\Lambda = t\,XY^\top \in \mathbb{R}^{B\times B}\). İki olasılık dağılımı tanımlarız:</p>
+  \[ P_{ij} = \frac{e^{\ell_{ij}}}{\sum_{k=1}^{B} e^{\ell_{ik}}}\quad\text{(satır softmax'ı: görüntü } i \to \text{ metin)},\qquad Q_{ij} = \frac{e^{\ell_{ij}}}{\sum_{k=1}^{B} e^{\ell_{kj}}}\quad\text{(sütun softmax'ı: metin } j \to \text{ görüntü)} \]
+  <p>Kayıp, doğru eşin iki yönde de olasılığını büyütür (SigLIP §3.1'deki denklem; CLIP Şekil 3'teki <code>(loss_i + loss_t)/2</code>):</p>
+  \[ L_{\text{CLIP}} = -\frac{1}{2B}\sum_{i=1}^{B}\Big(\ln P_{ii} + \ln Q_{ii}\Big) = \frac12\big(L_I + L_T\big),\qquad L_I = -\frac1B\sum_i \ln P_{ii},\quad L_T = -\frac1B\sum_i \ln Q_{ii} \]
+  <ol class="adim">
+    <li><strong>Bu bir sınıflandırma kaybıdır.</strong> \(L_I\), \(B\) sınıflı çapraz entropidir: girdi \(i\). satır, doğru sınıf \(i\). PyTorch'ta <code>F.cross_entropy(logit, arange(B))</code>. \(L_T\) aynı işlemin \(\Lambda^\top\) üzerinde yapılmasıdır.</li>
+    <li><strong>Neden iki yön?</strong> Satır softmax'ı bir görüntü için metinleri yarıştırır; sütun softmax'ı bir metin için görüntüleri. İkisi farklıdır: bir metin iki görüntüye benzeyebilir, bir görüntü tek metne. Elle örnekte \(L_I = 0{,}7771\), \(L_T = 0{,}8188\) çıkar. Simetrik kayıp iki yönü de eğitir; sıfır atış sınıflandırma birinci yönü, metinle görüntü arama ikinci yönü kullanır.</li>
+    <li><strong>InfoNCE ile ilişki.</strong> Her satır, Aşama 5, Ders 0011'deki InfoNCE'dir: eleştirmen \(T(x, y) = t\,x^\top y\), \(N = B\) aday, \(B - 1\) negatif. CLIP makalesi bu kurguyu Sohn'un çok sınıflı N-çift kaybına ve Oord ve ark.'nın InfoNCE'sine bağlar (§2.3). Negatifler ayrı örneklenmez: batch'in diğer altyazılarıdır. \(B\) çift, \(B^2 - B\) yanlış eşleşme verir.</li>
+    <li><strong>Sayısal kararlılık.</strong> \(-\ln P_{ii} = -\ell_{ii} + \ln\sum_k e^{\ell_{ik}}\). Logsumexp, satırın en büyüğünü çıkararak hesaplanır: \(\ln\sum_k e^{\ell_{ik}} = m_i + \ln\sum_k e^{\ell_{ik} - m_i}\), \(m_i = \max_k \ell_{ik}\). Bu, bütün satırın bir kez daha okunmasını gerektirir (SigLIP §1). Dağıtık hesapta önemlidir (Bölüm 6).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: kayıp</span>\(L_{\text{CLIP}} = \tfrac12\big(\mathrm{CE}(\Lambda, \text{köşegen}) + \mathrm{CE}(\Lambda^\top, \text{köşegen})\big)\), \(\Lambda = t\,XY^\top\). Her satır ve her sütun bir InfoNCE'dir.</div>
+
+  <h3>3. Simetrik kaybın gradyanı</h3>
+  <p>Kaybı logitlerle açık yaz:</p>
+  \[ 2B\,L = \sum_{i}\Big(-\ell_{ii} + \ln\sum_k e^{\ell_{ik}}\Big) + \sum_{j}\Big(-\ell_{jj} + \ln\sum_k e^{\ell_{kj}}\Big) \]
+  <ol class="adim">
+    <li><strong>Logsumexp'in türevi softmax'tır.</strong> \(\dfrac{\partial}{\partial \ell_{ab}}\ln\sum_k e^{\ell_{ak}} = \dfrac{e^{\ell_{ab}}}{\sum_k e^{\ell_{ak}}} = P_{ab}\). Satır \(a\) dışındaki satırların logsumexp'i \(\ell_{ab}\)'yi içermez; türevleri 0'dır.</li>
+    <li><strong>Doğrusal terim.</strong> \(-\sum_i \ell_{ii}\)'nin \(\ell_{ab}\)'ye türevi \(-\delta_{ab}\)'dir (\(\delta_{ab} = 1\) yalnız \(a = b\) iken).</li>
+    <li><strong>Sütun toplamı.</strong> Aynı kuralla ikinci toplamın türevi \(Q_{ab} - \delta_{ab}\)'dir; \(\ell_{ab}\) yalnız \(b\). sütunda geçer.</li>
+    <li><strong>Birleştir.</strong> \(G_{ab} := \dfrac{\partial L}{\partial \ell_{ab}} = \dfrac{(P_{ab} - \delta_{ab}) + (Q_{ab} - \delta_{ab})}{2B}\). Bu, softmax çapraz entropisinin bilinen "\(p - y\)" gradyanının iki yönlü hâlidir.</li>
+    <li><strong>Gömmelere.</strong> \(\ell_{ab} = t\sum_k x_{ak}y_{bk}\). Zincir kuralı: \(\dfrac{\partial L}{\partial x_a} = \sum_b G_{ab}\,t\,y_b = t\,(GY)_a\), \(\dfrac{\partial L}{\partial y_b} = t\,(G^\top X)_b\).</li>
+    <li><strong>Ölçeğe.</strong> \(\partial \ell_{ab}/\partial t = s_{ab}\); \(t = e^{t'}\) ise \(\partial t/\partial t' = t\). Demek ki \(\dfrac{\partial L}{\partial t'} = t\sum_{a,b}G_{ab}\,s_{ab}\).</li>
+    <li><strong>Ham gömmelere.</strong> Bölüm 1'deki önermeyle: \(\nabla_{u_a}L = \tfrac{1}{\|u_a\|}(I - x_a x_a^\top)\,t\,(GY)_a\).</li>
+  </ol>
+  <p>Yorum. Görüntü \(x_a\) iki kuvvet alır. Doğru metin \(y_a\) onu çeker (katsayı \(P_{aa} + Q_{aa} - 2 \lt 0\); gradyan inişi işareti çevirir). Her yanlış metin \(y_b\) onu \(P_{ab} + Q_{ab}\) ağırlıkla iter. En benzer yanlış metinler (sert negatifler) en büyük ağırlığı alır; \(t\) büyüdükçe bu yoğunlaşma artar (Aşama 5, Ders 0011, Bölüm 6). Kodun 2. bölümü \(G\) formülünü ve ham gömme gradyanını autograd ile \(2{,}78\times10^{-16}\) farkla, autograd'ı sonlu farkla \(2{,}04\times10^{-9}\) farkla doğrular.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: gradyan</span>\(G = \dfrac{P + Q - 2I}{2B}\); \(\nabla_X L = tGY\), \(\nabla_Y L = tG^\top X\), \(\partial L/\partial t' = t\langle G, S\rangle\).</div>
+
+  <h3>4. Öğrenilebilir logit ölçeği \(t\) ve üst sınırı</h3>
+  <p>CLIP'te sıcaklık \(\tau\) bir hiperparametre değildir; "log-parametreli çarpımsal bir skaler" olarak eğitilir (§2.3). Kodda \(t = e^{t'}\) ve \(t = 1/\tau\): <strong>ters sıcaklık (inverse temperature)</strong>. Başlangıç \(\tau = 0{,}07\), yani \(t = 14{,}2857\), \(t' = \ln(1/0{,}07) = 2{,}6593\). Üst sınır: "logitleri 100'den fazla ölçeklemesin diye kırpıldı; eğitim kararsızlığını önlemek için gerekliydi" (§2.5; Ek F, Tablo: "Maximum temperature 100.0"). Kodda <code>t'.clamp_(max=ln 100)</code>, \(\ln 100 = 4{,}6052\).</p>
+  <p><strong>Neden log-parametre?</strong> \(t\) pozitif olmalı. \(t = e^{t'}\) her \(t'\) için pozitiftir. Ayrıca \(t'\)'deki bir adım \(t\)'yi oransal değiştirir: \(\Delta t/t \approx \Delta t'\). Ölçek parametresi için bu doğal adımdır.</p>
+  <p><strong>Önerme 1 (küçük \(t\) kaybı aşağıda tutar).</strong> Birim vektörlerde her satır için \(-\ln P_{ii} \ge \ln\big(1 + (B-1)e^{-2t}\big)\).</p>
+  <ol class="adim">
+    <li>\(-\ln P_{ii} = \ln\dfrac{\sum_k e^{\ell_{ik}}}{e^{\ell_{ii}}} = \ln\Big(1 + \sum_{k\ne i} e^{t(s_{ik} - s_{ii})}\Big)\).</li>
+    <li>Cauchy-Schwarz: \(|s_{ik}| \le \|x_i\|\|y_k\| = 1\). Demek ki \(s_{ik} - s_{ii} \ge -1 - 1 = -2\).</li>
+    <li>\(e^{u}\) artan; her terim \(\ge e^{-2t}\). \(\ln\) artan; sonuç gelir. \(\blacksquare\)</li>
+  </ol>
+  <p>Kodun 3. bölümü \(B = 32\,768\) için sınırı hesaplar: \(t = 1\)'de 8,397 nat (kayıp \(\ln B = 10{,}397\)'den çok aşağı inemez); \(t = 14{,}29\)'da \(1{,}3\times10^{-8}\); \(t = 100\)'de 0. Sabit küçük \(t\) modeli kötü bir sınırda tutar. \(t\) öğrenilmelidir.</p>
+  <p><strong>Önerme 2 (ayrılabilir batch'te \(t\) hep büyümek ister).</strong> Bir satırda köşegen en büyükse (\(s_{ii} \ge s_{ik}\) her \(k\) için), \(\dfrac{\partial(-\ln P_{ii})}{\partial t} \le 0\). Eşitlik yalnız bütün \(s_{ik}\) eşitken olur.</p>
+  <ol class="adim">
+    <li>\(-\ln P_{ii} = -t\,s_{ii} + \ln\sum_k e^{t s_{ik}}\).</li>
+    <li>\(t\)'ye türev (logsumexp'in türevi softmax'tır): \(-s_{ii} + \sum_k P_{ik}s_{ik} = \sum_k P_{ik}(s_{ik} - s_{ii})\). Burada \(\sum_k P_{ik} = 1\) kullanıldı.</li>
+    <li>Her terimde \(P_{ik} \gt 0\) ve \(s_{ik} - s_{ii} \le 0\). Toplam \(\le 0\). Eşitlik için her \(k\)'de \(s_{ik} = s_{ii}\) gerekir. \(\blacksquare\)</li>
+    <li>Sütunlar için aynısı. \(\partial L/\partial t' = t\,\partial L/\partial t\) de \(\le 0\)'dır.</li>
+  </ol>
+  <p>Sonuç: model eşleri doğru sıraladığı anda gradyan inişi \(t\)'yi sürekli büyütür; kayıp \(t \to \infty\)'da 0'a gider. Sınırsız \(t\) logitleri büyütür, softmax'ı sertleştirir, gradyanı tek bir sert negatife yığar ve karışık duyarlıkta taşmaya yol açar. Kırpma bu yüzden gerekir. Kodun 3. bölümü bunu gösterir: gömmeler sabitken yalnız \(t'\) eğitilir; \(dL/dt'\) hep negatiftir; \(t\) 300 adımda 14,29'dan 30,87'ye çıkar ve yükselmeyi sürdürür (kayıp 0'a iner, gradyan \(10^{-5}\) mertebesine düşer). 100 sınırı bu kısa koşuda devreye girmez; uzun eğitimde \(t\) o sınıra doğru gider.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: logit ölçeği</span>\(t = e^{t'}\), başlangıç \(1/0{,}07\), üst sınır 100. Doğru sıralanmış batch'te \(\partial L/\partial t' \lt 0\) olduğundan sınır olmadan \(t\) büyümeye devam eder.</div>
+
+  <h3>5. \(\ln B\): başlangıç kaybı ve tavan</h3>
+  <ol class="adim">
+    <li><strong>Başlangıç.</strong> Bütün \(s_{ik}\) eşitse (öğrenmemiş model), her satırda \(P_{ii} = 1/B\). \(-\ln P_{ii} = \ln B\). Aynısı sütunlarda. \(L_{\text{CLIP}} = \ln B\). Kodun 3. bölümü \(B = 32, 1024, 4096\) için \(3{,}4657\), \(6{,}9315\), \(8{,}3178\) bulur; \(\ln B\) ile aynı.</li>
+    <li><strong>Tavan.</strong> Aşama 5, Ders 0011: her satır için \(I(X;Y) \ge \ln B - L_{\mathrm{NCE}}\). \(L_{\mathrm{NCE}} \ge 0\) olduğundan sağ taraf en çok \(\ln B\)'dir. Kayıp ne kadar düşerse düşsün, kanıtlanan karşılıklı bilgi \(\ln B\) nat'ı geçemez. \(B = 32\,768\) için \(\ln B = 10{,}40\) nat.</li>
+    <li><strong>Yorum.</strong> Her satır "\(B\) adaydan biri" sorusudur. Cevap en çok \(\log_2 B\) bit bilgi taşır. Büyük batch daha zor bir soru, daha yüksek bir tavan ve daha çok sert negatif verir. Kontrastif öğrenmenin büyük batch'e düşkünlüğünün kuramsal gerekçesi budur.</li>
+  </ol>
+
+  <h3>6. Batch boyutu ve dağıtık eğitimde all-gather</h3>
+  <p>CLIP batch'i 32 768'dir (§2.5). Bu batch tek cihaza sığmaz. \(D\) cihaz olsun; her biri \(p = B/D\) çift taşır. DDP (Aşama 3, Ders 0029) yalnız gradyanları ortalar. Kontrastif kayıpta bu yetmez:</p>
+  <ol class="adim">
+    <li><strong>Satır softmax'ı bütün metinleri ister.</strong> Cihaz \(k\)'deki görüntü \(i\) için \(\sum_{j=1}^{B} e^{\ell_{ij}}\) bütün \(B\) metin gömmesini gerektirir. Sütun softmax'ı da bütün görüntü gömmelerini.</li>
+    <li><strong>All-gather.</strong> Her cihaz kendi \(p\times d\)'lik görüntü ve metin gömmesini bütün cihazlara yollar. Her cihaz \((D-1)\,p\,d\) metin ve \((D-1)\,p\,d\) görüntü sayısı alır: toplam \(2(D-1)pd \approx 2Bd\). Bu miktar cihaz sayısıyla azalmaz; \(B\) ile büyür.</li>
+    <li><strong>Parçalı benzerlik.</strong> CLIP her cihazda yalnız kendi yerel gömmeleri için gereken benzerlikleri hesaplar (§2.5): yerel \(p\) görüntü × bütün \(B\) metin, ve yerel \(p\) metin × bütün \(B\) görüntü. Logit bloğu \(p\times B\)'dir. Tam \(B\times B\) matris hiçbir cihazda durmaz.</li>
+    <li><strong>Geri geçiş.</strong> Toplanan uzak gömmelere de gradyan düşer. Bu gradyan sahibine geri yollanır (all-gather'ın geri geçişi bir reduce-scatter'dır). İletişim kabaca iki katına çıkar.</li>
+  </ol>
+  <p><strong>Sayılarla</strong> (kodun 6. bölümü). \(B = 32\,768\), \(d = 512\), \(D = 256\), \(p = 128\), fp16 (2 bayt):</p>
+  <ul>
+    <li>İleri geçişte alınan gömme: \(2\cdot255\cdot128\cdot512\cdot2 = 66\,846\,720\) bayt \(\approx 66{,}8\) MB / cihaz / adım.</li>
+    <li>Logit bloğu (fp32): \(128\cdot32\,768\cdot4 = 16\,777\,216\) bayt \(\approx 16{,}8\) MB. Tek cihazda tam matris: \(32\,768^2\cdot4 = 4\,294\,967\,296\) bayt \(\approx 4{,}3\) GB.</li>
+  </ul>
+  <p>Gradyan all-reduce'u model boyutuyla ölçeklenir; gömme all-gather'ı batch boyutuyla. Batch büyüdükçe ikinci maliyet öne çıkar.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: dağıtık CLIP</span>Softmax'ın normalleştirici toplamı bütün batch'i ister: iki all-gather (\(\approx 2Bd\) sayı / cihaz) ve \(p\times B\) logit bloğu.</div>
+
+  <h3>7. Sıfır atış sınıflandırmanın kayıpla ilişkisi</h3>
+  <p>Sıfır atış sınıflandırma, satır softmax'ının (\(L_I\)) metin yerine sınıf adlarıyla kurulmuş bir \(C\) seçenekli hâlidir; eğitim her adımda "32 768 sınıflı, sınıf başına bir örnekli" böyle bir sınavı çözer (CLIP §3.1.2; uygulaması Aşama 5, Ders 0022).</p>
+
+  <h3>8. SigLIP: her çifti ikili sınıflandırma sayan kayıp</h3>
+  <p>SigLIP ("Sigmoid Loss for Language Image Pre-Training", Zhai ve ark. 2023) softmax'ı atar. \(B^2\) çiftin her birini bağımsız bir ikili sınıflandırma örneği sayar (§3.2): eş çift pozitif (\(z_{ii} = +1\)), diğerleri negatif (\(z_{ij} = -1\), \(i \ne j\)).</p>
+  \[ L_{\text{SigLIP}} = -\frac{1}{B}\sum_{i=1}^{B}\sum_{j=1}^{B}\ln\sigma\big(z_{ij}\,\ell_{ij}\big),\qquad \ell_{ij} = t\,x_i^\top y_j + b,\qquad z_{ij} = \begin{cases}+1 & i = j\\ -1 & i \ne j\end{cases} \]
+  <ol class="adim">
+    <li><strong>İkili çapraz entropiden türetme.</strong> Çiftin eş olma olasılığını \(\hat p_{ij} = \sigma(\ell_{ij})\) ile modelle. Etiket \(y_{ij} = 1\) (eş) ya da 0. İkili çapraz entropi: \(-y\ln\hat p - (1-y)\ln(1-\hat p)\).</li>
+    <li><strong>Tek terime indir.</strong> \(1 - \sigma(u) = \sigma(-u)\) (çünkü \(1 - \frac{1}{1+e^{-u}} = \frac{e^{-u}}{1+e^{-u}} = \frac{1}{e^{u}+1}\)). \(y = 1\) ise terim \(-\ln\sigma(\ell)\); \(y = 0\) ise \(-\ln\sigma(-\ell)\). \(z = 2y - 1\) ile ikisi \(-\ln\sigma(z\ell)\) olur.</li>
+    <li><strong>Normalleştirme.</strong> Toplam \(B^2\) terimdir ama \(B\)'ye bölünür (Algoritma 1, satır 11). Kayıp "pozitif başına" ölçülür.</li>
+    <li><strong>Gradyan.</strong> \(\dfrac{d}{du}\ln\sigma(u) = \dfrac{\sigma(u)\sigma(-u)}{\sigma(u)} = \sigma(-u)\). Zincir kuralı: \(\dfrac{\partial L}{\partial \ell_{ij}} = -\dfrac{z_{ij}\,\sigma(-z_{ij}\ell_{ij})}{B}\). \(z = 1\): \(-(1 - \sigma(\ell))/B\). \(z = -1\): \(\sigma(\ell)/B\). İkisi birden: \(G_{ij} = \dfrac{\sigma(\ell_{ij}) - y_{ij}}{B}\). Gömmelere ve \(t'\)'ye geçiş Bölüm 3'tekiyle aynıdır; ek olarak \(\partial L/\partial b = \sum_{ij}G_{ij}\).</li>
+    <li><strong>Softmax'tan farkı.</strong> \(G_{ij}\) yalnız \(\ell_{ij}\)'ye bağlıdır. CLIP'te \(G_{ij}\) satırın ve sütunun bütün logitlerine bağlıydı (\(P\) ve \(Q\) üzerinden). Hücreler bağımsız olduğu için kayıp, satır ya da sütun toplamı olmadan parça parça hesaplanır (Bölüm 10).</li>
+  </ol>
+  <div class="kutu uyari"><span class="etiket">Not: makaledeki işaret</span>SigLIP §3.2'deki denklem \(\ln\frac{1}{1 + e^{z_{ij}(-t x_i\cdot y_j + b)}}\) diye basılmıştır; bu \(\ln\sigma\big(z_{ij}(t x_i\cdot y_j - b)\big)\) demektir. Algoritma 1 ise <code>logits = dot(zimg, ztxt.T) * t + b</code> yazar. İkisi \(b\)'nin işaretinde ayrılır. \(b = -10\) başlangıcı yalnız Algoritma 1 ile anlamlıdır (Bölüm 9: negatif çoğunluğu için logit negatif olmalı). Bu ders, müfredat ve kod Algoritma 1'i izler: \(\ell_{ij} = t\,x_i^\top y_j + b\).</div>
+  <div class="kutu ozet"><span class="etiket">Sonuç: SigLIP</span>\(L = -\tfrac1B\sum_{ij}\ln\sigma(z_{ij}\ell_{ij})\); gradyan \(G = (\sigma(\Lambda) - I)/B\). Her hücre kendi başına bir lojistik regresyon örneğidir.</div>
+
+  <h3>9. Sapma \(b\), \(-10\) başlangıcı ve negatif çokluğu</h3>
+  <p>Batch'te \(B\) pozitif, \(B^2 - B\) negatif vardır. \(B = 16\,384\)'te bu, 16 bin pozitife karşı 268 milyon negatiftir (§4.8). Başlangıçta ne olur?</p>
+  <ol class="adim">
+    <li><strong>Varsayım.</strong> Rastgele ilklendirilmiş kodlayıcılarda yüksek boyutlu birim vektörler neredeyse diktir: \(s_{ij} \approx 0\). Hesabı \(s_{ij} = 0\) ile yaparız; o zaman her logit \(\ell_{ij} = b\)'dir.</li>
+    <li><strong>Başlangıç kaybı.</strong> \(L(b) = \tfrac1B\big[B\cdot(-\ln\sigma(b)) + (B^2 - B)(-\ln\sigma(-b))\big] = -\ln\sigma(b) - (B-1)\ln\sigma(-b)\).</li>
+    <li><strong>\(b = 0\) ile.</strong> \(\sigma(0) = \tfrac12\): \(L = \ln2 + (B-1)\ln 2 = B\ln2\). \(B = 1024\)'te 709,78. Kayıp \(B\) ile doğrusal büyür; negatifler ezici çoğunluktadır.</li>
+    <li><strong>\(b\)'nin gradyanı.</strong> \(\dfrac{dL}{db} = -\sigma(-b) + (B-1)\sigma(b) = -(1 - \sigma(b)) + (B-1)\sigma(b) = B\sigma(b) - 1\). Burada \(\tfrac{d}{db}[-\ln\sigma(b)] = -\sigma(-b)\) ve \(\tfrac{d}{db}[-\ln\sigma(-b)] = \sigma(b)\) kullanıldı (Bölüm 8, adım 4). \(b = 0\)'da \(B/2 - 1 = 511\): ilk adımlar bu yanlılığı düzeltmekle geçer. Makale bunu "büyük ilk eniyileme adımları" diye anlatır (§3.2).</li>
+    <li><strong>En iyi sabit sapma.</strong> \(dL/db = 0 \iff \sigma(b) = 1/B\). Tersini al: \(b = \ln\dfrac{\sigma}{1-\sigma} = \ln\dfrac{1/B}{1 - 1/B} = -\ln(B-1)\). İkinci türev \(B\sigma(b)(1-\sigma(b)) \gt 0\); \(L\) konvekstir, bu tek en küçük noktadır.</li>
+    <li><strong>En iyi noktada kayıp.</strong> \(-\ln\sigma(b^*) = \ln B\); \(-(B-1)\ln\sigma(-b^*) = (B-1)\ln\tfrac{B}{B-1} \approx 1\). Demek ki \(L(b^*) \approx \ln B + 1\). CLIP'in \(\ln B\) başlangıcına benzer bir ölçek.</li>
+    <li><strong>\(-10\) nereden?</strong> \(-\ln(B-1) = -10 \iff B = e^{10} + 1 \approx 22\,027\). Makalenin tipik batch'leri 16 k-32 k'dır: \(b^* = -9{,}70\) ile \(-10{,}40\) arası. \(b = -10\), "pozitif olma önsel olasılığı yaklaşık \(1/B\)" bilgisidir. Makale: başlangıç "önsele yakın" olur, "büyük aşırı düzeltme" gerekmez (§3.2).</li>
+  </ol>
+  <p><strong>Neden \(t\) de?</strong> SigLIP \(t' = \ln 10\), yani \(t = 10\) ile başlar (§3.2). \(s \in [-1, 1]\) iken logit \([b - 10, b + 10]\) aralığındadır; \(b = -10\) ile pozitif çift en iyi durumda logit 0'a ulaşır. Tablo 4'ün ablasyonu (B/16, 8 k batch, 900M örnek, ImageNet sıfır atış): \(b = -10, t' = \ln10\): 63,0; sapmasız: 62,0; \(b = 0, t' = \ln10\): 61,7; \(b = 0, t' = \ln 1\): 53,7 (§4.9).</p>
+  <p><strong>Dengesizlik zararlı mı?</strong> §4.8 negatifleri maskeleyerek oranı 1:16 k'dan 1:1,6'ya kadar değiştirir. Rastgele negatif atmak sonucu kötüleştirir; yalnız kolay negatifleri tutmak hiç çalışmaz; en sert negatifleri tutmak kaliteyi neredeyse korur. Makalenin sonucu: dengesizlik ciddi bir sorun görünmüyor; öğrenme çoğunlukla sert negatiflerden geliyor.</p>
+<figure>
+<img src="../kod/cikti/0028_sapma.png" alt="Sigmoid kaybının başlangıç değeri, sapma b'ye göre, üç batch boyutu için; en küçük noktalar -ln(B-1)'de" style="max-width:100%;height:auto">
+<figcaption>Şekil 2. \(s_{ij} = 0\) varsayımıyla başlangıç kaybı \(L(b) = -\ln\sigma(b) - (B-1)\ln\sigma(-b)\). Noktalı çizgiler \(b^* = -\ln(B-1)\): \(B = 64\) için \(-4{,}14\), \(B = 1024\) için \(-6{,}93\), \(B = 16\,384\) için \(-9{,}70\). Siyah çizgi \(b = -10\). \(b = 0\)'da kayıp \(B\ln 2\)'dir; büyük batch'te yüzlerce, binlerce nat.</figcaption>
+</figure>
+  <div class="kutu ozet"><span class="etiket">Sonuç: sapma</span>\(dL/db = B\sigma(b) - 1\) (başlangıçta); en iyi sabit \(b^* = -\ln(B-1)\). \(b = -10\), \(B \approx 22\) bin için bu önseldir.</div>
+
+  <h3>10. Küresel normalizasyon yok: parçalı hesap</h3>
+  <p>Sigmoid kaybı hücrelerin toplamıdır. Toplamı istediğimiz sırayla, bloklar hâlinde yapabiliriz. SigLIP §3.3 bunu cihazlar üzerinden yazar (\(p = B/D\), \(\mathcal{L}_{ij}\) tek hücrenin kaybı):</p>
+  \[ L = -\frac{1}{B}\;\underbrace{\sum_{d_i=1}^{D}}_{\text{A: her cihaz}}\;\underbrace{\sum_{d_j=1}^{D}}_{\text{B: negatifler komşudan}}\;\underbrace{\sum_{i \in d_i}\;\sum_{j \in d_j}}_{\text{C: cihaz başına blok}}\ln\sigma(z_{ij}\ell_{ij}) \]
+  <ol class="adim">
+    <li><strong>Eşitlik.</strong> Cihazlar \(\{1..B\}\)'yi ayrık bloklara böler. Çift toplam, blok çiftleri üzerinden toplamın aynısıdır (toplamanın birleşme ve değişme özelliği). Hiçbir yaklaşım yoktur. Kod bunu float64'te \(10^{-12}\) eşiğiyle doğrular.</li>
+    <li><strong>İletişim.</strong> Her cihaz görüntülerini tutar. Metin bloğu bir halkada dolaşır: her adımda cihaz, metin bloğunu komşusuna verir (collective permute). \(D - 1\) adımda her cihaz \((D-1)pd\) sayı alır. CLIP'in iki all-gather'ının yarısı. Makale: \(D\) halka kaydırma, iki all-gather'dan "genellikle daha hızlıdır" (§3.3).</li>
+    <li><strong>Bellek.</strong> Bir anda yalnız \(p\times p\) blok bellektedir (Şekil 1'deki sarı kare). CLIP'te \(p\times B\). Örnekte \(128^2\cdot4 = 65\,536\) bayt, CLIP'te 16,8 MB. \(p\) sabit tutulup cihaz eklenerek büyütülen batch'te blok belleği değişmez.</li>
+    <li><strong>Sayısal kararlılık.</strong> \(\ln\sigma(u)\) tek sayının fonksiyonudur; <code>logsigmoid</code> onu satır maksimumu olmadan kararlı hesaplar. Softmax'ta satır maksimumu için bütün satırı bir kez daha görmek gerekir.</li>
+    <li><strong>Geri geçiş.</strong> Bölüm 8'deki \(G_{ij} = (\sigma(\ell_{ij}) - y_{ij})/B\) de blok blok hesaplanır. Kodda <code>SigmoidParcali</code> ileri geçişte blokları saklamaz; geri geçişte yeniden hesaplar. Bu yüzden ek bellek \(B^2\) değil \(p^2\) ile büyür.</li>
+  </ol>
+  <p>Not: softmax da bloklarla hesaplanabilir. Satır ve sütun logsumexp'i çevrimiçi biriktirilir (Ders 0014'teki çevrimiçi softmax). Ama bunun için ya iki geçiş ya da satır başına çalışan maksimum ve toplam gerekir; ayrıca her cihaz bütün gömmeleri yine görmelidir. Sigmoid'de hiçbir ara istatistik yoktur.</p>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="Üç cihazlı parçalı sigmoid kaybı: her cihaz görüntülerini tutar, metin blokları halkada dolaşır">
+<defs><marker id="ok28b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk soluk" x="20" y="22" text-anchor="start">D = 3 cihaz, B = 12, p = 4</text>
+<text x="105" y="50" text-anchor="middle">adım 1: yerel blok</text>
+<text x="320" y="50" text-anchor="middle">adım 2: komşunun metni</text>
+<text x="535" y="50" text-anchor="middle">adım 3</text>
+<rect class="ince" x="45" y="60" width="120" height="120"/>
+<rect class="ince" x="260" y="60" width="120" height="120"/>
+<rect class="ince" x="475" y="60" width="120" height="120"/>
+<path class="ince" d="M85,60 L85,180 M125,60 L125,180 M45,100 L165,100 M45,140 L165,140"/>
+<path class="ince" d="M300,60 L300,180 M340,60 L340,180 M260,100 L380,100 M260,140 L380,140"/>
+<path class="ince" d="M515,60 L515,180 M555,60 L555,180 M475,100 L595,100 M475,140 L595,140"/>
+<rect class="zemin3" x="45" y="60" width="40" height="40"/><rect class="zemin3" x="85" y="100" width="40" height="40"/><rect class="zemin3" x="125" y="140" width="40" height="40"/>
+<rect class="zemin2" x="300" y="60" width="40" height="40"/><rect class="zemin2" x="340" y="100" width="40" height="40"/><rect class="zemin2" x="260" y="140" width="40" height="40"/>
+<rect class="zemin1" x="555" y="60" width="40" height="40"/><rect class="zemin1" x="475" y="100" width="40" height="40"/><rect class="zemin1" x="515" y="140" width="40" height="40"/>
+<text class="kucuk" x="65" y="84" text-anchor="middle">C1</text><text class="kucuk" x="105" y="124" text-anchor="middle">C2</text><text class="kucuk" x="145" y="164" text-anchor="middle">C3</text>
+<text class="kucuk" x="320" y="84" text-anchor="middle">C1</text><text class="kucuk" x="360" y="124" text-anchor="middle">C2</text><text class="kucuk" x="280" y="164" text-anchor="middle">C3</text>
+<text class="kucuk" x="575" y="84" text-anchor="middle">C1</text><text class="kucuk" x="495" y="124" text-anchor="middle">C2</text><text class="kucuk" x="535" y="164" text-anchor="middle">C3</text>
+<text class="kucuk soluk" x="40" y="124" text-anchor="end">görüntü</text>
+<text class="kucuk soluk" x="105" y="196" text-anchor="middle">metin bloğu</text>
+<path class="cizgi" d="M175,120 L250,120" marker-end="url(#ok28b)"/>
+<path class="cizgi" d="M390,120 L465,120" marker-end="url(#ok28b)"/>
+<text class="kucuk" x="212" y="112" text-anchor="middle">metni kaydır</text>
+<text class="kucuk" x="427" y="112" text-anchor="middle">metni kaydır</text>
+<text class="kucuk" x="105" y="216" text-anchor="middle">köşegen: z = +1 ve −1</text>
+<text class="kucuk" x="320" y="216" text-anchor="middle">hepsi negatif: z = −1</text>
+<text class="kucuk" x="535" y="216" text-anchor="middle">hepsi negatif: z = −1</text>
+<text x="320" y="252" text-anchor="middle">her cihaz bir anda yalnız p × p blok tutar; sonda kayıplar toplanır</text>
+<text class="kucuk soluk" x="320" y="276" text-anchor="middle">CLIP: her cihaz p × B satır + p × B sütun ve iki all-gather</text>
+</svg>
+<figcaption>Şekil 3. SigLIP'in parçalı hesabı (SigLIP Şekil 1'in özeti). Cihaz \(k\) (C1, C2, C3) kendi 4 görüntüsünü tutar. Adım 1'de kendi metinleriyle \(4\times4\) bloğu hesaplar; köşegen pozitiftir. Sonra metin blokları halkada bir cihaz kayar; adım 2 ve 3'teki bloklar yalnız negatif içerir. Üç adımın sonunda her cihaz 4 × 12 çiftin kaybını toplamıştır; son bir toplama kaybı birleştirir.</figcaption>
+</figure>
+  <div class="kutu ozet"><span class="etiket">Sonuç: parçalı hesap</span>Tam kayıpla birebir aynı. Bellek \(p^2\) (CLIP: \(pB\)), iletişim \((D-1)pd\) (CLIP: \(2(D-1)pd\)), satır maksimumu gerekmez.</div>
+
+  <h3>11. Makalenin bulgusu: küçük ve büyük batch</h3>
+  <ul>
+    <li><strong>SigLiT</strong> (görüntü kodlayıcı donmuş, yalnız metin kulesi eğitilir; §4.1, Şekil 2 sol): batch 16 k'nın altında sigmoid kaybı softmax'ı büyük farkla geçer. Batch büyüdükçe softmax yetişir. 1 milyonluk batch ile eğitim mümkün oldu; ama iki kayıp da yaklaşık 32 k'da doyar; tepe 256 k'dadır.</li>
+    <li><strong>SigLIP</strong> (iki kule birlikte; §4.2, Şekil 2 orta): 32 k'nın altında SigLIP, softmax'lı CLIP (WebLI) temelini geçer. SigLIP'in tepesi daha erken gelir: sigmoid 32 k'da, softmax 98 k'da en iyiye ulaşır ve yine sigmoid'i geçemez. Çok büyük batch (307 k) iki kayba da zarar verir.</li>
+    <li><strong>Bellek etkisi</strong> (§4.2): dört TPU-v4 çipinde Base boyutta SigLIP 4096'lık batch'e sığar, CLIP 2048'e.</li>
+  </ul>
+  <p>Kısacası: sigmoid kaybı küçük batch'te açıkça iyidir, büyük batch'te eşit ya da biraz iyidir, her boyutta daha ucuzdur. "Daha büyük batch her zaman daha iyi" savı 32 k civarında biter.</p>
+
+  <h3>12. SigLIP 2'nin eklemeleri</h3>
+  <p>SigLIP 2 (Tschannen ve ark. 2025; bu dersin kaynak listesinde değildir) sigmoid kaybını korur ve üç şey ekler: altyazı tabanlı kayıp (görüntüden altyazı ve konum üreten bir kod çözücü), öz-damıtma ve maskeli tahmin, NaFlex ile değişken çözünürlük ve en-boy oranı.</p>
+
+  <h3>13. Kontrastif modellerin sınırları</h3>
+  <p>Kayıp yalnız "bu batch'teki adaylardan hangisi?" sorusunu ödüllendirir. Bir yetenek bu soruyu çözmek için gerekmiyorsa kayıp onu öğretmez.</p>
+  <ul>
+    <li><strong>Sayma.</strong> CLIP sıfır atışta CLEVRCounts gibi sentetik sahnelerde nesne saymada zayıftır (§3.1.5); makale bunu "soyut ve sistematik görevler" başlığında sınır sayar (§6). Web altyazıları sayıyı nadiren söyler; söylese de batch'te "üç köpek" ile "dört köpek"in aynı anda bulunması çok seyrektir. Sayıyı ayırt etmek kaybı neredeyse hiç düşürmez.</li>
+    <li><strong>Uzamsal ilişki.</strong> "Kedi masanın solunda" ile "kedi masanın sağında" aynı nesneleri anar. Rastgele batch'te ikisi birlikte negatif olarak nadiren çıkar. Görüntü kodlayıcı "sol/sağ" bilgisini koruma baskısı görmez.</li>
+    <li><strong>Sözcük torbası (bag-of-words) davranışı.</strong> Bir metin kodlayıcı sözcüklerin sırasını görmezden gelse bile, batch'teki altyazıları ayırt edebilir: rastgele iki altyazı neredeyse her zaman farklı sözcükler içerir. Sırayı kodlamak kaybı düşürmez; kodlayıcı sıraya duyarsızlaşabilir. CLIP makalesi de ilk denemelerinde sözcük torbası tahmin eden bir temelin, altyazıyı tam üreten modelden üç kat verimli öğrendiğini raporlar (§2.3, Şekil 2): kayıp, "hangi sözcükler var" bilgisiyle büyük ölçüde çözülebilir. Bu davranış sonradan ayrıca ölçülmüştür (Yuksekgonul ve ark. 2023, "When and Why Vision-Language Models Behave like Bags-of-Words"; kaynak listesinde değildir).</li>
+    <li><strong>Çare yönü.</strong> Sert negatifleri batch'e bilinçli koymak (sözcük sırası değiştirilmiş altyazılar) ya da üretken bir kayıp eklemek. SigLIP 2'nin altyazı kaybı ve BLIP-2'nin ITM/ITG kayıpları (Ders 0029) bu yöndedir.</li>
+  </ul>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>\(B = 3\), \(d = 2\). Gömmeler zaten birim vektör:</p>
+  <ul>
+    <li>Görüntüler: \(x_1 = (1; 0)\), \(x_2 = (0; 1)\), \(x_3 = (0{,}6; 0{,}8)\).</li>
+    <li>Metinler: \(y_1 = (0{,}8; 0{,}6)\), \(y_2 = (0; 1)\), \(y_3 = (0{,}6; 0{,}8)\).</li>
+  </ul>
+  <h3>A. Benzerlik matrisi</h3>
+  <p>\(s_{ij} = x_i^\top y_j\). Örnek: \(s_{31} = 0{,}6\cdot0{,}8 + 0{,}8\cdot0{,}6 = 0{,}96\).</p>
+  \[ S = \begin{pmatrix} 0{,}8 & 0 & 0{,}6\\ 0{,}6 & 1 & 0{,}8\\ 0{,}96 & 0{,}8 & 1\end{pmatrix} \]
+  <p>Dikkat: \(s_{31} = 0{,}96\), \(s_{11} = 0{,}8\)'den büyüktür. Metin 1 için görüntü 3 doğru görüntüden daha benzerdir. Satır yönünde sorun yok (satır 1'in en büyüğü köşegen); sütun yönünde var.</p>
+
+  <h3>B. CLIP kaybı (\(t = 2\))</h3>
+  <ol class="adim">
+    <li><strong>Logitler.</strong> \(\Lambda = 2S\): satır 1 \((1{,}6; 0; 1{,}2)\), satır 2 \((1{,}2; 2; 1{,}6)\), satır 3 \((1{,}92; 1{,}6; 2)\).</li>
+    <li><strong>Üstel değerler.</strong> \(e^{1{,}6} = 4{,}9530\), \(e^{0} = 1\), \(e^{1{,}2} = 3{,}3201\), \(e^{2} = 7{,}3891\), \(e^{1{,}92} = 6{,}8210\).</li>
+    <li><strong>Satır 1.</strong> Toplam \(4{,}9530 + 1 + 3{,}3201 = 9{,}2731\). \(P_1 = (0{,}5341; 0{,}1078; 0{,}3580)\). \(-\ln 0{,}5341 = 0{,}6271\).</li>
+    <li><strong>Satır 2.</strong> Toplam \(3{,}3201 + 7{,}3891 + 4{,}9530 = 15{,}6622\). \(P_2 = (0{,}2120; 0{,}4718; 0{,}3162)\). \(-\ln 0{,}4718 = 0{,}7513\).</li>
+    <li><strong>Satır 3.</strong> Toplam \(6{,}8210 + 4{,}9530 + 7{,}3891 = 19{,}1631\). \(P_3 = (0{,}3559; 0{,}2585; 0{,}3856)\). \(-\ln 0{,}3856 = 0{,}9530\).</li>
+    <li><strong>\(L_I\).</strong> \((0{,}6271 + 0{,}7513 + 0{,}9530)/3 = 2{,}3314/3 = 0{,}7771\).</li>
+    <li><strong>Sütun 1.</strong> \(4{,}9530 + 3{,}3201 + 6{,}8210 = 15{,}0941\). \(Q_{\cdot1} = (0{,}3281; 0{,}2200; 0{,}4519)\). \(-\ln 0{,}3281 = 1{,}1143\). Görüntü 3 olasılığın çoğunu alır; kayıp büyüktür.</li>
+    <li><strong>Sütun 2.</strong> \(1 + 7{,}3891 + 4{,}9530 = 13{,}3421\). \(Q_{\cdot2} = (0{,}0750; 0{,}5538; 0{,}3712)\). \(-\ln 0{,}5538 = 0{,}5909\).</li>
+    <li><strong>Sütun 3.</strong> \(3{,}3201 + 4{,}9530 + 7{,}3891 = 15{,}6622\). \(Q_{\cdot3} = (0{,}2120; 0{,}3162; 0{,}4718)\). \(-\ln 0{,}4718 = 0{,}7513\).</li>
+    <li><strong>\(L_T\).</strong> \((1{,}1143 + 0{,}5909 + 0{,}7513)/3 = 2{,}4565/3 = 0{,}8188\).</li>
+    <li><strong>Kayıp.</strong> \(L = (0{,}7771 + 0{,}8188)/2 = 0{,}7980\). Karşılaştır: \(\ln 3 = 1{,}0986\) (bilgisiz model).</li>
+    <li><strong>Gradyanın ilk satırı.</strong> \(G_{1\cdot} = (P_{1\cdot} + Q_{1\cdot} - 2e_1)/6\). \(G_{11} = (0{,}5341 + 0{,}3281 - 2)/6 = -1{,}1378/6 = -0{,}1896\). \(G_{12} = (0{,}1078 + 0{,}0750)/6 = 0{,}0305\). \(G_{13} = (0{,}3580 + 0{,}2120)/6 = 0{,}0950\).</li>
+    <li><strong>\(t'\)'nin gradyanı.</strong> \(\partial L/\partial t' = t\sum_{ab}G_{ab}s_{ab} = -0{,}2136\). Negatif: köşegen 1. sütunda en büyük olmasa da toplamda \(t\)'yi büyütmek kaybı düşürür.</li>
+  </ol>
+
+  <h3>C. SigLIP kaybı (\(t = 10\), \(b = -7\))</h3>
+  <ol class="adim">
+    <li><strong>Logitler.</strong> \(\Lambda = 10S - 7\): satır 1 \((1; -7; -1)\), satır 2 \((-1; 3; 1)\), satır 3 \((2{,}6; 1; 3)\).</li>
+    <li><strong>Pozitifler</strong> (köşegen, \(z = +1\)): \(-\ln\sigma(\ell) = \ln(1 + e^{-\ell})\). \(\ell = 1\): \(\ln(1{,}3679) = 0{,}3133\). \(\ell = 3\): \(\ln(1{,}0498) = 0{,}0486\) (iki kez).</li>
+    <li><strong>Negatifler</strong> (\(z = -1\)): \(-\ln\sigma(-\ell) = \ln(1 + e^{\ell})\). \(\ell = -7\): 0,0009. \(\ell = -1\): 0,3133 (iki kez). \(\ell = 1\): 1,3133 (iki kez). \(\ell = 2{,}6\): \(\ln(1 + 13{,}4637) = 2{,}6716\).</li>
+    <li><strong>Toplam.</strong> \(0{,}3133 + 0{,}0486 + 0{,}0486 + 0{,}0009 + 2\cdot0{,}3133 + 2\cdot1{,}3133 + 2{,}6716 = 6{,}3361\).</li>
+    <li><strong>Kayıp.</strong> \(6{,}3361/3 = 2{,}1120\). En büyük pay \((3, 1)\) hücresidir: sütun yönündeki sorunun sigmoid'deki karşılığı. Sigmoid bu hücreyi tek başına cezalandırır; satırdaki ve sütundaki diğer hücreler onu etkilemez.</li>
+  </ol>
+  <p>Kodun 1. bölümü her ara sonucu aynı değerlerle yazar; elle hesap ile kayıp fonksiyonları arasındaki fark CLIP'te 0, SigLIP'te \(8{,}88\times10^{-16}\)'dır.</p>
+
+  <h3>D. Sapma için kâğıt hesabı</h3>
+  <p>\(B = 1024\), \(s = 0\). \(b = 0\): \(L = 1024\ln 2 = 709{,}78\); \(dL/db = 512 - 1 = 511\). \(b = -10\): \(\sigma(-10) = 4{,}540\times10^{-5}\). \(L = \ln(1 + e^{10}) + 1023\ln(1 + e^{-10}) = 10{,}0000454 + 1023\cdot4{,}540\times10^{-5} = 10{,}0465\); \(dL/db = 1024\cdot4{,}540\times10^{-5} - 1 = -0{,}9535\). En iyi sabit: \(b^* = -\ln 1023 = -6{,}93\).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan</h2>
+  <p>Dosya: <code>asama-7/kod/0028_clip_siglip_kayip.py</code>. GPU kilidi ve bellek kapısı için <code>araclar/gpu_calistir.py</code> ile çalışır. Tohum sabit. Doğrulamalar float64 ile CPU'da, ölçümler fp32 ile GPU'da yapılır (TF32 kapalı). Yedi bölüm:</p>
+  <ol>
+    <li>Elle örnek: \(S\), \(P\), \(Q\), \(G\) ve SigLIP hücre kayıpları.</li>
+    <li>Gradyan: elle türetilen formül (Bölüm 3, 8 ve normalizasyon Jacobian'ı) ile autograd; autograd ile merkezi sonlu fark; <code>gradcheck</code>.</li>
+    <li>\(\ln B\) başlangıcı, \(t\)'nin alt sınırı ve yalnız \(t'\) eğitilince \(t\)'nin sürekli büyümesi.</li>
+    <li>Sapma: başlangıç kaybı, \(dL/db\), en iyi \(b\) ile \(-\ln(B-1)\).</li>
+    <li>Parçalı sigmoid kaybı ile tam kayıp: değer ve gradyan eşitliği.</li>
+    <li>Dağıtık iletişim ve bellek hesabı.</li>
+    <li>Bellek ve süre: \(B = 32\) ile 4096 arası (müfredatın 32-1024 aralığı ve \(B^2\) eğilimini görmek için iki ek nokta).</li>
+  </ol>
+  <p>Satır satır önemli noktalar:</p>
+  <ul>
+    <li><code>F.normalize(x, dim=-1)</code>: her satırı L2 normuna böler (Bölüm 1). Kayıplar ham gömme alır; böylece gradyan normalizasyondan da geçer.</li>
+    <li><code>logit = t_us.exp() * (x @ y.T)</code>: \(\Lambda = e^{t'}XY^\top\). <code>t_us</code> \(t'\)'dir.</li>
+    <li><code>F.cross_entropy(logit, etiket)</code> satır softmax'ının çapraz entropisini ortalar: \(L_I\). <code>logit.T</code> ile aynı çağrı \(L_T\)'yi verir. Logsumexp kararlılığını PyTorch kendisi sağlar.</li>
+    <li><code>z = 2 * eye - 1</code>: Algoritma 1'in <code>labels</code>'ı. <code>-F.logsigmoid(z * logit).sum() / B</code>: \(L_{\text{SigLIP}}\). <code>logsigmoid</code>, büyük negatif girdide \(\ln\sigma(u) \approx u\)'yu taşmadan verir.</li>
+    <li><code>SigmoidParcali.forward</code>: dış döngü cihaz \(k\) (toplam A), iç döngü halka adımı (toplam B); <code>j = (k + adim) % D</code> komşu cihazın metin bloğu. <code>adim == 0</code> yerel bloktur; köşegeni pozitiftir. Diğer bloklar yalnız negatiftir (<code>z = -1</code>).</li>
+    <li><code>SigmoidParcali.backward</code>: blokları yeniden hesaplar; <code>G = (sigmoid(logit) - hedef) / B</code> Bölüm 8'in gradyanıdır. <code>dx += t * G @ yj</code>, <code>dy += t * G.T @ xk</code>, <code>dt_us += t * (G * s).sum()</code>, <code>db += G.sum()</code>. İleri geçiş blok saklamaz: ek bellek \(p^2\) ile büyür.</li>
+    <li><code>sayisal_gradyan</code>: her elemanı \(\pm h\) (\(h = 10^{-6}\)) oynatır, \((f_+ - f_-)/2h\) alır. Hata \(O(h^2)\) kesme + \(O(\epsilon/h)\) yuvarlama; float64'te \(10^{-9}\) mertebesi beklenir.</li>
+    <li>Ölçüm: <code>reset_peak_memory_stats</code> ve <code>max_memory_allocated - taban</code> yalnız kayıp hesabının ek belleğini verir (girdiler hariç). Süre CUDA olaylarıyla, 30 çalıştırmanın ortancası; 5 ısınma çalıştırması önce gelir.</li>
+  </ul>
+  <p>Çalıştırma (depo kökünden; GPU kuralı gereği kilitli çalıştırıcıyla). Betik çıktıyı <code>asama-7/kod/cikti/0028_cikti.txt</code> dosyasına ve iki şekli (<code>0028_bellek_sure.png</code>, <code>0028_sapma.png</code>) aynı klasöre kendisi yazar:</p>
+<pre><code>asama-7\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe asama-7\kod\0028_clip_siglip_kayip.py</code></pre>
+  <p>Ortam: Python 3.12.10, torch 2.15.0+cu132, GPU RTX 5070 Ti (çıktının ilk satırı). Yalnız bölüm 5 (ikinci çift) ve bölüm 7 GPU kullanır; kalanı CPU'da float64 çalışır.</p>
+  <h3>İki kayıp (<code>clip_kaybi</code>, <code>siglip_kaybi</code>)</h3>
+<pre><code>def clip_kaybi(x, y, t_us):
+    """Simetrik kontrastif kayıp (CLIP Şekil 3; SigLIP §3.1).
+    x, y: (B, d) ham gömmeler; t_us = t' (t = e^{t'}, logit ölçeği)."""
+    x = F.normalize(x, dim=-1)                         # L2 normalizasyon: ||x_i|| = 1
+    y = F.normalize(y, dim=-1)
+    logit = t_us.exp() * (x @ y.T)                     # (B, B): logit_ij = t x_i^T y_j
+    etiket = torch.arange(x.shape[0], device=x.device)  # doğru eş köşegende
+    L_I = F.cross_entropy(logit, etiket)               # satır softmax'ı: görüntü -&gt; metin
+    L_T = F.cross_entropy(logit.T, etiket)             # sütun softmax'ı: metin -&gt; görüntü
+    return (L_I + L_T) / 2
+
+
+def siglip_kaybi(x, y, t_us, b):
+    """Sigmoid kaybı (SigLIP Algoritma 1): -(1/B) sum_ij ln sigma(z_ij (t x_i^T y_j + b))."""
+    x = F.normalize(x, dim=-1)
+    y = F.normalize(y, dim=-1)
+    B = x.shape[0]
+    logit = t_us.exp() * (x @ y.T) + b
+    z = 2 * torch.eye(B, device=x.device, dtype=x.dtype) - 1   # köşegen +1, geri kalan -1
+    return -F.logsigmoid(z * logit).sum() / B</code></pre>
+  <h3>Parçalı sigmoid kaybı (elle yazılmış geri geçiş)</h3>
+<pre><code>class SigmoidParcali(torch.autograd.Function):
+    """Parçalı sigmoid kaybı. Girdiler zaten normalize. Bellekte bir anda yalnız (p x p) blok durur.
+    Geri geçiş, ileri geçişte saklanmayan blokları yeniden hesaplar (Bölüm 10'daki gradyan)."""
+
+    @staticmethod
+    def forward(ctx, xn, yn, t_us, b, p):
+        B = xn.shape[0]
+        D = B // p                                     # "cihaz" sayısı; her cihazda p çift
+        t = t_us.exp()
+        toplam = xn.new_zeros(())
+        for k in range(D):                             # A: her cihaz k (yerel görüntüler)
+            xk = xn[k * p:(k + 1) * p]
+            for adim in range(D):                      # B: metinler halka boyunca kayar
+                j = (k + adim) % D
+                logit = t * (xk @ yn[j * p:(j + 1) * p].T) + b
+                if adim == 0:                          # yerel blok: köşegen pozitif
+                    z = 2 * torch.eye(p, device=xn.device, dtype=xn.dtype) - 1
+                else:                                  # komşu blok: hepsi negatif
+                    z = -torch.ones_like(logit)
+                toplam = toplam - F.logsigmoid(z * logit).sum()   # C: blok kaybı
+        ctx.save_for_backward(xn, yn, t_us, b)
+        ctx.p = p
+        return toplam / B
+
+    @staticmethod
+    def backward(ctx, g):
+        xn, yn, t_us, b = ctx.saved_tensors
+        p = ctx.p
+        B = xn.shape[0]
+        D = B // p
+        t = t_us.exp()
+        dx = torch.zeros_like(xn)
+        dy = torch.zeros_like(yn)
+        dt_us = xn.new_zeros(())
+        db = xn.new_zeros(())
+        for k in range(D):
+            xk = xn[k * p:(k + 1) * p]
+            for adim in range(D):
+                j = (k + adim) % D
+                yj = yn[j * p:(j + 1) * p]
+                s = xk @ yj.T
+                hedef = torch.eye(p, device=xn.device, dtype=xn.dtype) if adim == 0 \
+                    else torch.zeros(p, p, device=xn.device, dtype=xn.dtype)
+                G = (torch.sigmoid(t * s + b) - hedef) / B     # dL/dlogit = (sigma - y01)/B
+                dx[k * p:(k + 1) * p] += t * (G @ yj)          # dL/dx_i = t sum_j G_ij y_j
+                dy[j * p:(j + 1) * p] += t * (G.T @ xk)        # dL/dy_j = t sum_i G_ij x_i
+                dt_us += t * (G * s).sum()                      # dL/dt' = t sum G_ij s_ij
+                db += G.sum()                                   # dL/db = sum G_ij
+        return g * dx, g * dy, g * dt_us, g * db, None</code></pre>
+  <h3>Merkezi sonlu fark</h3>
+<pre><code>def sayisal_gradyan(f, girdiler, h=1e-6):
+    """Merkezi sonlu fark: (f(θ+h) - f(θ-h)) / 2h, her eleman için."""
+    sonuc = []
+    for g in girdiler:
+        gr = torch.zeros_like(g)
+        duz = g.data.view(-1)
+        for i in range(duz.numel()):
+            eski = duz[i].item()
+            duz[i] = eski + h
+            fa = f().item()
+            duz[i] = eski - h
+            fe = f().item()
+            duz[i] = eski
+            gr.view(-1)[i] = (fa - fe) / (2 * h)
+        sonuc.append(gr)
+    return sonuc</code></pre>
+  <p>Çıktı (<code>kod/cikti/0028_cikti.txt</code>, son çalıştırma):</p>
+<pre class="cikti">Python 3.12.10, torch 2.15.0+cu132, aygıt NVIDIA GeForce RTX 5070 Ti
+
+=== 1. Elle örnek: B = 3, d = 2 ===
+S = X Y^T =
+ [[0.8  0.   0.6 ]
+ [0.6  1.   0.8 ]
+ [0.96 0.8  1.  ]]
+satır softmax P =
+ [[0.5341 0.1078 0.358 ]
+ [0.212  0.4718 0.3162]
+ [0.3559 0.2585 0.3856]]
+sütun softmax Q =
+ [[0.3281 0.075  0.212 ]
+ [0.22   0.5538 0.3162]
+ [0.4519 0.3712 0.4718]]
+satır kayıpları  -ln P_ii = [0.6271 0.7513 0.953 ]  ortalama 0.7771
+sütun kayıpları  -ln Q_ii = [1.1143 0.5909 0.7513]  ortalama 0.8188
+CLIP kaybı (elle) = 0.7980; clip_kaybi = 0.7980; ln 3 = 1.0986
+elle CLIP ile clip_kaybi farkı: 0.00e+00 (eşik 1e-12) GEÇTİ
+dL/dlogit = (P - I + Q - I)/(2B) =
+ [[-0.1896  0.0305  0.095 ]
+ [ 0.072  -0.1624  0.1054]
+ [ 0.1346  0.105  -0.1904]]
+dL/dt' = t sum G*S = -0.2136
+SigLIP logit = 10.0 S + (-7.0) =
+ [[ 1.  -7.  -1. ]
+ [-1.   3.   1. ]
+ [ 2.6  1.   3. ]]
+L_ij = -ln sigma(z_ij logit_ij) =
+ [[3.1330e-01 9.0000e-04 3.1330e-01]
+ [3.1330e-01 4.8600e-02 1.3133e+00]
+ [2.6716e+00 1.3133e+00 4.8600e-02]]
+SigLIP kaybı (elle) = 2.1120; siglip_kaybi = 2.1120
+elle SigLIP ile siglip_kaybi farkı: 8.88e-16 (eşik 1e-12) GEÇTİ
+
+=== 2. Gradyan: türetilen formül, autograd ve sonlu fark (float64) ===
+CLIP: elle türetilen gradyan - autograd: 2.78e-16 (eşik 1e-12) GEÇTİ
+CLIP: sonlu fark - autograd: 2.04e-09 (eşik 1e-08) GEÇTİ
+SigLIP: elle türetilen gradyan - autograd: 1.67e-16 (eşik 1e-12) GEÇTİ
+SigLIP: sonlu fark - autograd: 1.91e-09 (eşik 1e-08) GEÇTİ
+torch.autograd.gradcheck (iki kayıp): True
+
+=== 3. Rastgele başlangıçta kayıp = ln B; logit ölçeğinin alt sınırı ===
+B =     32: S hepsi eşitken CLIP kaybı = 3.4657, ln B = 3.4657
+B =   1024: S hepsi eşitken CLIP kaybı = 6.9315, ln B = 6.9315
+B =   4096: S hepsi eşitken CLIP kaybı = 8.3178, ln B = 8.3178
+B = 32768, t =   1.000: satır kaybının alt sınırı ln(1 + (B-1) e^(-2t)) = 8.397e+00
+B = 32768, t =  14.286: satır kaybının alt sınırı ln(1 + (B-1) e^(-2t)) = 1.279e-08
+B = 32768, t = 100.000: satır kaybının alt sınırı ln(1 + (B-1) e^(-2t)) = 4.535e-83
+köşegen her satırın en büyüğü mü: True, her sütunun: True
+adım   0: t =  14.286, kayıp = 0.00109, dL/dt' = -0.00934
+adım  50: t =  28.106, kayıp = 0.00000, dL/dt' = -0.00001
+adım 100: t =  28.831, kayıp = 0.00000, dL/dt' = -0.00001
+adım 200: t =  29.907, kayıp = 0.00000, dL/dt' = -0.00001
+adım 300: t =  30.872, kayıp = 0.00000, dL/dt' = -0.00000
+
+=== 4. SigLIP sapması: başlangıç kaybı ve dL/db (S = 0 varsayımı, t = 10) ===
+B =    16, b =   0.0: kayıp =      11.0904, dL/db =      +7.0000
+B =    16, b = -10.0: kayıp =      10.0007, dL/db =      -0.9993
+         en iyi sabit b* = -ln(B-1) = -2.7081
+B =  1024, b =   0.0: kayıp =     709.7827, dL/db =    +511.0000
+B =  1024, b = -10.0: kayıp =      10.0465, dL/db =      -0.9535
+         en iyi sabit b* = -ln(B-1) = -6.9305
+B = 16384, b =   0.0: kayıp =   11356.5234, dL/db =   +8191.0000
+B = 16384, b = -10.0: kayıp =      10.7438, dL/db =      -0.2562
+         en iyi sabit b* = -ln(B-1) = -9.7040
+rastgele gömme, B = 1024, d = 512, t = 10: ızgarada en iyi b = -7.05, dL/db = 0 kökü = -7.028, S = 0 kuramı -ln(B-1) = -6.930
+S dağılımı kökü -0.098 kaydırır (t·std(S) = 0.442)
+|b_ızgara - b_kök|: 2.20e-02 (eşik 3e-02) GEÇTİ
+
+=== 5. Parçalı sigmoid kaybı ile tam kaybın eşitliği ===
+float64, B = 24, parça p = 4 (D = 6): tam = 10.2972352195, parçalı = 10.2972352195
+  |kayıp farkı| / kayıp: 0.00e+00 (eşik 1e-12) GEÇTİ
+  en büyük gradyan farkı / en büyük gradyan: 6.29e-16 (eşik 1e-11) GEÇTİ
+float32, B = 1024, parça p = 128 (D = 8): tam = 10.0746173859, parçalı = 10.0746173859
+  |kayıp farkı| / kayıp: 0.00e+00 (eşik 1e-05) GEÇTİ
+  en büyük gradyan farkı / en büyük gradyan: 5.68e-07 (eşik 1e-04) GEÇTİ
+parçalı kaybın elle yazılan geri geçişi, gradcheck: True
+
+=== 6. Dağıtık eğitim: cihaz başına iletişim ve logit belleği (hesap) ===
+B = 32768, d = 512, D = 256 cihaz, cihaz başına b = 128
+CLIP   : alınan gömme = 2(D-1)bd·2 bayt = 66,846,720 B; logit bloğu b×B·4 = 16,777,216 B
+SigLIP : alınan gömme =  (D-1)bd·2 bayt = 33,423,360 B; logit bloğu b×b·4 = 65,536 B
+Tek cihazda tam B×B fp32 matris: 4,294,967,296 B
+
+=== 7. Bellek ve süre (fp32, d = 512, ileri + geri, GPU) ===
+    B |  CLIP MB     ms | SigLIP MB     ms | parçalı MB     ms
+   32 |    32.26  2.136 |     32.26  2.578 |      32.33  3.386
+   64 |    32.52  3.046 |     32.52  2.553 |      32.68  2.881
+  128 |    33.07  2.905 |     33.07  3.184 |      33.44  2.774
+  256 |    34.26  2.367 |     34.26  2.450 |      34.44  7.636
+  512 |    37.01  1.875 |     37.01  2.396 |      36.45 19.138
+ 1024 |    44.02  1.868 |     44.02  2.489 |      40.46 53.788
+ 2048 |    88.05  2.299 |     88.03  2.389 |      48.47 236.444
+ 4096 |   336.10  7.687 |    336.06  6.663 |      64.50 815.662
+CLIP ek belleği, B 1024 -&gt; 4096 (4 kat): 7.64 kat (B² için 16)
+tepe GPU belleği (bütün betik): 0.439 GB</pre>
+  <p>Okuma:</p>
+  <ul>
+    <li>Bölüm 4: \(S = 0\) için en iyi sabit sapma tam olarak \(-\ln(B-1)\)'dir. Rastgele gömmede \(S\) sıfırın etrafında yayılır (\(t\cdot\mathrm{std}(S) = 0{,}442\)). \(\sigma\) negatif \(b\)'de konvekstir, bu yüzden \(E[\sigma(tS+b)] \gt \sigma(b)\) olur ve en iyi \(b\) \(-\ln(B-1) = -6{,}93\)'ten aşağı kayar: \(dL/db = 0\) kökü \(-7{,}03\), ızgara \(-7{,}05\). Kod ızgarayı bu kökle karşılaştırır (fark \(0{,}022\), ızgara adımının yarısından küçük); \(-\ln(B-1)\) ile değil.</li>
+    <li>Bölüm 7: \(B\) 1024'ten 4096'ya çıkınca CLIP'in ek belleği 7,64 kat artar (\(B^2\) için 16). Küçük \(B\)'de sabit bir taban (yaklaşık 32 MB) baskındır; eğri büyük \(B\)'de \(B^2\)'ye yaklaşır. \(B = 4096\): CLIP 336 MB, parçalı SigLIP 64,5 MB. Parçalı hesap tek GPU'da yavaştır (815 ms).</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0028_bellek_sure.png" alt="CLIP, SigLIP ve parçalı SigLIP kayıplarının batch boyutuna göre ek belleği ve süresi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Sol: kayıp hesabının ek belleği (log-log). Noktalı çizgi \(B^2\) eğimi. CLIP ve tam SigLIP \(B^2\) ile büyür; parçalı SigLIP \(p = 128\) blokla sınırlı kalır. Sağ: ileri + geri süre. Küçük \(B\)'de süre çekirdek başlatma maliyetidir; parçalı hesabın Python döngüsü \(D^2\) blok başlattığı için tek GPU'da yavaştır. Kazancı dağıtık eğitimde, belleğin sınır olduğu yerdedir.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Normalize etmeyi unutmak</span>Belirti: kayıp hızla düşer ama sıfır atış doğruluğu düşük kalır; logitler binlere çıkar, fp16'da taşar. Neden: model normları büyüterek kaybı düşürür (Bölüm 1). Düzeltme: iki gömmeyi de <code>F.normalize</code> ile birim küreye koy; ölçeği yalnız \(t\) taşısın.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: \(t\)'yi doğrudan ya da sınırsız öğrenmek</span>Belirti: \(t\) negatif olur ya da yüzlerce, binlerce olur; kayıp sıçrar. Neden: \(t\) log-parametresiz eğitilir ya da kırpılmaz; doğru sıralanmış batch'te \(\partial L/\partial t' \lt 0\) olduğundan \(t\) durmadan büyür (Bölüm 4). Düzeltme: \(t = e^{t'}\), her adımdan sonra <code>t'.clamp_(max=math.log(100))</code>. Ağırlık sönümünü \(t'\)'ye ve SigLIP'in \(b\)'sine uygulama.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Dağıtık eğitimde yalnız yerel negatifleri kullanmak</span>Belirti: 256 cihazda batch 32 k sanılır ama model 128'lik batch gibi öğrenir; \(\ln B\) tavanı \(\ln 128 = 4{,}85\)'tir. Neden: gömmeler all-gather ile toplanmaz; her cihaz kendi \(p\times p\) matrisinde softmax alır. Ya da toplanır ama gradyansız toplanır; uzak gömmelere gradyan dönmez. Düzeltme: gradyanlı all-gather (ya da SigLIP'in halka kaydırması) ve kaybın küresel \(B\) ile normalleştirilmesi.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: SigLIP sapmasının işaretini ya da başlangıcını karıştırmak</span>Belirti: ilk yüzlerce adımda kayıp çok yüksek, gradyanlar büyük; sonuç birkaç puan kötü. Neden: \(b = 0\) ile başlamak (\(dL/db = B/2 - 1\)) ya da makale denklemindeki \(-b\) biçimini Algoritma 1'in \(+b\) başlangıcıyla birleştirmek (\(b = -10\) logitleri \(+10\) kaydırır). Düzeltme: \(\ell = t\,x^\top y + b\), \(b = -10\), \(t' = \ln 10\).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: SigLIP kaybını \(B^2\) ile bölmek</span>Belirti: aynı öğrenme oranıyla eğitim çok yavaş; batch büyüdükçe daha da yavaşlar. Neden: ortalama \(B^2\) hücre üzerinden alınınca gradyan \(B\) kat küçülür. Düzeltme: Algoritma 1'deki gibi toplamı \(B\)'ye böl. Ölçüt değiştirildiyse öğrenme oranını ona göre ayarla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Etiketleri yerel indisle kurmak</span>Belirti: dağıtık CLIP'te kayıp \(\ln B\) civarında takılır. Neden: cihaz \(k\)'de yerel görüntü \(i\)'nin doğru metni toplanmış matriste \(i\) değil \(kp + i\). sütundadır. Düzeltme: <code>etiket = arange(p) + rank * p</code>.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Eğitilmemiş bir CLIP modelinde bütün benzerlikler eşittir. \(B = 4096\) iken başlangıç kaybı kaçtır?</p>
+    <button>0</button>
+    <button>\(\ln 2 = 0{,}693\)</button>
+    <button>\(\ln 4096 = 8{,}318\)</button>
+    <button>\(4096\ln 2 = 2839\)</button>
+    <p class="aciklama">Doğru: her satırda ve sütunda \(P_{ii} = 1/B\); \(-\ln(1/B) = \ln B\). \(B\ln 2\), sapması 0 olan SigLIP'in başlangıç kaybıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. CLIP'te logit ölçeği neden 100'de kırpılır?</p>
+    <button>Eşler doğru sıralandığında \(\partial L/\partial t' \lt 0\) olur; \(t\) sınırsız büyür ve eğitim kararsızlaşır</button>
+    <button>\(t \gt 100\) olunca kayıp negatif olur</button>
+    <button>\(t \gt 100\) olunca kosinüs benzerliği 1'i geçer</button>
+    <button>\(t\) ağırlık sönümüyle küçülmesin diye</button>
+    <p class="aciklama">Doğru: \(\partial(-\ln P_{ii})/\partial t = \sum_k P_{ik}(s_{ik} - s_{ii}) \le 0\). Kayıp hep \(\ge 0\)'dır; kosinüs \(t\)'den bağımsızdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. SigLIP'te \(s_{ij} = 0\) varsayımıyla en iyi sabit sapma \(b^*\) nedir? \(B = 16\,384\) için değeri yaklaşık kaçtır?</p>
+    <button>\(b^* = 0\)</button>
+    <button>\(b^* = -\ln 2\), yaklaşık \(-0{,}69\)</button>
+    <button>\(b^* = -B\), yaklaşık \(-16\,384\)</button>
+    <button>\(b^* = -\ln(B-1)\), yaklaşık \(-9{,}70\)</button>
+    <p class="aciklama">Doğru: \(dL/db = B\sigma(b) - 1 = 0 \Rightarrow \sigma(b) = 1/B \Rightarrow b = -\ln(B-1)\). Makalenin \(-10\) başlangıcı bu önselin yakınıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. \(D\) cihaz, cihaz başına \(p\) çift. Bir adımın kayıp hesabında cihaz başına logit belleği CLIP'te ve parçalı SigLIP'te nasıl ölçeklenir?</p>
+    <button>İkisi de \(B^2\)</button>
+    <button>CLIP \(p\times B\), SigLIP \(p\times p\)</button>
+    <button>CLIP \(p\times p\), SigLIP \(p\times B\)</button>
+    <button>İkisi de \(p\times p\)</button>
+    <p class="aciklama">Doğru: softmax yerel satırların bütün \(B\) sütununu ister. Sigmoid'de bir anda yalnız yerel görüntüler × komşunun metin bloğu durur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Kontrastif eğitilmiş bir model "köpek kedinin üstünde" ile "kedi köpeğin üstünde"yi neden zor ayırt eder?</p>
+    <button>Metin kodlayıcı maskeli öz-dikkat kullanır, sırayı göremez</button>
+    <button>L2 normalizasyon sıra bilgisini siler</button>
+    <button>Rastgele batch'te böyle iki altyazı nadiren birlikte negatif olur; sırayı kodlamak kaybı düşürmez</button>
+    <button>Sigmoid kaybı çiftleri bağımsız puanlar</button>
+    <p class="aciklama">Doğru: kayıp yalnız batch'teki adayları ayırmayı ödüllendirir; sözcük kümesi bu iş için çoğu zaman yeter. Maskeli dikkat sırayı görür; normalizasyon yalnız uzunluğu atar; sorun softmax'ta da vardır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>\(B = 2\) için kapalı biçim.</strong> \(B = 2\), \(\Delta_1 = s_{11} - s_{12}\). Satır 1'in kaybını \(t\) ve \(\Delta_1\) cinsinden yaz. \(t = 14{,}29\) ve \(\Delta_1 = 0{,}2\) için hesapla. \(t = 100\) için ne olur?
+      <details><summary>Cevap</summary><p>\(-\ln P_{11} = \ln(1 + e^{-t\Delta_1})\) (Önerme 1'in ilk adımı, tek negatifle). \(t\Delta_1 = 2{,}858\): \(\ln(1 + 0{,}0574) = 0{,}0558\). \(t = 100\): \(\ln(1 + e^{-20}) = 2{,}06\times10^{-9}\). Kayıp ikili lojistik kayıptır: \(B = 2\)'de softmax ve sigmoid aynı biçime yaklaşır (sapma hariç).</p></details></li>
+    <li><strong>32 k batch için sapma.</strong> \(B = 32\,768\). \(b^*\)'ı ve \(L(b^*)\)'ı hesapla. \(b = -10\)'daki \(dL/db\) nedir? İşareti ne söyler?
+      <details><summary>Cevap</summary><p>\(b^* = -\ln 32\,767 = -10{,}397\). \(L(b^*) = \ln 32\,768 + 32\,767\ln\tfrac{32768}{32767} = 10{,}397 + 1{,}000 = 11{,}397\). \(dL/db = 32\,768\cdot\sigma(-10) - 1 = 32\,768\cdot4{,}540\times10^{-5} - 1 = 0{,}488\). Pozitif: gradyan inişi \(b\)'yi biraz azaltır, \(-10{,}4\)'e doğru. Düzeltme küçüktür; aşırı düzeltme yoktur.</p></details></li>
+    <li><strong>Parçalı CLIP.</strong> <code>SigmoidParcali</code>'yi örnek alarak CLIP kaybını \(p\times p\) bloklarla hesaplayan bir fonksiyon yaz. İpucu: her satır ve her sütun için çalışan maksimum \(m\) ve toplam \(c\) tut; yeni blokta \(m' = \max(m, \max\text{blok})\), \(c' = c\,e^{m - m'} + \sum e^{\ell - m'}\). Sonuç <code>clip_kaybi</code> ile \(10^{-12}\) içinde eşit olmalı.
+      <details><summary>Cevap</summary><p>Satır \(i\) için \(\mathrm{lse}_i = m_i + \ln c_i\); sütun için aynısı. \(L = \tfrac{1}{2B}\sum_i(2\cdot(-\ell_{ii}) + \mathrm{lse}^{\text{satır}}_i + \mathrm{lse}^{\text{sütun}}_i)\). Bellek \(p^2 + 4B\) sayı. Ama dağıtıkta satır istatistiği için her cihaz yine bütün metinleri görmelidir; sütun istatistikleri de cihazlar arasında birleştirilmelidir. Sigmoid'de bu ikinci iletişim yoktur. Ders 0014'teki çevrimiçi softmax aynı hiledir.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "CLIP'ten SigLIP'e: bir softmax'ı silmek neden 32 k batch kazandırır?". Üç şekil: (1) Şekil 1'deki satır/sütun ve hücre görünümü, (2) Şekil 2'deki sapma eğrisi ve \(-\ln(B-1)\), (3) Şekil 4'teki bellek eğimleri.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2103.00020">Radford ve ark. — Learning Transferable Visual Models From Natural Language Supervision (CLIP, 2021)</a>. §2.3: kontrastif hedef, \(N\times N\) eşleşme, simetrik çapraz entropi, doğrusal izdüşüm, log-parametreli sıcaklık; Şekil 2: sözcük torbası ve kontrastif verim; Şekil 3: sözde kod; §2.4: kodlayıcılar ([EOS] token'ı, 49 152 sözlük, 76 token); §2.5: \(\tau\) başlangıcı 0,07, 100'de kırpma, 32 768 batch, parçalı benzerlik hesabı; §3.1.2: sıfır atış sınıflandırıcı; §3.1.5 ve §6: sayma ve diğer sınırlar; Ek F: hiperparametre tablosu.</li>
+    <li><a href="https://arxiv.org/abs/2303.15343">Zhai ve ark. — Sigmoid Loss for Language Image Pre-Training (SigLIP, 2023)</a>. §3.1: softmax kaybı; §3.2: sigmoid kaybı, \(t' = \ln10\), \(b = -10\); Algoritma 1; §3.3 ve Şekil 1: parçalı hesap; §4.1-4.2 ve Şekil 2: batch boyutu karşılaştırması; §4.8 ve Şekil 6: negatif oranı; §4.9 ve Tablo 4: sapma ve sıcaklık başlangıcı.</li>
+  </ul>
+  <p>Adla anılanlar (kaynak listesinde değil): SigLIP 2 (Tschannen ve ark. 2025); Yuksekgonul ve ark. 2023 (sözcük torbası davranışı).</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 28, şu adımı anlamadım". Gradyanları kâğıtta bir kez kendin türet.</p>
+</section>
+
+<nav class="alt">
+  <a href="0027-proje-rag-ve-arac-cagiran-ajan.html">← Proje: RAG ve araç çağıran ajan</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0029-blip2-ve-q-former.html">BLIP-2: Q-Former ile görüntüyü dil modeline bağlamak →</a>
+</nav>
+
+</main>
+</body>
+</html>
