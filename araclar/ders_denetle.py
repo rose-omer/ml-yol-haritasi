@@ -72,6 +72,11 @@ def denetle(asama: int, no: str) -> list[str]:
         uyarilar.append("kod dosyası yok (kod/NNNN_*.py)")
     kod_bolum = re.search(r'<section id="kod">(.*?)</section>', h, re.S)
     kod_html = kod_bolum.group(1) if kod_bolum else ""
+    if kod_bolum and "<pre" not in kod_html:
+        hatalar.append("kod bölümünde hiç <pre> bloğu yok")
+    yer = re.findall(r"<!--\s*[A-ZÇĞİÖŞÜ_-]{3,}\s*-->|@@[A-Z_0-9]+@@", h)
+    if yer:
+        hatalar.append(f"doldurulmamış yer tutucu: {sorted(set(yer))}")
     for i, blok in enumerate(re.findall(r"<pre>\s*<code[^>]*>(.*?)</code>\s*</pre>", kod_html, re.S), 1):
         satirlar = [l.strip() for l in metin(blok).split("\n") if l.strip()]
         if not satirlar or not kod_metni:
