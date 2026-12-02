@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 14 — Tespit değerlendirmesi: IoU, NMS, mAP</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0013-dino-dinov2-dinov3.html">← Öz-damıtma: DINO, DINOv2, DINOv3</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0015-faster-rcnn-iki-asamali-tespit.html">İki aşamalı tespit: Faster R-CNN →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 14 / 41</p>
+  <h1>Tespit değerlendirmesi: IoU, NMS, mAP</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> kutu gösterimleri (xyxy, xywh, cxcywh) arasında dönüştürür ve IoU'yu vektörleştirilmiş yazarsın; GIoU, DIoU ve CIoU'yu türetir, hangisinin hangi durumda gradyan verdiğini sayıyla gösterirsin; açgözlü NMS'in çıktısının neyi garanti ettiğini ispatlar, sınıf bazlı NMS'i ve Soft-NMS'i yazarsın; tespitleri TP/FP olarak eşler, sınıf başına PR eğrisini ve 101 noktalı AP'yi elle hesaplar, mAP@0,5 ile mAP@0,5:0,95'i ve küçük/orta/büyük AP'yi ayırt edersin; <code>maxDets</code>, crowd ve yok sayılan bölgelerin sonucu nasıl değiştirdiğini ölçer, kendi değerlendiricinin <code>pycocotools</code> ile birebir aynı sayıyı verdiğini kanıtlarsın; videoda kare bazlı değerlendirmeyi ve güven eşiği seçimini yaparsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="../../asama-2/lessons/0010-siniflandirma-metrikleri.html">Aşama 2, Ders 0010</a>): Bir sınıflandırıcı 10 pozitifin 6'sını yakalıyor ve 8 örneğe "pozitif" diyor. Kesinlik (precision) ve duyarlılık (recall) nedir?</summary>
+  <p>TP = 6. Duyarlılık \(\mathrm{TP}/(\mathrm{TP}+\mathrm{FN}) = 6/10 = 0{,}6\). "Pozitif" denen 8 örneğin 6'sı doğru: kesinlik \(\mathrm{TP}/(\mathrm{TP}+\mathrm{FP}) = 6/8 = 0{,}75\). Tespitte "örnek" bir tahmin edilen kutudur; "pozitif" bir gerçek nesnedir. Bu derste tek fark, TP ile FP'nin bir kutu eşleme kuralıyla belirlenmesidir (Bölüm 5).</p></details>
+  <details><summary>Soru 2 (Aşama 2, Ders 0010): Skorları büyükten küçüğe sıralayıp eşiği düşürürken duyarlılık hangi yönde, kesinlik hangi yönde hareket eder? PR eğrisi neden testere dişlidir?</summary>
+  <p>Eşik düşünce yakalanan pozitif sayısı hiç azalmaz: duyarlılık azalmayan bir dizidir. Kesinlik hem artıp hem azalabilir: yeni bir TP kesinliği yukarı, yeni bir FP aşağı çeker. Bu yüzden eğri testere dişlidir. AP'yi hesaplamadan önce testere dişini "sağdan en büyük" zarfıyla düzleştiririz (Bölüm 6).</p></details>
+  <details><summary>Soru 3 (Aşama 2, Ders 0010): Karar eşiği sabitken F1 neyin harmonik ortalamasıdır? Eşiği değiştirmeden iki modeli F1 ile karşılaştırmak neden eksiktir?</summary>
+  <p>\(F_1 = 2PR/(P+R)\): kesinlik ile duyarlılığın harmonik ortalaması. Tek bir eşikteki tek bir noktadır. İki model aynı eşikte farklı işletim noktalarında olabilir; AP bütün eşikleri tek sayıda toplar. Video uygulamasında ise tam tersi gerekir: tek bir eşik seçilmelidir (Bölüm 11).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Sınıflandırmada doğru ya da yanlış vardır. Tespitte bir tahmin üç şey birlikte söyler: sınıf, kutu ve skor. "Bu tahmin doğru mu?" sorusu bir <em>eşleme kuralı</em> gerektirir: hangi gerçek kutuya, hangi örtüşme ölçüsüyle, kaç eşikte bakılır? Bu derste kural, ölçü ve toplama adım adım kurulur. Sonuç, COCO'nun mAP'sidir (<code>pycocotools</code>); kodda aynı sayıyı sıfırdan üretiriz.</p>
+  <p>Mühendis için dört neden var:</p>
+  <ul>
+    <li><strong>Her tespit makalesinin tablosu bu sayıdır.</strong> "AP", "AP<sub>50</sub>", "AP<sub>S</sub>" ne demek, hangi ayarla hesaplandığı bilinmeden iki model karşılaştırılamaz. Aynı ağırlıkla yalnız NMS eşiği ya da güven eşiği değişince AP birkaç puan oynar (Bölüm 12).</li>
+    <li><strong>Kayıp ve değerlendirme aynı ölçüyü paylaşır.</strong> IoU ailesi (GIoU, DIoU, CIoU) hem kayıp olarak eğitimde hem değerlendirmede kullanılır. DETR'in kutu kaybı GIoU'dur (DETR §3.1, ek denklem 9-10).</li>
+    <li><strong>NMS bir hiperparametre ve bir gecikme kaynağıdır.</strong> RT-DETR makalesi NMS'in hem çıkarımı yavaşlattığını hem de kararsız hiperparametre getirdiğini yazar (RT-DETR §1). Ders 0016'daki "NMS'siz" başlıkların ne kazandığını bu dersten sonra sayıyla görürsün.</li>
+    <li><strong>Üretim kararı AP'den çıkmaz.</strong> Videoda tek bir güven eşiği seçilir; AP bütün eşikleri ortalar. Eşiği PR eğrisinden nasıl seçeceğini ve kare bazlı değerlendirmenin neyi gizlediğini bu derste ölçeriz (Bölüm 11).</li>
+  </ul>
+  <p>Ders 0015 ve 0016 bu dersin değerlendiricisini içe aktarır (<code>coco_degerlendir</code>); Ders 0017 sınıf başına AP'yi kullanır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>IoU: iki kutunun örtüşme oranı.</strong> Kesişim alanını birleşim alanına böl. Aynı kutular için 1, ayrık kutular için 0. Ölçek değişmezdir: iki kutuyu birlikte büyütünce oran aynı kalır. Bu yüzden "doğru yerde mi?" sorusunun standart cevabıdır. Ama 1 piksellik kayma küçük kutuda büyük, büyük kutuda küçük IoU kaybettirir: \(10\times10\)'luk kutu 1 piksel kayınca IoU 0,818 olur; \(100\times100\)'lük kutuda 0,980 (Bölüm 2).</p>
+  <p><strong>NMS: kalabalıktan temsilci seç.</strong> Dedektör aynı nesne için onlarca kutu üretir. Skoru en yüksek kutuyu tut; onunla çok örtüşenleri at; kalanlarla tekrarla. "Çok örtüşen" bir eşik (ör. 0,7) ile tanımlanır. Eşik düşükse yan yana duran iki gerçek nesneden biri silinir; yüksekse aynı nesne için çift kutu kalır ve FP olur.</p>
+  <p><strong>AP: sıralamanın kalitesi.</strong> Bütün tespitleri skora göre diz. Sıranın başından başlayıp aşağı inerken her tespitin TP mi FP mi olduğuna bak. İyi dedektörde TP'ler sıranın başında toplanır. Kesinlik-duyarlılık eğrisinin altında kalan alan AP'dir. AP skorların kendisine değil yalnız sırasına bakar. COCO bunu 10 farklı IoU eşiğinde hesaplayıp ortalar: mAP@[0,5:0,95].</p>
+<figure>
+<svg viewBox="0 0 660 290" role="img" aria-label="Iki kutu, kesişim, kapsayan kutu ve merkezler arası uzaklık">
+<defs><marker id="ok14a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ok" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<rect x="60" y="30" width="320" height="200" fill="none" stroke="currentColor" stroke-dasharray="5 4" opacity="0.55"/>
+<text class="kucuk soluk" x="64" y="246">C: kapsayan kutu (0, 0, 8, 5), alan 40</text>
+<rect class="zemin3" x="100" y="70" width="80" height="120" fill-opacity="0.55"/>
+<rect class="s1" x="60" y="30" width="160" height="160"/>
+<rect class="s2" x="140" y="70" width="240" height="160"/>
+<text class="kucuk" x="66" y="46">A (0, 0, 4, 4)</text>
+<text class="kucuk" x="224" y="222">B (2, 1, 8, 5)</text>
+<text class="kucuk" x="104" y="130">A ∩ B</text>
+<text class="kucuk" x="104" y="146">6</text>
+<circle class="d1" cx="140" cy="110" r="4"/>
+<circle class="d2" cx="260" cy="150" r="4"/>
+<line class="cizgi" x1="144" y1="112" x2="256" y2="148" marker-end="url(#ok14a)"/>
+<text class="kucuk" x="170" y="118">ρ² = 10</text>
+<text x="410" y="52">|A| = 16, |B| = 24</text>
+<text x="410" y="78">|A ∩ B| = 2·3 = 6</text>
+<text x="410" y="104">|A ∪ B| = 16 + 24 − 6 = 34</text>
+<text x="410" y="136">IoU = 6/34 = 0,1765</text>
+<text x="410" y="162">GIoU = 0,1765 − (40 − 34)/40 = 0,0265</text>
+<text x="410" y="188">DIoU = 0,1765 − 10/89 = 0,0641</text>
+<text x="410" y="214">CIoU = 0,0641 − 0,0188·0,0158 = 0,0638</text>
+<text class="kucuk soluk" x="410" y="236">1 birim = 40 piksel; kod: Bölüm 2</text>
+</svg>
+<figcaption>Şekil 1. İki kutunun ölçüleri (elle örnek, Bölüm 2-3). Mavi kutu A, turuncu kutu B, yeşil bölge kesişim, kesikli çerçeve en küçük kapsayan kutu C. Ok, merkezler arası uzaklığı (ρ² = 3² + 1² = 10) gösterir. IoU yalnız kesişim ve birleşime bakar; GIoU kapsayan kutudaki boş alanı, DIoU merkez uzaklığını, CIoU ayrıca en-boy oranı farkını cezalandırır.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Gösterim: kutu \(b = (x_1, y_1, x_2, y_2)\), \(x_1 < x_2\), \(y_1 < y_2\); görüntü koordinatında \(y\) aşağı doğru artar. Kutu, \([x_1, x_2]\times[y_1, y_2]\) dikdörtgenidir (sürekli koordinat). \(|b|\) alan demektir. Kaynak notasyonu yerine tek bir gösterim: kayıp \(L\), IoU eşiği \(\tau\), NMS eşiği \(\epsilon\) (D2L §32.4.4'ün \(\epsilon\)'u), skor \(s\).</p>
+
+  <h3>1. Kutu gösterimleri ve dönüşümler</h3>
+  <p>Üç gösterim yaygındır; her kütüphane birini seçer:</p>
+  <ul>
+    <li><strong>xyxy</strong> \((x_1, y_1, x_2, y_2)\): sol üst ve sağ alt köşe. <code>torchvision.ops</code> bunu bekler.</li>
+    <li><strong>xywh</strong> \((x_1, y_1, w, h)\): sol üst köşe, genişlik, yükseklik. COCO JSON'daki <code>bbox</code> alanıdır.</li>
+    <li><strong>cxcywh</strong> \((c_x, c_y, w, h)\): merkez, genişlik, yükseklik. YOLO ve DETR bunu çıktılar; kutu kodlaması (Ders 0015) merkez ve boyut üzerinde çalışır.</li>
+  </ul>
+  <p>Dönüşümler doğrusaldır: \(w = x_2 - x_1\), \(h = y_2 - y_1\), \(c_x = (x_1 + x_2)/2\), \(c_y = (y_1 + y_2)/2\); ters yönde \(x_1 = c_x - w/2\), \(x_2 = c_x + w/2\). Her dönüşümün tersi vardır, bu yüzden gidiş-dönüş farkı yalnız kayan nokta yuvarlamasıdır (kodda \(10^{-13}\)).</p>
+  <div class="kutu uyari"><span class="etiket">Dikkat: +1 geleneği</span>Eski kodlar (ilk Faster R-CNN gerçeklemeleri, PASCAL VOC araçları) piksel sayarak genişliği \(x_2 - x_1 + 1\) yazar. <code>torchvision</code>, COCO ve bu dersin kodu sürekli koordinat kullanır: \(+1\) yok. Kodda <code>pycocotools</code> ile fark \(0{,}0\) çıktığı için bu seçim doğrulanmıştır. Bir model ya da veri \(+1\) ile hazırlanmışsa küçük kutuda IoU kayar: \(8\times8\)'lik kutu \(9\times9\) olur.</div>
+
+  <h3>2. IoU: tanım, türetme, özellikler</h3>
+  <p><strong>Tanım.</strong> \(A\) ve \(B\) iki kutu olsun:</p>
+  \[
+  \mathrm{IoU}(A, B) = \frac{|A\cap B|}{|A\cup B|}, \qquad |A\cup B| = |A| + |B| - |A\cap B|.
+  \]
+  <p>İkinci eşitlik dahil etme-hariç tutma ilkesidir: \(|A|+|B|\) kesişimi iki kez sayar; bir kez çıkarılır. Bu oran küme benzerliğinin klasik ölçüsüdür (Jaccard); tespit literatüründe adı IoU'dur (D2L §32.4.2).</p>
+  <p><strong>Kesişimin türetilmesi.</strong> Eksen hizalı bir kutu iki aralığın kartezyen çarpımıdır: \(A = [a_1, a_2]\times[a_3, a_4]\). İki kutunun kesişimi, aralıkların ayrı ayrı kesişiminin çarpımıdır. İki aralığın \([p_1, p_2]\cap[q_1, q_2]\) kesişimi \([\max(p_1, q_1),\ \min(p_2, q_2)]\)'dir; \(\max(p_1, q_1) > \min(p_2, q_2)\) ise boştur. Bu yüzden</p>
+  \[
+  w_\cap = \max\!\big(0,\ \min(x_2^A, x_2^B) - \max(x_1^A, x_1^B)\big), \quad
+  h_\cap = \max\!\big(0,\ \min(y_2^A, y_2^B) - \max(y_1^A, y_1^B)\big), \quad |A\cap B| = w_\cap h_\cap.
+  \]
+  <p>Kodda <code>.clamp(min=0)</code> bu \(\max(0,\cdot)\)'dur. Unutulursa ayrık kutular için iki negatif sayı çarpılır ve kesişim <em>pozitif</em> çıkar: IoU'su yüksek hayalet çiftler doğar (Hata 1).</p>
+  <p><strong>Özellikler.</strong></p>
+  <ol>
+    <li>\(0\le\mathrm{IoU}\le1\): kesişim birleşimin parçasıdır. \(\mathrm{IoU}=1\) ancak \(A=B\) iken.</li>
+    <li>Simetri: \(\mathrm{IoU}(A,B)=\mathrm{IoU}(B,A)\).</li>
+    <li><strong>Ölçek ve öteleme değişmezliği.</strong> Her koordinatı \(x\to s_x x + t_x\), \(y\to s_y y + t_y\) dönüştür (\(s_x, s_y > 0\)). Her alan aynı \(s_x s_y\) ile çarpılır; oran değişmez. Bu özellik IoU'yu ℓ1 kutu kaybından ayırır: iki kutuyu \(s\) kat büyütünce \(\|b - \hat b\|_1\) da \(s\) kat büyür. DETR makalesi bu yüzden ℓ1'in "küçük ve büyük kutularda göreli hata benzer olsa bile farklı ölçekte" olduğunu yazar ve ölçek değişmez GIoU kaybını ekler (DETR §3.1, "Bounding box loss").</li>
+    <li><strong>Kayma duyarlılığı.</strong> \(w\times h\) kutuyu yatay \(\delta\) kaydır (\(0\le\delta\le w\), düşey kayma yok). Kesişim \((w-\delta)h\), birleşim \((w+\delta)h\): \(\mathrm{IoU}=(w-\delta)/(w+\delta)\). \(\mathrm{IoU}\ge\tau\) için \(\delta\le w(1-\tau)/(1+\tau)\) gerekir. \(\tau = 0{,}5\): \(\delta\le w/3\). \(\tau=0{,}75\): \(\delta\le w/7\). \(\tau=0{,}95\): \(\delta\le w/39\). \(8\)-piksel genişliğinde bir nesne için \(\tau = 0{,}75\)'te izin verilen kayma \(8/7 = 1{,}14\) pikseldir: aynı hata payı küçük nesnede çok daha sert bir sınavdır. COCO'nun küçük nesne AP'sinin düşük olmasının bir nedeni budur (Bölüm 12).</li>
+    <li><strong>Ayrık kutuda gradyan sıfır.</strong> \(A\cap B=\emptyset\) ise \(w_\cap\) ya da \(h_\cap\) sıfıra kırpılır; \(\max(0,\cdot)\)'in negatif tarafta türevi 0'dır. Kayıp \(L = 1-\mathrm{IoU} = 1\) sabit kalır ve koordinatlara göre türevi 0'dır. Ağ "kutuyu hangi yöne kaydırayım" bilgisini alamaz. GIoU'nun çıkış noktası budur (Bölüm 3).</li>
+  </ol>
+  <p><strong>Vektörleştirme.</strong> \(N\) tahmin ve \(M\) gerçek kutu için \(N\times M\) matris gerekir. Yayınlama (broadcasting) ile: sol üst köşe <code>torch.max(a[:, None, :2], b[None, :, :2])</code> (şekil \(N\times M\times2\)), sağ alt köşe <code>torch.min(a[:, None, 2:], b[None, :, 2:])</code>; fark kırpılır, iki bileşen çarpılır. Alanlar \(|A|\) şekil \((N,1)\), \(|B|\) şekil \((1,M)\) olarak toplanır. Bellek ve hesap \(O(NM)\); \(N = 8400\) çapa ve \(M = 50\) gerçek kutuda 420 bin hücre, ucuzdur. \(N = M = 10^5\) için 10 milyar hücre: parçalara bölmek gerekir.</p>
+
+  <h3>3. GIoU, DIoU, CIoU</h3>
+  <p><strong>GIoU.</strong> \(C\), \(A\) ve \(B\)'yi içeren en küçük eksen hizalı kutu olsun. Köşeleri \(\min\) ve \(\max\) ile bulunur (kodda <code>kapsayan</code>):</p>
+  \[
+  \mathrm{GIoU}(A,B) = \mathrm{IoU}(A,B) - \frac{|C| - |A\cup B|}{|C|} = \mathrm{IoU} + \frac{|A\cup B|}{|C|} - 1.
+  \]
+  <p>DETR'in kutu kaybı \(L_{\text{iou}} = 1 - \mathrm{GIoU}\)'dur (DETR ek, denklem 10: \(1 - \frac{|b\cap\hat b|}{|b\cup\hat b|} + \frac{|B(b,\hat b)\setminus (b\cup\hat b)|}{|B(b,\hat b)|}\); \(B\) bizim \(C\)'miz). Makalenin ağırlıkları \(\lambda_{L1} = 5\), \(\lambda_{\text{iou}} = 2\) (DETR ek, eğitim ayrıntıları). Ölçüyü Rezatofighi ve ark. önermiştir; makale indirilmedi, ad ile anılır.</p>
+  <p><strong>Aralık ispatı.</strong> \(A\cup B\subseteq C\) olduğundan \(0<|A\cup B|/|C|\le1\). \(\mathrm{IoU}\in[0,1]\). Üst sınır: \(\mathrm{GIoU}\le1+1-1=1\); eşitlik \(A=B\) iken. Alt sınır: \(\mathrm{GIoU}>0+0-1=-1\). Sonuç: \(-1<\mathrm{GIoU}\le1\), kayıp \(1-\mathrm{GIoU}\in[0,2)\). Ayrıca \(\mathrm{GIoU}\le\mathrm{IoU}\) (çünkü \(|A\cup B|/|C|-1\le0\)) ve eşitlik ancak \(|C|=|A\cup B|\) iken, yani kutuların birleşimi dikdörtgen olduğunda ya da biri diğerini içerdiğinde olur.</p>
+  <p><strong>Neden ayrık kutuda gradyan verir.</strong> Ayrıkken IoU = 0 ve gradyan yalnız \(|A\cup B|/|C|\) teriminden gelir. Elle örnek: gerçek kutu \(G=[0,0,4,4]\), tahmin \([d,0,d+4,4]\), \(d>4\). Birleşim \(16+16=32\); \(C=[0,0,d+4,4]\), \(|C|=4(d+4)\). Buradan \(\mathrm{GIoU}=0+32/(4(d+4))-1=8/(d+4)-1\) ve \(L=1-\mathrm{GIoU}=2-8/(d+4)\). \(d=6\): \(L=2-0{,}8=1{,}2\); \(\mathrm{d}L/\mathrm{d}d=8/(d+4)^2=0{,}08\). Kod aynı sayıları basar (aşağıdaki tablo, \(d=6\) satırı). Türevin işareti kutunun hangi yönde kayması gerektiğini söyler: \(d\) büyüdükçe \(L\) artar, yani \(d\) küçülmelidir.</p>
+  <p><strong>GIoU'nun zayıf yeri.</strong> Bir kutu diğerinin içindeyken \(C\) dış kutudur, \(|C| = |A\cup B|\) ve \(\mathrm{GIoU}=\mathrm{IoU}\): ekstra terim sıfırdır ve merkezin nerede olduğu bilgisi yoktur. İçerideki kutu dış kutunun içinde nerede dururlarsa dursun aynı IoU'yu verir. Distance-IoU bu boşluğu merkez uzaklığıyla kapatır.</p>
+  <p><strong>DIoU.</strong> \(b\), \(b^{\text{gt}}\) merkezleri arasındaki Öklid uzaklığı \(\rho\); \(c\), \(C\)'nin köşegen uzunluğu:</p>
+  \[
+  \mathrm{DIoU} = \mathrm{IoU} - \frac{\rho^2}{c^2}, \qquad \rho^2 = (c_x - c_x^{\text{gt}})^2 + (c_y - c_y^{\text{gt}})^2, \quad c^2 = w_C^2 + h_C^2.
+  \]
+  <p>İki merkez \(C\)'nin içindedir, bu yüzden \(\rho\le c\); sıfır boyutlu kutular dışında eşitlik olmaz: \(\rho^2/c^2<1\) ve \(-1<\mathrm{DIoU}\le1\). Merkez kayması her konfigürasyonda gradyan verir. Ölçüyü Zheng ve ark. önermiştir; ad ile anılır.</p>
+  <p><strong>CIoU.</strong> DIoU'ya en-boy oranı terimi ekler:</p>
+  \[
+  v = \frac{4}{\pi^2}\Big(\arctan\frac{w^{\text{gt}}}{h^{\text{gt}}} - \arctan\frac{w}{h}\Big)^2, \quad
+  \alpha = \frac{v}{(1-\mathrm{IoU}) + v}, \quad
+  \mathrm{CIoU} = \mathrm{IoU} - \frac{\rho^2}{c^2} - \alpha v.
+  \]
+  <p>\(4/\pi^2\)'nin kaynağı: \(\arctan\)'ın iki değeri \((0,\pi/2)\) aralığındadır, farkları \((-\pi/2,\pi/2)\) içindedir, kare farkı \(<\pi^2/4\). \(4/\pi^2\) ile çarpınca \(v\in[0,1)\) olur. \(\alpha\) bir ağırlıktır: IoU küçükken (\(1-\mathrm{IoU}\) büyük) \(\alpha\) küçüktür, ağ önce örtüşmeyi büyütür; IoU yükselince oran terimi öne çıkar. Uygulamada \(\alpha\) bir sabit sayılır; gradyan \(\alpha\)'dan geçmez (<code>torchvision</code> kodunda <code>no_grad</code>; kodumuzda aynı). CIoU'yu ağırlık kutusu için eğitim recetelerinde (Ultralytics) görürsün; ad ile anılır.</p>
+  <p><strong>Elle örnek (Şekil 1).</strong> \(A=(0,0,4,4)\), \(B=(2,1,8,5)\):</p>
+  <ul>
+    <li>Kesişim: \(x\) yönünde \(\min(4,8)-\max(0,2)=4-2=2\); \(y\) yönünde \(\min(4,5)-\max(0,1)=4-1=3\); alan \(6\). Alanlar \(16\) ve \(6\cdot4=24\). Birleşim \(16+24-6=34\). \(\mathrm{IoU}=6/34=0{,}176471\).</li>
+    <li>\(C=(0,0,8,5)\), \(|C|=40\). \(\mathrm{GIoU}=0{,}176471-(40-34)/40=0{,}176471-0{,}15=0{,}026471\).</li>
+    <li>Merkezler \((2,2)\) ve \((5,3)\): \(\rho^2=9+1=10\). \(c^2=8^2+5^2=89\). \(10/89=0{,}112360\). \(\mathrm{DIoU}=0{,}176471-0{,}112360=0{,}064111\).</li>
+    <li>\(A\) için \(w/h=1\), \(\arctan 1=0{,}785398\). \(B\) için \(w/h=6/4=1{,}5\), \(\arctan1{,}5=0{,}982794\). Fark \(0{,}197396\); kare \(0{,}038965\); \(\times4/\pi^2=0{,}405285\): \(v=0{,}015792\). \(\alpha=0{,}015792/(1-0{,}176471+0{,}015792)=0{,}015792/0{,}839321=0{,}018815\). \(\alpha v=0{,}000297\). \(\mathrm{CIoU}=0{,}064111-0{,}000297=0{,}063814\).</li>
+  </ul>
+  <p>Kod bu dört sayıyı basar ve \(400\times300\) rastgele kutu çiftinde <code>torchvision.ops.box_iou</code>, <code>generalized_box_iou</code>, <code>distance_box_iou</code>, <code>complete_box_iou</code> ile farkı sıfır bulur.</p>
+  <p><strong>Kayıp ve gradyan tablosu.</strong> Gerçek kutu \([0,0,4,4]\), tahmin \([d,0,d+4,4]\), \(d\) kaydırma. \(d\in(-4,4)\) örtüşmedir; \(|d|\ge4\) ayrıktır. Sayılar kodun çıktısıdır (Bölüm 2 çıktısı):</p>
+  <table>
+    <tr><th>\(d\)</th><th>1−IoU</th><th>türev</th><th>1−GIoU</th><th>türev</th><th>1−DIoU</th><th>türev</th></tr>
+    <tr><td>−8</td><td>1,000</td><td>0,000</td><td>1,333</td><td>−0,056</td><td>1,400</td><td>−0,040</td></tr>
+    <tr><td>−4</td><td>1,000</td><td>0,000</td><td>1,000</td><td>−0,125</td><td>1,200</td><td>−0,060</td></tr>
+    <tr><td>−2</td><td>0,667</td><td>−0,222</td><td>0,667</td><td>−0,222</td><td>0,744</td><td>−0,281</td></tr>
+    <tr><td>6</td><td>1,000</td><td>0,000</td><td>1,200</td><td>+0,080</td><td>1,310</td><td>+0,050</td></tr>
+  </table>
+  <p>Okuma: IoU kaybı iki ayrık satırda tam 1,000 ve türev 0,000 (ağ kayıyor muyum, yaklaşıyor muyum bilmez). GIoU ve DIoU ayrıkken de doğru işaretli türev verir. Örtüşen bölgede (\(d=-2\)) IoU ile GIoU aynıdır: iki kutunun birleşimi bir dikdörtgendir, \(|C|=|A\cup B|\) olur (Bölüm 3, GIoU özelliği). DIoU örtüşmede de daha dik eğimlidir (merkez terimi). Aynı sayılar Şekil 2'de.</p>
+  <figure>
+  <img src="../kod/cikti/0014_iou_kayiplari.png" alt="IoU, GIoU, DIoU ve CIoU kaybının ve gradyanının kaydırmaya göre eğrileri" style="max-width:100%;height:auto">
+  <figcaption>Şekil 2. Aynı en-boy oranlı iki kutuda yatay kayma. Sol: kayıp. Sağ: dL/dd. Gri bölge örtüşmenin olmadığı kaydırmalar; IoU'nun gradyanı orada sıfırdır. CIoU eğrisi DIoU'nun üstüne biner (iki kutunun oranı aynı, \(v=0\)). Kaynak: <code>kod/0014_tespit_degerlendirme.py</code>, Bölüm 2.</figcaption>
+  </figure>
+
+  <h3>4. Maksimum olmayanı bastırma (NMS)</h3>
+  <p><strong>Neden gerekli.</strong> Çapa tabanlı ve ızgara tabanlı dedektör bir nesnenin çevresindeki onlarca konumda yüksek skorlu kutu üretir. YOLOv1 makalesi bunu şöyle söyler: büyük nesneler ya da hücre sınırındaki nesneler birden çok hücre tarafından iyi yerelleştirilebilir; NMS bu çoklu tespitleri düzeltir ve mAP'ye %2-3 ekler (YOLO §2.3). Faster R-CNN RPN önerilerinde eşiği 0,7 seçer ve görüntü başına yaklaşık 2000 öneri bırakır; makale NMS'in son doğruluğa zarar vermediğini yazar (Faster R-CNN §3.1.3).</p>
+  <p><strong>Algoritma</strong> (D2L §32.4.4). Kutuları skora göre azalan sırala; liste \(L\). Tekrarla: \(L\)'nin başındaki kutuyu \(M\) seç, çıktıya ekle; \(L\)'de \(M\) ile \(\mathrm{IoU}>\epsilon\) olan her kutuyu sil. \(L\) boşalınca dur. <code>torchvision.ops.nms</code> aynı kuralı kullanır: IoU \(\le\epsilon\) olan kalır (eşitlik silmez).</p>
+  <p><strong>Teorem (NMS çıktısı).</strong> \(K\) çıktı kümesi olsun. (a) \(K\) içindeki her kutu çiftinin IoU'su \(\le\epsilon\). (b) \(K\)'de olmayan her kutu için \(K\)'de, onunla IoU'su \(>\epsilon\) olan ve skoru ondan küçük olmayan bir kutu vardır.</p>
+  <p><em>İspat.</em> (a) \(i\), \(j\) çıktıda olsun; \(i\) önce seçilmiş olsun. \(i\) seçildiğinde \(L\)'de kalan ve IoU'su \(>\epsilon\) olan her kutu silinir. \(j\) sonra seçilebildiğine göre \(L\)'de duruyordu; yani \(\mathrm{IoU}(i,j)\le\epsilon\). (b) \(k\) silinmiş olsun. \(k\), bir \(M\) seçilirken silindi; o anda \(k\) hâlâ \(L\)'deydi ve \(M\) \(L\)'nin en yüksek skorlusuydu: \(s_M\ge s_k\); silme kuralı \(\mathrm{IoU}(M,k)>\epsilon\)'u verir. \(\square\)</p>
+  <p>Yorum: kutuları köşe, çakışmaları kenar sayan çizgede \(K\), bir <em>maksimal bağımsız kümedir</em> ((a) bağımsızlık, (b) maksimallik). En büyük skor toplamlı bağımsız küme olduğu garanti edilmez: genel çizgelerde en büyük bağımsız küme NP-zordur (bilinen sonuç); NMS açgözlü bir sezgidir. Sonuç sıraya bağlıdır; skor eşitliğinde ilk gelen kazanır (kodda kararlı sıralama, <code>kind="stable"</code>).</p>
+  <p><strong>Maliyet.</strong> Her adımda seçilen kutu kalanlarla karşılaştırılır. Hiçbir kutu silinmezse \((n-1)+(n-2)+\dots+1=n(n-1)/2\) IoU hesabı yapılır: \(O(n^2)\). Çok silinirse çok daha azdır. Ölçüm (kodun Bölüm 3 çıktısı; \(\epsilon = 0{,}7\), tek sınıf, rastgele kutu; ms): \(n=1000\) kutuda NumPy 24,13, torchvision CPU 0,66, torchvision GPU 0,40; \(n=5000\)'de 180,11; 14,60; 2,26; \(n=20000\)'de 1862,96; 226,40; 17,02. \(n\) 20 kat artınca GPU süresi 42 kat, NumPy süresi 77 kat büyür: süre \(n\)'den hızlı artar (ikinci dereceden terim). GPU çekirdeği IoU'yu paralel hesaplar ama seçim adımı sıralıdır; 20000 kutuda bile 17 ms tutar. NMS'i bu yüzden "uçtan uca" başlıklar (Ders 0016, RT-DETR) ortadan kaldırmak ister: RT-DETR NMS'in hem gecikme getirdiğini hem de eşik seçiminde kararsızlık yarattığını yazar (RT-DETR §1).</p>
+  <p><strong>Sınıf bazlı NMS.</strong> Farklı sınıfların kutuları birbirini silmemelidir: bir insanın üstünde duran sırt çantası "insan" kutusunu bastırmamalı. İki yol vardır: (1) her sınıf için ayrı NMS (<code>nms_sinif_bazli</code>); (2) kaydırma hilesi: sınıf \(c\)'nin tüm koordinatlarına \(c\cdot W_{\max}\) ekle (\(W_{\max}\) görüntü kenarından büyük bir sabit); farklı sınıfların kutuları birbirinden ayrık bölgelerde kalır, IoU'ları 0 olur ve tek NMS çağrısı sınıf bazlı çalışır. <code>torchvision.ops.batched_nms</code> bunu \(c\cdot(\max\text{ koordinat}+1)\) ile yapar; Ultralytics \(W_{\max}=7680\) kullanır. Kodda iki yolun indisleri 20 rastgele kümede de birebir aynıdır.</p>
+  <div class="kutu uyari"><span class="etiket">Dikkat: kaydırma ve kayan nokta</span>Kaydırılmış koordinat float32'de saklanırsa duyarlık düşer. Sınıf indisi 78'de \(7680\cdot78=599040\), \(2^{19}=524288\) ile \(2^{20}\) arasındadır. float32'nin 23 bitlik mantisinde bu aralıktaki adım \(2^{19-23}=2^{-4}=0{,}0625\) pikseldir. Kutular \(0{,}06\) piksel yuvarlanır; sınırda IoU'su tam eşiğe yakın çiftlerin kararı değişebilir. Kodda bu görülür: Ultralytics'in <code>non_max_suppression</code> çıktısıyla aynı tespit kümesi, kendi float64 sonişlemimizde 20 görüntünün yalnız 15'inde; float32 ve kaydırma hilesiyle 20'sinde (Bölüm 5 çıktısı). Fark hata değil, sayısal bir gerçektir: "birebir aynı sonuç" beklentisi aynı sayı türünü de gerektirir.</div>
+  <p><strong>Soft-NMS</strong> (Bodla ve ark. 2017; makale indirilmedi, ad ile anılır). Çakışan kutuyu silmek yerine skorunu küçültür. \(M\) seçildikten sonra kalan her \(b_i\) için \(s_i\leftarrow s_i\, f(\mathrm{IoU}(M,b_i))\):</p>
+  \[
+  f_{\text{sert}}=\begin{cases}0&\mathrm{IoU}>N_t\\1&\text{aksi}\end{cases},\qquad
+  f_{\text{doğrusal}}=\begin{cases}1-\mathrm{IoU}&\mathrm{IoU}\ge N_t\\1&\text{aksi}\end{cases},\qquad
+  f_{\text{Gauss}}=e^{-\mathrm{IoU}^2/\sigma}.
+  \]
+  <p>Sert durum NMS'in kendisidir (kodda 20 rastgele kümede <code>ops.nms</code> ile aynı indisler). Soft-NMS, skoru eşik altına düşen kutuyu çıktıdan atar (\(s\le 0{,}001\)); kalanlar yeni skorla yeniden sıralanır, çünkü silinmeyen kutunun skoru değişmiştir. Kalabalık sahnede yan yana duran iki gerçek nesnenin kutusu silinmez, yalnız sırada geriye itilir. Bedeli: skor kalibrasyonu bozulur ve sırayı skor değişiklikleri belirler; AP yalnız sıraya baktığı için sonuç kümeye bağlıdır (Bölüm 12'de ölçülür).</p>
+  <p><strong>Kalabalıkta yanlış bastırma.</strong> Mükemmel bir dedektör düşün: her gerçek kutu için tam bir tespit, skorlar rastgele. NMS yine de kutu siler, çünkü iki gerçek kutu \(\epsilon\)'dan fazla örtüşebilir. Bu "duyarlılık tavanı"dır: hiçbir dedektör NMS ile bu değeri aşamaz. Kodun Bölüm 6 çıktısı 500 COCO görüntüsünde ölçer (Şekil 5, sol).</p>
+<figure>
+<svg viewBox="0 0 660 270" role="img" aria-label="Dort kutu uzerinde acgozlu NMS ve Soft-NMS elle ornegi">
+<line class="eksen" x1="30" y1="215" x2="410" y2="215"/>
+<text class="kucuk soluk" x="30" y="233">x: 0</text><text class="kucuk soluk" x="150" y="233">10</text><text class="kucuk soluk" x="270" y="233">20</text><text class="kucuk soluk" x="390" y="233">30</text>
+<rect class="s1" x="30" y="30" width="120" height="30"/><text class="kucuk" x="34" y="49">b1 (0..10) skor 0,9</text>
+<rect class="s2" x="42" y="75" width="120" height="30"/><text class="kucuk" x="46" y="94">b2 (1..11) skor 0,8</text>
+<rect class="s3" x="90" y="120" width="120" height="30"/><text class="kucuk" x="94" y="139">b3 (5..15) skor 0,7</text>
+<rect class="s4" x="270" y="165" width="120" height="30"/><text class="kucuk" x="274" y="184">b4 (20..30) skor 0,6</text>
+<text x="430" y="40">IoU(b1,b2) = 90/110 = 0,8182</text>
+<text x="430" y="64">IoU(b1,b3) = 50/150 = 0,3333</text>
+<text x="430" y="88">IoU(b2,b3) = 60/140 = 0,4286</text>
+<text x="430" y="120">NMS (ε = 0,5): tutulan b1, b3, b4</text>
+<text x="430" y="148">Soft-NMS Gauss (σ = 0,5):</text>
+<text class="kucuk" x="430" y="166">b1 0,9000; b4 0,6000; b3 0,5605; b2 0,1452</text>
+<text x="430" y="192">Soft-NMS doğrusal (N_t = 0,3):</text>
+<text class="kucuk" x="430" y="210">b1 0,9000; b4 0,6000; b3 0,4667; b2 0,0831</text>
+<text class="kucuk soluk" x="30" y="256">Kutular yalnız x ekseninde ölçeklidir; hepsi y = 0..10 aralığındadır ve okunması için düşeyde ayrık çizildi.</text>
+</svg>
+<figcaption>Şekil 3. NMS ve Soft-NMS elle örneği (Elle örnek Adım 1). b1 ve b2 neredeyse üst üste; b3 her ikisiyle kısmen örtüşür; b4 ayrık. Sert NMS b2'yi siler; Soft-NMS Gauss b2'yi 0,8'den 0,1452'ye indirir ama çıktıda tutar.</figcaption>
+</figure>
+
+  <h3>5. Tespitin TP/FP olarak eşlenmesi</h3>
+  <p>AP'yi hesaplamak için her tespitin TP, FP ya da yok sayılan olduğunu bilmek gerekir. COCO'nun kuralı (<code>pycocotools</code>, <code>COCOeval.evaluateImg</code>) şudur. Her (görüntü, sınıf) çifti için, her IoU eşiği \(\tau\) için ayrı ayrı:</p>
+  <ol>
+    <li>Tespitleri skora göre azalan sırala; en çok <code>maxDets</code> (varsayılan 100) tanesini al.</li>
+    <li>Gerçek kutuları sırala: yok sayılmayanlar önce, yok sayılanlar (crowd ya da alan aralığı dışı) sonra.</li>
+    <li>Tespitleri sırayla işle. Tespit \(d\) için, \(\mathrm{IoU}(d,g)\ge\tau\) olan ve henüz eşleşmemiş (ya da crowd olan) gerçek kutular arasından IoU'su en büyük olanı seç. Yok sayılmayan bir eşleşme bulunduysa yok sayılanlara bakma. (Eşit IoU'da <code>pycocotools</code> son gerçek kutuyu alır; kodda aynı.)</li>
+    <li>Eşleşme yok sayılmayan bir gerçek kutuyla: <strong>TP</strong>. Yok sayılan bir gerçek kutuyla: <strong>yok sayılan</strong> (ne TP ne FP). Eşleşme yok: <strong>FP</strong>; ama tespitin alanı incelenen alan aralığının dışındaysa yok sayılan.</li>
+  </ol>
+  <p>Üç sonuç:</p>
+  <ul>
+    <li><strong>Bir gerçek kutuya bir tespit.</strong> Aynı nesne için ikinci tespit (NMS'ten kaçmış kopya) FP olur. NMS'in işi budur.</li>
+    <li><strong>Açgözlü ve skor sıralı.</strong> Sıra IoU'ya değil skora göredir: yüksek skorlu ama kötü yerelleşmiş tespit gerçek kutuyu "kapabilir"; düşük skorlu ama iyi tespit FP olur. Elle örnekte \(d_3\) (IoU 0,57) bu yüzden \(\tau=0{,}5\)'te FP'dir: \(d_1\) (IoU 0,82) gerçek kutuyu önceden almıştır.</li>
+    <li><strong>Eşikler bağımsızdır.</strong> Aynı tespit \(\tau=0{,}5\)'te TP, \(\tau=0{,}85\)'te FP olabilir ve bir tespitin rakibi eşiğe göre değişir. Her eşik için ayrı sıra ve ayrı eşleme gerekir; \(10\) eşik \(10\) bağımsız değerlendirmedir.</li>
+  </ul>
+
+  <h3>6. PR eğrisi ve AP: zarf ve 101 nokta</h3>
+  <p>Bir sınıf için bütün görüntülerdeki tespitleri <em>birlikte</em> skora göre azalan sırala (skorlar görüntüler arasında karşılaştırılır). Yok sayılanları çıkar. \(k\). sıraya kadar \(\mathrm{TP}_k\) ve \(\mathrm{FP}_k\) birikimini say; \(G\) yok sayılmayan gerçek kutu sayısı:</p>
+  \[
+  r_k = \frac{\mathrm{TP}_k}{G}, \qquad p_k = \frac{\mathrm{TP}_k}{\mathrm{TP}_k + \mathrm{FP}_k}.
+  \]
+  <p>\(r_k\) azalmayan bir dizidir; \(p_k\) testere dişlidir (Soru 2). <strong>Zarf:</strong> \(\tilde p(r) = \max_{r_k\ge r} p_k\); hiçbir \(r_k\ge r\) yoksa \(\tilde p(r)=0\). \(\tilde p\) artmayan bir fonksiyondur: \(r\) büyürken maksimum alınan küme küçülür. Yorum: \(\tilde p(r)\), duyarlılığı en az \(r\) olan herhangi bir işletim noktasında ulaşılabilen en iyi kesinliktir. Bu yüzden dedektör "tam \(r\) duyarlılıkta ne kesinlik veriyor?" sorusuna en iyi eşiği seçmiş gibi cevap verir; testere dişi cezalandırılmaz.</p>
+  <p><strong>COCO'nun 101 noktası.</strong> \(r_j = j/100\), \(j=0,1,\dots,100\):</p>
+  \[
+  \mathrm{AP} = \frac{1}{101}\sum_{j=0}^{100}\tilde p\!\left(\tfrac{j}{100}\right).
+  \]
+  <p>Bu, \(\int_0^1\tilde p(r)\,\mathrm{d}r\)'nin bir toplamla yaklaşığıdır; \(\tilde p\) artmayan ve \([0,1]\)'de değer aldığı için toplam ile integral arasındaki fark en çok yaklaşık \(1/100\) mertebesindedir. \(r\) hiç ulaşılmayan bölgede \(\tilde p=0\): duyarlılığı düşük dedektör doğrudan cezalanır. Kodda <code>np.searchsorted(rc, r_j, side="left")</code> "\(r_k\ge r_j\) olan ilk \(k\)"yı bulur; zarf bu noktadaki değerdir.</p>
+  <p><strong>Elle örnek.</strong> Elle örnekteki AP\(_{50}\) \(=84/101=0{,}831683\) (Adım 2). Yani 101 noktanın 67'sinde kesinlik 1, 34'ünde 0,5.</p>
+  <p><strong>AP yalnız sıraya bakar.</strong> Skorlara artan bir fonksiyon uygulamak (ör. \(s\to s^2\)) sırayı değiştirmez; AP aynı kalır. Kalibrasyon (Aşama 2, Ders 0010) ve AP ayrı niteliklerdir. Öte yandan sıralama görüntüler arası olduğu için, bir görüntüde skorların sistematik düşük olması o görüntünün gerçek nesnelerini başka görüntülerin FP'lerinin arkasına iter.</p>
+<figure>
+<svg viewBox="0 0 660 300" role="img" aria-label="Elle ornekte PR noktalari ve zarf">
+<line class="eksen" x1="50" y1="260" x2="350" y2="260"/><line class="eksen" x1="50" y1="260" x2="50" y2="20"/>
+<text class="kucuk soluk" x="350" y="278" text-anchor="end">duyarlılık r</text><text class="kucuk soluk" x="54" y="18">kesinlik p</text>
+<text class="kucuk soluk" x="50" y="274" text-anchor="middle">0</text><text class="kucuk soluk" x="350" y="274" text-anchor="middle">1</text>
+<text class="kucuk soluk" x="44" y="264" text-anchor="end">0</text><text class="kucuk soluk" x="44" y="24" text-anchor="end">1</text>
+<line class="ince" x1="50" y1="140" x2="350" y2="140"/><text class="kucuk soluk" x="44" y="144" text-anchor="end">0,5</text>
+<path class="zemin3" d="M50,20 L250,20 L250,140 L350,140 L350,260 L50,260 Z" fill-opacity="0.35" stroke="none"/>
+<path class="s3" d="M50,20 L250,20 L250,140 L350,140"/>
+<circle class="d1" cx="150" cy="20" r="4"/><circle class="d1" cx="250" cy="20" r="4"/>
+<circle class="d2" cx="250" cy="100" r="4"/><circle class="d2" cx="250" cy="140" r="4"/><circle class="d2" cx="250" cy="164" r="4"/>
+<circle class="d1" cx="350" cy="140" r="4"/>
+<text class="kucuk" x="154" y="14">d1</text><text class="kucuk" x="256" y="16">d2</text>
+<text class="kucuk" x="258" y="104">d3</text><text class="kucuk" x="258" y="144">d4</text><text class="kucuk" x="258" y="168">d5</text><text class="kucuk" x="326" y="132">d6</text>
+<text x="390" y="50">IoU 0,5, G = 3</text>
+<text class="kucuk" x="390" y="74">sıra: TP TP FP FP FP TP</text>
+<text class="kucuk" x="390" y="92">r: 0,333 0,667 0,667 0,667 0,667 1</text>
+<text class="kucuk" x="390" y="110">p: 1 1 0,667 0,5 0,4 0,5</text>
+<text class="kucuk" x="390" y="128">zarf: 1 1 0,667 0,5 0,5 0,5</text>
+<text x="390" y="162">101 nokta:</text>
+<text class="kucuk" x="390" y="180">r ≤ 0,66 → 67 nokta, p̃ = 1</text>
+<text class="kucuk" x="390" y="198">r ≥ 0,67 → 34 nokta, p̃ = 0,5</text>
+<text x="390" y="228">AP₅₀ = (67 + 17)/101 = 0,8317</text>
+</svg>
+<figcaption>Şekil 4. Elle örneğin PR eğrisi (IoU 0,5). Mavi noktalar TP olan, turuncu noktalar FP olan tespittir. Yeşil basamak zarf \(\tilde p\); altındaki alan AP'dir. \(d_3, d_4, d_5\) aynı duyarlılıkta alt alta dizilir: FP'ler duyarlılığı artırmaz, kesinliği düşürür. \(d_6\) duyarlılığı 1'e çıkarır ama kesinlik 0,5'e iner; zarf bu noktadan geriye doğru "0,5" taşır.</figcaption>
+</figure>
+
+  <h3>7. mAP, mAP@0,5, mAP@[0,5:0,95], AR ve alan aralıkları</h3>
+  <p>COCO sayılarının tanımları (<code>pycocotools</code> belgesi):</p>
+  <ul>
+    <li>\(\mathrm{AP}_c(\tau)\): sınıf \(c\), IoU eşiği \(\tau\) için Bölüm 6'daki AP.</li>
+    <li><strong>mAP@0,5</strong> (PASCAL VOC ölçütü): \(\frac{1}{|\mathcal C|}\sum_c\mathrm{AP}_c(0{,}5)\). Yerelleştirme gevşektir; yalnız "var mı?" sorusuna yakındır.</li>
+    <li><strong>mAP@0,75</strong>: aynı, \(\tau=0{,}75\). Katı ölçüt.</li>
+    <li><strong>mAP@[0,5:0,95]</strong> (COCO'nun "AP"si): \(\tau\in\{0{,}50, 0{,}55,\dots,0{,}95\}\) için 10 eşiğin ortalaması. İyi yerelleştirmeyi ödüllendirir. 10 eşik, \(\tau=0{,}95\)'te \(\delta\le w/39\) hoşgörüsüne kadar iner (Bölüm 2).</li>
+    <li>Ortalama yalnız gerçek kutusu olan sınıflar üzerindendir: gerçek kutusu olmayan sınıfın AP'si "−1" olur ve ortalamaya girmez. Alt kümede 80 sınıfın 78'inde gerçek kutu vardı; mAP bu 78'in ortalamasıdır (kodda <code>s[s &gt; -1]</code>).</li>
+    <li><strong>AR@\(k\)</strong>: en çok \(k\) tespitle (\(k=1,10,100\)) ulaşılan son duyarlılığın, sınıflar ve 10 eşik üzerinden ortalaması. AP'nin tamamlayıcısıdır: bir dedektörün skorlarla sıralama gücünü değil, kapsama gücünü ölçer.</li>
+    <li><strong>Alan aralıkları.</strong> AP\(_S\), AP\(_M\), AP\(_L\): gerçek kutu alanı \(<32^2\), \([32^2, 96^2]\), \(>96^2\) piksel. Aralığa girmeyen gerçek kutular yok sayılır; eşleşmemiş ve alanı aralık dışı kalan tespit de yok sayılır.</li>
+  </ul>
+  <div class="kutu uyari"><span class="etiket">Dikkat: hangi alan?</span>Gerçek kutunun alanı JSON'daki <code>area</code> alanıdır; bu bölütleme maskesinin alanıdır, <code>bbox</code> genişlik çarpı yükseklik <em>değildir</em>. Ölçüm: 500 görüntüde küçük/orta/büyük sayıları <code>area</code> ile 1469/1200/872, \(w\cdot h\) ile 1104/1235/1202. AP\(_S\), AP\(_M\), AP\(_L\) 0,2439/0,4705/0,6017'den 0,1980/0,3960/0,5876'ya düşer (Bölüm 6 çıktısı). Mask AP'sini ve kutu AP'sini bu alanla hesaplamak COCO'nun tanımıdır; kendi \(w\cdot h\)'inle hesaplarsan başka makalelerin tablosuyla uyuşmazsın.</div>
+
+  <h3>8. <code>maxDets</code> ve güven eşiği</h3>
+  <p><code>pycocotools</code> her (görüntü, sınıf) için skora göre ilk <code>maxDets[-1]</code> = 100 tespiti alır. AR@1, AR@10, AR@100 bu üç sınırı ayrı ayrı uygular; AP her zaman 100 ile hesaplanır. Ölçüm: AP\(_{[.5:.95]}\) \(0{,}2967\) (1), \(0{,}4226\) (10), \(0{,}4287\) (100). Neden artar? Her görüntüde birden çok nesne var; 1 tespitle çoğu kaçar.</p>
+  <p><strong>Teorem (alt skorlu tespit eklemek AP'yi düşürmez).</strong> Bir sınıfın sıralı listesinin <em>sonuna</em>, mevcut bütün skorlardan küçük skorlarla tespit eklensin. Eklenen satırlar mevcut \(k\)'lerin \(\mathrm{TP}_k\), \(\mathrm{FP}_k\) değerlerini değiştirmez; yalnız yeni \(k\) noktaları ekler. \(\tilde p(r)=\max_{r_k\ge r}p_k\) bir küme üzerinde maksimumdur; küme büyüdü, maksimum küçülemez. Dolayısıyla \(\tilde p\) ve AP azalmaz. \(\square\)</p>
+  <p>Sonuç: AP için güven eşiği yoktur. Değerlendirmede güven eşiği çok düşük tutulur (Ultralytics 0,001; kodda \(0{,}001\)). Eşik 0,25'e çekilirse tespit sayısı 82212'den 2679'a iner ve mAP 0,4287'den 0,3712'ye düşer (AP\(_{50}\) 0,5838'den 0,4873'e): düşük skorlu doğru tespitler (zor, küçük nesneler) kaybolur. Eşiği 0,25 ile süzülmüş çıktıdan ölçülen mAP, aynı modelin gerçek mAP'sidir denemez. Tersine, eşiği 0,001 ile ölçülen mAP üretimde kullanılan eşikteki başarımı söylemez (Bölüm 11).</p>
+
+  <h3>9. Crowd ve yok sayılan bölgeler</h3>
+  <p>COCO'da bir grup nesne (kalabalık, yaprak yığını) tek bir <code>iscrowd = 1</code> notuyla, RLE maskeyle işaretlenir. Tek tek kutu çizilemez; dedektör grup içinde birkaç kutu verebilir ve hepsi doğrudur. COCO üç kural koyar:</p>
+  <ol>
+    <li><strong>Crowd gerçek kutusu \(G\)'ye sayılmaz.</strong> Duyarlılık paydası yalnız <code>iscrowd=0</code> kutulardır.</li>
+    <li><strong>IoU farklıdır.</strong> Crowd kutusu için payda birleşim değil, tespitin alanıdır: \(\mathrm{IoU}_{\text{crowd}}(d,g)=|d\cap g|/|d|\). Tespit crowd bölgesinin içindeyse oran 1'dir (kodda <code>coco_bbox_iou</code>'nun <code>np.where(crowd, da, da + ga - kes)</code> satırı).</li>
+    <li><strong>Crowd çok tespit alabilir ve onlar yok sayılır.</strong> Normal kutu yalnız bir tespitle eşleşir; crowd kutusu eşleşme sonrası da "boş" kalır. Eşleşen tespit ne TP ne FP olur.</li>
+  </ol>
+  <p>Aynı mekanizma başka "bakma" bölgelerine de uygulanır: video veri kümelerinde (ör. MOT17) araçtaki kişi, yansıma ve dikkat dağıtıcı sınıflar yok sayılır (Bölüm 11). Ölçüm: alt kümede 37 crowd kutusu var (3541 gerçek kutunun 37'si). Crowd normal kutu sayılırsa mAP 0,4259 olur (doğrusu 0,4287), AR@100 0,6195 (doğrusu 0,6213). Fark küçük ama ölçülebilir; kalabalık sahnelerde (insan kalabalığı) büyür; bu derste ölçülmedi.</p>
+
+  <h3>10. COCO JSON biçimi ve sonuç dosyası</h3>
+  <p><strong>Gerçek:</strong> tek bir sözlük, üç liste.</p>
+  <ul>
+    <li><code>images</code>: <code>id</code>, <code>width</code>, <code>height</code>, <code>file_name</code>.</li>
+    <li><code>annotations</code>: <code>id</code>, <code>image_id</code>, <code>category_id</code>, <code>bbox</code> (xywh; sol üst köşe, piksel, kayan nokta), <code>area</code> (maske alanı), <code>iscrowd</code> (0 ya da 1), <code>segmentation</code> (çokgen listesi; crowd için RLE <code>{counts, size}</code>).</li>
+    <li><code>categories</code>: <code>id</code>, <code>name</code>. COCO'nun kategori kimlikleri 1-90 aralığında 80 sınıf için seyrektir; modellerin 0-79 çıktısı <code>coco80_to_coco91_class</code> ile bu kimliklere çevrilir. Çevrilmeden yazılan sonuç mAP'yi sessizce düşürür (Hata 3).</li>
+  </ul>
+  <p><strong>Sonuç dosyası:</strong> bir liste, her öğe <code>{image_id, category_id, bbox: [x, y, w, h], score}</code>. Kutu özgün görüntü piksel koordinatında, xywh olmalıdır. Model 640 kare girdide çalışıyorsa letterbox'ı geri al: \(x = (x_{\text{lb}} - \text{sol dolgu})/r\), \(r=\min(640/H, 640/W)\), sonra görüntü sınırına kırp. Kodun <code>geri_olcekle</code> işlevi bu adımdır.</p>
+  <p>Kodda bu dersin değerlendiricisi şu arayüze sahiptir (Ders 0016 da çağırır): <code>coco_degerlendir(gt, tespitler, img_ids=None, kat_ids=None)</code>; <code>gt</code> COCO sözlüğü ya da dosya yolu; çıktı <code>stats</code> (12 sayı, <code>pycocotools</code> sırasıyla), <code>precision</code> (şekil \(T\times R\times K\times A\times M\)) ve <code>recall</code>.</p>
+
+  <h3>11. Videoda kare bazlı değerlendirme ve güven eşiği seçimi</h3>
+  <p><strong>Kare bazlı değerlendirme.</strong> Video tespitinde her kare bir görüntüdür. Değerlendirme <em>kareleri birleştirir</em>: bütün karelerin tespitleri tek sıraya girer, AP tek PR eğrisinden çıkar. Kare başına AP hesaplayıp ortalamak başka bir şeydir ve nadir sınıflarda küçük karelerde gürültülüdür. Bu ders birleştirilmiş AP'yi kullanır.</p>
+  <p><strong>Zamansal tutarlılığı AP görmez.</strong> Kare bazlı değerlendirme bir kareyi diğerinden bağımsız sayar. Aynı kişiyi bir karede bulup sonrakinde kaçıran dedektör ile her iki karede yarı yarıya bulan dedektör aynı duyarlılığı verebilir. Takipçiler bu kopmalardan zarar görür (ör. SORT, Bewley ve ark. 2016: tespitleri izlere IoU uzaklığı ve Macar algoritmasıyla eşler; ad ile anılır, Ders 0018'de Macar algoritması işlenir). Bu derste bunu <em>kopma sayısı</em> ile ölçeriz: bir iz için "bulundu → kaçırıldı" geçişi.</p>
+  <p><strong>Eşik seçimi.</strong> AP eşiksiz bir sayıdır; üretimde bir eşik seçilmelidir. PR dizisi eşiği tarar: eşik \(t\)'de \(\mathrm{TP}(t)\), \(\mathrm{FP}(t)\) ve \(\mathrm{FN}(t)=G-\mathrm{TP}(t)\). Seçim ölçütü sorunun maliyetine bağlıdır. Ölçüt olarak F1 alınırsa:</p>
+  \[
+  F_1=\frac{2PR}{P+R}=\frac{2\,\mathrm{TP}}{2\,\mathrm{TP}+\mathrm{FP}+\mathrm{FN}}.
+  \]
+  <p>Türetme: \(P=\mathrm{TP}/(\mathrm{TP}+\mathrm{FP})\), \(R=\mathrm{TP}/G\). Payda \(P+R=\mathrm{TP}\big(\tfrac{1}{\mathrm{TP}+\mathrm{FP}}+\tfrac1G\big)\), pay \(2PR=2\mathrm{TP}^2/((\mathrm{TP}+\mathrm{FP})G)\). Bölünce \(2\mathrm{TP}/(G+\mathrm{TP}+\mathrm{FP})\) ve \(G=\mathrm{TP}+\mathrm{FN}\). Eşik, doğrulama kümesinde seçilir; test kümesinde yeniden seçilmez (Aşama 2, Ders 0010). Eşit skorlar aynı eşikte birlikte girer: PR satırlarının her skor grubundan yalnız sonuncusunu al.</p>
+  <p>Kodun Bölüm 7 çıktısı MOT17-09'un ilk 300 karesinde (yalnız <code>person</code>) eşiğin etkisini sayar: kesinlik ve duyarlılık zıt yönde gider, F1 ortada tepe yapar, kopma sayısı eşikle tekdüze değildir (Şekil 7).</p>
+
+  <h3>12. Ayarların etkisi: bir model, bir tablo</h3>
+  <p>Aynı YOLO11n ham çıktısına (500 COCO görüntüsü, 82212 tespit) yalnız sonişlemi değiştirip aynı değerlendiriciyi çalıştırdık (Bölüm 6 çıktısı):</p>
+  <table>
+    <tr><th>sonişlem</th><th>mAP</th><th>AP<sub>50</sub></th><th>AR@100</th></tr>
+    <tr><td>NMS 0,5</td><td>0,4243</td><td>0,5937</td><td>0,5909</td></tr>
+    <tr><td>NMS 0,6</td><td>0,4271</td><td>0,5897</td><td>0,6065</td></tr>
+    <tr><td>NMS 0,7</td><td>0,4287</td><td>0,5838</td><td>0,6213</td></tr>
+    <tr><td>NMS 0,8</td><td>0,4254</td><td>0,5727</td><td>0,6278</td></tr>
+    <tr><td>NMS 0,7, sınıfsız</td><td>0,4174</td><td>0,5674</td><td>0,5654</td></tr>
+    <tr><td>Soft-NMS Gauss</td><td>0,4234</td><td>0,5789</td><td>0,6188</td></tr>
+    <tr><td>Soft-NMS doğrusal</td><td>0,4280</td><td>0,5882</td><td>0,6188</td></tr>
+  </table>
+  <p>Okuma: (1) mAP eşik 0,7'de tepe yapar; AP\(_{50}\) ise eşik düştükçe artar; AR@100 eşik büyüdükçe artar. Olası neden (ölçülmedi): düşük eşik kopya kutuları (FP) siler, bu gevşek eşleşmede (\(\tau=0{,}5\)) kesinliği artırır; yüksek eşik her gerçek kutu için daha çok aday bırakır, bu da yüksek \(\tau\)'da iyi yerelleşmiş bir kutu bulma şansını ve duyarlılığı artırır. (2) Sınıfsız NMS her ölçüyü düşürür: farklı sınıftan yakın kutular birbirini siler. (3) Bu modelde Soft-NMS NMS'i geçmedi (mAP 0,4234 ve 0,4280'e karşı 0,4287); Ultralytics'in 0,7 eşikli NMS'i bu modelle birlikte ayarlanmıştır. Başka bir dedektörde ve kalabalık sahnede sonuç farklı olabilir; ölçmeden kabul etme.</p>
+<figure>
+<img src="../kod/cikti/0014_nms_esik.png" alt="NMS eşiğine göre duyarlılık tavanı ve mAP, AP50" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Sol: mükemmel bir dedektörün NMS eşiğine göre ulaşabileceği duyarlılık tavanı (500 COCO görüntüsü, 3504 gerçek kutu; eşik 0,3'te 94, 0,5'te 23, 0,7'de 6 doğru kutu silinir). Sağ: YOLO11n'in mAP ve AP<sub>50</sub> değerinin NMS eşiğine göre değişimi; kesikli çizgiler Soft-NMS Gauss.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0014_pr_egrisi.png" alt="person sınıfının PR eğrisi, zarf ve 101 nokta" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. 500 COCO görüntüsünde <code>person</code> sınıfının PR eğrisi (1069 gerçek kutu). Gri: ham kesinlik (testere dişli). Renkli: sağdan en büyük zarf. Siyah noktalar: 101 ara değer. Sol IoU 0,50 (AP 0,7689), sağ IoU 0,75 (AP 0,5556). Eşik yükselince son duyarlılık 0,8962'den 0,7063'e düşer: ulaşılamayan duyarlılık bölgesi sıfır sayılır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0014_video_esik.png" alt="MOT17-09 için güven eşiğine göre kesinlik, duyarlılık, F1 ve kare başına duyarlılık" style="max-width:100%;height:auto">
+<figcaption>Şekil 7. MOT17-09, ilk 300 kare, <code>person</code>. Sol: güven eşiğine göre kesinlik, duyarlılık ve F1; kesikli dikey çizgi en iyi F1 eşiği. Sağ: iki eşikte kare başına duyarlılığın kareden kareye dalgalanması.</figcaption>
+</figure>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Sekiz küçük hesap. Her ara sonucu kâğıda yaz; kodun 1-4. bölümleri aynı sayıları basar (kod çıktısında ondalık ayırıcı noktadır).</p>
+
+  <h3>Adım 1: kutu dönüşümü</h3>
+  <ul>
+    <li>xyxy \((10, 20, 50, 80)\). \(w=50-10=40\), \(h=80-20=60\): xywh \((10, 20, 40, 60)\).</li>
+    <li>\(c_x=(10+50)/2=30\), \(c_y=(20+80)/2=50\): cxcywh \((30, 50, 40, 60)\).</li>
+    <li>Geri: \(x_1=30-40/2=10\), \(y_1=50-60/2=20\), \(x_2=30+20=50\), \(y_2=50+30=80\). Gidiş-dönüş tam.</li>
+  </ul>
+
+  <h3>Adım 2: IoU ailesi</h3>
+  <p>\(A=(0,0,4,4)\), \(B=(2,1,8,5)\) için dört sayı Bölüm 3'te adım adım hesaplandı: IoU \(0{,}176471\), GIoU \(0{,}026471\), DIoU \(0{,}064111\), CIoU \(0{,}063814\); \(v=0{,}015792\), \(\alpha=0{,}018815\). Küçük nesne için kayma: \(8\times8\) kutu \(\delta=1\) piksel yatay kayarsa \(\mathrm{IoU}=(8-1)/(8+1)=0{,}7778\); \(\delta=2\) için \(6/10=0{,}6\). \(100\times100\) kutuda \(\delta=2\): \(98/102=0{,}9608\).</p>
+
+  <h3>Adım 3: NMS ve Soft-NMS (Şekil 3)</h3>
+  <p>\(b_1=(0,0,10,10)\) skor 0,9; \(b_2=(1,0,11,10)\) 0,8; \(b_3=(5,0,15,10)\) 0,7; \(b_4=(20,0,30,10)\) 0,6.</p>
+  <ul>
+    <li>\(\mathrm{IoU}(b_1,b_2)\): kesişim \(9\cdot10=90\); birleşim \(100+100-90=110\); \(0{,}818182\). \(\mathrm{IoU}(b_1,b_3)\): kesişim \(5\cdot10=50\), birleşim \(150\): \(0{,}333333\). \(\mathrm{IoU}(b_2,b_3)\): kesişim \(6\cdot10=60\), birleşim \(140\): \(0{,}428571\). \(b_4\) hepsiyle ayrık: 0.</li>
+    <li><strong>NMS, \(\epsilon=0{,}5\).</strong> \(b_1\) seçilir. \(b_2\) (\(0{,}818>0{,}5\)) silinir. \(b_3\) (\(0{,}333\le0{,}5\)) ve \(b_4\) kalır. \(b_3\) seçilir; \(b_4\) ile IoU 0, kalır. \(b_4\) seçilir. Çıktı \(\{b_1,b_3,b_4\}\).</li>
+    <li><strong>Soft-NMS Gauss, \(\sigma=0{,}5\).</strong> \(b_1\) seçilir. \(b_2\): \(e^{-0{,}818182^2/0{,}5}=e^{-1{,}338843}=0{,}262149\); \(0{,}8\cdot0{,}262149=0{,}209719\). \(b_3\): \(e^{-0{,}333333^2/0{,}5}=e^{-0{,}222222}=0{,}800737\); \(0{,}7\cdot0{,}800737=0{,}560516\). \(b_4\): değişmez 0,6. Sıra: \(b_4\,(0{,}6)\) seçilir (kimseyle örtüşmez). Sonra \(b_3\,(0{,}560516)\) seçilir; \(b_2\) ile IoU \(0{,}428571\): \(e^{-0{,}428571^2/0{,}5}=e^{-0{,}367347}=0{,}692567\); \(0{,}209719\cdot0{,}692567=0{,}145244\). Son sıra: \(b_1\,0{,}9\), \(b_4\,0{,}6\), \(b_3\,0{,}560516\), \(b_2\,0{,}145245\) (kod).</li>
+    <li><strong>Soft-NMS doğrusal, \(N_t=0{,}3\).</strong> \(b_2\): \(0{,}8\,(1-0{,}818182)=0{,}145455\); \(b_3\): \(\mathrm{IoU}=0{,}333\ge0{,}3\): \(0{,}7\cdot0{,}666667=0{,}466667\). \(b_4\) 0,6 seçilir; \(b_3\) seçilir; \(b_2\): \(\mathrm{IoU}(b_2,b_3)=0{,}428571\ge0{,}3\): \(0{,}145455\cdot(1-0{,}428571)=0{,}083117\) (kod).</li>
+  </ul>
+
+  <h3>Adım 4: TP/FP eşleme ve AP\(_{50}\) (Şekil 4)</h3>
+  <p>Bir sınıf, iki görüntü. Gerçek kutular: görüntü 1'de \(g_1=(0,0,100,100)\) ve \(g_2=(200,0,300,100)\); görüntü 2'de \(g_3=(0,0,100,100)\). \(G=3\). Altı tespit:</p>
+  <table>
+    <tr><th>tespit</th><th>görüntü</th><th>kutu (xyxy)</th><th>skor</th><th>en iyi gerçek, IoU</th></tr>
+    <tr><td>\(d_1\)</td><td>1</td><td>(0, 0, 100, 82)</td><td>0,9</td><td>\(g_1\), \(8200/10000=0{,}82\)</td></tr>
+    <tr><td>\(d_2\)</td><td>2</td><td>(0, 0, 100, 62)</td><td>0,8</td><td>\(g_3\), 0,62</td></tr>
+    <tr><td>\(d_3\)</td><td>1</td><td>(0, 0, 100, 57)</td><td>0,7</td><td>\(g_1\), 0,57</td></tr>
+    <tr><td>\(d_4\)</td><td>1</td><td>(200, 0, 300, 30)</td><td>0,6</td><td>\(g_2\), 0,30</td></tr>
+    <tr><td>\(d_5\)</td><td>2</td><td>(500, 500, 600, 600)</td><td>0,5</td><td>yok, 0</td></tr>
+    <tr><td>\(d_6\)</td><td>1</td><td>(200, 0, 300, 72)</td><td>0,4</td><td>\(g_2\), 0,72</td></tr>
+  </table>
+  <ul>
+    <li>\(\tau=0{,}5\): \(d_1\to g_1\) TP. \(d_2\to g_3\) TP. \(d_3\): \(g_1\) zaten alınmış; başka gerçek kutu \(\ge0{,}5\) değil: FP. \(d_4\): 0,30 \(<0{,}5\): FP. \(d_5\): FP. \(d_6\to g_2\) (0,72): TP.</li>
+    <li>Sıra (skora göre): TP TP FP FP FP TP. \(\mathrm{TP}_k\): 1, 2, 2, 2, 2, 3. \(\mathrm{FP}_k\): 0, 0, 1, 2, 3, 3. \(r_k=\mathrm{TP}_k/3\): 0,333; 0,667; 0,667; 0,667; 0,667; 1. \(p_k\): 1; 1; 0,667; 0,5; 0,4; 0,5.</li>
+    <li>Zarf \(\tilde p_k=\max_{j\ge k}p_j\) (sağdan en büyük): \(\tilde p_6=0{,}5\); \(\tilde p_5=\max(0{,}4;\,0{,}5)=0{,}5\); \(\tilde p_4=\max(0{,}5;\,0{,}4;\,0{,}5)=0{,}5\); \(\tilde p_3=\max(0{,}667;\,0{,}5;\,0{,}4;\,0{,}5)=0{,}667\); \(\tilde p_2=1\); \(\tilde p_1=1\). Zarf \((1;\ 1;\ 0{,}667;\ 0{,}5;\ 0{,}5;\ 0{,}5)\).</li>
+    <li>101 nokta: her \(r_j\) için \(r_k\ge r_j\) olan <em>ilk</em> \(k\)'yı bul, \(\max_{j'\ge k}p_{j'}\)'yi al. \(r_j\le1/3\) (\(j=0,\dots,33\), 34 nokta): ilk \(k=1\); değer \(\tilde p_1=1\). \(1/3<r_j\le2/3\) (\(j=34,\dots,66\), 33 nokta): ilk \(k=2\); değer \(\tilde p_2=1\). \(r_j>2/3\) (\(j=67,\dots,100\), 34 nokta): ilk \(k=6\) (\(r_6=1\)); değer \(\tilde p_6=0{,}5\). Toplam \(34\cdot1+33\cdot1+34\cdot0{,}5=84\). \(\mathrm{AP}_{50}=84/101=0{,}831683\) (kod).</li>
+  </ul>
+
+  <h3>Adım 5: bütün eşikler ve mAP</h3>
+  <p>Eşleme her eşikte yeniden yapılır. \(d_1\) IoU 0,82 olduğu için \(\tau\le0{,}80\)'e kadar TP; \(d_2\) (0,62) \(\tau\le0{,}60\)'a kadar; \(d_6\) (0,72) \(\tau\le0{,}70\)'e kadar; \(d_3\), \(d_4\), \(d_5\) hiçbir eşikte TP olamaz (\(d_3\): \(g_1\) \(d_1\)'in elinde ya da \(d_3\)'ün 0,57'si eşiğin altında).</p>
+  <table>
+    <tr><th>\(\tau\)</th><th>TP olanlar (skor sırası)</th><th>AP</th></tr>
+    <tr><td>0,50; 0,55; 0,60</td><td>\(d_1, d_2, d_6\)</td><td>\(84/101=0{,}831683\)</td></tr>
+    <tr><td>0,65; 0,70</td><td>\(d_1, d_6\)</td><td>\((34+33/3)/101=45/101=0{,}445545\)</td></tr>
+    <tr><td>0,75; 0,80</td><td>\(d_1\)</td><td>\(34/101=0{,}336634\)</td></tr>
+    <tr><td>0,85; 0,90; 0,95</td><td>yok</td><td>0</td></tr>
+  </table>
+  <p>\(\tau=0{,}65\) için: sıra TP FP FP FP FP TP; \(r\): \(1/3\) beş kez, sonra \(2/3\); \(p\): 1; 0,5; 0,333; 0,25; 0,2; 0,333; zarf \((1;\ 0{,}5;\ 0{,}333;\ 0{,}333;\ 0{,}333;\ 0{,}333)\). \(r_j\le1/3\): 34 nokta, \(\tilde p=1\). \(1/3<r_j\le2/3\): 33 nokta, ilk \(k=6\), \(\tilde p=0{,}333\). \(r_j>2/3\): ulaşılamaz, 0. \(\mathrm{AP}=(34+33\cdot0{,}3333)/101\).</p>
+  <p>\(\mathrm{mAP}_{[.5:.95]}=(3\cdot0{,}831683+2\cdot0{,}445545+2\cdot0{,}336634+3\cdot0)/10=4{,}059405/10=0{,}405941\) (kod). AP\(_{50}\)'den mAP'ye düşüş yerelleştirmeden gelir: üç TP'nin IoU'ları 0,82; 0,62; 0,72 ve yüksek eşikte TP olmaktan çıkarlar.</p>
+
+  <h3>Adım 6: crowd bölgesi</h3>
+  <p>Görüntü 2'ye crowd kutusu \(g_4=(400,400,800,800)\) eklenir. \(d_5=(500,500,600,600)\) bu bölgenin içindedir: \(|d_5\cap g_4|=|d_5|\), \(\mathrm{IoU}_{\text{crowd}}=1\). \(d_5\) ne TP ne FP sayılır; \(G\) hâlâ 3. \(\tau=0{,}5\): sıra (\(d_5\) çıkarılmış) TP TP FP FP TP; \(p\): 1; 1; 0,667; 0,5; 0,6; zarf \((1;1;0{,}6;0{,}6;0{,}6)\). 34 nokta 1, 33 nokta 1, 34 nokta 0,6: \((67+34\cdot0{,}6)/101=87{,}4/101=0{,}865347\) (kod). \(\mathrm{mAP}=0{,}420396\).</p>
+
+  <h3>Adım 7: F1 ve eşik seçimi</h3>
+  <p>Adım 4'ün \(\tau=0{,}5\) dizisinde eşiği skorlar boyunca indir (\(G=3\), \(F_1=2\mathrm{TP}/(2\mathrm{TP}+\mathrm{FP}+\mathrm{FN})\)):</p>
+  <table>
+    <tr><th>eşik</th><th>TP</th><th>FP</th><th>FN</th><th>\(F_1\)</th></tr>
+    <tr><td>0,9</td><td>1</td><td>0</td><td>2</td><td>\(2/(2+0+2)=0{,}5\)</td></tr>
+    <tr><td>0,8</td><td>2</td><td>0</td><td>1</td><td>\(4/(4+0+1)=0{,}8\)</td></tr>
+    <tr><td>0,7</td><td>2</td><td>1</td><td>1</td><td>\(4/6=0{,}667\)</td></tr>
+    <tr><td>0,6</td><td>2</td><td>2</td><td>1</td><td>\(4/7=0{,}571\)</td></tr>
+    <tr><td>0,5</td><td>2</td><td>3</td><td>1</td><td>\(4/8=0{,}5\)</td></tr>
+    <tr><td>0,4</td><td>3</td><td>3</td><td>0</td><td>\(6/9=0{,}667\)</td></tr>
+  </table>
+  <p>En iyi F1 eşiği 0,8'dir (\(F_1=0{,}8\)). Dikkat: bu eşik AP'nin içinden çıkmaz; AP yüksek, F1'in tepesi başka noktada olabilir.</p>
+
+  <h3>Adım 8: 101 nokta ve "TP anındaki kesinlik ortalaması"</h3>
+  <p>Sıra TP FP TP FP, \(G=2\): \(p=(1;0{,}5;0{,}667;0{,}5)\), \(r=(0{,}5;0{,}5;1;1)\), zarf \((1;0{,}667;0{,}667;0{,}5)\). \(r_j\le0{,}5\) (51 nokta): 1. \(0{,}5<r_j\le1\) (50 nokta): 0,667. \(\mathrm{AP}=(51+50\cdot0{,}6667)/101=0{,}834983\). TP anındaki kesinliklerin ortalaması \((1+0{,}667)/2=0{,}8333\). İkisi neredeyse aynı ama eşit değil: ilki 101 noktalı ara değerleme, ikincisi VOC'un alan tanımına yakın bir ölçüt. Kod \(0{,}834983\) verir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0014_tespit_degerlendirme.py</code>. Çalıştırma: <code>asama-5\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe -X utf8 -u asama-5\kod\0014_tespit_degerlendirme.py</code>. GPU yalnız YOLO11n ileri geçişinde (tepe 0,17 GiB) ve NMS gecikme ölçümünde kullanılır; tek çalıştırma yaklaşık 75 saniyedir (GPU kilidi bekleme hariç). Tohum sabit (<code>manual_seed(0)</code>, <code>default_rng(0)</code>). Ortam: torch 2.15.0+cu132, torchvision 0.29.2+cu132, pycocotools 2.0.11, ultralytics 8.4.223. Veri: COCO val2017'den 500 görüntü (<code>asama-5/veri/coco/val2017</code>), MOT17-09 ilk 300 kare (<code>asama-5/veri/MOT17</code>). Ağırlık: <code>yolo11n.pt</code> (eğitimli; bu derste yalnız ileri geçiş).</p>
+  <p><strong>İşlevler.</strong></p>
+  <ul>
+    <li><code>xyxy_xywh</code>, <code>xywh_xyxy</code>, <code>xyxy_cxcywh</code>, <code>cxcywh_xyxy</code>: Bölüm 1 dönüşümleri; <code>box_convert</code> ile fark 0,0.</li>
+    <li><code>kesisim_birlesim</code>, <code>iou</code>, <code>kapsayan</code>, <code>giou</code>, <code>diou</code>, <code>ciou</code>: \(N\times M\) matris; \(\alpha\) <code>no_grad</code> içinde. <code>torchvision.ops</code> ile fark 0,0.</li>
+    <li><code>nms_acgozlu</code>, <code>nms_sinif_bazli</code>, <code>nms_kaydirma</code>, <code>soft_nms</code>: Bölüm 4. <code>soft_nms("sert")</code> = <code>ops.nms</code>.</li>
+    <li><code>coco_bbox_iou</code>, <code>_eslestir</code>, <code>coco_degerlendir</code>: Bölüm 5-9. <code>coco_degerlendir(gt, tespitler, img_ids=None, kat_ids=None)</code> bir sözlük döndürür: <code>stats</code> (12 sayı), <code>precision</code>, <code>recall</code>. Ders 0015 ve 0016 bu arayüzü çağırır.</li>
+    <li><code>letterbox</code>, <code>adaylar</code>, <code>yolo_calistir</code>, <code>geri_olcekle</code>, <code>tespitlere_cevir</code>, <code>sonislem</code>: YOLO11n ham çıktısı (84 × 8400: 4 kutu + 80 sınıf) \(\to\) çok etiketli aday listesi \(\to\) NMS \(\to\) COCO sonuç listesi.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Kutu dönüşümleri ve gidiş-dönüş.</li>
+    <li>IoU ailesi: elle örnek, \(400\times300\) matris karşılaştırması, kayıp ve gradyan tablosu, Şekil 2.</li>
+    <li>NMS: elle örnek, 20 rastgele kümede <code>nms</code> ve <code>batched_nms</code> ile eşitlik, gecikme.</li>
+    <li>mAP elle örnek (Adım 4-6): <code>pycocotools</code> ile karşılaştırma.</li>
+    <li>COCO alt kümesi: YOLO11n, Ultralytics sonişlemiyle eşitlik, 12 sayının <code>pycocotools</code> ile karşılaştırması, sınıf başına AP, PR eğrisi (Şekil 6).</li>
+    <li>Ayarların etkisi: <code>maxDets</code>, güven eşiği, crowd, alan, NMS türleri, duyarlılık tavanı (Şekil 5).</li>
+    <li>Video: MOT17-09, F1, kopma sayısı (Şekil 7).</li>
+  </ol>
+  <p>Gerçek çıktı (bu makinede çalıştırıldı; <code>asama-5/kod/cikti/0014_cikti.txt</code> dosyasından birebir):</p>
+<pre class="cikti"><code>torch 2.15.0+cu132, torchvision 0.29.2+cu132, pycocotools 2.0.11, ultralytics 8.4.223, cihaz cuda
+
+=== 1. Kutu gösterimleri ===
+xyxy    [10.0, 20.0, 50.0, 80.0]
+xywh    [10.0, 20.0, 40.0, 60.0]
+cxcywh  [30.0, 50.0, 40.0, 60.0]
+gidiş-dönüş farkı xywh 5.7e-14, cxcywh 1.1e-13; box_convert farkı cxcywh 0.0e+00, xywh 0.0e+00
+eşik 1e-12: GEÇTİ
+
+=== 2. IoU, GIoU, DIoU, CIoU ===
+elle örnek: kesişim 6.000000, birleşim 34.000000
+  IoU   0.176471
+  GIoU  0.026471
+  DIoU  0.064111
+  CIoU  0.063814
+  v = 0.015792, alfa = 0.018815
+matris (400x300) torchvision.ops farkı: IoU 0.0e+00, GIoU 0.0e+00, DIoU 0.0e+00, CIoU 0.0e+00
+eşik 1e-12: GEÇTİ
+kayıp = 1 - ölçü, torchvision kayıplarıyla fark: GIoU 2.0e-11, DIoU 1.2e-11, CIoU 1.1e-11
+eşik 1e-6 (torchvision kayıpta birleşime de eps ekler): GEÇTİ
+aralık: IoU [0.000, 0.835], GIoU [-0.997, 0.831], DIoU [-0.939, 0.834]
+kutu x ekseninde kayıyor (gt [0,0,4,4], tahmin [d,0,d+4,4]); kayıp ve dL/dd:
+   d     1-IoU  dIoU   1-GIoU dGIoU  1-DIoU dDIoU  1-CIoU dCIoU
+ -8.0  1.000 +0.000  1.333 -0.056  1.400 -0.040  1.400 -0.040
+ -4.0  1.000 +0.000  1.000 -0.125  1.200 -0.060  1.200 -0.060
+ -2.0  0.667 -0.222  0.667 -0.222  0.744 -0.281  0.744 -0.281
+  0.0  0.000 +0.000  0.000 +0.000  0.000 +0.000  0.000 +0.000
+  2.0  0.667 +0.222  0.667 +0.222  0.744 +0.281  0.744 +0.281
+  6.0  1.000 +0.000  1.200 +0.080  1.310 +0.050  1.310 +0.050
+
+=== 3. NMS ===
+elle örnek IoU(b1,b2) 0.818182, IoU(b1,b3) 0.333333, IoU(b2,b3) 0.428571
+açgözlü NMS (0.5) tutulan: [1, 3, 4]
+Soft-NMS gauss   : b1 0.900000, b4 0.600000, b3 0.560516, b2 0.145245
+Soft-NMS dogrusal: b1 0.900000, b4 0.600000, b3 0.466667, b2 0.083117
+20 rastgele küme (2000 kutu, 5 sınıf): nms, batched_nms (döngü ve kaydırma), Soft-NMS 'sert' aynı indisler: 20/20 -&gt; GEÇTİ
+NMS süresi (ms, n kutu, tek sınıf, IoU eşiği 0.7; torchvision 20, NumPy 3 tekrarın ortancası):
+  n= 1000: tutulan   976; NumPy (bu ders)    24.13, torchvision CPU    0.66, torchvision cuda   0.40
+  n= 5000: tutulan  4560; NumPy (bu ders)   180.11, torchvision CPU   14.60, torchvision cuda   2.26
+  n=20000: tutulan 15638; NumPy (bu ders)  1862.96, torchvision CPU  226.40, torchvision cuda  17.02
+
+=== 4. mAP elle örnek ===
+eşik   AP (bu ders)  AP (pycocotools)
+0.50   0.831683      0.831683
+0.55   0.831683      0.831683
+0.60   0.831683      0.831683
+0.65   0.445545      0.445545
+0.70   0.445545      0.445545
+0.75   0.336634      0.336634
+0.80   0.336634      0.336634
+0.85   0.000000      0.000000
+0.90   0.000000      0.000000
+0.95   0.000000      0.000000
+mAP@[.5:.95] 0.405941 (pycocotools 0.405941); mAP@.5 0.831683
+IoU 0.5: skor 0.9 0.8 0.7 0.6 0.5 0.4 | TP 110001 | R 0.333 0.667 0.667 0.667 0.667 1.000 | P 1.000 1.000 0.667 0.500 0.400 0.500
+crowd bölgesi eklenince (d5 yok sayılır): AP@.5 0.865347 (pycocotools 0.865347), mAP 0.420396 (pycocotools 0.420396)
+elle örnek precision dizisi farkı 0.0e+00: GEÇTİ
+
+=== 5. COCO val2017 alt kümesi: YOLO11n + kendi sonişlem + mAP ===
+500 görüntü, 3541 gerçek kutu (37 crowd), 78 sınıf
+GT örneği: {'segmentation': '[çokgen...]', 'area': 88.52115000000006, 'iscrowd': 0, 'image_id': 37777, 'bbox': [102.49, 118.47, 7.9, 17.31], 'category_id': 64, 'id': 22328}
+crowd örneği: iscrowd 1 segmentation anahtarları ['counts', 'size'] bbox [320, 103, 39, 26] area 747
+alan sınıfı (küçük/orta/büyük) 'area' ile [1469, 1200, 872], bbox w*h ile [1104, 1235, 1202]
+YOLO11n ileri geçiş + aday süzme: 10.3 s; aday sayısı (güven &gt; 0.001) ortanca 510, en çok 5290; güven &gt; 0.25 ortanca 27
+Ultralytics non_max_suppression ile aynı tespit kümesi: bizim float64 sonişlem 15/20, float32 + kaydırma hilesiyle 20/20
+gerçek adaylarda kendi NMS = torchvision batched_nms: 50/50 görüntü
+tespit sayısı 82212; ilk tespit: {'image_id': 139, 'category_id': 72, 'bbox': [5.785919189453125, 167.317626953125, 148.94976806640625, 94.38427734375], 'score': 0.936937153339386}
+süre: bu ders 1.9 s, pycocotools 4.4 s
+ölçü                         bu ders  pycocotools
+AP @[.50:.95] all  100      0.428736     0.428736
+AP @.50       all  100      0.583824     0.583824
+AP @.75       all  100      0.475941     0.475941
+AP @[.50:.95] small 100     0.243871     0.243871
+AP @[.50:.95] medium 100    0.470508     0.470508
+AP @[.50:.95] large 100     0.601713     0.601713
+AR @[.50:.95] all    1      0.344602     0.344602
+AR @[.50:.95] all   10      0.576265     0.576265
+AR @[.50:.95] all  100      0.621315     0.621315
+AR @[.50:.95] small 100     0.415537     0.415537
+AR @[.50:.95] medium 100    0.676947     0.676947
+AR @[.50:.95] large 100     0.798659     0.798659
+en büyük fark: stats 0.0e+00, precision dizisi (10x101x80x4x3) 0.0e+00, recall 0.0e+00
+eşik 1e-12: GEÇTİ
+skorlar 0.1 adımına yuvarlanınca (eşitlikler): mAP 0.410541 / 0.410541, fark 0.0e+00 -&gt; GEÇTİ
+sınıf başına AP (en iyi 3 ve en kötü 3): giraffe 0.903 (AP50 1.000); bear 0.862 (AP50 1.000); cat 0.832 (AP50 0.976); spoon 0.074 (AP50 0.118); toothbrush 0.000 (AP50 0.000); scissors 0.000 (AP50 0.000)
+GT'si olan sınıf sayısı 78; mAP = bunların ortalaması 0.428736
+person IoU 0.50: 1069 GT, son duyarlılık 0.8962, AP 0.768942
+person IoU 0.75: 1069 GT, son duyarlılık 0.7063, AP 0.555599
+
+=== 6. Değerlendirme ayarlarının etkisi ===
+maxDets etkisi, AP@[.5:.95]: 1 -&gt; 0.2967, 10 -&gt; 0.4226, 100 -&gt; 0.4287
+güven eşiği 0.25 ile süzüp değerlendirme: mAP 0.3712 (0.001 ile 0.4287), AP50 0.4873 (0.5838); tespit 2679 / 82212
+crowd'u normal kutu sayınca: mAP 0.4259 (doğrusu 0.4287), AR100 0.6195 (0.6213)
+'area' yerine bbox w*h: AP küçük/orta/büyük 0.1980/0.3960/0.5876 (doğrusu 0.2439/0.4705/0.6017)
+sonişlem türü      mAP      AP50     AR100
+NMS 0.5            0.4243   0.5937   0.5909
+NMS 0.6            0.4271   0.5897   0.6065
+NMS 0.7            0.4287   0.5838   0.6213
+NMS 0.8            0.4254   0.5727   0.6278
+NMS 0.7 sınıfsız   0.4174   0.5674   0.5654
+Soft-NMS gauss     0.4234   0.5789   0.6188
+Soft-NMS doğrusal  0.4280   0.5882   0.6188
+aynı sınıftan GT çifti: IoU &gt; 0.5 olan 28, IoU &gt; 0.7 olan 6 (3504 GT)
+kusursuz dedektör + NMS: eşik -&gt; silinen doğru kutu (duyarlılık tavanı) : 0.3: 94 (0.9732), 0.4: 45 (0.9872), 0.5: 23 (0.9934), 0.6: 13 (0.9963), 0.7: 6 (0.9983), 0.8: 4 (0.9989)
+
+=== 7. Video: kare bazlı değerlendirme ve güven eşiği (MOT17-09, ilk 300 kare) ===
+300 kare, 2917 hedef kutu, 2018 yok sayılan kutu
+AP50 0.7090 (pycocotools 0.7090), AP@[.5:.95] 0.4244 (pycocotools 0.4244)
+ eşik    kesinlik  duyarlılık  F1      kopma
+ 0.100  0.5959    0.7295      0.6560  60
+ 0.250  0.7838    0.7021      0.7407  67
+ 0.433  0.8987    0.6661      0.7651  76
+ 0.500  0.9348    0.6294      0.7523  103
+ 0.700  0.9648    0.4601      0.6230  71
+F1'i en büyük yapan eşik 0.433 (F1 0.7651); iz sayısı 17
+eşik 0.250: kare başına duyarlılık ortalama 0.7103, std 0.1312, en düşük 0.4167
+eşik 0.433: kare başına duyarlılık ortalama 0.6744, std 0.1435, en düşük 0.2857
+
+tepe GPU belleği 0.17 GiB
+toplam süre 75 s</code></pre>
+  <p><strong>Çıktıdan okunanlar.</strong></p>
+  <ul>
+    <li>Bölüm 1-3: dönüşüm ve IoU ailesi \(\le10^{-13}\), <code>torchvision.ops</code> matris farkı 0,0; kayıp farkı \(10^{-11}\) (torchvision kayıp birleşime \(\epsilon\) ekler). NMS ve Soft-NMS "sert", 20 rastgele kümede torchvision ile aynı indisler.</li>
+    <li>Bölüm 4: elle örneğin 10 eşiğin hepsinde fark 0,0; <code>precision</code> dizisi birebir.</li>
+    <li>Bölüm 5: 12 özet sayının hepsi <code>pycocotools</code> ile aynı; \(10\times101\times80\times4\times3\) <code>precision</code> dizisinin farkı 0,0. Skorlar 0,1 adımına yuvarlanıp çok sayıda eşitlik üretilince de fark 0,0: eşit skorlu sıralama (kararlı <code>mergesort</code>) <code>pycocotools</code> ile aynıdır. Süre: bu ders 1,9 s, <code>pycocotools</code> 4,4 s (alt küme).</li>
+    <li>Ultralytics <code>non_max_suppression</code> ile aynı tespit kümesi: float64 sonişlemde 15/20, float32 + kaydırma hilesiyle 20/20 (Bölüm 4'teki uyarı).</li>
+    <li>Not: kodun Bölüm 3'ündeki gecikme ölçümü her çalıştırmada birkaç yüzde oynar; diğer bütün sayılar tohumla sabittir.</li>
+  </ul>
+  <p>Bu derste eğitim yoktur; model YOLO11n bir hazır ağdır. Amaç modelin kalitesi değil, değerlendiricinin doğruluğudur: sıfırdan yazılan değerlendirici ile <code>pycocotools</code> arasında sıfır fark.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Kesişimi sıfıra kırpmamak</span>Belirti: uzak kutuların IoU'su 0'dan büyük; NMS birbirinden çok uzak kutuları siler; ya da kayıp negatif çıkar. Neden: ayrık kutularda \(\min(x_2)-\max(x_1)\) ve \(\min(y_2)-\max(y_1)\) negatiftir; iki negatif sayının çarpımı pozitif "kesişim" üretir. Düzeltme: her boyutta <code>clamp(min=0)</code> (Bölüm 2). Test: ayrık iki kutunun IoU'su tam 0 olmalı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Güven eşiği yüksekken mAP ölçmek</span>Belirti: mAP, makalenin ya da <code>model.val()</code>'in sayısından birkaç puan düşük. Neden: AP'ye alt skorlu tespitler yalnız katkı yapar (Bölüm 8, teorem); eşiği 0,25'e çekmek 82212 tespiti 2679'a indirir ve mAP'yi 0,4287'den 0,3712'ye düşürür. Düzeltme: değerlendirmede güven eşiği 0,001, NMS sonrası en çok 100-300 tespit. Üretim eşiğini ayrıca seç (Bölüm 11).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Sonuç dosyasında biçim ve kimlik hatası</span>Belirti: mAP 0'a yakın, hata vermeden. Neden: (a) <code>bbox</code> xyxy yazılmış, xywh bekleniyor: \(w,h\) çok büyük; (b) <code>category_id</code> 0-79, COCO kimlikleri 1-90 aralığında seyrek; (c) kutu letterbox'lı 640 koordinatında, özgün görüntüde değil. Düzeltme: <code>coco80_to_coco91_class</code>, <code>xyxy_xywh</code>, <code>geri_olcekle</code>. Sağlama: gerçek kutuları (crowd'suz) skor 1'le tespit olarak yaz ve değerlendir; AP tam 1,0 çıkmalı (ilk 100 görüntüde bu dersin değerlendiricisi 1,0 verdi).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Sınıf bağımsız NMS ile ölçmek</span>Belirti: kalabalık ve karışık sahnelerde (insan + sırt çantası) AR düşük. Neden: farklı sınıfların kutuları birbirini siler. Ölçüm: sınıfsız NMS mAP'yi 0,4287'den 0,4174'e, AR@100'ü 0,6213'ten 0,5654'e indirir. Düzeltme: <code>batched_nms</code> ya da sınıf başına NMS. Dikkat: kaydırma hilesi float32'de 0,06 piksel yuvarlar (Bölüm 4).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Küçük/orta/büyük sınırını \(w\cdot h\) ile çizmek</span>Belirti: AP\(_S\) ve AP\(_L\) makale tablosundan farklı. Neden: COCO <code>area</code> alanı maske alanıdır, kutu alanı değil (Bölüm 7). Ölçüm: AP\(_S\) 0,2439 yerine 0,1980. Düzeltme: GT'nin <code>area</code> alanını kullan. Tespit alanı ise \(w\cdot h\)'dir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Soft-NMS çıktısını yeniden sıralamamak</span>Belirti: Soft-NMS ile mAP düşer ya da değişmez. Neden: skor değiştikten sonra kutuların sırası değişir; çıktıyı seçim sırasıyla bırakmak AP'nin dayandığı skor sırasını bozar. Düzeltme: yeni skora göre sırala, \(\max\) det sınırını sıralamadan sonra uygula. Eşik altına inen kutuyu (\(s\le0{,}001\)) çıkar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Eşiği test karelerinde seçmek, AP'yi eşik gibi okumak</span>Belirti: videoda saha başarımı rapordaki F1'den düşük; AP yüksek ama canlıda çok yanlış alarm. Neden: (a) eşik, raporlanan aynı karelerde en iyi F1'e göre seçilmiştir: iyimser. (b) AP bütün eşikleri ortalar, hiçbir eşiğin başarımı değildir (Bölüm 11: AP\(_{50}\) 0,7090, ama eşik 0,433'te F1 0,7651 ve duyarlılık 0,6661). Düzeltme: eşiği doğrulama karelerinde seç, ayrı karelerde raporla; kopma sayısını da yaz.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. \(A=(0,0,10,10)\) ve \(B=(5,5,15,15)\) kutularının GIoU'su nedir?</p>
+    <button>0,1429</button>
+    <button>−0,0794</button>
+    <button>−0,2222</button>
+    <button>0,3333</button>
+    <p class="aciklama">Doğru: kesişim \(5\cdot5=25\), birleşim \(100+100-25=175\), IoU \(=0{,}1429\). \(C=(0,0,15,15)\), \(|C|=225\). \(\mathrm{GIoU}=0{,}1429-(225-175)/225=0{,}1429-0{,}2222=-0{,}0794\) (kod bu sayıyı verir). Birinci seçenek yalnız IoU'dur; üçüncü seçenek cezanın kendisidir: \((|C|-|A\cup B|)/|C|=0{,}2222\). Kutular örtüştüğü hâlde GIoU negatif olabilir: ceza IoU'dan büyükse.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Üç kutu, skorlar 0,9; 0,8; 0,7. \(\mathrm{IoU}(b_1,b_2)=0{,}6\), \(\mathrm{IoU}(b_2,b_3)=0{,}6\), \(\mathrm{IoU}(b_1,b_3)=0{,}33\). Açgözlü NMS, \(\epsilon=0{,}5\), hangi kutuları tutar?</p>
+    <button>Yalnız \(b_1\)</button>
+    <button>\(b_1\) ve \(b_2\)</button>
+    <button>\(b_1\) ve \(b_3\)</button>
+    <button>Yalnız \(b_2\), çünkü orta kutu iki komşuyla da örtüşür</button>
+    <p class="aciklama">Doğru: \(b_1\) seçilir; \(b_2\) (0,6 \(>\) 0,5) silinir; \(b_3\) (0,33 \(\le\) 0,5) kalır ve seçilir. \(b_3\)'ü silen \(b_2\) idi, ama \(b_2\) zaten silinmişti: silinmiş kutu kimseyi silemez. Bölüm 4'teki teorem: (a) tutulan çiftte IoU \(\le\epsilon\) (0,33); (b) silinen \(b_2\)'nin IoU'su tutulan \(b_1\) ile 0,6 \(>\epsilon\) ve \(b_1\)'in skoru büyük. Zincirleme etki yoktur: silinmiş kutu başkasını silemez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Bir sınıfın sıralı tespitleri TP, FP, TP, FP; gerçek kutu sayısı 2; IoU eşiği sabit. COCO'nun 101 noktalı AP'si nedir?</p>
+    <button>0,8350</button>
+    <button>0,8333</button>
+    <button>0,6667</button>
+    <button>0,5000</button>
+    <p class="aciklama">Doğru: \(p=(1;\,0{,}5;\,0{,}667;\,0{,}5)\), \(r=(0{,}5;\,0{,}5;\,1;\,1)\), zarf \((1;\,0{,}667;\,0{,}667;\,0{,}5)\). \(r_j\le0{,}5\) olan 51 nokta 1; \(0{,}5<r_j\le1\) olan 50 nokta 0,667. \(\mathrm{AP}=(51+33{,}33)/101=0{,}8350\) (kod 0,834983). 0,8333 TP anındaki kesinliklerin ortalamasıdır (farklı ölçüt). 0,6667 ham kesinlik ortalamasıdır (zarfsız, her satır). 0,5 son kesinliktir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Aynı modelin çıktısında güven eşiğini 0,001'den 0,25'e çekip mAP'yi yeniden hesaplıyorsun. Ne beklersin?</p>
+    <button>mAP artar, çünkü düşük skorlu FP'ler kalkar</button>
+    <button>mAP aynı kalır, çünkü AP skorlara değil sıraya bakar</button>
+    <button>Yalnız AP\(_{50}\) değişir</button>
+    <button>mAP azalır ya da aynı kalır, çünkü sıranın sonundaki tespitler çıkar</button>
+    <p class="aciklama">Doğru: Bölüm 8'in teoremi: sıranın <em>sonuna</em> tespit eklemek AP'yi düşürmez; tersi, sondan tespit çıkarmak AP'yi artırmaz. Ölçüm: 82212 tespit 2679'a inince mAP 0,4287 \(\to\) 0,3712 ve AP\(_{50}\) 0,5838 \(\to\) 0,4873. Sondaki FP'lerin kalkması zarfı yükseltmez (zarf sağdan en büyüktür; sondaki FP'ler onu belirlemez). Kalkan düşük skorlu TP'ler ise duyarlılığın üst sınırını düşürür; ulaşılamayan duyarlılık bölgesinde \(\tilde p=0\) sayılır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Bir crowd (<code>iscrowd=1</code>) bölgesinin tamamen içinde üç tespit var; başka gerçek kutuyla eşleşmiyorlar. COCO değerlendirmesinde ne olurlar?</p>
+    <button>Biri TP, ikisi FP</button>
+    <button>Üçü de FP</button>
+    <button>Üçü de yok sayılır: ne TP ne FP; crowd kutusu duyarlılık paydasına girmez</button>
+    <button>Üçü de TP, crowd kutusu paydaya girer</button>
+    <p class="aciklama">Doğru: crowd için \(\mathrm{IoU}=|d\cap g|/|d|=1\); crowd kutusu birden çok tespit alabilir ve eşleşen tespit yok sayılır. \(G\) yalnız <code>iscrowd=0</code> kutuları sayar (Bölüm 9, kural 1-3; elle örnek Adım 6: \(\mathrm{AP}_{50}\) \(0{,}8317\to0{,}8653\)). Crowd'u normal kutu sayınca mAP 0,4287'den 0,4259'a düşer.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kayma ve eşik.</strong> (a) \(8\times8\) piksellik bir nesnede IoU \(\ge0{,}75\) için yatay kayma en çok kaç piksel olabilir? \(64\times64\) için? (b) Köşegen kayma \((\delta,\delta)\) için \(\mathrm{IoU}\)'yu \(w\) ve \(\delta\) ile yaz; \(w=8\), \(\delta=1\) için değerini bul. (c) Küçük nesne AP'sinin düşük olmasını bununla açıkla.
+      <details><summary>Cevap</summary>
+      <p>(a) \(\delta\le w(1-\tau)/(1+\tau)\). \(w=8\): \(8\cdot0{,}25/1{,}75=1{,}143\) piksel. \(w=64\): \(9{,}143\) piksel. Kayma oranı aynı (\(\%14{,}3\)) ama mutlak hata payı 8 kat farklı.</p>
+      <p>(b) Kesişim \((w-\delta)^2\); birleşim \(2w^2-(w-\delta)^2\). \(w=8,\delta=1\): \(49/(128-49)=49/79=0{,}6203\). Köşegen 1 piksellik kayma bile 0,75'in altına düşürür.</p>
+      <p>(c) Küçük nesnede 1 piksel (merdiven etkisi, etiket gürültüsü, ağın adım 8-32'lik çözünürlüğü) IoU'yu \(\tau\) altına iter; aynı mutlak hata büyük nesnede önemsizdir. Üstelik adım \(s\)'li öznitelik haritası kutuyu \(s/2\) piksel yakınlıkta yerleştirebilir (Ders 0015). Kodun Bölüm 5 çıktısında AP\(_S\) 0,2439, AP\(_L\) 0,6017'dir.</p></details></li>
+    <li><strong>NMS ve Soft-NMS elle.</strong> \(b_1=(0,0,10,10)\) 0,9; \(b_2=(2{,}5,0,12{,}5,10)\) 0,8; \(b_3=(5,0,15,10)\) 0,7. (a) IoU'ları bul. (b) \(\epsilon=0{,}5\) NMS'in çıktısı? (c) Soft-NMS Gauss (\(\sigma=0{,}5\)) sonunda üç kutunun skoru ve sırası? Kodun <code>soft_nms</code> işleviyle doğrula.
+      <details><summary>Cevap</summary>
+      <p>(a) Kayma 2,5: \((10-2{,}5)/(10+2{,}5)=0{,}6\) hem \((b_1,b_2)\) hem \((b_2,b_3)\) için; kayma 5: \(5/15=0{,}3333\) \((b_1,b_3)\) için.</p>
+      <p>(b) \(b_1\) tutulur; \(b_2\) (0,6) silinir; \(b_3\) (0,333) kalır ve tutulur. Çıktı \(\{b_1,b_3\}\).</p>
+      <p>(c) \(b_1\) seçilir. \(b_2\): \(f=e^{-0{,}36/0{,}5}=e^{-0{,}72}=0{,}486752\), skor \(0{,}8\cdot0{,}486752=0{,}389402\). \(b_3\): \(f=e^{-0{,}111111/0{,}5}=0{,}800737\), skor \(0{,}560516\). \(b_3\) seçilir (0,5605 \(>\) 0,3894). \(b_2\): \(\mathrm{IoU}(b_2,b_3)=0{,}6\): \(0{,}389402\cdot0{,}486752=0{,}189542\). Sıra \(b_1\,(0{,}9)\), \(b_3\,(0{,}5605)\), \(b_2\,(0{,}1895)\). Kod: \([1,3,2]\) ve \([0{,}9;\ 0{,}560516;\ 0{,}189542]\). NMS \(b_2\)'yi tamamen siler; Soft-NMS 0,19 skorla tutar: AP'de bu kutu sıranın dibinde olur, bir FP ise zarara az, bir TP ise duyarlılığa katkı yapar.</p></details></li>
+    <li><strong>AP'yi elle hesapla.</strong> Bir sınıf, \(G=5\), IoU 0,5. Skor sırasıyla yedi tespit: TP, TP, FP, TP, FP, FP, TP. (a) \(r_k\), \(p_k\) ve zarfı yaz. (b) 101 noktalı AP'yi bul. (c) Eşiği 4. tespitin altına çekersen (ilk dört tespit kalır) AP ne olur? Kodun <code>coco_degerlendir</code> işleviyle tek görüntülük bir kümeyle doğrula.
+      <details><summary>Cevap</summary>
+      <p>(a) \(\mathrm{TP}_k\): 1, 2, 2, 3, 3, 3, 4. \(\mathrm{FP}_k\): 0, 0, 1, 1, 2, 3, 3. \(r_k\): 0,2; 0,4; 0,4; 0,6; 0,6; 0,6; 0,8. \(p_k\): 1; 1; 0,667; 0,75; 0,6; 0,5; 0,571. Zarf (sağdan en büyük): \((1;\ 1;\ 0{,}75;\ 0{,}75;\ 0{,}6;\ 0{,}571;\ 0{,}571)\).</p>
+      <p>(b) \(r_j\le0{,}2\) (21 nokta): 1. \(0{,}2<r_j\le0{,}4\) (20 nokta): 1. \(0{,}4<r_j\le0{,}6\) (20 nokta): ilk \(k=4\), \(\tilde p=\max(p_4,\dots,p_7)=0{,}75\). \(0{,}6<r_j\le0{,}8\) (20 nokta): ilk \(k=7\), \(\tilde p=0{,}571\). \(r_j>0{,}8\) (20 nokta): 0. \(\mathrm{AP}=(21+20+15+11{,}43)/101=67{,}43/101=0{,}6676\) (kod \(0{,}667610\)). Kayan nokta uyarısı: \(r=0{,}6\) ve \(3/5\) eşit çıkmalıdır; <code>linspace</code> ve bölme farklı yuvarlarsa tek bir nokta kayar.</p>
+      <p>(c) Ilk dört tespit: TP, TP, FP, TP; son duyarlılık 0,6; \(r_j>0{,}6\) noktaları (40 nokta) sıfır olur; \(r\in(0{,}4;0{,}6]\) için \(\tilde p=0{,}75\) kalır. \(\mathrm{AP}=(21+20+15)/101=0{,}5545\). AP düştü (\(0{,}6676\to0{,}5545\)): Bölüm 8'in teoremi.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "mAP'yi sıfırdan yazdım: pycocotools'la 0,0 fark, ve düşündüğümden fazla ayar." Üç şekil: (1) elle örnekteki TP/FP dizisi, PR noktaları ve zarf (Şekil 4); (2) NMS eşiğinin mAP ve AP\(_{50}\) üzerindeki zıt etkisi ve duyarlılık tavanı (Şekil 5); (3) güven eşiği 0,25'e çekilince 0,4287 \(\to\) 0,3712 düşüşü.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li>Ren, He, Girshick, Sun — <a href="https://arxiv.org/abs/1506.01497">Faster R-CNN: Towards Real-Time Object Detection with Region Proposal Networks</a> (arXiv 1506.01497v3). §3.1.3 öneri NMS'i: eşik 0,7, görüntü başına yaklaşık 2000 öneri, NMS'in son doğruluğa zarar vermediği.</li>
+    <li>Redmon, Divvala, Girshick, Farhadi — <a href="https://arxiv.org/abs/1506.02640">You Only Look Once: Unified, Real-Time Object Detection</a> (arXiv 1506.02640). §2.3 çıkarım: çok hücreli çoklu tespit ve NMS'in mAP'ye %2-3 katkısı.</li>
+    <li>Carion ve ark. — <a href="https://arxiv.org/abs/2005.12872">End-to-End Object Detection with Transformers (DETR)</a> (arXiv 2005.12872). §3.1 "Bounding box loss": ℓ1'in ölçeğe duyarlılığı, \(L_{\text{iou}}\) ölçek değişmezliği, \(L_{\text{box}} = \lambda_{\text{iou}}L_{\text{iou}}+\lambda_{L1}\|\cdot\|_1\); ek, denklem (9)-(10): genelleştirilmiş IoU; \(\lambda_{L1}=5\), \(\lambda_{\text{iou}}=2\).</li>
+    <li>Zhao ve ark. — <a href="https://arxiv.org/abs/2304.08069">DETRs Beat YOLOs on Real-time Object Detection (RT-DETR)</a> (arXiv 2304.08069). §1: NMS'in gecikme ve eşik kararsızlığı.</li>
+    <li>Zhang, Lipton, Li, Smola — <a href="https://d2l.ai">Dive into Deep Learning</a> (çevrim içi PDF). §32.4.2 IoU; §32.4.4 NMS algoritması ve <code>nms</code> kodu.</li>
+    <li>COCO değerlendirme tanımları: <code>pycocotools</code> belgesi ve <code>cocoeval.py</code> (AP, AR, \(\tau\in[0{,}5;0{,}95]\), 101 nokta, alan aralıkları, <code>maxDets</code>, <code>iscrowd</code>).</li>
+  </ul>
+  <p>Adla anılan, indirilmeyen çalışmalar: Rezatofighi ve ark. (2019), GIoU; Zheng ve ark. (2020), DIoU ve CIoU; Bodla ve ark. (2017), Soft-NMS; Bewley ve ark. (2016), SORT; Lin ve ark. (2014), COCO veri kümesi. Yazılım: torchvision 0.29 <code>ops/boxes.py</code> ve <code>ops/giou_loss.py</code> (IoU ailesi ve NMS), Ultralytics 8.4.223 <code>utils/nms.py</code> ve <code>data/converter.py</code> (<code>coco80_to_coco91_class</code>).</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 14, şu adımı anlamadım". Bölüm 6'daki zarf ve 101 nokta hesabını ve Bölüm 8'in teoremini kâğıtta bir kez kendin yap; Adım 4-5 tablosunu kodun Bölüm 4 çıktısıyla karşılaştır.</p>
+</section>
+
+<nav class="alt">
+  <a href="0013-dino-dinov2-dinov3.html">← Öz-damıtma: DINO, DINOv2, DINOv3</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0015-faster-rcnn-iki-asamali-tespit.html">İki aşamalı tespit: Faster R-CNN →</a>
+</nav>
+
+</main>
+</body>
+</html>

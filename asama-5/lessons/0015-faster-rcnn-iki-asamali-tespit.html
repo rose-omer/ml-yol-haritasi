@@ -1,0 +1,919 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 15 — İki aşamalı tespit: Faster R-CNN</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0014-tespit-degerlendirme-iou-nms-map.html">← Tespit değerlendirmesi: IoU, NMS, mAP</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0016-tek-asamali-tespit-yolo.html">Tek aşamalı tespit ve YOLO ailesi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 15 / 41</p>
+  <h1>İki aşamalı tespit: Faster R-CNN</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> R-CNN ve Fast R-CNN'in darboğazını sayıyla gösterirsin; çapa kutularını ölçek ve en-boy oranından üretir, öznitelik haritasına yerleştirir ve sayarsın; bölge öneri ağının (RPN) nesnelik skorunu ve kutu regresyonunu yazarsın; \((t_x, t_y, t_w, t_h)\) kodlamasını türetir, tersini ispatlar ve ölçek değişmezliğini gösterirsin; 0,7/0,3 eşleme kuralını ve 1:1 ile 1:3 örneklemeyi gerekçesiyle uygularsın; smooth L1 kaybını türevleriyle kurarsın; RoI Pooling'in nicemleme hatasını sınırlar, RoIAlign'ı çift doğrusal ara değerlemeyle kurarsın; FPN'in yukarıdan aşağı yolunu, yanal bağlantısını ve RoI seviye formülünü türetirsin; iki aşamalı kaybı ve çıkarım akışını uçtan uca izler, Mask R-CNN'e uzanımı ve iki aşamalı tespitin hız-doğruluk konumunu açıklarsın. Çapa üreticiyi, kutu kodlamayı ve RoIAlign'ı sıfırdan yazar; torchvision ile birebir karşılaştırır; torchvision Faster R-CNN'i COCO val2017 alt kümesinde kendi değerlendiricinle ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0014-tespit-degerlendirme-iou-nms-map.html">Ders 0014</a>): xyxy biçimindeki \(A = (20, 10, 120, 60)\) ve \(B = (30, 5, 150, 85)\) kutularının IoU'su nedir? Açgözlü NMS bu IoU'yu nasıl kullanır?</summary>
+  <p>Kesişim: \(x\) yönünde \(\max(20, 30) = 30\)'dan \(\min(120, 150) = 120\)'ye, genişlik 90; \(y\) yönünde \(\max(10, 5) = 10\)'dan \(\min(60, 85) = 60\)'a, yükseklik 50. Kesişim alanı \(90\cdot 50 = 4500\). Alanlar \(100\cdot50 = 5000\) ve \(120\cdot80 = 9600\). Birleşim \(5000 + 9600 - 4500 = 10100\). IoU \(= 4500/10100 = 0{,}445545\). Açgözlü NMS kutuları skora göre sıralar; en yüksek skorlu kutuyu tutar ve onunla IoU'su eşiği geçen bütün kutuları siler; kalanlarla tekrarlar. Bu derste IoU iki yerde daha kullanılır: çapa ile gerçek kutuyu eşlerken (Bölüm 6) ve öneriler arasındaki fazlalığı silerken (Bölüm 13).</p></details>
+  <details><summary>Soru 2 (<a href="0002-alici-alan-havuzlama-derinlik-ayrik.html">Ders 0002</a>): Toplam adımı \(s = 16\) olan bir öznitelik haritasında hücre \((i, j)\) görüntünün hangi noktasına karşılık gelir? Alıcı alan bu hücreden büyük mü küçük mü?</summary>
+  <p>Her adım-2 katmanı ızgarayı yarıya indirir; toplam adım çarpımdır. Hücre \((i, j)\), görüntüde \(s\times s\) boyutlu \([js, (j+1)s) \times [is, (i+1)s)\) bloğunu temsil eder; merkezi \(\big((j + 0{,}5)s,\ (i + 0{,}5)s\big)\)'dir. Alıcı alan bu bloktan çok büyüktür: makaleye göre RPN'in \(3\times3\) penceresi VGG-16'da 228 piksel görür (Faster R-CNN §3.1). Bu iki sayı ayrı şeylerdir: adım "çapalar ne sıklıkta dizilir" sorusunu, alıcı alan "bir hücre ne kadar bağlam görür" sorusunu cevaplar.</p></details>
+  <details><summary>Soru 3 (<a href="0005-resnet-ailesi.html">Ders 0005</a>): ResNet-50'nin dört aşamasının (conv2..conv5) çıkış kanal sayısı ve adımı nedir?</summary>
+  <p>conv2_x: 256 kanal, adım 4; conv3_x: 512 kanal, adım 8; conv4_x: 1024 kanal, adım 16; conv5_x: 2048 kanal, adım 32. FPN makalesi bu çıkışlara \(C_2, C_3, C_4, C_5\) der ve adımlarını \(\{4, 8, 16, 32\}\) diye yazar (FPN §3). Bu derste piramit bu dört haritadan kurulur (Bölüm 11).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Sınıflandırma "görüntüde ne var?" sorusunu cevaplar. Nesne tespiti (object detection) iki soruyu birlikte cevaplar: "ne var?" ve "nerede?". Çıkış, her nesne için bir kutu, bir sınıf ve bir skordur. Kutu sayısı görüntüden görüntüye değişir; bu, sabit boyutlu çıkış veren bir sınıflandırıcıyla doğrudan çözülmez.</p>
+  <p>İlk derin tespit ailesi bu sorunu iki aşamaya böldü. Birinci aşama "nesne olabilecek" birkaç bin bölge önerir (region proposal). İkinci aşama her öneriyi sınıflandırır ve kutusunu düzeltir. R-CNN, Fast R-CNN ve Faster R-CNN bu fikrin üç adımıdır (D2L §32.8). Faster R-CNN birinci aşamayı da sinir ağıyla yapar; ILSVRC ve COCO 2015 yarışmalarında birinci olan sistemlerin temelidir (Faster R-CNN §1).</p>
+  <p>Mühendis için üç pratik neden var. (1) torchvision, Detectron2 ve MMDetection'daki iki aşamalı modellerin her parçası bu derste kurulur: çapa, RPN, RoIAlign, FPN. (2) Aynı parçalar başka görevlerde de çalışır: Mask R-CNN (Ders 0025) aynı iskelete maske dalı ekler; RoIAlign poz tahmini ve takipte de kullanılır. (3) Çapa, kutu kodlaması, eşleme eşiği ve smooth L1, tek aşamalı modellerde de aynıdır (Ders 0016). Bu derste öğrenilen hatalar (yanlış en-boy oranı kuralı, yarım piksel kayması, kod çözmede taşma) her tespit kodunda tekrar karşına çıkar.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Önce nerede, sonra ne.</strong> Bir fotoğrafta nesneler toplam alanın küçük bir kısmını kaplar. Her olası kutuyu her sınıf için ayrıntılı incelemek pahalıdır. İki aşamalı tespit, ucuz bir süzgeçle "nesneye benzeyen" bölgeleri seçer; pahalı inceleme yalnız bu bölgelere yapılır. Faster R-CNN'de süzgeç RPN'dir; makale onu birleşik ağın "dikkat" mekanizması diye anlatır: RPN, Fast R-CNN'e nereye bakacağını söyler (Faster R-CNN §3).</p>
+  <p><strong>Çapa: referans kutu.</strong> Ağ kutuyu sıfırdan tahmin etmez. Öznitelik haritasının her hücresine birkaç sabit kutu yerleşir: farklı boyut ve en-boy oranında. Bunlara çapa (anchor) denir. Ağ her çapa için iki şey söyler: "bu çapa bir nesne mi?" (nesnelik, objectness) ve "nesneye uymak için çapa ne kadar kaymalı ve büyümeli?" (kutu regresyonu, box regression). Çapalar bir "regresyon referansları piramidi"dir: görüntü piramidi ya da filtre piramidi kurmadan çok ölçekli kutu verir (Faster R-CNN §3.1.1, Şekil 1).</p>
+  <p><strong>Öneriden özniteliğe.</strong> İkinci aşama her öneri için sabit boyutlu bir öznitelik ister: tam bağlı katmanlar sabit girdi boyu bekler. RoI Pooling (Fast R-CNN) öneriyi \(7\times7\) bölmeye ayırıp her bölmenin en büyüğünü alır; ama koordinatları tam sayıya yuvarlar. RoIAlign (Mask R-CNN) yuvarlamaz; ara noktaları çift doğrusal ara değerlemeyle okur. Yarım hücrelik hata adım 16'da 8 pikseldir: küçük nesnede kutuyu kaydırır.</p>
+  <p><strong>Ölçek sorunu ve FPN.</strong> Küçük nesne derin katmanda birkaç hücreye sığar; büyük nesne sığ katmanda bağlamsız kalır. Öznitelik piramidi ağı (FPN) her ölçekte anlamca güçlü bir harita üretir: derin haritayı yukarı örnekleyip sığ haritaya ekler. Küçük öneri ince haritadan, büyük öneri kaba haritadan okunur (FPN §3-4).</p>
+<figure>
+<svg viewBox="0 0 700 300" role="img" aria-label="Faster R-CNN akışı: omurga ve FPN, RPN önerileri, RoIAlign, kafa ve son işleme">
+<defs><marker id="ok1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ok" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<rect class="kutu" x="10" y="115" width="70" height="60" rx="4"/>
+<text x="45" y="141" text-anchor="middle">görüntü</text>
+<text class="kucuk soluk" x="45" y="158" text-anchor="middle">800×1201</text>
+<line class="cizgi" x1="80" y1="145" x2="105" y2="145" marker-end="url(#ok1)"/>
+<rect class="zemin1" x="110" y="100" width="110" height="90" rx="4"/>
+<text x="165" y="128" text-anchor="middle">omurga + FPN</text>
+<text class="kucuk soluk" x="165" y="148" text-anchor="middle">ResNet-50: C2..C5</text>
+<text class="kucuk soluk" x="165" y="166" text-anchor="middle">P2..P6, 256 kanal</text>
+<line class="cizgi" x1="220" y1="125" x2="260" y2="70" marker-end="url(#ok1)"/>
+<line class="cizgi" x1="220" y1="165" x2="400" y2="165" marker-end="url(#ok1)"/>
+<rect class="zemin2" x="265" y="25" width="150" height="80" rx="4"/>
+<text x="340" y="48" text-anchor="middle">1. aşama: RPN</text>
+<text class="kucuk soluk" x="340" y="66" text-anchor="middle">3×3 evrişim + iki 1×1</text>
+<text class="kucuk soluk" x="340" y="82" text-anchor="middle">nesnelik + t, her çapa</text>
+<text class="kucuk soluk" x="340" y="98" text-anchor="middle">NMS 0,7 → 1000 öneri</text>
+<line class="cizgi" x1="415" y1="65" x2="460" y2="140" marker-end="url(#ok1)"/>
+<text class="kucuk" x="445" y="92">öneriler</text>
+<rect class="kutu" x="405" y="140" width="110" height="55" rx="4"/>
+<text x="460" y="163" text-anchor="middle">RoIAlign</text>
+<text class="kucuk soluk" x="460" y="182" text-anchor="middle">seviye seç, 7×7</text>
+<line class="cizgi" x1="515" y1="167" x2="545" y2="167" marker-end="url(#ok1)"/>
+<rect class="zemin3" x="550" y="125" width="140" height="85" rx="4"/>
+<text x="620" y="148" text-anchor="middle">2. aşama: kafa</text>
+<text class="kucuk soluk" x="620" y="166" text-anchor="middle">2 tam bağlı (1024)</text>
+<text class="kucuk soluk" x="620" y="182" text-anchor="middle">sınıf (C+1) + kutu (4C)</text>
+<text class="kucuk soluk" x="620" y="198" text-anchor="middle">sınıf başına NMS 0,5</text>
+<line class="cizgi" x1="620" y1="210" x2="620" y2="245" marker-end="url(#ok1)"/>
+<text x="620" y="265" text-anchor="middle">en çok 100 tespit</text>
+<text class="kucuk soluk" x="300" y="188" text-anchor="middle">ortak öznitelik haritaları</text>
+<text class="kucuk soluk" x="165" y="225" text-anchor="middle">bir kez hesaplanır</text>
+</svg>
+<figcaption>Şekil 1. Faster R-CNN, FPN'li sürüm (Faster R-CNN Şekil 2; FPN §4). Omurga ve FPN görüntü başına bir kez çalışır. RPN aynı haritalardan sınıfsız öneri üretir. RoIAlign her öneriye uygun piramit seviyesinden \(7\times7\) öznitelik keser. Kafa sınıfı ve sınıfa özgü kutu düzeltmesini verir. Sayılar bu dersin kodundaki 139 numaralı COCO görüntüsünden gelir.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Kutu köşe biçiminde \((x_1, y_1, x_2, y_2)\) (xyxy) ya da merkez biçiminde \((x, y, w, h)\): \(w = x_2 - x_1\), \(h = y_2 - y_1\), \(x = x_1 + w/2\), \(y = y_1 + h/2\) (Ders 0014). Çapa \(a\), gerçek kutu (ground truth) \(g\), tahmin edilen kutu \(\hat b\). Alt indis \(a\) çapanın, yıldız gerçek kutunun değeridir (makalenin \(x_a\), \(x^*\) yazımı). Toplam adım (stride) \(s\). Konum başına çapa sayısı \(k\) (makalenin simgesi). Sınıf sayısı \(C\); arka plan ayrı bir sınıftır, kafada \(C + 1\) çıkış vardır. Kayıp \(L\). Logaritma doğal logaritmadır, \(\ln\); seviye formülünde taban 2 gerekir, \(\log_2\).</p>
+
+  <h3>1. Görev ve iki aşamanın işi</h3>
+  <ol class="adim">
+    <li><strong>Girdi ve çıkış.</strong> Girdi bir görüntü. Çıkış \(\{(\hat b_n, c_n, p_n)\}_{n=1}^{N_{\text{tespit}}}\): kutu, sınıf, skor. \(N_{\text{tespit}}\) görüntüye göre değişir; torchvision en çok 100 tutar.</li>
+    <li><strong>Birinci aşama.</strong> Sınıfsız (class-agnostic) bir soru: "bu kutuda herhangi bir nesne var mı?" Çıkışı birkaç yüz ile birkaç bin öneri (proposal) ve her birinin nesnelik skoru.</li>
+    <li><strong>İkinci aşama.</strong> Sınıfa özgü (class-specific) soru: "bu öneri hangi sınıf, kutu tam olarak nerede?" Her öneri için \(C + 1\) olasılık ve \(C\) adet kutu düzeltmesi.</li>
+    <li><strong>Neden iki aşama doğrulukta öne geçer?</strong> İkinci aşama, öneriden ona uyan öznitelik keser; tek aşamalı tasarımda öznitelik sabit kare pencereden gelir. Makale bu farkı ölçer: aynı ZF ağıyla tek aşamalı sürüm %53,9, iki aşamalı sürüm %58,7 mAP verir (Faster R-CNN Tablo 10).</li>
+  </ol>
+
+  <h3>2. R-CNN ve Fast R-CNN'in darboğazı</h3>
+  <ol class="adim">
+    <li><strong>R-CNN.</strong> Seçici arama (Selective Search) yaklaşık 2000 bölge önerir. Her bölge \(224\times224\)'e boyutlanır ve CNN'den ayrı ayrı geçer. Öznitelikler destek vektör makineleriyle sınıflandırılır; kutu doğrusal regresyonla düzeltilir (D2L §32.8.1).</li>
+    <li><strong>Maliyet oranı.</strong> Varsayım: omurganın maliyeti girdi piksel sayısıyla doğru orantılıdır (evrişim her konumda aynı işi yapar; Ders 0001). R-CNN \(2000 \cdot 224^2 = 1{,}0035\times10^{8}\) piksel işler. Fast R-CNN, \(600\times1000\) görüntüyü bir kez işler: \(6\times10^{5}\) piksel. Oran \(1{,}0035\times10^{8}/6\times10^{5} \approx 167\). Bölgeler örtüştüğü için R-CNN aynı pikselleri yüzlerce kez yeniden hesaplar (D2L §32.8.2).</li>
+    <li><strong>Fast R-CNN.</strong> CNN bütün görüntüye bir kez uygulanır. Her öneri ortak haritadan RoI Pooling ile sabit boyutlu özniteliğe çevrilir. Sınıf softmax ile, kutu regresyonla aynı ağda öğrenilir (D2L §32.8.2).</li>
+    <li><strong>Yeni darboğaz.</strong> Artık en yavaş adım öneri üretimidir. Seçici arama CPU'da görüntü başına 2 saniye sürer; EdgeBoxes 0,2 saniye (Faster R-CNN §1). Makalenin K40 ölçümünde VGG-16 ile: evrişim 146 ms, seçici arama 1510 ms, bölge başına işlem 174 ms; toplam 1830 ms (0,5 fps). RPN ile: evrişim 141 ms, öneri 10 ms, bölge başına 47 ms; toplam 198 ms (5 fps) (Faster R-CNN Tablo 5). Öneri adımı 151 kat hızlanır, çünkü RPN evrişim haritasını tespit ağıyla paylaşır.</li>
+  </ol>
+
+  <h3>3. Çapa kutuları: ölçek, en-boy oranı, yerleşim</h3>
+  <ol class="adim">
+    <li><strong>Boyut ve oran.</strong> Bir çapa iki sayıyla tanımlanır: boyut \(S\) (kutunun alanı \(S^2\)) ve en-boy oranı \(r\). torchvision \(r = h/w\) kuralını kullanır. Alanı korumak için \(h = S\sqrt r\), \(w = S/\sqrt r\) seçilir: \(wh = S^2\), \(h/w = r\). İspat: \(wh = (S/\sqrt r)(S\sqrt r) = S^2\); \(h/w = S\sqrt r\cdot\sqrt r/S = r\).</li>
+    <li><strong>Merkezli köşeler.</strong> Merkezi \((0, 0)\) olan çapa: \((-w/2, -h/2, w/2, h/2)\). torchvision bu dört sayıyı en yakın tam sayıya yuvarlar. \(S = 128\), \(r = 0{,}5\): \(w = 181{,}02\), \(h = 90{,}51\); yarıları 90,51 ve 45,25; yuvarlanınca \((-91, -45, 91, 45)\). Alan \(182\cdot90 = 16380\); \(128^2 = 16384\)'ten biraz küçük (elle örnek Adım 1).</li>
+    <li><strong>Yerleşim.</strong> Öznitelik haritası \(H\times W\), adım \(s\). Hücre \((i, j)\)'nin çapaları \((js, is)\) kadar kaydırılır: \(a_{ijq} = \text{taban}_q + (js, is, js, is)\). torchvision kaydırmayı hücrenin sol üst köşesine koyar; hücre merkezine \(((j + 0{,}5)s, (i + 0{,}5)s)\) değil. Bu, bütün çapaları yarım adım sola ve yukarı kaydırır; regresyon bu sabit kaymayı öğrenir, ama başka bir kütüphanenin çapasıyla karıştırma.</li>
+    <li><strong>Sayı.</strong> Her konumda \(k\) çapa: \(H W k\) çapa. Makalenin düzeni: 3 boyut (\(128^2, 256^2, 512^2\)) \(\times\) 3 oran (1:1, 1:2, 2:1), \(k = 9\); \(W\times H \approx 2400\) konumlu haritada yaklaşık \(2400 \cdot 9 = 21600\) çapa (Faster R-CNN §3.1.1, §3.3). COCO için 4. boyut \(64^2\) eklenir (Faster R-CNN §4.2, "Experiments on MS COCO").</li>
+    <li><strong>Öteleme değişmezliği.</strong> Nesne \(s\)'nin katı kadar kayarsa, onu kapsayan çapa da aynı kayar ve aynı evrişim aynı tahmini üretir. Makale bunu "çapalar ve çapaya göre öneri hesaplayan fonksiyonlar öteleme değişmezdir" diye yazar; geçerlilik toplam adımın katlarıyla sınırlıdır (Faster R-CNN §3.1.1, dipnot 5; Ders 0002'deki eşdeğişirlik tartışması).</li>
+    <li><strong>Çıkış katmanının boyu.</strong> RPN'in çıkışı konum başına \((4 + 2)k\) sayıdır. VGG-16'nın 512 kanalı için çıkış katmanı \(512\cdot(4+2)\cdot9 = 27648 \approx 2{,}8\times10^4\) parametredir; MultiBox'ın 800 sabit çapalı tam bağlı çıkışı \(6{,}1\times10^6\) parametredir (Faster R-CNN §3.1.1). Az parametre, küçük veride aşırı öğrenme riskini azaltır.</li>
+  </ol>
+  <div class="kutu uyari"><span class="etiket">Dikkat: oran kuralı kütüphaneye göre değişir</span>torchvision \(r = h/w\) kullanır (<code>AnchorGenerator</code> belgesi: "aspect ratio = height / width"). D2L §32.4.1 \(r\)'yi genişlik/yükseklik diye tanımlar: genişlik \(\propto s\sqrt r\). Makale yalnız "1:1, 1:2, 2:1" yazar. Üç oranın kümesi simetrik olduğu için çapa kümesi aynıdır; ama tek bir oran (ör. yalnız 2) verirsen iki kütüphane birbirine dik kutular üretir.</div>
+
+  <h3>4. Bölge öneri ağı (RPN)</h3>
+  <ol class="adim">
+    <li><strong>Kayan küçük ağ.</strong> Son ortak evrişim haritasının üstünde \(n\times n\) (\(n = 3\)) bir pencere kayar. Pencere düşük boyutlu bir özniteliğe eşlenir (VGG için 512 boyut, ardından ReLU). Bu öznitelik iki kardeş katmana gider: kutu regresyonu (reg) ve kutu sınıflandırması (cls) (Faster R-CNN §3.1).</li>
+    <li><strong>Evrişimle gerçekleme.</strong> Kayan pencerenin tam bağlı katmanları bütün konumlarda paylaşılır. Bu tam olarak bir \(3\times3\) evrişim ve iki kardeş \(1\times1\) evrişimdir (Faster R-CNN §3.1). FPN'de aynı kafa her piramit seviyesine uygulanır; ağırlıklar seviyeler arasında paylaşılır (FPN §4.1).</li>
+    <li><strong>Nesnelik skoru.</strong> Makale cls katmanını çapa başına 2 sınıflı softmax olarak kurar: \(2k\) çıkış (Faster R-CNN §3.1.1, dipnot 4). Dipnot, lojistik regresyonla \(k\) skorun da yeteceğini söyler. torchvision bu ikinci yolu seçer: çapa başına tek logit \(o_i\), olasılık \(p_i = \sigma(o_i)\). İki sınıflı softmax ile sigmoid eşdeğerdir: \(\mathrm{softmax}(z_1, z_0)_1 = 1/(1 + e^{-(z_1 - z_0)}) = \sigma(z_1 - z_0)\).</li>
+    <li><strong>Kutu regresyonu.</strong> reg katmanı çapa başına 4 sayı verir: \(t_i = (t_x, t_y, t_w, t_h)\). Bu sayılar koordinat değildir; çapaya göre göreli düzeltmedir (Bölüm 5).</li>
+    <li><strong>\(k\) ayrı regresör.</strong> Fast R-CNN'de regresyon ağırlıkları her boyuttaki bölge için ortaktır. RPN'de öznitelik her zaman \(3\times3\) boyutludur; değişen boyutu karşılamak için \(k\) ayrı regresör öğrenilir: her biri bir boyut ve bir orandan sorumludur (Faster R-CNN §3.1.2).</li>
+  </ol>
+
+  <h3>5. Kutu kodlaması ve kod çözme</h3>
+  <p>Faster R-CNN denklem (2), R-CNN'in parametreleştirmesini izler:</p>
+  \[ t_x = \frac{x - x_a}{w_a},\quad t_y = \frac{y - y_a}{h_a},\quad t_w = \ln\frac{w}{w_a},\quad t_h = \ln\frac{h}{h_a}, \]
+  \[ t^*_x = \frac{x^* - x_a}{w_a},\quad t^*_y = \frac{y^* - y_a}{h_a},\quad t^*_w = \ln\frac{w^*}{w_a},\quad t^*_h = \ln\frac{h^*}{h_a}. \]
+  <ol class="adim">
+    <li><strong>Merkez kayması, çapa boyuyla bölünür.</strong> \(x - x_a\) piksel cinsindendir. \(w_a\)'ya bölmek onu "çapa genişliği cinsinden" yapar. 20 piksellik kayma 100 piksellik çapada 0,2; 400 piksellik çapada 0,05'tir. Ağın çıkışı böylece kutunun boyundan bağımsız bir aralıkta kalır.</li>
+    <li><strong>Boyut, oranın logaritması.</strong> Genişlik oranı \(w/w_a > 0\)'dır. Logaritma onu bütün reel eksene açar: ağ hangi sayıyı verirse versin \(e^{t_w} > 0\) olur; negatif genişlik çıkamaz. İkinci kazanç simetridir: iki kat büyütme \(+\ln 2\), yarıya küçültme \(-\ln 2\); oranın kendisi 2 ve 0,5 olurdu.</li>
+    <li><strong>Kod çözme (ters dönüşüm).</strong> Denklemleri \(x, y, w, h\) için çöz: \(x = x_a + t_x w_a\), \(y = y_a + t_y h_a\), \(w = w_a e^{t_w}\), \(h = h_a e^{t_h}\). Köşe biçimine dönüş: \(x_1 = x - w/2\), \(x_2 = x + w/2\) (aynısı \(y\) için).</li>
+    <li><strong>Gidiş-dönüş ispatı.</strong> Kodla, sonra çöz: \(x_a + \frac{x^* - x_a}{w_a} w_a = x^*\); \(w_a \exp\!\big(\ln(w^*/w_a)\big) = w^*\). Her bileşen tam geri gelir; sayısal hata yalnız kayan noktadan gelir. Kod bunu \(10^5\) rastgele kutuda ölçer (Bölüm 3).</li>
+    <li><strong>Ölçek ve öteleme değişmezliği.</strong> Çapayı ve gerçek kutuyu birlikte \(\alpha > 0\) ile ölçekle ve \((\delta_x, \delta_y)\) kadar ötele: \(x \to \alpha x + \delta_x\), \(w \to \alpha w\). O zaman \(t_x = \frac{(\alpha x^* + \delta_x) - (\alpha x_a + \delta_x)}{\alpha w_a} = \frac{x^* - x_a}{w_a}\) ve \(t_w = \ln\frac{\alpha w^*}{\alpha w_a} = \ln\frac{w^*}{w_a}\). Hedefler değişmez. Bu yüzden aynı regresör büyük ve küçük nesnede aynı "biçim" hatasını öğrenir.</li>
+    <li><strong>Ağırlıklı kodlama.</strong> torchvision her bileşeni bir ağırlıkla çarpar: \((w_x, w_y, w_w, w_h)\). RPN'de \((1, 1, 1, 1)\), ikinci aşamada \((10, 10, 5, 5)\). Bu, D2L denklem (32.3)'teki standartlaştırmanın özel durumudur: \(t_x' = (t_x - \mu_x)/\sigma_x\), varsayılan \(\mu = 0\), \(\sigma_x = \sigma_y = 0{,}1\), \(\sigma_w = \sigma_h = 0{,}2\); yani \(1/\sigma = (10, 10, 5, 5)\) (D2L §32.4.3.2). Amaç, hedeflerin varyansını yaklaşık 1'e çekmektir: öneriler zaten nesneye yakın olduğu için ham \(t\) değerleri küçüktür.</li>
+    <li><strong>Kod çözmede kırpma.</strong> \(e^{t_w}\) büyük \(t_w\)'de taşar. torchvision \(t_w/w_w\) ve \(t_h/w_h\)'yi \(\ln(1000/16) = 4{,}135\)'te keser: bir kutu tek adımda çapasının 62,5 katından fazla büyüyemez. Bu yalnız kod çözmeye uygulanır; kodlama kırpılmaz. Sonuç: oranı 62,5'i aşan bir gerçek kutu kodlanıp çözülürse geri gelmez.</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 660 300" role="img" aria-label="Çapa ve gerçek kutu: merkezler arası kayma ve boyut oranları">
+<defs><marker id="ok2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ok" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<line class="eksen" x1="40" y1="30" x2="40" y2="280"/>
+<line class="eksen" x1="40" y1="30" x2="420" y2="30"/>
+<text class="kucuk soluk" x="40" y="22" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="410" y="22" text-anchor="end">x →</text>
+<text class="kucuk soluk" x="30" y="275" text-anchor="end">y ↓</text>
+<rect class="s1" x="80" y="55" width="200" height="100"/>
+<text class="kucuk" x="85" y="70">çapa a: (20, 10, 120, 60)</text>
+<rect class="s2" x="100" y="45" width="240" height="160" stroke-dasharray="6 3"/>
+<text class="kucuk" x="200" y="222">gerçek g: (30, 5, 150, 85)</text>
+<circle class="d1" cx="180" cy="105" r="4"/>
+<circle class="d2" cx="220" cy="125" r="4"/>
+<line class="cizgi" x1="180" y1="105" x2="216" y2="123" marker-end="url(#ok2)"/>
+<text class="kucuk" x="150" y="100">(70, 35)</text>
+<text class="kucuk" x="226" y="140">(90, 45)</text>
+<text class="kucuk soluk" x="60" y="250">ölçek: 1 birim = 2 piksel</text>
+<text x="440" y="60">t_x = (90 − 70)/100 = 0,2</text>
+<text x="440" y="90">t_y = (45 − 35)/50 = 0,2</text>
+<text x="440" y="120">t_w = ln(120/100) = 0,1823</text>
+<text x="440" y="150">t_h = ln(80/50) = 0,4700</text>
+<text class="kucuk soluk" x="440" y="185">ağırlık (10, 10, 5, 5) ile:</text>
+<text class="kucuk soluk" x="440" y="203">(2; 2; 0,9116; 2,3500)</text>
+<text class="kucuk soluk" x="440" y="235">IoU(a, g) = 0,4455</text>
+<text class="kucuk soluk" x="440" y="253">RPN: yok sayılır (0,3 ≤ IoU &lt; 0,7)</text>
+</svg>
+<figcaption>Şekil 2. Elle örneğin geometrisi (Adım 2-3). Mavi çerçeve çapa, turuncu kesikli çerçeve gerçek kutu. Ok, çapa merkezinden gerçek kutu merkezine giden kaymadır; \(t_x, t_y\) bu kaymanın çapa boyuna oranı, \(t_w, t_h\) boyut oranının logaritmasıdır (Faster R-CNN denklem (2)).</figcaption>
+</figure>
+
+  <h3>6. Eşleme eşikleri ve pozitif/negatif örnekleme</h3>
+  <ol class="adim">
+    <li><strong>RPN etiketi.</strong> Her çapaya ikili etiket verilir (Faster R-CNN §3.1.2). Pozitif: (i) bir gerçek kutuyla en yüksek IoU'ya sahip çapa(lar), ya da (ii) herhangi bir gerçek kutuyla IoU'su 0,7'den büyük çapa. Negatif: pozitif değilse ve bütün gerçek kutularla IoU'su 0,3'ten küçükse. Kalanlar (IoU \(\in [0{,}3;\ 0{,}7)\)) kayba girmez.</li>
+    <li><strong>Kural (i) neden gerekli?</strong> Garip biçimli ya da küçük bir nesnenin hiçbir çapayla IoU'su 0,7'ye ulaşmayabilir. Kural (ii) tek başına o nesneyi eğitimden siler. Makale "nadir durumlarda ikinci koşul pozitif bulamayabilir" der (Faster R-CNN §3.1.2). Kodda 139 numaralı görüntüdeki 20 gerçek kutunun 11'i 0,7'ye ulaşmaz; kural (i) olmadan bu 11 nesne RPN için yoktur (Bölüm 4 çıktısı).</li>
+    <li><strong>torchvision'un yazımı.</strong> <code>Matcher(0.7, 0.3, allow_low_quality_matches=True)</code>: önce her çapanın en iyi gerçek kutusu ve IoU'su bulunur; IoU &lt; 0,3 → \(-1\) (negatif), \([0{,}3;\ 0{,}7)\) → \(-2\) (yok say). Sonra her gerçek kutu için en yüksek IoU'lu çapa(lar) (eşitlik dahil) eşiğe bakılmadan o çapanın en iyi kutusuna geri bağlanır. Makaleden bir fark: torchvision sınırı aşan çapaları atmaz; makale eğitimde onları yok sayar, yoksa "eğitim yakınsamaz" der (Faster R-CNN §3.3).</li>
+    <li><strong>Neden örnekleme?</strong> 139 numaralı görüntüde 242991 çapanın 83'ü pozitif, 240250'si negatiftir: oran yaklaşık 1:2900. Bütün çapaların ortalama kaybında negatiflerin gradyanı pozitifleri boğar. Makale görüntü başına 256 çapa örnekler; pozitif:negatif oranı en çok 1:1 (en çok 128 pozitif); pozitif azsa boşluk negatifle doldurulur (Faster R-CNN §3.1.3).</li>
+    <li><strong>İkinci aşamanın etiketi.</strong> Öneri, bir gerçek kutuyla IoU \(\ge 0{,}5\) ise o kutunun sınıfını alır; değilse arka plandır (sınıf 0). Fast R-CNN negatifleri \([0{,}1;\ 0{,}5)\)'ten seçer; Faster R-CNN COCO deneylerinde \([0;\ 0{,}5)\) kullanır; \([0;\ 0{,}1)\) örneklerini katmak COCO'da mAP@0,5'i artırır (Faster R-CNN §4.2, "Experiments on MS COCO"). torchvision \([0;\ 0{,}5)\) kullanır. Eğitimde gerçek kutular da öneri listesine eklenir: her nesnenin en az bir mükemmel pozitifi olur.</li>
+    <li><strong>1:3 örnekleme.</strong> İkinci aşama görüntü başına \(R\) RoI örnekler; en çok %25'i pozitif: oran 1:3. Fast R-CNN \(R = 128\) (64 RoI × 2 görüntü), FPN \(R = 512\) kullanır (FPN §5.2, "We train with 512 RoIs per image"). torchvision: <code>box_batch_size_per_image=512</code>, <code>box_positive_fraction=0.25</code>. Kodda: 164 pozitif adaydan 128'i, 384 negatif seçilir.</li>
+  </ol>
+  <div class="kutu uyari"><span class="etiket">Dikkat: 1:1 mi 1:3 mü?</span>İki oran iki ayrı aşamaya aittir. RPN: 256 çapa, en çok 1:1 (Faster R-CNN §3.1.3). İkinci aşama: 512 (ya da 128) RoI, %25 pozitif, yani 1:3 (Fast R-CNN'den gelir; torchvision varsayılanı). Bir kaynakta "1:3" görürsen RPN'e değil kafaya bak.</div>
+
+  <h3>7. RPN kaybı</h3>
+  <p>Faster R-CNN denklem (1), bir görüntü için:</p>
+  \[ L(\{p_i\}, \{t_i\}) = \frac{1}{N_{cls}}\sum_i L_{cls}(p_i, p_i^*) + \lambda\,\frac{1}{N_{reg}}\sum_i p_i^*\, L_{reg}(t_i, t_i^*). \]
+  <ol class="adim">
+    <li><strong>Terimler.</strong> \(i\) mini-batch'teki çapa indisi. \(p_i\) tahmin edilen nesnelik olasılığı; \(p_i^* \in \{0, 1\}\) etiket. \(L_{cls}\) iki sınıflı log kaybı: \(-p^*\ln p - (1-p^*)\ln(1-p)\). \(L_{reg}(t_i, t_i^*) = R(t_i - t_i^*)\); \(R\) smooth L1'dir (Bölüm 8), dört bileşene ayrı uygulanıp toplanır.</li>
+    <li><strong>\(p_i^*\) çarpanı.</strong> Regresyon kaybı yalnız pozitif çapada açıktır (\(p_i^* = 1\)). Negatif çapanın "doğru kutusu" yoktur.</li>
+    <li><strong>Normalleştirme ve \(\lambda\).</strong> Makalenin kodunda \(N_{cls} = 256\) (mini-batch boyu), \(N_{reg} \approx 2400\) (çapa konumu sayısı), \(\lambda = 10\). İki terimin ağırlığı: \(1/256 \approx 0{,}0039\) ve \(10/2400 \approx 0{,}0042\); yaklaşık eşit. Makale sonucun \(\lambda\)'ya duyarsız olduğunu ve bu normalleştirmenin gerekmediğini yazar (Faster R-CNN §3.1.2, Tablo 9).</li>
+    <li><strong>torchvision'un yazımı.</strong> Nesnelik: örneklenen çapalarda <code>binary_cross_entropy_with_logits</code>, ortalama. Kutu: pozitiflerde <code>smooth_l1_loss(beta=1/9, reduction="sum")</code>, sonra örneklenen çapa sayısına (256) bölme. Yani \(N_{reg} = N_{cls} = 256\), \(\lambda = 1\), \(\beta = 1/9\). Kod bu iki terimi sıfırdan hesaplar ve torchvision ile karşılaştırır (Bölüm 7 çıktısı).</li>
+  </ol>
+
+  <h3>8. Smooth L1 kaybı</h3>
+  <p>Fast R-CNN'in tanımı (Faster R-CNN §3.1.2 onu "[2]'de tanımlanan dayanıklı kayıp" diye anar):</p>
+  \[ \mathrm{smooth}_{L_1}(x) = \begin{cases} 0{,}5\,x^2, & |x| &lt; 1 \\ |x| - 0{,}5, & \text{aksi hâlde.} \end{cases} \]
+  <ol class="adim">
+    <li><strong>Süreklilik.</strong> \(|x| = 1\)'de iki parça aynı değeri verir: \(0{,}5\cdot1^2 = 0{,}5\) ve \(1 - 0{,}5 = 0{,}5\).</li>
+    <li><strong>Türev.</strong> \(|x| &lt; 1\): \(\frac{d}{dx} 0{,}5x^2 = x\). \(|x| &gt; 1\): \(\frac{d}{dx}(|x| - 0{,}5) = \mathrm{sign}(x)\). \(|x| = 1\)'de iki taraf da \(\pm 1\) verir: türev süreklidir. Yani \(\frac{d}{dx}\mathrm{smooth}_{L_1}(x) = \mathrm{clip}(x, -1, 1)\).</li>
+    <li><strong>L2 ile karşılaştırma.</strong> L2'nin (\(0{,}5x^2\)) türevi \(x\)'tir: aykırı bir hedefte (\(x = 20\)) gradyan 20 olur ve eğitimi sarsar. Smooth L1'in gradyanı en çok 1'dir. Fast R-CNN bu yüzden L2'yi bırakır: sınırsız hedeflerde L2 öğrenme oranını dikkatle ayarlamayı gerektirir.</li>
+    <li><strong>L1 ile karşılaştırma.</strong> L1'in (\(|x|\)) türevi 0'da tanımsızdır ve sıfıra yaklaşırken bile \(\pm1\)'dir: hedefe varınca gradyan küçülmez, salınım olur. Smooth L1 küçük hatada L2 gibi davranır: gradyan hatayla orantılı azalır.</li>
+    <li><strong>\(\beta\)'lı genelleme.</strong> \(\mathrm{smooth}_{L_1}^{\beta}(x) = 0{,}5x^2/\beta\) (\(|x| &lt; \beta\)), aksi hâlde \(|x| - 0{,}5\beta\). Sınırda değerler \(0{,}5\beta\) ve türevler \(\pm1\): yine süreklidir. \(\beta = 1\) özgün tanımdır. torchvision RPN ve kafa için \(\beta = 1/9\) kullanır: geçiş bölgesi daralır, kayıp L1'e yaklaşır. Küçük hatada gradyan \(x/\beta = 9x\)'tir: \(x = 0{,}05\)'te \(\beta = 1\) ile 0,05, \(\beta = 1/9\) ile 0,45 (elle örnek Adım 4).</li>
+  </ol>
+
+  <h3>9. RoI Pooling ve nicemleme hatası</h3>
+  <ol class="adim">
+    <li><strong>Amaç.</strong> Farklı boyutlu her öneriden aynı boyutlu \(P\times P\) (genelde \(7\times7\)) öznitelik çıkar. Sıradan havuzlamada çıkış boyu pencere, dolgu ve adımdan dolaylı gelir; RoI Pooling'de çıkış boyu doğrudan verilir (D2L §32.8.2).</li>
+    <li><strong>Birinci nicemleme: köşeler.</strong> Görüntü koordinatı \(X\), haritada \(X/s\)'dir. RoI Pooling bunu yuvarlar: \([X/s]\) (Mask R-CNN §3, "RoIAlign"). torchvision C dilindeki <code>round</code>'u kullanır: yarımlar sıfırdan uzağa yuvarlanır (\(0{,}5 \to 1\), \(2{,}5 \to 3\)). RoI genişliği \(\max(x_2' - x_1' + 1, 1)\) hücredir.</li>
+    <li><strong>İkinci nicemleme: bölmeler.</strong> RoI \(P\) bölmeye ayrılır; bölme boyu \(b = \text{genişlik}/P\) kesirlidir. Bölme \(p\)'nin sınırları \(\lfloor p\,b\rfloor\) ve \(\lceil (p+1)b\rceil\)'dir. Bölmeler birbiriyle örtüşebilir; her bölmede en büyük değer alınır.</li>
+    <li><strong>Hata sınırı.</strong> Yuvarlama \(X/s\)'yi en çok \(1/2\) hücre kaydırır. Görüntü pikseline dönünce bu \(s/2\)'dir: adım 16'da 8 piksel. Kodun nicemleme deneyi kutuyu 0'dan 32 piksele kaydırır: başlangıç hatası \(-7{,}75\) ile \(+8\) piksel arasında gezer (Şekil 5). İkinci nicemleme bölme sınırına en çok bir hücre daha ekler.</li>
+    <li><strong>Sonuç.</strong> RoI Pooling çıkışı kutunun küçük kaymalarına karşı sabittir, sonra birden sıçrar. Sınıflandırma küçük kaymaya dayanıklıdır; ama piksel düzeyinde konum isteyen görevlerde (maske, ince kutu) bu "büyük olumsuz etki" yapar (Mask R-CNN §3).</li>
+  </ol>
+
+  <h3>10. RoIAlign ve çift doğrusal ara değerleme</h3>
+  <ol class="adim">
+    <li><strong>Hiç yuvarlama yok.</strong> RoIAlign köşeleri \(X/s\) olarak tutar; bölme sınırlarını da yuvarlamaz. Her bölmede düzenli aralıklı birkaç örnek noktası seçer (makalede 4; \(2\times2\)), her noktanın değerini çift doğrusal ara değerlemeyle hesaplar ve bölme içinde ortalar ya da en büyüğünü alır (Mask R-CNN §3, Şekil 3). Makale sonucun örnek sayısına ve konumuna duyarsız olduğunu, yeter ki nicemleme yapılmasın, yazar.</li>
+    <li><strong>Çift doğrusal ara değerleme (bilinear interpolation).</strong> Nokta \((x, y)\), \(x_0 = \lfloor x\rfloor\), \(y_0 = \lfloor y\rfloor\), \(l_x = x - x_0\), \(l_y = y - y_0\). Önce \(x\) yönünde iki satırda doğrusal ara değer: \(f(x, y_0) = (1 - l_x) f_{00} + l_x f_{01}\), \(f(x, y_0+1) = (1 - l_x) f_{10} + l_x f_{11}\). Sonra \(y\) yönünde: \(f(x, y) = (1 - l_y) f(x, y_0) + l_y f(x, y_0 + 1)\). Açınca:
+      \[ f(x, y) = (1-l_y)(1-l_x)\, f_{00} + (1-l_y)\, l_x\, f_{01} + l_y (1-l_x)\, f_{10} + l_y\, l_x\, f_{11}. \]
+      Burada \(f_{ab}\) satır \(y_0 + a\), sütun \(x_0 + b\)'deki değerdir. Dört ağırlık negatif değildir ve toplamı \(\big((1-l_y) + l_y\big)\big((1-l_x) + l_x\big) = 1\)'dir.</li>
+    <li><strong>Doğrusal fonksiyonda tamlık.</strong> \(f(u, v) = \alpha v + \beta u + \gamma\) ise ara değer tamdır. İspat: \(x\) yönündeki adım, iki noktadan geçen doğruyu verir ve \(f\) bu doğru üstünde doğrusaldır; aynısı \(y\) yönünde. Sonuç: örnek noktalarının ortalaması, doğrusal \(f\)'nin örnek noktalarının ortalamasındaki değeridir. Elle örnek Adım 6 bunu kullanır.</li>
+    <li><strong>Örnek noktaları.</strong> RoI, haritada \((x_1', y_1')\)'den başlar; boyu \(w', h'\); bölme boyu \(b_w = w'/P\), \(b_h = h'/P\). Bölme \((p, q)\), örnek \((i_y, i_x)\), bölme başına \(g\times g\) örnek: \(y = y_1' + p\,b_h + (i_y + 0{,}5)\,b_h/g\), \(x = x_1' + q\,b_w + (i_x + 0{,}5)\,b_w/g\). torchvision'da <code>sampling_ratio=-1</code> iken \(g = \lceil h'/P\rceil\) (uyarlamalı); FPN kafası \(g = 2\) kullanır.</li>
+    <li><strong>Yarım piksel kayması (<code>aligned</code>).</strong> Hücre \(j\), görüntüde \([js, (j+1)s)\) bloğunu temsil eder; değeri bloğun merkezine, \((j + 0{,}5)s\)'ye aittir. Görüntü noktası \(X\)'in hücre indisi cinsinden konumu: \(u = X/s - 0{,}5\) (\(X = (j+0{,}5)s\) koyunca \(u = j\)). <code>aligned=True</code> tam bu \(-0{,}5\)'i uygular. <code>aligned=False</code> (torchvision varsayılanı ve Faster R-CNN'in kullandığı) uygulamaz: örnekler yarım hücre sağa ve aşağı kayar. Elle örnekte bu, çıkışı \((2{,}5;\ 3{,}5;\ 6{,}5;\ 7{,}5)\)'ten \((5;\ 6;\ 9;\ 10)\)'a taşır.</li>
+    <li><strong>Kenar kuralları.</strong> torchvision: örnek \(y &lt; -1\) ya da \(y &gt; H\) ise katkısı 0. \(y \le 0\) ise \(y = 0\). \(y_0 \ge H - 1\) ise \(y_0 = y_1 = H - 1\). <code>aligned=False</code>'ta RoI boyu en az 1 hücreye çekilir. Sıfırdan yazılan sürüm aynı kuralları uygular; aksi hâlde sınırdaki kutularda sonuç ayrışır.</li>
+    <li><strong>Türev.</strong> Çıkış, harita değerlerinin ağırlıklı toplamıdır; haritaya göre türev bu ağırlıklardır. RoI Pooling'de türev yalnız her bölmenin en büyük hücresine gider. Koordinatlara göre türev de vardır (\(l_x\) ve \(l_y\) koordinatın doğrusal fonksiyonu); ama yaklaşık ortak eğitim bu türevi atar (Bölüm 12).</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 660 290" role="img" aria-label="RoI Pooling ve RoIAlign karşılaştırması: nicemlenmiş bölmeler ve örnek noktaları">
+<g transform="translate(20,30)">
+<text x="120" y="-10" text-anchor="middle">RoI Pooling (nicemli)</text>
+<path class="ince" d="M0,0 H240 M0,60 H240 M0,120 H240 M0,180 H240 M0,240 H240 M0,0 V240 M60,0 V240 M120,0 V240 M180,0 V240 M240,0 V240"/>
+<rect class="s2" x="30" y="30" width="120" height="120" stroke-dasharray="6 3"/>
+<rect class="zemin2" x="60" y="60" width="180" height="180" opacity="0.55"/>
+<path class="cizgi" d="M150,60 V240 M60,150 H240" stroke-dasharray="3 3"/>
+<text class="kucuk" x="34" y="24">gerçek RoI</text>
+<text class="kucuk" x="150" y="258" text-anchor="middle">yuvarlanmış RoI: 3×3 hücre</text>
+</g>
+<g transform="translate(360,30)">
+<text x="120" y="-10" text-anchor="middle">RoIAlign (aligned=True)</text>
+<path class="ince" d="M0,0 H240 M0,60 H240 M0,120 H240 M0,180 H240 M0,240 H240 M0,0 V240 M60,0 V240 M120,0 V240 M180,0 V240 M240,0 V240"/>
+<rect class="s1" x="30" y="30" width="120" height="120"/>
+<path class="s1" d="M90,30 V150 M30,90 H150" stroke-dasharray="3 3"/>
+<circle class="d1" cx="45" cy="45" r="3.5"/><circle class="d1" cx="75" cy="45" r="3.5"/>
+<circle class="d1" cx="45" cy="75" r="3.5"/><circle class="d1" cx="75" cy="75" r="3.5"/>
+<circle class="d1" cx="105" cy="45" r="3.5"/><circle class="d1" cx="135" cy="45" r="3.5"/>
+<circle class="d1" cx="105" cy="75" r="3.5"/><circle class="d1" cx="135" cy="75" r="3.5"/>
+<circle class="d1" cx="45" cy="105" r="3.5"/><circle class="d1" cx="75" cy="105" r="3.5"/>
+<circle class="d1" cx="45" cy="135" r="3.5"/><circle class="d1" cx="75" cy="135" r="3.5"/>
+<circle class="d1" cx="105" cy="105" r="3.5"/><circle class="d1" cx="135" cy="105" r="3.5"/>
+<circle class="d1" cx="105" cy="135" r="3.5"/><circle class="d1" cx="135" cy="135" r="3.5"/>
+<text class="kucuk" x="150" y="190" text-anchor="middle">bölme başına 2×2 örnek,</text>
+<text class="kucuk" x="150" y="206" text-anchor="middle">her biri 4 komşu hücreden</text>
+<text class="kucuk" x="150" y="222" text-anchor="middle">çift doğrusal ara değer</text>
+</g>
+</svg>
+<figcaption>Şekil 3. Elle örnek Adım 6'nın geometrisi; ızgara çizgileri hücre merkezlerinden geçer (hücre \(j\) merkezi \(x = j\)). Görüntüde 8..40 piksellik kutu, adım 16'da hücre indisi \(0..2\)'ye düşer. RoI Pooling köşeleri \(0{,}5 \to 1\) ve \(2{,}5 \to 3\) diye yuvarlar ve \(3\times3\) hücreyi (turuncu) okur: bir hücre sağa ve aşağı kayar. RoIAlign gerçek kutuyu (mavi) dört bölmeye ayırır ve her bölmede dört noktayı ara değerler.</figcaption>
+</figure>
+
+  <h3>11. Öznitelik piramidi ağı (FPN)</h3>
+  <ol class="adim">
+    <li><strong>Aşağıdan yukarı yol (bottom-up).</strong> Omurganın olağan ileri geçişi. Her aşamanın son çıkışı bir seviyedir: \(C_2, C_3, C_4, C_5\), adımlar \(\{4, 8, 16, 32\}\). \(C_1\) bellek maliyeti yüzünden alınmaz (FPN §3).</li>
+    <li><strong>Yukarıdan aşağı yol (top-down) ve yanal bağlantı (lateral connection).</strong> Başlangıç: \(M_5 = \mathrm{Lat}_5(C_5)\); \(\mathrm{Lat}_l\) kanal sayısını \(d = 256\)'ya indiren \(1\times1\) evrişimdir. Yineleme, \(l = 4, 3, 2\) için:
+      \[ M_l = \mathrm{Lat}_l(C_l) + \mathrm{Up}_2(M_{l+1}). \]
+      \(\mathrm{Up}_2\) en yakın komşu yukarı örneklemesidir. Toplama eleman bazındadır: iki harita aynı boyuttadır. Son olarak \(P_l = \mathrm{Conv}_{3\times3}(M_l)\): yukarı örneklemenin örtüşme (aliasing) etkisini azaltır (FPN §3, Şekil 3). Ek katmanlarda doğrusal olmayan aktivasyon yoktur.</li>
+    <li><strong>Neden işe yarar?</strong> \(M_{l+1}\) derin, anlamca güçlü ama kabadır. \(C_l\) sığdır ama "daha az alt örneklendiği için" konumu daha doğrudur (FPN §3). Toplam ikisini birleştirir: her seviyede hem anlam hem konum vardır.</li>
+    <li><strong>\(P_6\).</strong> RPN'in \(512^2\) çapası için \(P_6\) eklenir: \(P_5\)'in adım 2 ile alt örneklemesi (torchvision'da çekirdek 1, adım 2 ile <code>max_pool2d</code>). \(P_6\) ikinci aşamada kullanılmaz (FPN §4.1, dipnot 1).</li>
+    <li><strong>FPN'li RPN.</strong> Her seviyede tek boyutlu çapa: \(\{32^2, 64^2, 128^2, 256^2, 512^2\}\) alanlar \(\{P_2, \dots, P_6\}\)'ya; her seviyede 3 oran; piramitte toplam 15 çapa türü. Etiketleme kuralı aynıdır (0,7/0,3); gerçek kutuların seviyeye atanması için ek kural yoktur: çapa zaten bir seviyeye aittir (FPN §4.1).</li>
+    <li><strong>RoI'nin seviyeye atanması.</strong> FPN denklem (1):
+      \[ k = \Big\lfloor k_0 + \log_2\!\big(\sqrt{wh}/224\big) \Big\rfloor, \qquad k_0 = 4. \]
+      Türetme: piramidi bir görüntü piramidi gibi düşün. ImageNet ön eğitim boyu 224'tür; \(224\times224\)'lük bir RoI, ResNet tabanlı Faster R-CNN'in tek ölçekli haritası \(C_4\)'e karşılık gelen \(k_0 = 4\)'e gitmelidir. RoI kenarı \(\sqrt{wh}\) yarıya inerse, aynı sayıda hücreye düşmesi için adımı yarıya inen seviyeye inmeli: \(k\) bir azalır. "Kenar 2 kat → seviye 1" ilişkisi \(\log_2\)'dir: \(k - k_0 = \log_2(\sqrt{wh}/224)\). Tam sayı seviye için taban alınır; torchvision sonucu \([2, 5]\)'e kırpar ve kayan nokta hatasına karşı içeriye \(10^{-6}\) ekler.</li>
+    <li><strong>Sayılar.</strong> \(\sqrt{wh} = 112\): \(4 + \log_2 0{,}5 = 3\). \(\sqrt{wh} = 32\): \(4 - 2{,}807 = 1{,}19 \to 1\), kırpılıp 2. \(\sqrt{wh} = 1000\): \(6{,}16 \to 6\), kırpılıp 5 (elle örnek Adım 7).</li>
+    <li><strong>FPN'li kafa.</strong> ResNet'in conv5'i piramitte kullanıldığı için kafa olarak kullanılamaz. FPN, \(7\times7\) havuzlamanın üstüne iki gizli 1024 boyutlu tam bağlı katman (her biri ReLU ile) koyar; ağırlıklar bütün seviyelerde ortaktır (FPN §4.2). Bu kafa conv5 kafasından hafif ve hızlıdır.</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="FPN: aşağıdan yukarı yol, yanal 1x1 bağlantılar, yukarıdan aşağı yol ve 3x3 düzeltme">
+<defs><marker id="ok3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ok" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<text x="90" y="20" text-anchor="middle">aşağıdan yukarı</text>
+<text x="330" y="20" text-anchor="middle">yukarıdan aşağı</text>
+<text x="545" y="20" text-anchor="middle">çıkış</text>
+<rect class="kutu" x="60" y="40" width="60" height="35"/><text x="90" y="62" text-anchor="middle">C5</text>
+<rect class="kutu" x="50" y="105" width="80" height="45"/><text x="90" y="132" text-anchor="middle">C4</text>
+<rect class="kutu" x="40" y="180" width="100" height="55"/><text x="90" y="212" text-anchor="middle">C3</text>
+<rect class="kutu" x="30" y="265" width="120" height="55"/><text x="90" y="297" text-anchor="middle">C2</text>
+<line class="cizgi" x1="90" y1="265" x2="90" y2="238" marker-end="url(#ok3)"/>
+<line class="cizgi" x1="90" y1="180" x2="90" y2="153" marker-end="url(#ok3)"/>
+<line class="cizgi" x1="90" y1="105" x2="90" y2="78" marker-end="url(#ok3)"/>
+<rect class="zemin1" x="300" y="40" width="60" height="35"/><text x="330" y="62" text-anchor="middle">M5</text>
+<rect class="zemin1" x="290" y="105" width="80" height="45"/><text x="330" y="132" text-anchor="middle">M4</text>
+<rect class="zemin1" x="280" y="180" width="100" height="55"/><text x="330" y="212" text-anchor="middle">M3</text>
+<rect class="zemin1" x="270" y="265" width="120" height="55"/><text x="330" y="297" text-anchor="middle">M2</text>
+<line class="s2" x1="120" y1="57" x2="296" y2="57" marker-end="url(#ok3)"/>
+<line class="s2" x1="130" y1="127" x2="286" y2="127" marker-end="url(#ok3)"/>
+<line class="s2" x1="140" y1="207" x2="276" y2="207" marker-end="url(#ok3)"/>
+<line class="s2" x1="150" y1="292" x2="266" y2="292" marker-end="url(#ok3)"/>
+<text class="kucuk" x="205" y="50" text-anchor="middle">1×1 yanal</text>
+<line class="s1" x1="330" y1="75" x2="330" y2="102" marker-end="url(#ok3)"/>
+<line class="s1" x1="330" y1="150" x2="330" y2="177" marker-end="url(#ok3)"/>
+<line class="s1" x1="330" y1="235" x2="330" y2="262" marker-end="url(#ok3)"/>
+<text class="kucuk" x="338" y="94">×2 yukarı + topla</text>
+<rect class="zemin3" x="520" y="40" width="50" height="35"/><text x="545" y="62" text-anchor="middle">P5</text>
+<rect class="zemin3" x="510" y="105" width="70" height="45"/><text x="545" y="132" text-anchor="middle">P4</text>
+<rect class="zemin3" x="500" y="180" width="90" height="55"/><text x="545" y="212" text-anchor="middle">P3</text>
+<rect class="zemin3" x="490" y="265" width="110" height="55"/><text x="545" y="297" text-anchor="middle">P2</text>
+<line class="cizgi" x1="360" y1="57" x2="516" y2="57" marker-end="url(#ok3)"/>
+<line class="cizgi" x1="370" y1="127" x2="506" y2="127" marker-end="url(#ok3)"/>
+<line class="cizgi" x1="380" y1="207" x2="496" y2="207" marker-end="url(#ok3)"/>
+<line class="cizgi" x1="390" y1="292" x2="486" y2="292" marker-end="url(#ok3)"/>
+<text class="kucuk" x="440" y="50" text-anchor="middle">3×3</text>
+<text class="kucuk soluk" x="545" y="96" text-anchor="middle">P6 = P5'in adım 2 örneği</text>
+</svg>
+<figcaption>Şekil 4. FPN yapı taşı (FPN §3, Şekil 3). Sol: omurganın aşamaları, adım 4'ten 32'ye. Turuncu oklar: kanalları 256'ya indiren \(1\times1\) yanal evrişim. Mavi oklar: \(M_{l+1}\)'in en yakın komşuyla 2 kat yukarı örneklenip \(\mathrm{Lat}_l(C_l)\)'ye eklenmesi. Sağ: her \(M_l\)'den \(3\times3\) evrişimle \(P_l\). Kod bu akışı sıfırdan yazar ve torchvision'un FPN çıkışıyla aynı sayıyı alır.</figcaption>
+</figure>
+
+  <h3>12. İki aşamalı kayıp ve eğitim</h3>
+  <ol class="adim">
+    <li><strong>Toplam kayıp.</strong> \(L = L^{\text{RPN}}_{cls} + \lambda_1 L^{\text{RPN}}_{reg} + L^{\text{kafa}}_{cls} + \lambda_2 L^{\text{kafa}}_{reg}\). İlk ikisi denklem (1). Kafanın sınıf kaybı \(C+1\) sınıflı çapraz entropi (<a href="../../asama-3/lessons/0007-softmax-capraz-entropi-gradyani.html">Aşama 3, Ders 0007</a>). Kutu kaybı yalnız pozitif RoI'lerde ve yalnız gerçek sınıfın kutusunda: \(\mathrm{smooth}_{L_1}\big(\hat t_{c^*} - t^*\big)\), \(t^*\) ağırlık \((10, 10, 5, 5)\) ile kodlanır. torchvision kutu kaybını örneklenen RoI sayısına (512) böler; \(\lambda_1 = \lambda_2 = 1\).</li>
+    <li><strong>Sınıfa özgü kutu.</strong> Kafa her sınıf için ayrı bir \(\hat t_c\) verir: \(4C\) çıkış (torchvision'da \(4(C+1) = 364\), arka plan sütunu kullanılmaz). Çıkarımda sınıf \(c\)'nin kutusu \(\hat t_c\) ile çözülür. Böylece "kişi" ve "kayak" aynı öneriden farklı kutu alabilir.</li>
+    <li><strong>Dört adımlı dönüşümlü eğitim.</strong> Makalenin yolu: (1) RPN'i ImageNet başlangıcından eğit. (2) Bu RPN'in önerileriyle ayrı bir Fast R-CNN eğit. (3) Tespit ağıyla RPN'i başlat, ortak katmanları dondur, yalnız RPN'e özgü katmanları ince ayarla. (4) Ortak katmanlar donuk, Fast R-CNN'e özgü katmanları ince ayarla. Sonunda iki ağ aynı evrişim katmanlarını paylaşır (Faster R-CNN §3.2).</li>
+    <li><strong>Yaklaşık ortak eğitim.</strong> Her SGD adımında ileri geçiş öneri üretir; öneriler ikinci aşama için sabit, önceden hesaplanmış kutu gibi kullanılır; ortak katmanlarda iki kaybın geri yayılımı toplanır. Önerilerin koordinatına göre türev atılır: bu yüzden "yaklaşık". Sonuç yakın, eğitim süresi %25-50 kısa (Faster R-CNN §3.2 (ii)). torchvision bunu yapar: öneriler <code>detach()</code> edilir. Tam türev için koordinata göre türevlenebilir bir RoI katmanı gerekir; makale bunu kapsam dışı bırakır (§3.2 (iii)).</li>
+  </ol>
+
+  <h3>13. Çıkarım akışı</h3>
+  <p>Kodun 7. bölümü bu adımları sıfırdan yazar. Sayılar 139 numaralı COCO görüntüsünden (\(426\times640\)) ve torchvision R50-FPN varsayılanlarından gelir.</p>
+  <ol class="adim">
+    <li><strong>Ön işleme.</strong> Kısa kenar 800'e (uzun kenar en çok 1333) boyutlanır: \(800\times1201\). Batch için 32'nin katına dolgu: \(800\times1216\). Kanal ortalaması ve standart sapmasıyla normalleştirme.</li>
+    <li><strong>Omurga + FPN.</strong> \(P_2..P_6\): \(200\times304\), \(100\times152\), \(50\times76\), \(25\times38\), \(13\times19\); hepsi 256 kanal.</li>
+    <li><strong>Çapa.</strong> Seviye başına \(H W\cdot 3\): \(182400 + 45600 + 11400 + 2850 + 741 = 242991\).</li>
+    <li><strong>RPN kafası ve kod çözme.</strong> Her çapa için bir logit ve \(t\); \(t\) ağırlık \((1,1,1,1)\) ile çözülür.</li>
+    <li><strong>Seviye başına seçim.</strong> Her seviyede en yüksek 1000 logit (\(P_6\)'da 741'in hepsi): \(4\cdot1000 + 741 = 4741\) aday. Seviye başına seçim, kalabalık \(P_2\)'nin bütün bütçeyi yemesini önler.</li>
+    <li><strong>Kırp, küçükleri at, NMS.</strong> Kutular görüntü sınırına kırpılır; kenarı \(10^{-3}\)'ten küçük kutular atılır; her seviye kendi içinde IoU 0,7 ile NMS'ten geçer (makale NMS eşiğini 0,7 seçer, Faster R-CNN §3.3); skora göre ilk 1000 kalır.</li>
+    <li><strong>RoIAlign.</strong> Her öneri denklem (1) ile \(P_2..P_5\)'ten birine atanır; \(7\times7\), \(g = 2\), <code>aligned=False</code>.</li>
+    <li><strong>Kafa.</strong> \(256\cdot7\cdot7 = 12544\) boyutlu vektör → 1024 → 1024 → 91 sınıf logiti ve \(91\cdot4\) kutu. 90 nesne sınıfı \(\times\) 1000 öneri = 90000 aday kutu.</li>
+    <li><strong>Son işleme.</strong> Softmax; sınıf kutusu çözülür (ağırlık \((10, 10, 5, 5)\)) ve kırpılır; skor \(&gt; 0{,}05\); kenar \(\ge 10^{-2}\); sınıf başına NMS (IoU 0,5); ilk 100; kutular özgün görüntü boyuna geri ölçeklenir.</li>
+  </ol>
+
+  <h3>14. Mask R-CNN'e uzanım</h3>
+  <ol class="adim">
+    <li><strong>Üçüncü dal.</strong> Mask R-CNN, Faster R-CNN'in iki çıkışına (sınıf, kutu) her RoI için bir ikili maske ekler. Birinci aşama (RPN) aynıdır. Kayıp \(L = L_{cls} + L_{box} + L_{mask}\) (Mask R-CNN §3).</li>
+    <li><strong>RoIAlign'ın asıl gerekçesi.</strong> Maske piksel düzeyinde hizalama ister. RoIAlign, RoIPool'a göre maske AP'sini yaklaşık 3 puan, adım 32'li omurgada 7,3 puan artırır; kazancın çoğu yüksek IoU'da (AP75) gelir (Mask R-CNN §4.2, Tablo 2c-d).</li>
+    <li><strong>Gönderme.</strong> Maske dalı, piksel başına sigmoid ve sınıf başına maske, örnek bölütleme metrikleri <a href="0025-ornek-ve-panoptik-bolutleme.html">Ders 0025</a>'te işlenir.</li>
+  </ol>
+
+  <h3>15. İki aşamalı tespitin hız-doğruluk konumu</h3>
+  <ol class="adim">
+    <li><strong>Makalenin ölçümü.</strong> VGG-16 ile 5 fps (198 ms), ZF ile 17 fps (59 ms), K40 GPU (Faster R-CNN Tablo 5). COCO test-dev'de VGG-16 ile mAP@[.5, .95] %21,5; ResNet-101 ile COCO val'de %27,2 (Faster R-CNN §4.2).</li>
+    <li><strong>FPN'in katkısı.</strong> ResNet-50 FPN Faster R-CNN, aynı koşullardaki tek ölçekli tabanı 2,3 AP geçer; özellik paylaşımıyla M40 GPU'da görüntü başına 0,148 s (tek ölçekli taban 0,32 s) (FPN §5.2, "Running time").</li>
+    <li><strong>Neden yavaş?</strong> Maliyetin bir kısmı öneri sayısıyla doğrusaldır: 1000 öneri \(\times\) 2 tam bağlı katman (\(12544\cdot1024 + 1024\cdot1024 \approx 13{,}9\) milyon çarpma-toplama, öneri başına) \(\approx 1{,}39\times10^{10}\) işlem. Ayrıca iki ayrı NMS ve öneri başına düzensiz bellek erişimi (RoIAlign) GPU'da verimsizdir.</li>
+    <li><strong>Tek aşamalı rakip.</strong> Tek aşamalı modeller (RetinaNet, YOLO) ikinci aşamayı atar; sınıf ve kutuyu doğrudan çapadan ya da noktadan tahmin eder. Tarihsel olarak daha hızlı ama daha az doğruydular; odak kaybı (Ders 0017) bu farkı kapattı. Kodun 8. bölümü aynı omurgalı Faster R-CNN ile RetinaNet'i aynı GPU'da ölçer. YOLO ailesi ve çapasız tasarımlar <a href="0016-tek-asamali-tespit-yolo.html">Ders 0016</a>'dadır.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Yedi küçük hesap. Her ara sonucu kâğıda yaz; kodun 1. bölümü aynı sayıları basar (kod çıktısında ondalık ayırıcı noktadır).</p>
+
+  <h3>Adım 1: bir konumdaki üç çapa</h3>
+  <ul>
+    <li>\(S = 128\), \(r \in \{0{,}5;\ 1;\ 2\}\), \(r = h/w\). \(\sqrt{0{,}5} = 0{,}707107\), \(1/\sqrt{0{,}5} = 1{,}414214\).</li>
+    <li>\(r = 0{,}5\): \(w = 128\cdot1{,}414214 = 181{,}019\), \(h = 128\cdot0{,}707107 = 90{,}510\). Yarılar \(90{,}510\) ve \(45{,}255\). Yuvarla: \((-91, -45, 91, 45)\).</li>
+    <li>\(r = 1\): \((-64, -64, 64, 64)\). \(r = 2\): \(w\) ile \(h\) yer değiştirir: \((-45, -91, 45, 91)\).</li>
+    <li>Alanlar: \(182\cdot90 = 16380\), \(128\cdot128 = 16384\), \(90\cdot182 = 16380\). Yuvarlama alanı \(4/16384 = \%0{,}02\) bozar.</li>
+    <li>Adım 16, hücre \((i, j) = (2, 3)\): kaydırma \((js, is) = (48, 32)\). Çapalar \((-43, -13, 139, 77)\), \((-16, -32, 112, 96)\), \((3, -59, 93, 123)\). Görüntünün dışına taşan köşeler normaldir; RPN tahmini kırpılır.</li>
+  </ul>
+
+  <h3>Adım 2: kodlama ve kod çözme</h3>
+  <ul>
+    <li>Çapa \(a = (20, 10, 120, 60)\): \(w_a = 100\), \(h_a = 50\), \(x_a = 20 + 50 = 70\), \(y_a = 10 + 25 = 35\).</li>
+    <li>Gerçek kutu \(g = (30, 5, 150, 85)\): \(w^* = 120\), \(h^* = 80\), \(x^* = 30 + 60 = 90\), \(y^* = 5 + 40 = 45\).</li>
+    <li>\(t^*_x = (90 - 70)/100 = 0{,}2\). \(t^*_y = (45 - 35)/50 = 0{,}2\). \(t^*_w = \ln(120/100) = \ln 1{,}2 = 0{,}182322\). \(t^*_h = \ln(80/50) = \ln 1{,}6 = 0{,}470004\).</li>
+    <li>Ağırlık \((10, 10, 5, 5)\): \((2;\ 2;\ 0{,}911608;\ 2{,}350018)\).</li>
+    <li>Kod çözme: \(x = 70 + 0{,}2\cdot100 = 90\), \(y = 35 + 0{,}2\cdot50 = 45\), \(w = 100\,e^{0{,}182322} = 120\), \(h = 50\,e^{0{,}470004} = 80\). Köşeler: \(90 \mp 60\), \(45 \mp 40\): \((30, 5, 150, 85)\). Gidiş-dönüş tam.</li>
+  </ul>
+
+  <h3>Adım 3: IoU matrisi ve eşleme</h3>
+  <p>Gerçek kutular \(g_1 = (30, 5, 150, 85)\), \(g_2 = (200, 100, 260, 160)\). Çapalar \(a_1 = (20, 10, 120, 60)\), \(a_2 = (40, 0, 150, 90)\), \(a_3 = (190, 90, 250, 150)\), \(a_4 = (300, 300, 400, 400)\).</p>
+  <ul>
+    <li>\(\mathrm{IoU}(g_1, a_1) = 0{,}445545\) (Soru 1).</li>
+    <li>\(\mathrm{IoU}(g_1, a_2)\): kesişim \(x\) \([40, 150]\) = 110, \(y\) \([5, 85]\) = 80, alan 8800. \(a_2\) alanı \(110\cdot90 = 9900\), \(g_1\) alanı 9600. Birleşim \(9900 + 9600 - 8800 = 10700\). IoU \(= 8800/10700 = 0{,}822430\).</li>
+    <li>\(\mathrm{IoU}(g_2, a_3)\): kesişim \([200, 250]\times[100, 150]\) = \(50\cdot50 = 2500\). İki alan 3600. Birleşim \(4700\). IoU \(= 0{,}531915\). Diğer bütün çiftler 0.</li>
+    <li>RPN (0,7/0,3): \(a_1\) en iyi 0,4455 → \([0{,}3;\ 0{,}7)\) → yok sayılır (\(-2\)). \(a_2\): 0,8224 → pozitif, \(g_1\). \(a_3\): 0,5319 → normalde yok sayılır; ama \(g_2\)'nin en iyi çapası \(a_3\)'tür → kural (i) ile pozitif, \(g_2\). \(a_4\): 0 → negatif. Sonuç \((-2, 0, 1, -1)\). Kural (i) kapalıyken \((-2, 0, -2, -1)\): \(g_2\)'nin hiç pozitifi kalmaz.</li>
+    <li>Kafa (0,5/0,5): \(a_1\) negatif (\(0{,}4455 &lt; 0{,}5\)), \(a_2\) pozitif, \(a_3\) pozitif (\(0{,}5319 \ge 0{,}5\)), \(a_4\) negatif: \((-1, 0, 1, -1)\).</li>
+  </ul>
+
+  <h3>Adım 4: smooth L1</h3>
+  <ul>
+    <li>\(\beta = 1\): \(x = 0{,}05 \to 0{,}5\cdot0{,}0025 = 0{,}00125\); \(x = 0{,}5 \to 0{,}125\); \(x = 2 \to 2 - 0{,}5 = 1{,}5\). Türevler \(0{,}05;\ 0{,}5;\ 1\).</li>
+    <li>\(\beta = 1/9 = 0{,}111111\): \(x = 0{,}05 &lt; \beta \to 0{,}5\cdot0{,}0025\cdot9 = 0{,}01125\), türev \(0{,}05\cdot9 = 0{,}45\). \(x = 0{,}5 \ge \beta \to 0{,}5 - 0{,}055556 = 0{,}444444\), türev 1. \(x = 2 \to 1{,}944444\), türev 1.</li>
+    <li>Adım 2'deki çapa için RPN tahmini \(t = (0{,}1;\ 0{,}25;\ 0{,}2;\ 0{,}3)\) olsun. Fark \(t - t^* = (-0{,}1;\ 0{,}05;\ 0{,}017678;\ -0{,}170004)\). Hepsi \(|x| &lt; 1\): \(\beta = 1\)'de kayıp \(0{,}5\sum x^2 = 0{,}5(0{,}01 + 0{,}0025 + 0{,}000313 + 0{,}028901) = 0{,}020857\).</li>
+    <li>\(\beta = 1/9\): ilk üç terim \(|x| &lt; \beta\): \(4{,}5x^2\): \(0{,}045;\ 0{,}01125;\ 0{,}001406\). Dördüncü \(|x| = 0{,}170004 \ge \beta\): \(0{,}170004 - 0{,}055556 = 0{,}114448\). Toplam \(0{,}172104\).</li>
+  </ul>
+
+  <h3>Adım 5: çift doğrusal ara değerleme</h3>
+  <p>\(3\times3\) harita, satır \(y\), sütun \(x\): \(V = \begin{pmatrix}1 &amp; 2 &amp; 0\\ 3 &amp; 5 &amp; 4\\ 0 &amp; 6 &amp; 2\end{pmatrix}\). Nokta \((x, y) = (0{,}6;\ 1{,}3)\).</p>
+  <ul>
+    <li>\(x_0 = 0\), \(l_x = 0{,}6\); \(y_0 = 1\), \(l_y = 0{,}3\). Komşular: \(f_{00} = V_{1,0} = 3\), \(f_{01} = V_{1,1} = 5\), \(f_{10} = V_{2,0} = 0\), \(f_{11} = V_{2,1} = 6\).</li>
+    <li>\(x\) yönünde: satır 1'de \(3 + 0{,}6(5 - 3) = 4{,}2\); satır 2'de \(0 + 0{,}6(6 - 0) = 3{,}6\).</li>
+    <li>\(y\) yönünde: \(4{,}2 + 0{,}3(3{,}6 - 4{,}2) = 4{,}02\).</li>
+    <li>Ağırlıklarla: \(0{,}7\cdot0{,}4\cdot3 + 0{,}7\cdot0{,}6\cdot5 + 0{,}3\cdot0{,}4\cdot0 + 0{,}3\cdot0{,}6\cdot6 = 0{,}84 + 2{,}10 + 0 + 1{,}08 = 4{,}02\). Ağırlık toplamı \(0{,}28 + 0{,}42 + 0{,}12 + 0{,}18 = 1\).</li>
+  </ul>
+
+  <h3>Adım 6: RoI Pooling ve RoIAlign, \(4\times4\) harita</h3>
+  <p>Harita \(x_{ij} = 4i + j\) (D2L §32.8.2'deki <code>arange(16)</code>). Adım \(s = 16\). Kutu görüntüde \((8, 8, 40, 40)\). Çıkış \(2\times2\).</p>
+  <ul>
+    <li>Gerçek konum: \(X/s - 0{,}5\) (Bölüm 10): \(8/16 - 0{,}5 = 0\), \(40/16 - 0{,}5 = 2\). Kutu hücre indisi \(0..2\)'yi kaplar; bölme merkezleri \(0{,}5\) ve \(1{,}5\).</li>
+    <li>RoI Pooling: \(8/16 = 0{,}5 \to 1\), \(40/16 = 2{,}5 \to 3\) (yarım sıfırdan uzağa). Genişlik \(3 - 1 + 1 = 3\) hücre; bölme boyu \(1{,}5\). Bölme 0: \(\lfloor0\rfloor = 0\)'dan \(\lceil1{,}5\rceil = 2\)'ye → hücre 1, 2. Bölme 1: \(\lfloor1{,}5\rfloor = 1\)'den \(\lceil3\rceil = 3\)'e → hücre 2, 3. En büyükler: \(x_{22} = 10\), \(x_{23} = 11\), \(x_{32} = 14\), \(x_{33} = 15\). Çıkış \(\begin{pmatrix}10 &amp; 11\\ 14 &amp; 15\end{pmatrix}\). Okunan bölge gerçek bölgeden bir hücre sağda ve aşağıda.</li>
+    <li>RoIAlign, <code>aligned=True</code>, \(g = 2\): \(x_1' = 0\), \(x_2' = 2\), bölme boyu 1. Örnekler \(0{,}25;\ 0{,}75\) (bölme 0) ve \(1{,}25;\ 1{,}75\) (bölme 1). \(f\) doğrusal olduğu için ortalama, bölme merkezindeki değerdir (Bölüm 10, madde 3): \(f(0{,}5;\ 0{,}5) = 4\cdot0{,}5 + 0{,}5 = 2{,}5\); \(f(x{=}1{,}5;\ y{=}0{,}5) = 3{,}5\); \(f(0{,}5;\ 1{,}5) = 6{,}5\); \(f(1{,}5;\ 1{,}5) = 7{,}5\).</li>
+    <li>RoIAlign, <code>aligned=False</code>: \(x_1' = 0{,}5\), \(x_2' = 2{,}5\); bölme merkezleri 1 ve 2: \(f = 5;\ 6;\ 9;\ 10\). Hepsi yarım hücre (8 piksel) kaymıştır: her biri \(2{,}5\) fazladır \((= 4\cdot0{,}5 + 0{,}5)\).</li>
+  </ul>
+
+  <h3>Adım 7: FPN seviyesi</h3>
+  <ul>
+    <li>\(\sqrt{wh} = 112\): \(4 + \log_2(0{,}5) = 3\) → \(P_3\).</li>
+    <li>\(\sqrt{wh} = 300\): \(\log_2(300/224) = \log_2 1{,}3393 = 0{,}4215\); \(4{,}4215 \to 4\).</li>
+    <li>\(600\times500\): \(\sqrt{300000} = 547{,}72\); \(\log_2 2{,}4452 = 1{,}2899\); \(5{,}29 \to 5\).</li>
+    <li>\(32\times32\): \(\log_2(1/7) = -2{,}8074\); \(1{,}19 \to 1\); kırpılır → 2. Çok küçük RoI'ler de \(P_2\)'den okunur.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0015_faster_rcnn.py</code>. Ortam: <code>asama-5\.venv-gpu</code> (torch 2.15.0+cu132, torchvision 0.29.2+cu132, pycocotools 2.0.11), RTX 5070 Ti. Çalıştırma (depo kökünden):</p>
+<pre><code>asama-1\.venv\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe -X utf8 asama-5\kod\0015_faster_rcnn.py &gt; asama-5\kod\cikti\0015_cikti.txt</code></pre>
+  <p>Ağırlıklar <code>asama-5/agirlik</code> altına iner. Veri: COCO val2017'nin sıralı ilk 500 görüntüsü. Eğitim yoktur; modeller hazır torchvision ağırlıklarıdır. Amaç: her parçayı sıfırdan yazıp torchvision ile karşılaştırmak.</p>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Elle örnekler (float64): çapa, kutu kodlama, IoU ve eşleme, smooth L1, çift doğrusal ara değerleme, RoI Pooling ve RoIAlign, FPN seviyesi.</li>
+    <li>Çapa üretici: torchvision ile birebir; çapa sayıları.</li>
+    <li>Kutu kodlama ve kod çözme: gidiş-dönüş hatası, <code>BoxCoder</code> ile karşılaştırma.</li>
+    <li>Eşleme ve örnekleme: <code>Matcher</code> (0,7/0,3), 1:1 ve 1:3 örnekleme.</li>
+    <li>Smooth L1: <code>F.smooth_l1_loss</code> ile değer ve gradyan.</li>
+    <li>RoIAlign ve RoI Pooling: <code>torchvision.ops</code> ile; nicemleme deneyi.</li>
+    <li>Çıkarım akışı: FPN, RPN, RoIAlign, kafa, son işleme; <code>model(x)</code> ile karşılaştırma; iki aşamalı kayıp.</li>
+    <li>COCO alt kümesi: kendi değerlendirici ve <code>pycocotools</code>; dört modelde hız-doğruluk; RPN geri çağırması.</li>
+  </ol>
+  <p><strong>Kodun ana parçaları</strong> (dosyadan birebir).</p>
+  <p>Çapa üretimi (Bölüm 2): <code>taban_capalar</code> ve <code>capa_uret</code>; torchvision <code>AnchorGenerator</code> ile <code>torch.equal</code> eşit.</p>
+<pre><code>def taban_capalar(boyutlar, oranlar, dtype=torch.float32):
+    """Bir konumdaki çapalar, merkez (0, 0). oran r = h / w (torchvision kuralı).
+    h = s*sqrt(r), w = s/sqrt(r): alan s^2 korunur. Köşeler tam sayıya yuvarlanır."""
+    s = torch.as_tensor(boyutlar, dtype=dtype)
+    r = torch.as_tensor(oranlar, dtype=dtype)
+    h_or = torch.sqrt(r)
+    w_or = 1 / h_or
+    ws = (w_or[:, None] * s[None, :]).reshape(-1)          # sıra: önce oran, sonra boyut
+    hs = (h_or[:, None] * s[None, :]).reshape(-1)
+    return (torch.stack([-ws, -hs, ws, hs], dim=1) / 2).round()
+
+def capa_uret(boyutlar, oranlar, izgaralar, adimlar, dtype=torch.float32):
+    """Her seviye için (H*W*A, 4) çapa; sıra (y, x, çapa). Kaydırma = indis * adım."""
+    hepsi = []
+    for boy, (H, W), (sh, sw) in zip(boyutlar, izgaralar, adimlar):
+        taban = taban_capalar(boy, oranlar, dtype)
+        xs = torch.arange(W, dtype=torch.int32) * sw
+        ys = torch.arange(H, dtype=torch.int32) * sh
+        yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+        kay = torch.stack([xx.reshape(-1), yy.reshape(-1), xx.reshape(-1), yy.reshape(-1)], 1)
+        hepsi.append((kay.view(-1, 1, 4) + taban.view(1, -1, 4)).reshape(-1, 4))
+    return hepsi</code></pre>
+  <p>Kutu kodlama ve kod çözme (Bölüm 3): <code>kodla</code>, <code>coz</code>; <code>KIRPMA</code> \(\ln(1000/16)\).</p>
+<pre><code>def kodla(gercek, capa, w=(1.0, 1.0, 1.0, 1.0)):
+    """Faster R-CNN denklem (2): t = ((x-xa)/wa, (y-ya)/ha, ln(w/wa), ln(h/ha)), ağırlıklı."""
+    wa = capa[:, 2] - capa[:, 0]; ha = capa[:, 3] - capa[:, 1]
+    xa = capa[:, 0] + 0.5 * wa;   ya = capa[:, 1] + 0.5 * ha
+    wg = gercek[:, 2] - gercek[:, 0]; hg = gercek[:, 3] - gercek[:, 1]
+    xg = gercek[:, 0] + 0.5 * wg;     yg = gercek[:, 1] + 0.5 * hg
+    return torch.stack([w[0] * (xg - xa) / wa, w[1] * (yg - ya) / ha,
+                        w[2] * torch.log(wg / wa), w[3] * torch.log(hg / ha)], dim=1)
+
+KIRPMA = math.log(1000.0 / 16)                            # exp taşmasını önleyen üst sınır
+
+def coz(t, capa, w=(1.0, 1.0, 1.0, 1.0)):
+    """kodla'nın tersi. t: (K, 4*S) (sınıf başına S kutu olabilir); çıkış (K, 4*S)."""
+    wa = capa[:, 2] - capa[:, 0]; ha = capa[:, 3] - capa[:, 1]
+    xa = capa[:, 0] + 0.5 * wa;   ya = capa[:, 1] + 0.5 * ha
+    dx = t[:, 0::4] / w[0]; dy = t[:, 1::4] / w[1]
+    dw = (t[:, 2::4] / w[2]).clamp(max=KIRPMA); dh = (t[:, 3::4] / w[3]).clamp(max=KIRPMA)
+    x = dx * wa[:, None] + xa[:, None]; y = dy * ha[:, None] + ya[:, None]
+    ww = torch.exp(dw) * wa[:, None];   hh = torch.exp(dh) * ha[:, None]
+    return torch.stack([x - 0.5 * ww, y - 0.5 * hh, x + 0.5 * ww, y + 0.5 * hh], dim=2).flatten(1)</code></pre>
+  <p>Eşleme ve örnekleme (Bölüm 4): <code>esle</code>, <code>ornekle</code>.</p>
+<pre><code>def esle(iou, yuksek, dusuk, dusuk_kalite):
+    """iou: (G, A). Çıkış (A,): eşleşen gerçek kutu indisi; -1 negatif, -2 yok sayılan.
+    dusuk_kalite: her gerçek kutunun en yüksek IoU'lu çapa(lar)ı eşiğe bakmadan pozitif."""
+    en_iyi, idx = iou.max(dim=0)
+    sonuc = idx.clone()
+    sonuc[en_iyi &lt; dusuk] = -1
+    sonuc[(en_iyi &gt;= dusuk) &amp; (en_iyi &lt; yuksek)] = -2
+    if dusuk_kalite:
+        gt_en_iyi = iou.max(dim=1).values                   # her gerçek kutunun en iyi IoU'su
+        _, capa_idx = torch.where(iou == gt_en_iyi[:, None])  # eşitlikleri de al
+        sonuc[capa_idx] = idx[capa_idx]
+    return sonuc
+
+def ornekle(etiket, toplam, poz_oran):
+    """etiket: &gt;=1 pozitif, 0 negatif, &lt;0 yok. torchvision ile aynı rastgele çağrı sırası."""
+    poz = torch.where(etiket &gt;= 1)[0]
+    neg = torch.where(etiket == 0)[0]
+    n_poz = min(poz.numel(), int(toplam * poz_oran))
+    n_neg = min(neg.numel(), toplam - n_poz)
+    p = poz[torch.randperm(poz.numel(), device=poz.device)[:n_poz]]
+    n = neg[torch.randperm(neg.numel(), device=neg.device)[:n_neg]]
+    return p, n</code></pre>
+  <p>RoIAlign sıfırdan (Bölüm 6): bölme başına örnek noktaları, çift doğrusal ara değerleme, <code>aligned</code> bayrağı.</p>
+<pre><code>def roi_align_sifirdan(x, rois, cikis, olcek, ornek, hizali, parca=128):
+    """x: (N, C, H, W); rois: (K, 5) = (görüntü no, x1, y1, x2, y2) görüntü koordinatında.
+    ornek &gt; 0: bölme başına ornek x ornek nokta; ornek &lt;= 0: ceil(roi_boy / cikis) (uyarlamalı).
+    hizali=True: koordinattan 0,5 çıkarılır (piksel merkezi kuralı)."""
+    N, C, H, W = x.shape
+    ph, pw = cikis
+    ofs = 0.5 if hizali else 0.0
+    b = rois[:, 0].long()
+    x1 = rois[:, 1] * olcek - ofs; y1 = rois[:, 2] * olcek - ofs
+    x2 = rois[:, 3] * olcek - ofs; y2 = rois[:, 4] * olcek - ofs
+    rw = x2 - x1; rh = y2 - y1
+    if not hizali:                                          # eski davranış: en az 1 hücre
+        rw = rw.clamp(min=1.0); rh = rh.clamp(min=1.0)
+    bw = rw / pw; bh = rh / ph
+    if ornek &gt; 0:
+        gh = torch.full_like(b, ornek); gw = torch.full_like(b, ornek)
+    else:
+        gh = torch.ceil(rh / ph).long(); gw = torch.ceil(rw / pw).long()
+    duz = x.permute(0, 2, 3, 1).reshape(N * H * W, C)       # satır = (görüntü, y, x)
+    cik = x.new_zeros(rois.shape[0], C, ph, pw)
+    ciftler = torch.unique(torch.stack([gh, gw], 1), dim=0)
+    for g_h, g_w in ciftler.tolist():
+        if g_h == 0 or g_w == 0:
+            continue                                       # örnek nokta yok: çıkış 0
+        tum = torch.where((gh == g_h) &amp; (gw == g_w))[0]
+        for bas in range(0, tum.numel(), parca):
+            i = tum[bas:bas + parca]
+            iy = torch.arange(g_h, device=x.device, dtype=x.dtype)
+            ix = torch.arange(g_w, device=x.device, dtype=x.dtype)
+            py = torch.arange(ph, device=x.device, dtype=x.dtype)
+            px = torch.arange(pw, device=x.device, dtype=x.dtype)
+            # y: (k, ph, gh); x: (k, pw, gw) — torchvision ile aynı ifade sırası
+            Y = (y1[i, None, None] + py[None, :, None] * bh[i, None, None]
+                 + (iy[None, None, :] + 0.5) * bh[i, None, None] / g_h)
+            X = (x1[i, None, None] + px[None, :, None] * bw[i, None, None]
+                 + (ix[None, None, :] + 0.5) * bw[i, None, None] / g_w)
+            Y = Y[:, :, :, None, None].expand(-1, ph, g_h, pw, g_w)
+            X = X[:, None, None, :, :].expand(-1, ph, g_h, pw, g_w)
+            gecerli = ~((Y &lt; -1.0) | (Y &gt; H) | (X &lt; -1.0) | (X &gt; W))
+            Yc = Y.clamp(min=0); Xc = X.clamp(min=0)
+            y0 = Yc.floor().long(); x0 = Xc.floor().long()
+            uy = y0 &gt;= H - 1; ux = x0 &gt;= W - 1
+            y0 = torch.where(uy, H - 1, y0); x0 = torch.where(ux, W - 1, x0)
+            Yc = torch.where(uy, y0.to(x.dtype), Yc); Xc = torch.where(ux, x0.to(x.dtype), Xc)
+            y1i = torch.where(uy, y0, y0 + 1); x1i = torch.where(ux, x0, x0 + 1)
+            ly = Yc - y0; lx = Xc - x0; hy = 1 - ly; hx = 1 - lx
+            taban = (b[i] * H * W)[:, None, None, None, None]
+            def al(yy, xx):
+                return duz[(taban + yy * W + xx).reshape(-1)].view(*yy.shape, C)
+            deger = ((hy * hx * gecerli)[..., None] * al(y0, x0) + (hy * lx * gecerli)[..., None] * al(y0, x1i)
+                     + (ly * hx * gecerli)[..., None] * al(y1i, x0) + (ly * lx * gecerli)[..., None] * al(y1i, x1i))
+            # deger: (k, ph, gh, pw, gw, C) -&gt; bölme içi ortalama
+            cik[i] = (deger.sum(dim=(2, 4)) / max(g_h * g_w, 1)).permute(0, 3, 1, 2)
+    return cik</code></pre>
+  <p>RoI Pooling sıfırdan (Bölüm 6): köşe ve bölme sınırları tam sayıya nicemlenir.</p>
+<pre><code>def c_yuvarla(v):
+    """C round(): yarımı sıfırdan uzağa yuvarlar (torch.round yarımı çifte yuvarlar)."""
+    return math.floor(v + 0.5) if v &gt;= 0 else -math.floor(-v + 0.5)
+
+def roi_pool_sifirdan(x, rois, cikis, olcek):
+    """Fast R-CNN RoI Pooling (torchvision kuralı): köşe ve bölme sınırları tam sayıya nicemlenir."""
+    N, C, H, W = x.shape
+    ph, pw = cikis
+    cik = x.new_zeros(rois.shape[0], C, ph, pw)
+    for k, (b, xa, ya, xb, yb) in enumerate(rois.tolist()):
+        xs, ys = c_yuvarla(xa * olcek), c_yuvarla(ya * olcek)
+        xe, ye = c_yuvarla(xb * olcek), c_yuvarla(yb * olcek)
+        rw = max(xe - xs + 1, 1); rh = max(ye - ys + 1, 1)
+        bh = rh / ph; bw = rw / pw
+        for i in range(ph):
+            h0 = min(max(math.floor(i * bh) + ys, 0), H); h1 = min(max(math.ceil((i + 1) * bh) + ys, 0), H)
+            for j in range(pw):
+                w0 = min(max(math.floor(j * bw) + xs, 0), W); w1 = min(max(math.ceil((j + 1) * bw) + xs, 0), W)
+                if h1 &gt; h0 and w1 &gt; w0:
+                    cik[k, :, i, j] = x[int(b), :, h0:h1, w0:w1].amax(dim=(1, 2))
+    return cik</code></pre>
+  <p>FPN seviye ataması ve çok ölçekli RoIAlign (Bölüm 1g, 7).</p>
+<pre><code>def seviye_ata(kutular, k0=4, kanonik=224, kmin=2, kmax=5):
+    """FPN denklem (1): k = floor(k0 + log2(sqrt(wh)/224)), [kmin, kmax]'a kırpılır."""
+    s = torch.sqrt((kutular[:, 2] - kutular[:, 0]) * (kutular[:, 3] - kutular[:, 1]))
+    k = torch.floor(k0 + torch.log2(s / kanonik) + torch.tensor(1e-6, dtype=s.dtype))
+    return k.clamp(kmin, kmax)
+
+def coklu_roi_align(P4, oneriler, boyut):
+    """MultiScaleRoIAlign: her öneriyi FPN denklem (1) ile P2..P5'ten birine ata, 7x7 RoIAlign."""
+    sev = seviye_ata(oneriler)
+    cik = P4[0].new_zeros(len(oneriler), P4[0].shape[1], 7, 7)
+    for k in range(2, 6):
+        i = torch.where(sev == k)[0]
+        if len(i):
+            r = torch.cat([torch.zeros(len(i), 1, device=oneriler.device), oneriler[i]], 1)
+            cik[i] = roi_align_sifirdan(P4[k - 2], r, (7, 7), 1 / 2 ** k, 2, False)
+    return cik, sev</code></pre>
+  <p>FPN, RPN ve çıkarım akışı (Bölüm 7).</p>
+<pre><code>def fpn_sifirdan(govde_cik, fpn):
+    """Yukarıdan aşağı yol + yanal 1x1 + 3x3 düzeltme + P6 (adım 2 alt örnekleme)."""
+    C = list(govde_cik.values())                             # C2..C5
+    son = fpn.inner_blocks[-1](C[-1])                        # yanal 1x1 (C5)
+    P = [fpn.layer_blocks[-1](son)]
+    for i in range(len(C) - 2, -1, -1):
+        yanal = fpn.inner_blocks[i](C[i])
+        yukaridan = F.interpolate(son, size=yanal.shape[-2:], mode="nearest")
+        son = yanal + yukaridan
+        P.insert(0, fpn.layer_blocks[i](son))
+    P.append(F.max_pool2d(P[-1], kernel_size=1, stride=2))  # P6
+    return P
+
+def rpn_sifirdan(model, il, P, on_n, son_n, nms_esik=0.7):
+    """Çapa -&gt; nesnelik ve t -&gt; kod çözme -&gt; seviye başına en iyi on_n -&gt; kırp, küçükleri at,
+    seviye içinde NMS -&gt; en iyi son_n. Ara sayıları da döndürür."""
+    nes, t_liste = model.rpn.head(P)
+    A = 3
+    nes_d, t_d, seviye = [], [], []
+    for l, (o, t) in enumerate(zip(nes, t_liste)):
+        N, _, H, W = o.shape
+        nes_d.append(o.view(N, A, 1, H, W).permute(0, 3, 4, 1, 2).reshape(-1))   # sıra (y, x, a)
+        t_d.append(t.view(N, A, 4, H, W).permute(0, 3, 4, 1, 2).reshape(-1, 4))
+        seviye.append(torch.full((H * W * A,), l, device=o.device))
+    izg = [p.shape[-2:] for p in P]
+    adim = [(il.tensors.shape[-2] // h, il.tensors.shape[-1] // w) for h, w in izg]
+    cap = [c.to(P[0].device) for c in capa_uret(((32,), (64,), (128,), (256,), (512,)), (0.5, 1., 2.),
+                                                 [tuple(s) for s in izg], adim)]
+    sayi = [len(c) for c in cap]
+    cap = torch.cat(cap); nes_t = torch.cat(nes_d); t_t = torch.cat(t_d); sev = torch.cat(seviye)
+    kutu = coz(t_t.detach(), cap)                           # RPN ağırlıkları (1, 1, 1, 1)
+    sec = []
+    bas = 0
+    for n in sayi:                                          # seviye başına en iyi on_n logit
+        k = min(on_n, n)
+        sec.append(nes_t[bas:bas + n].topk(k).indices + bas)
+        bas += n
+    sec = torch.cat(sec)
+    n_topk = len(sec)
+    k_kutu, k_skor, k_sev = kutu[sec], torch.sigmoid(nes_t[sec]), sev[sec]
+    h, w = il.image_sizes[0]
+    k_kutu = torch.stack([k_kutu[:, 0].clamp(0, w), k_kutu[:, 1].clamp(0, h),
+                          k_kutu[:, 2].clamp(0, w), k_kutu[:, 3].clamp(0, h)], 1)
+    kalsin = torch.where(((k_kutu[:, 2] - k_kutu[:, 0]) &gt;= 1e-3) &amp; ((k_kutu[:, 3] - k_kutu[:, 1]) &gt;= 1e-3))[0]
+    k_kutu, k_skor, k_sev, sec = k_kutu[kalsin], k_skor[kalsin], k_sev[kalsin], sec[kalsin]
+    n_kucuk = len(kalsin)
+    kalsin = box_ops.batched_nms(k_kutu, k_skor, k_sev, nms_esik)[:son_n]
+    ara = {"capa_seviye": sayi, "topk": n_topk,
+           "kucuk_sonrasi": n_kucuk, "son": len(kalsin), "nes_logit": nes_t, "t": t_t, "capa": cap}
+    return k_kutu[kalsin], k_skor[kalsin], cap[sec[kalsin]], ara
+
+def akis_sifirdan(model, x_img, on_n=1000, son_n=1000):
+    il, _ = model.transform([x_img])
+    govde = model.backbone.body(il.tensors)
+    P = fpn_sifirdan(govde, model.backbone.fpn)
+    oneri, oneri_skor, oneri_capa, ara = rpn_sifirdan(model, il, P, on_n, son_n)
+    oz_kutu, sev = coklu_roi_align(P[:4], oneri, il.image_sizes[0])
+    kutu, skor, etiket, ara2, _, _ = kafa_son_isle(model, oz_kutu, oneri, il.image_sizes[0])
+    kutu = boyut_geri(kutu, il.image_sizes[0], tuple(x_img.shape[-2:]))
+    return kutu, skor, etiket, oneri, oneri_capa, il, P, ara, ara2, sev</code></pre>
+  <p>Gerçek çıktı (bu makinede çalıştırıldı; <code>asama-5/kod/cikti/0015_cikti.txt</code> dosyasından birebir):</p>
+<pre class="cikti"><code>torch 2.15.0+cu132, torchvision 0.29.2+cu132, pycocotools 2.0.11, cihaz cuda
+GPU: NVIDIA GeForce RTX 5070 Ti
+
+=== 1. Elle örnekler (float64) ===
+1a. taban çapalar, s=128, r=h/w=(0.5, 1, 2):
+ [[-91. -45.  91.  45.]
+ [-64. -64.  64.  64.]
+ [-45. -91.  45.  91.]]
+    yuvarlamasız r=0.5: w = 128/sqrt(0.5) = 181.01933598375615  h = 90.50966799187809
+    alanlar (yuvarlanmış): [16380. 16384. 16380.]
+    konum (i=2, j=3), adım 16 -&gt; kaydırma (48, 32):
+ [[-43. -13. 139.  77.]
+ [-16. -32. 112.  96.]
+ [  3. -59.  93. 123.]]
+1b. t (ağırlık 1)       = [0.2      0.2      0.182322 0.470004]
+    t (ağırlık 10,10,5,5) = [2.       2.       0.911608 2.350018]
+    kod çözme (ağırlık 1) = [ 30.   5. 150.  85.]  (10,10,5,5) = [ 30.   5. 150.  85.]
+1c. IoU (satır: g1, g2; sütun: a1..a4):
+ [[0.445545 0.82243  0.       0.      ]
+ [0.       0.       0.531915 0.      ]]
+    RPN eşleme (0.7/0.3, düşük kalite açık): [-2, 0, 1, -1]  kapalı: [-2, 0, -2, -1]
+    kafa eşleme (0.5/0.5): [-1, 0, 1, -1]   (-1 negatif, -2 yok sayılan)
+1d. smooth L1, beta=1.000000: değer [0.00125 0.125   1.5    ]  gradyan [0.05 0.5  1.  ]
+1d. smooth L1, beta=0.111111: değer [0.01125  0.444444 1.944444]  gradyan [0.45 1.   1.  ]
+    tahmin - hedef = [-0.1       0.05      0.017678 -0.170004]  L_reg(beta=1) = 0.02085688065545546  L2 yarısı = 0.02085688065545546
+    terimler (beta=1/9) = [0.045    0.01125  0.001406 0.114448]  L_reg(beta=1/9) = 0.17210444678403228
+1e. çift doğrusal f(x=0.6, y=1.3) = 4.02  roi_align ile = 4.0200000000000005
+1f. harita x_ij = 4i + j:
+ [[ 0.  1.  2.  3.]
+ [ 4.  5.  6.  7.]
+ [ 8.  9. 10. 11.]
+ [12. 13. 14. 15.]]
+    RoI Pooling 2x2 (sıfırdan): [10. 11. 14. 15.]  torchvision: [10. 11. 14. 15.]
+    RoIAlign aligned=True (sıfırdan): [2.5 3.5 6.5 7.5]  torchvision: [2.5 3.5 6.5 7.5]
+    RoIAlign aligned=False (sıfırdan): [ 5.  6.  9. 10.]  torchvision: [ 5.  6.  9. 10.]
+1g. FPN seviyesi: kenar sqrt(wh) = [  32.    112.    224.    300.    448.    547.72 1000.  ] 
+    k0 + log2(s/224) = [1.192645 3.       4.       4.421464 5.       5.289947 6.158429] 
+    k = [2. 3. 4. 4. 5. 5. 5.]  torchvision LevelMapper = [2 3 4 4 5 5 5]
+
+=== 2. Çapa üretici ===
+adımlar (y, x): [(4, 4), (8, 8), (16, 16), (32, 32), (61, 64)]  seviye başına çapa: [182400, 45600, 11400, 2850, 741]  toplam: 242991
+torchvision ile birebir eşit: True -&gt; GEÇTİ
+P2 ilk 3 çapa (konum 0,0):
+ [[-23. -11.  23.  11.]
+ [-16. -16.  16.  16.]
+ [-11. -23.  11.  23.]] 
+P2 konum (0,1) ilk çapa: [-19. -11.  27.  11.]
+tek ölçek 600x1000 (38x63 ızgara, k=9): 21546 çapa, sınırı aşmayan 8044
+
+=== 3. Kutu kodlama ve kod çözme ===
+ağırlık (1.0, 1.0, 1.0, 1.0): gidiş-dönüş en büyük hata 3.411e-13; BoxCoder kodlama farkı 0.000e+00, kod çözme farkı 0.000e+00; |t| ort. [2.320966 2.315762 0.805966 0.80422 ]
+ağırlık (10.0, 10.0, 5.0, 5.0): gidiş-dönüş en büyük hata 4.547e-13; BoxCoder kodlama farkı 0.000e+00, kod çözme farkı 0.000e+00; |t| ort. [23.209662 23.157619  4.029831  4.021098]
+float32 gidiş-dönüş en büyük hata 1.831e-04 px (eşik 1e-3) -&gt; GEÇTİ
+t_w = t_h = 10 kırpılır: kutu = [-492. -492.  508.  508.]  (en büyük 16 * 1000/16 = 1000)
+
+=== Model ve örnek görüntü ===
+görüntü 139: boyut (426, 640), gerçek kutu 20
+
+=== 4. Eşleme ve örnekleme ===
+yeniden boyut (800, 1201), dolgulu tensör (800, 1216), çapa 242991
+RPN eşleme torchvision Matcher ile aynı: True -&gt; GEÇTİ
+pozitif 83 (yalnız IoU&gt;=0.7: 30), negatif 240250, yok sayılan 2658
+her gerçek kutunun en iyi çapa IoU'su: [0.596 0.686 0.726 0.804 0.731 0.528 0.78  0.603 0.531 0.792 0.405 0.558
+ 0.508 0.763 0.708 0.85  0.42  0.778 0.567 0.597] 
+0.7'ye ulaşmayan gerçek kutu: 11 / 20
+RPN örnekleme (256, %50): pozitif 83, negatif 173; torchvision ile aynı: True
+kafa: öneri 1000 + gerçek 20; IoU&gt;=0.5 pozitif 164; örnek (512, %25): pozitif 128, negatif 384, oran 1:3.00
+
+=== 5. Smooth L1 ===
+beta=1.0000: değer farkı 0.0e+00, gradyan farkı 0.0e+00, |gradyan| en büyük 1.000
+beta=0.1111: değer farkı 0.0e+00, gradyan farkı 1.1e-16, |gradyan| en büyük 1.000
+
+=== 6. RoIAlign ve RoI Pooling sıfırdan ===
+CPU float64 aligned=False sampling=2: en büyük fark 4.44e-16
+CPU float64 aligned=False sampling=uyarlamalı: en büyük fark 4.44e-16
+CPU float64 aligned=True  sampling=2: en büyük fark 4.44e-16
+CPU float64 aligned=True  sampling=uyarlamalı: en büyük fark 2.22e-16
+RoI Pooling CPU float64: en büyük fark 0.00e+00
+cuda float32 (256 kanal, 200 RoI): en büyük fark 1.54e-05 (eşik 1e-4) -&gt; GEÇTİ
+RoI Pooling başlangıç nicemleme hatası: en küçük -7.75 px, en büyük 8.00 px (yarım adım = 8 px); 0..32 px kaymada RoIPool çıkışının farklı değer sayısı 3, RoIAlign'ınki 129
+
+=== 7. Faster R-CNN çıkarım akışı sıfırdan ===
+FPN seviyeleri (ad, şekil, adım):
+     0: (1, 256, 200, 304), adım  4, sıfırdan FPN farkı 0.0e+00
+     1: (1, 256, 100, 152), adım  8, sıfırdan FPN farkı 0.0e+00
+     2: (1, 256, 50, 76), adım 16, sıfırdan FPN farkı 0.0e+00
+     3: (1, 256, 25, 38), adım 32, sıfırdan FPN farkı 0.0e+00
+  pool: (1, 256, 13, 19), adım 64, sıfırdan FPN farkı 0.0e+00
+RPN: çapa/seviye [182400, 45600, 11400, 2850, 741] (toplam 242991); seviye başına en iyi 1000 -&gt; 4741; küçük kutu sonrası 4741; NMS 0.7 ve ilk 1000 -&gt; 1000
+öneriler torchvision RPN ile: sayı 1000 / 1000, en büyük koordinat farkı 0.00e+00
+önerilerin FPN seviyesi (P2..P5): [626, 275, 78, 21]
+MultiScaleRoIAlign farkı 4.14e-05; kafa: aday kutu 90000 (1000 öneri x 90 sınıf), skor&gt;0.05 617, NMS 0.5 + ilk 100 -&gt; 88
+son tespit: model(x) 88, sıfırdan 88; etiketler aynı True; kutu farkı 6.10e-05 px, skor farkı 8.64e-07 -&gt; GEÇTİ
+         chair skor 0.997 kutu [291.4 216.7 352.8 317.6]
+         chair skor 0.992 kutu [371.2 216.5 425.7 316.7]
+            tv skor 0.992 kutu [  6.4 168.4 154.7 264.8]
+  potted plant skor 0.985 kutu [230.9 174.8 266.8 213.8]
+        person skor 0.984 kutu [425.3 159.8 464.8 299.5]
+kayıp (görüntü 139; RPN örnek 83 poz + 173 neg; kafa 128 poz + 384 neg):
+    loss_objectness: torchvision 0.112563  sıfırdan 0.112563  fark 0.0e+00
+   loss_rpn_box_reg: torchvision 0.110404  sıfırdan 0.110404  fark 7.5e-09
+    loss_classifier: torchvision 0.352664  sıfırdan 0.352664  fark 6.0e-08
+       loss_box_reg: torchvision 0.432955  sıfırdan 0.432955  fark 0.0e+00
+  toplam 1.008586; en büyük fark 6.0e-08 (eşik 1e-4) -&gt; GEÇTİ
+
+=== 8. COCO val2017 alt kümesi: değerlendirici ve hız-doğruluk ===
+500 görüntü (ilk id 139, son id 56545), kalabalık olmayan kutu 3504
+
+Faster R-CNN R50-FPN: 17231 tespit, gecikme medyan 60.6 ms (batch 1), değerlendirme süresi sıfırdan 1.9 s / pycocotools 2.8 s
+  sıfırdan   : AP=0.4142 AP50=0.6319 AP75=0.4568 APs=0.2887 APm=0.4325 APl=0.5038 AR1=0.3369 AR10=0.5220 AR100=0.5366 ARs=0.3826 ARm=0.5474 ARl=0.6587
+  pycocotools: AP=0.4142 AP50=0.6319 AP75=0.4568 APs=0.2887 APm=0.4325 APl=0.5038 AR1=0.3369 AR10=0.5220 AR100=0.5366 ARs=0.3826 ARm=0.5474 ARl=0.6587
+  en büyük fark 0.0e+00
+
+Faster R-CNN R50-FPN v2: 15935 tespit, gecikme medyan 75.7 ms (batch 1), değerlendirme süresi sıfırdan 1.9 s / pycocotools 2.7 s
+  sıfırdan   : AP=0.5127 AP50=0.7072 AP75=0.5715 APs=0.3305 APm=0.5576 APl=0.6326 AR1=0.4005 AR10=0.6168 AR100=0.6345 ARs=0.4416 ARm=0.6626 ARl=0.7440
+  pycocotools: AP=0.5127 AP50=0.7072 AP75=0.5715 APs=0.3305 APm=0.5576 APl=0.6326 AR1=0.4005 AR10=0.6168 AR100=0.6345 ARs=0.4416 ARm=0.6626 ARl=0.7440
+  en büyük fark 0.0e+00
+
+RetinaNet R50-FPN (tek aşama): 64654 tespit, gecikme medyan 123.4 ms (batch 1), değerlendirme süresi sıfırdan 5.0 s / pycocotools 4.9 s
+  sıfırdan   : AP=0.4044 AP50=0.6012 AP75=0.4325 APs=0.2428 APm=0.4333 APl=0.5464 AR1=0.3451 AR10=0.5384 AR100=0.5676 ARs=0.3833 ARm=0.5959 ARl=0.7142
+  pycocotools: AP=0.4044 AP50=0.6012 AP75=0.4325 APs=0.2428 APm=0.4333 APl=0.5464 AR1=0.3451 AR10=0.5384 AR100=0.5676 ARs=0.3833 ARm=0.5959 ARl=0.7142
+  en büyük fark 0.0e+00
+
+Faster R-CNN MobileNetV3-FPN: 14966 tespit, gecikme medyan 20.3 ms (batch 1), değerlendirme süresi sıfırdan 1.4 s / pycocotools 1.8 s
+  sıfırdan   : AP=0.3559 AP50=0.5581 AP75=0.3686 APs=0.1569 APm=0.4020 APl=0.5016 AR1=0.3014 AR10=0.4519 AR100=0.4645 ARs=0.2319 ARm=0.5022 ARl=0.6359
+  pycocotools: AP=0.3559 AP50=0.5581 AP75=0.3686 APs=0.1569 APm=0.4020 APl=0.5016 AR1=0.3014 AR10=0.4519 AR100=0.4645 ARs=0.2319 ARm=0.5022 ARl=0.6359
+  en büyük fark 0.0e+00
+
+sıfırdan değerlendirici ile pycocotools, 4 model x 12 sayı: en büyük fark 0.0e+00 (eşik 1e-12) -&gt; GEÇTİ
+
+sıfırdan çıkarım akışı (500 görüntü): AP 0.4142, AP50 0.6319; model(x) ile AP farkı 2.3e-07
+RPN geri çağırması (3504 gerçek kutu, yeniden boyutlu koordinatta):
+                             ilk 100 öneri: IoU&gt;=0.5 0.811, IoU&gt;=0.7 0.668
+                            ilk 1000 öneri: IoU&gt;=0.5 0.928, IoU&gt;=0.7 0.811
+  aynı 1000 önerinin çapası (regresyonsuz): IoU&gt;=0.5 0.810, IoU&gt;=0.7 0.267
+tepe GPU belleği 3.37 GiB
+
+hız-doğruluk tablosu (500 görüntü, batch 1, RTX 5070 Ti):
+                         model      AP  AP (meta, 5000 görüntü)      ms  parametre (M)   GFLOPS
+          Faster R-CNN R50-FPN  0.4142                    0.370    60.6           41.8    134.4
+       Faster R-CNN R50-FPN v2  0.5127                    0.467    75.7           43.7    280.4
+ RetinaNet R50-FPN (tek aşama)  0.4044                    0.364   123.4           34.0    151.5
+  Faster R-CNN MobileNetV3-FPN  0.3559                    0.328    20.3           19.4      4.5
+
+toplam süre 231 s</code></pre>
+  <p><strong>Çıktıdan okunanlar.</strong></p>
+  <ul>
+    <li>Bölüm 1: elle sayılar kodla aynı. İlk taban çapa \((-91, -45, 91, 45)\); alanlar 16380, 16384, 16380 (köşeler yuvarlandığı için). Çift doğrusal \(f(0{,}6;\ 1{,}3) = 4{,}02\); <code>roi_align</code> aynı değeri verir. RoI Pooling \([10, 11, 14, 15]\); RoIAlign <code>aligned=True</code> \([2{,}5;\ 3{,}5;\ 6{,}5;\ 7{,}5]\), <code>aligned=False</code> \([5, 6, 9, 10]\). FPN seviyeleri \([2, 3, 4, 4, 5, 5, 5]\).</li>
+    <li>Bölüm 2: seviye başına çapa 182400, 45600, 11400, 2850, 741; toplam 242991; torchvision ile <code>torch.equal</code> doğru. Tek ölçekli 600x1000 düzende 21546 çapa, görüntü içinde kalan 8044.</li>
+    <li>Bölüm 3: gidiş-dönüş hatası float64'te en çok \(4{,}5\cdot10^{-13}\); float32'de \(1{,}8\cdot10^{-4}\) piksel. <code>BoxCoder</code> ile fark 0,0. \(t_w = t_h = 10\) kırpılınca kutu 1000 piksel genişliğinde kalır.</li>
+    <li>Bölüm 4 (görüntü 139, 426x640, 20 gerçek kutu): pozitif çapa 83 (yalnız IoU \(\ge 0{,}7\) ile 30), negatif 240250, yok sayılan 2658. 20 gerçek kutunun 11'inin en iyi çapa IoU'su 0,7'nin altında (en küçüğü 0,405). RPN örnekleme 83 pozitif + 173 negatif. Kafa: 1000 öneri + 20 gerçek kutudan IoU \(\ge 0{,}5\) olan 164 pozitif aday; örnek 128 pozitif + 384 negatif (1:3).</li>
+    <li>Bölüm 5-6: smooth L1 değer ve gradyan farkı \(\le 1{,}1\cdot10^{-16}\). RoIAlign ve RoI Pooling CPU float64'te \(\le 4{,}4\cdot10^{-16}\) fark; cuda float32'de \(1{,}5\cdot10^{-5}\). Nicemleme deneyi: 0..32 piksel kaymada RoI Pooling çıkışı 3 farklı değer alır, RoIAlign 129.</li>
+    <li>Bölüm 7: FPN farkı 0,0. Akış: 242991 çapa, seviye başına en iyi 1000 ile 4741 aday, küçük kutu sonrası 4741, NMS 0,7 sonrası 1000 öneri; torchvision RPN ile koordinat farkı 0,0. Öneriler P2..P5'e \([626, 275, 78, 21]\) dağılır. Kafa: 90000 aday kutu, skor \(>0{,}05\) olan 617, NMS 0,5 sonrası 88 tespit; <code>model(x)</code> ile aynı sayı ve etiket, kutu farkı \(6{,}1\cdot10^{-5}\) piksel. İki aşamalı kayıp (toplam 1,008586) torchvision ile en çok \(6{,}0\cdot10^{-8}\) farklı.</li>
+    <li>Bölüm 8: kendi değerlendirici ile <code>pycocotools</code> 4 model x 12 sayıda aynı (fark 0,0). 500 görüntüde AP: R50-FPN 0,4142; R50-FPN v2 0,5127; RetinaNet 0,4044; MobileNetV3-FPN 0,3559. Gecikme (medyan, batch 1): 60,6; 75,7; 123,4; 20,3 ms. Meta'nın 5000 görüntülük AP'leri (0,370; 0,467; 0,364; 0,328) bundan düşüktür; alt küme ve ilk 500 görüntü farklıdır, sayılar karşılaştırılamaz.</li>
+    <li>RPN geri çağırması (3504 gerçek kutu): ilk 100 öneride IoU \(\ge 0{,}5\) için 0,811, ilk 1000'de 0,928. Aynı 1000 önerinin regresyonsuz çapasında IoU \(\ge 0{,}7\) için 0,267; regresyonla 0,811. Regresyon kutuyu belirgin düzeltir. Tepe GPU belleği 3,37 GiB; toplam süre 231 s.</li>
+    <li>Not: gecikme sayıları her çalıştırmada oynar; diğer sayılar tohumla sabittir.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: En-boy oranı kuralını karıştırmak</span>Belirti: dikey nesneler (insan, şişe) için çapalar yatay çıkar; pozitif çapa sayısı beklenenden az. Neden: torchvision \(r = h/w\), D2L \(r = w/h\) kullanır; tek oranlı bir listede iki kütüphane dik kutular üretir (Bölüm 3). Düzeltme: çapa üretecini bir görüntü üstünde çiz; \(r = 2\)'nin uzun kenarı dikey mi bak. Kendi çapanı yazıyorsan kodun 2. bölümündeki gibi kütüphaneyle <code>torch.equal</code> ile karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Kod çözmede kırpmayı ve kodlamada sıfır boylu kutuyu unutmak</span>Belirti: eğitimin başında <code>inf</code> ya da <code>nan</code> kayıp; bazı kutular görüntüden binlerce piksel büyük. Neden: rastgele ilklendirilmiş regresör büyük \(t_w\) verir; \(e^{t_w}\) taşar. Genişliği 0 olan bir etiket kutusu \(\ln 0 = -\infty\) hedef üretir. Düzeltme: \(t_w, t_h\)'yi kod çözmeden önce \(\ln(1000/16)\)'da kes (torchvision <code>bbox_xform_clip</code>); veri yüklerken \(w \le 1\) ya da \(h \le 1\) olan kutuları at (koddaki <code>hedef_al</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Kural (i)'yi kapatmak</span>Belirti: küçük ve ince nesnelerin geri çağırması düşük; eğitim kaybı iyi görünür. Neden: bu nesnelerin hiçbir çapası IoU 0,7'ye ulaşmaz; yalnız eşik kuralıyla pozitifleri yoktur. Kodda 139 numaralı görüntüde 20 kutunun 11'i bu durumdadır; pozitif çapa 83'ten 30'a düşer. Düzeltme: <code>allow_low_quality_matches=True</code>; kendi eşleyicinde her gerçek kutunun en iyi çapasını (eşitlikleri de) pozitif yap.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Bütün çapaları kayba katmak</span>Belirti: RPN her şeye düşük nesnelik verir; geri çağırma düşer. Neden: 1:2900 dengesizlikte ortalama kayıp neredeyse yalnız negatiflerden gelir; ağ "hepsi arka plan" diyerek kaybı küçültür. Düzeltme: görüntü başına 256 çapa, en çok yarısı pozitif (Faster R-CNN §3.1.3); kafada 512 RoI, %25 pozitif. Dengesizliği kayıpla çözmek ayrı bir yoldur (odak kaybı, Ders 0017).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>aligned</code> bayrağını rastgele seçmek</span>Belirti: önceden eğitilmiş bir model kendi RoIAlign'ınla 1-2 AP kaybeder; ya da yeni modelin kutuları sistematik olarak yarım hücre kaymış. Neden: <code>aligned=False</code> ile <code>aligned=True</code> örnekleri \(s/2\) piksel farklı yerden okur (elle örnek Adım 6: her değer 2,5 fazla). Model hangisiyle eğitildiyse onunla çalışmalıdır. Düzeltme: torchvision Faster R-CNN için <code>aligned=False</code>, <code>sampling_ratio=2</code>; yeni bir model eğitirken <code>aligned=True</code> (Detectron2'nin varsayılanı) seç ve her yerde aynı tut.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Öneri koordinatlarına gradyan akıtmak</span>Belirti: eğitim kararsız; RPN'in kutu kaybı ikinci aşamanın kaybıyla çekişir. Neden: ikinci aşamanın kaybı önerinin koordinatına göre türev alırsa RPN'in kutusunu "sınıflandırması kolay" yöne iter; RoI Pooling'de bu türev zaten tanımsızdır. Düzeltme: önerileri <code>detach()</code> et (yaklaşık ortak eğitim, Faster R-CNN §3.2 (ii)); RPN'in kutusunu yalnız kendi kaybı eğitsin.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Kutuyu özgün boya geri ölçeklemeden değerlendirmek</span>Belirti: mAP neredeyse 0; görselde kutular nesneden büyük ve kaymış. Neden: model 800 kısa kenarlı görüntüde çalışır; COCO etiketi özgün boydadır. Düzeltme: son işlemde kutuyu \((W_{\text{özgün}}/W_{\text{yeni}}, H_{\text{özgün}}/H_{\text{yeni}})\) ile çarp (torchvision <code>transform.postprocess</code>); COCO sonuç dosyasında kutuyu xywh'ye çevir (Ders 0014).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Bir RPN çapası \(w_a = 64\), \(h_a = 32\); ağ \(t = (0{,}5;\ 0;\ \ln 2;\ 0)\) veriyor (ağırlık 1). Çözülen kutunun merkezi ve boyu çapaya göre nasıl değişir?</p>
+    <button>Merkez 0,5 piksel sağa, genişlik 2 piksel artar</button>
+    <button>Merkez 32 piksel sağa, genişlik \(64 + \ln 2\) olur</button>
+    <button>Merkez 32 piksel sağa, genişlik 128 olur, yükseklik aynı kalır</button>
+    <button>Merkez 16 piksel sağa, genişlik ve yükseklik iki katına çıkar</button>
+    <p class="aciklama">Doğru: \(x = x_a + t_x w_a = x_a + 0{,}5\cdot64 = x_a + 32\); \(w = w_a e^{t_w} = 64\cdot2 = 128\); \(t_y = t_h = 0\) olduğu için \(y\) ve \(h\) aynı (Bölüm 5, madde 3). Kayma çapa boyu cinsindendir; boyut oranın logaritmasıdır, toplamsal değildir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. Bir gerçek kutunun en iyi çapasıyla IoU'su 0,45'tir; başka hiçbir çapa 0,45'i geçmez. Faster R-CNN RPN etiketlemesinde bu çapa ne olur?</p>
+    <button>Yok sayılır, çünkü IoU 0,3 ile 0,7 arasındadır</button>
+    <button>Pozitif olur, çünkü bu gerçek kutunun en yüksek IoU'lu çapasıdır</button>
+    <button>Negatif olur, çünkü 0,5'in altındadır</button>
+    <button>Gerçek kutu eğitimden atılır</button>
+    <p class="aciklama">Doğru: kural (i): bir gerçek kutuyla en yüksek IoU'ya sahip çapa, eşikten bağımsız pozitiftir; makale bu kuralı ikinci koşulun pozitif bulamadığı nadir durumlar için koyar (Faster R-CNN §3.1.2). 0,5 eşiği ikinci aşamanındır. Elle örnek Adım 3'te \(a_3\) bu durumdadır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Adım 16'lı bir haritada RoI Pooling'in köşe yuvarlaması, görüntü pikseli cinsinden en çok ne kadar hata yapar? RoIAlign bu hatayı nasıl giderir?</p>
+    <button>16 piksel; RoIAlign adımı küçültür</button>
+    <button>1 piksel; RoIAlign en büyük yerine ortalama alır</button>
+    <button>4 piksel; RoIAlign daha çok bölme kullanır</button>
+    <button>8 piksel; RoIAlign koordinatı yuvarlamaz, ara noktaları çift doğrusal ara değerlemeyle okur</button>
+    <p class="aciklama">Doğru: yuvarlama \(X/s\)'yi en çok yarım hücre kaydırır; \(s/2 = 8\) piksel (Bölüm 9, madde 4; kodda \(-7{,}75\) ile \(+8\)). RoIAlign \(X/s\)'yi olduğu gibi kullanır ve örnek noktalarını dört komşudan ara değerler (Mask R-CNN §3). Ortalama ya da en büyük seçimi hizalamayı değiştirmez; makale ikisinin de benzer çalıştığını yazar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. FPN'de \(448\times448\)'lik bir RoI hangi seviyeye atanır? (\(k_0 = 4\), seviyeler \(P_2..P_5\))</p>
+    <button>\(P_5\)</button>
+    <button>\(P_4\)</button>
+    <button>\(P_6\)</button>
+    <button>\(P_3\)</button>
+    <p class="aciklama">Doğru: \(k = \lfloor 4 + \log_2(448/224)\rfloor = \lfloor 4 + 1\rfloor = 5\) (FPN denklem (1)). Kenar 224'ün iki katı olduğu için bir seviye yukarı, adımı iki katı olan haritaya gider. \(P_6\) yalnız RPN'in \(512^2\) çapaları içindir; ikinci aşama onu kullanmaz (FPN §4.1, dipnot 1).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Faster R-CNN'in ikinci aşamasında görüntü başına 512 RoI örnekleniyor, pozitif oranı 0,25. Görüntüde IoU \(\ge 0{,}5\) olan yalnız 40 öneri var. Kaç pozitif ve kaç negatif örneklenir?</p>
+    <button>128 pozitif, 384 negatif; eksik pozitifler tekrar edilir</button>
+    <button>40 pozitif, 120 negatif; oran 1:3 korunur</button>
+    <button>40 pozitif, 472 negatif</button>
+    <button>256 pozitif, 256 negatif</button>
+    <p class="aciklama">Doğru: pozitif sayısı \(\min(40,\ 512\cdot0{,}25 = 128) = 40\); kalan \(512 - 40 = 472\) yer negatifle doldurulur (torchvision <code>BalancedPositiveNegativeSampler</code>; makale RPN için aynı kuralı yazar: "128'den az pozitif varsa mini-batch negatifle doldurulur", Faster R-CNN §3.1.3). 0,25 bir üst sınırdır; oran zorla korunmaz.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Çapa sayısı ve kapsama.</strong> (a) FPN'li torchvision modeli \(800\times1216\) dolgulu girdide kaç çapa üretir? Seviye başına yaz. (b) Aynı girdide makalenin tek ölçekli düzeni (adım 16, 3 boyut \(\times\) 3 oran) kaç çapa üretir? (c) 139 numaralı görüntünün gerçek kutularında en iyi çapa IoU'larının ortalaması 0,65 civarındadır. Neden kural (i) olmadan yarısından fazlası pozitif alamaz? Kodun <code>capa_uret</code> ve <code>esle</code> fonksiyonlarıyla doğrula.
+      <details><summary>Cevap</summary>
+      <p>(a) \(200\cdot304\cdot3 = 182400\); \(100\cdot152\cdot3 = 45600\); \(50\cdot76\cdot3 = 11400\); \(25\cdot38\cdot3 = 2850\); \(13\cdot19\cdot3 = 741\). Toplam 242991 (kod çıktısı Bölüm 2).</p>
+      <p>(b) \(800/16 = 50\), \(1216/16 = 76\): \(50\cdot76\cdot9 = 34200\). FPN yaklaşık 7 kat çok çapa üretir; bunların %75'i \(P_2\)'dedir ve \(32^2\)'lik küçük çapalardır.</p>
+      <p>(c) Çapa ızgarası seyrektir: \(P_4\)'te merkezler 16 pikselde bir, boyutlar 2 katında bir, oranlar üç tanedir. Gerçek kutu iki boyutun ya da iki oranın arasına düştüğünde en iyi IoU 0,5-0,7 arasında kalır. Koddaki listede 20 kutunun 11'inin en iyi IoU'su 0,7'nin altındadır (en küçüğü 0,405). Kural (i) her birine en az bir pozitif verir; pozitif sayısı 30'dan 83'e çıkar. Artış 11'den büyüktür, çünkü kural eşitlikleri de alır: küçük bir gerçek kutuyu tamamen içeren birkaç aynı boyutlu çapanın IoU'su aynıdır (\(\text{alan}_g/\text{alan}_a\)); hepsi pozitif olur.</p></details></li>
+    <li><strong>Kod çözmenin kırpması ve hatası.</strong> (a) Çapa \(16\times16\), \(t_w = 6\) (ağırlık 1). Kırpmasız ve kırpmalı genişlik nedir? (b) Ağırlık \((10, 10, 5, 5)\) iken kırpma \(t_w\)'nin hangi değerinde başlar? (c) Bir çapaya göre 100 kat geniş bir gerçek kutu kodlanıp çözülürse ne olur? Kodun <code>kodla</code>/<code>coz</code> fonksiyonlarıyla dene.
+      <details><summary>Cevap</summary>
+      <p>(a) Kırpmasız \(16 e^{6} = 16\cdot403{,}43 = 6455\) piksel. Kırpmalı: \(t_w\) \(\ln 62{,}5 = 4{,}135\)'e iner: \(16\cdot62{,}5 = 1000\) piksel.</p>
+      <p>(b) Kırpma \(t_w/w_w\)'ye uygulanır: \(t_w/5 &gt; 4{,}135 \iff t_w &gt; 20{,}67\).</p>
+      <p>(c) \(t^*_w = \ln 100 = 4{,}605 &gt; 4{,}135\): kodlama kırpmaz, ama kod çözme kırpar; genişlik \(62{,}5\,w_a\) çıkar, gerçek kutu geri gelmez. Kodun 3. bölümü bu yüzden rastgele kutularda genişlik oranını 25 ile sınırlar. Pratikte bu, çapası çok küçük kalan dev nesnede olur; FPN'in \(512^2\) çapası bunu önler.</p></details></li>
+    <li><strong>RoI Pooling'in nicemleme hatası, elle.</strong> Adım 16. Kutunun sol kenarı \(X_1 = 100 + \delta\), \(\delta \in [0, 32)\). (a) RoI Pooling'in nicemlenmiş başlangıcını piksel cinsinden \(\delta\)'nın fonksiyonu olarak yaz. (b) Hata \(\big(16\cdot[X_1/16] - X_1\big)\) hangi \(\delta\)'da en büyük, hangi \(\delta\)'da en küçüktür? (c) Şekil 5'in sol panelinde RoIPool eğrisinin neden yalnız 3 farklı değer aldığını açıkla.
+      <details><summary>Cevap</summary>
+      <p>(a) \(X_1/16 = 6{,}25 + \delta/16\). Yuvarlama (yarım yukarı): \(\delta \in [0, 4)\) → 6, \(\delta \in [4, 20)\) → 7, \(\delta \in [20, 32)\) → 8. Nicemli başlangıç 96, 112, 128 piksel.</p>
+      <p>(b) Hata \(96 - 100 - \delta = -4 - \delta\) (\(\delta &lt; 4\)); \(112 - 100 - \delta = 12 - \delta\) (\(4 \le \delta &lt; 20\)); \(128 - 100 - \delta = 28 - \delta\) (\(20 \le \delta &lt; 32\)). En büyük \(+8\): \(\delta = 4\) ve \(\delta = 20\)'de (yuvarlamanın yukarı sıçradığı yer). En küçük \(-8\)'e yaklaşır: \(\delta \to 4^-\) ve \(\delta \to 20^-\); \(0{,}25\) adımlı ızgarada \(-7{,}75\) (kod çıktısı).</p>
+      <p>(c) Başlangıç yalnız üç değer alır (6, 7, 8). Bitiş \((164 + \delta)/16\) de aynı \(\delta\) noktalarında sıçrar (\(10{,}25 + \delta/16\)). Kutunun nicemli hâli yalnız üç farklıdır; bölmeler ve en büyük değerler de üç farklıdır. RoIAlign her \(\delta\)'da farklı değer verir: 129 noktanın 129'u farklı.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Faster R-CNN'i torchvision'dan söküp yeniden takmak: 242991 çapadan 88 tespite." Üç şekil: (1) Şekil 1'deki akış ve her adımdaki sayı (242991 → 4741 → 1000 → 90000 → 617 → 88); (2) Şekil 5'teki RoI Pooling basamakları ve RoIAlign'ın düz eğrisi; (3) hız-doğruluk grafiği: aynı omurgada iki aşama ile tek aşama.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li>Ren, He, Girshick, Sun — <a href="https://arxiv.org/abs/1506.01497">Faster R-CNN: Towards Real-Time Object Detection with Region Proposal Networks</a> (arXiv 1506.01497v3). §1 öneri darboğazı (s. 1); Şekil 1 çok ölçek şemaları (s. 2); §3 ve Şekil 2 birleşik ağ (s. 3); §3.1 RPN, \(n = 3\) kayan pencere (s. 3); §3.1.1 çapalar, \(k = 9\), öteleme değişmezliği, çıkış katmanı parametre sayısı, dipnot 4-5 (s. 3-4); §3.1.2 etiketleme kuralları, denklem (1) kayıp, denklem (2) kutu parametreleştirmesi, \(k\) regresör (s. 4-5); §3.1.3 256 çapa, 1:1 örnekleme (s. 5); §3.2 dört adımlı, yaklaşık ve tam ortak eğitim (s. 5-6); §3.3 \(s = 600\), çapa boyutları, sınır aşan çapalar, NMS 0,7 (s. 6-7); Tablo 2 RPN ablasyonları (s. 7); Tablo 5 süre (s. 8); Tablo 9 \(\lambda\) (s. 9); Tablo 10 tek aşama ile iki aşama (s. 10); §4.2 COCO deneyleri, \([0, 0{,}5)\) negatifleri, Tablo 11 (s. 10-11).</li>
+    <li>Lin, Dollár, Girshick, He, Hariharan, Belongie — <a href="https://arxiv.org/abs/1612.03144">Feature Pyramid Networks for Object Detection</a> (arXiv 1612.03144). §3 aşağıdan yukarı yol, yukarıdan aşağı yol, yanal bağlantı, Şekil 3, \(d = 256\) (s. 3-4); §4.1 FPN'li RPN, seviye başına çapa alanları, \(P_6\), dipnot 1 (s. 4); §4.2 FPN'li Fast R-CNN, denklem (1) RoI seviyesi, \(k_0 = 4\), 2 tam bağlı kafa (s. 4-5); §5.2 512 RoI, Tablo 3 ve 5, çalışma süresi (s. 6-7).</li>
+    <li>He, Gkioxari, Dollár, Girshick — <a href="https://arxiv.org/abs/1703.06870">Mask R-CNN</a> (arXiv 1703.06870). §3 Faster R-CNN özeti, çok görevli kayıp, RoIPool'un nicemlemesi ve RoIAlign, Şekil 3 (s. 3-4); §4.2 Tablo 2c-d RoIAlign ablasyonu (s. 6).</li>
+    <li>Zhang, Lipton, Li, Smola — <a href="https://d2l.ai">Dive into Deep Learning</a> (çevrim içi PDF). §32.4.1 çapa üretimi; §32.4.3.2 denklem (32.3) ofset standartlaştırması (\(\sigma = 0{,}1;\ 0{,}2\)); §32.8.1-32.8.4 R-CNN, Fast R-CNN ve RoI Pooling örneği, Faster R-CNN, Mask R-CNN.</li>
+  </ul>
+  <p>Adla anılan, indirilmeyen çalışmalar: Girshick ve ark. (2014), R-CNN; Girshick (2015), Fast R-CNN (smooth L1'in ve 1:3 RoI örneklemesinin kaynağı); Uijlings ve ark. (2013), Selective Search. Yazılım: torchvision 0.29 kaynak kodu (<code>models/detection/anchor_utils.py</code>, <code>_utils.py</code>, <code>rpn.py</code>, <code>roi_heads.py</code>, <code>ops/poolers.py</code>) ve pycocotools <code>cocoeval.py</code>.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 15, şu adımı anlamadım". Bölüm 5'teki ölçek değişmezliği ispatını ve Bölüm 10'daki \(u = X/s - 0{,}5\) türetmesini kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0014-tespit-degerlendirme-iou-nms-map.html">← Tespit değerlendirmesi: IoU, NMS, mAP</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0016-tek-asamali-tespit-yolo.html">Tek aşamalı tespit ve YOLO ailesi →</a>
+</nav>
+
+</main>
+</body>
+</html>

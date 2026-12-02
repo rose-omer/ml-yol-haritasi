@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 21 — Proje: YOLO26, RT-DETR ve D-FINE karşılaştırması</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0020-gercek-zamanli-detr.html">← Gerçek zamanlı DETR'ler: RT-DETR'den RF-DETR'e</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0022-clip-siglip.html">CLIP ve SigLIP: metin-görüntü hizalama →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 21 / 41</p>
+  <h1>Proje: YOLO26, RT-DETR ve D-FINE karşılaştırması</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> aynı video setinde üç tespitçiyi adil koşullarda karşılaştıran bir hat kurar: sızıntısız bölme (klip düzeyinde), aynı çözünürlük ve epoch bütçesiyle ince ayar, Ders 0014 değerlendiricisiyle AP; tohum ve klip düzeyinde belirsizlik (ortalama, standart sapma, bootstrap); <code>torch.cuda.synchronize</code> ile aşama aşama gecikme (ön işleme, ağ, son işleme); FP16 ve FP32 farkı; tepe bellek; hata dökümü. Bir sayının "model farkı" mı, "gürültü" mü olduğunu ölçümle ayırır.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: Ders 0014-0020. Bu derste yeni bir model yok; yeni olan ölçüm disiplinidir. Üç soru:</p>
+  <details><summary>Soru 1 (<a href="0014-tespit-degerlendirme-iou-nms-map.html">Ders 0014</a>): COCO AP kaç IoU eşiği ve kaç geri çağırma noktası kullanır; <code>pycocotools</code> ile kendi değerlendiricin aynı sayıyı vermeli mi?</summary>
+  <p>10 IoU eşiği (\(0{,}50, 0{,}55, \dots, 0{,}95\)) ve 101 geri çağırma noktası (\(0, 0{,}01, \dots, 1\)). AP, eşik başına 101 noktalı ara değerli (interpolated) kesinliğin ortalaması; sonra eşikler üzerinden ortalama. Evet, aynı kurallarla yazılmış değerlendirici <code>pycocotools</code> ile birebir eşleşmelidir; bu derste fark \(0\) çıkar (Bölüm 3).</p></details>
+  <details><summary>Soru 2 (<a href="0020-gercek-zamanli-detr.html">Ders 0020</a>): DETR çıktısına NMS eklemek neden AP'yi anlamlı değiştirmedi ve YOLO26n'in uç başlığı bununla nasıl ilişkili?</summary>
+  <p>Bire-bir eşleme eğitimde çift kutuyu cezalandırır; son katmanda silinecek kutu azdır (RT-DETR-R18: NMS'siz 49,75, NMS ile 49,74). YOLO26n'in <code>end2end</code> başlığı da bire-bir eşlenen üst-300 çıktısını ağın içinde üretir; NMS yoluna (bir-çok dalı) bu derste ayrıca bakılır (Bölüm 6).</p></details>
+  <details><summary>Soru 3 (<a href="../../asama-3/lessons/0030-deney-takibi-yeniden-uretilebilirlik.html">Aşama 3, Ders 0030</a>): Tek tohumla alınmış bir doğruluk farkı neden kanıt sayılmaz?</summary>
+  <p>Aynı veri ve aynı kodla bile tohum başlangıcı, veri sırası ve çevirme kararları sonucu değiştirir. Doğru rapor: tohum sayısı \(n\), ortalama ve örnek standart sapması \(s\) (\(n-1\) ile bölünerek). Fark \(s\)'e yakınsa model farkı değil gürültüdür.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>"YOLO mu, DETR mi?" sorusunun cevabı makale tablosunda değil, <em>senin verinde ve senin donanımında</em> aranır. Makale tabloları farklı eğitim reçetesi, farklı veri artırma, farklı gecikme ölçümü kullanır (Ders 0020, Hata 2). Bu yüzden karşılaştırma hattının kendisi bir mühendislik ürünüdür ve her halkasında sessiz bir hata yatar:</p>
+  <ul>
+    <li><strong>Veri bölme.</strong> Aynı videonun komşu kareleri neredeyse aynıdır. Kareleri rastgele bölersen doğrulama kümesi eğitim kümesinin kopyası olur ve AP şişer.</li>
+    <li><strong>Eşit bütçe.</strong> Çözünürlük, epoch, yığın, artırma ve değerlendirici ortak olmalı; farklı olan her şey ayrıca belirtilmeli.</li>
+    <li><strong>Belirsizlik.</strong> Küçük doğrulama kümesinde ve az tohumla iki modelin farkı çoğu zaman gürültü içindedir; bunu sayıyla göstermen gerekir.</li>
+    <li><strong>Gecikme.</strong> GPU eşzamansızdır; ölçüm senkronsuz yapılırsa yanlış aşamaya yazılır. NMS gibi son işleme, ağ süresinin dışında kalırsa YOLO haksız yere hızlı görünür.</li>
+  </ul>
+  <p>Dersin ekseni: <em>bir model farkını raporlamadan önce o farkın hangi kaynağa (model, tohum, doğrulama kümesi, ölçüm düzeni, sızıntı) ait olduğunu nasıl ayıracağız?</em></p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Video, kare ve sızıntı.</strong> Bir klip, 24 karelik bir akıştan her 3. karenin alınmasıyla en çok 8 kare verir; komşu kareler arasında kamera biraz kayar, ölçek biraz değişir, nesneler aynı kalır. Bu derste klipler COCO val2017 görüntülerinden sentetik üretilir: her görüntüden yavaşça yakınlaşan ve kayan bir pencere kırpılır. Gerçek video değildir; ama "komşu kareler birbirinin kopyası" özelliğini ve kutu etiketlerinin kesin bilinmesini sağlar. Şekil 1'de iki bölme düzeni var: kare düzeyinde bölmede her klibin kareleri iki tarafa dağılır; klip düzeyinde bölmede bir klibin bütün kareleri aynı tarafta kalır.</p>
+<figure>
+<svg viewBox="0 0 700 250" role="img" aria-label="Kare düzeyinde sızıntılı bölme ile klip düzeyinde temiz bölme: dört klip, her biri dört kare; doğrulama kareleri kalın çerçeveli">
+<text x="8" y="20" class="kucuk">Kare düzeyinde bölme (sızıntılı): her klibin bazı kareleri doğrulamada</text>
+<g>
+<rect class="d1" x="8" y="30" width="30" height="30"/><rect class="d1" x="42" y="30" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d1" x="76" y="30" width="30" height="30"/><rect class="d1" x="110" y="30" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/>
+<rect class="d2" x="168" y="30" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d2" x="202" y="30" width="30" height="30"/><rect class="d2" x="236" y="30" width="30" height="30"/><rect class="d2" x="270" y="30" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/>
+<rect class="d3" x="328" y="30" width="30" height="30"/><rect class="d3" x="362" y="30" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d3" x="396" y="30" width="30" height="30"/><rect class="d3" x="430" y="30" width="30" height="30"/>
+<rect class="d4" x="488" y="30" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d4" x="522" y="30" width="30" height="30"/><rect class="d4" x="556" y="30" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d4" x="590" y="30" width="30" height="30"/>
+</g>
+<text x="8" y="82" class="kucuk soluk">klip A</text><text x="168" y="82" class="kucuk soluk">klip B</text><text x="328" y="82" class="kucuk soluk">klip C</text><text x="488" y="82" class="kucuk soluk">klip D</text>
+<text x="8" y="120" class="kucuk">Klip düzeyinde bölme (temiz): bir klibin bütün kareleri aynı tarafta</text>
+<g>
+<rect class="d1" x="8" y="130" width="30" height="30"/><rect class="d1" x="42" y="130" width="30" height="30"/><rect class="d1" x="76" y="130" width="30" height="30"/><rect class="d1" x="110" y="130" width="30" height="30"/>
+<rect class="d2" x="168" y="130" width="30" height="30"/><rect class="d2" x="202" y="130" width="30" height="30"/><rect class="d2" x="236" y="130" width="30" height="30"/><rect class="d2" x="270" y="130" width="30" height="30"/>
+<rect class="d3" x="328" y="130" width="30" height="30"/><rect class="d3" x="362" y="130" width="30" height="30"/><rect class="d3" x="396" y="130" width="30" height="30"/><rect class="d3" x="430" y="130" width="30" height="30"/>
+<rect class="d4" x="488" y="130" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d4" x="522" y="130" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d4" x="556" y="130" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/><rect class="d4" x="590" y="130" width="30" height="30" style="stroke:var(--metin);stroke-width:3"/>
+</g>
+<text x="8" y="182" class="kucuk soluk">klip A</text><text x="168" y="182" class="kucuk soluk">klip B</text><text x="328" y="182" class="kucuk soluk">klip C</text><text x="488" y="182" class="kucuk soluk">klip D</text>
+<rect x="8" y="204" width="24" height="16" class="kutu"/><text x="38" y="217" class="kucuk">eğitim (çerçevesiz kare)</text>
+<rect x="200" y="204" width="24" height="16" class="kutu" style="stroke-width:3"/><text x="230" y="217" class="kucuk">doğrulama (kalın çerçeve)</text>
+<text x="8" y="240" class="kucuk soluk">Sol: kare rengi klibi gösterir. Kare düzeyinde bölmede doğrulama karesinin kardeşleri eğitimdedir.</text>
+</svg>
+<figcaption>Şekil 1. İki bölme düzeni. Kare düzeyinde bölmede doğrulamadaki her kare için aynı klipten yakın kopyalar eğitimde bulunur; klip düzeyinde bölmede hiçbiri yoktur (Bölüm 1 çıktısı: ortak klip 56'ya karşı 0).</figcaption>
+</figure>
+  <p><strong>Adil karşılaştırma bir bütçe sorusudur.</strong> Üç model aynı 305 eğitim karesini, aynı 640 girdiyi, aynı yığın boyunu (8), aynı epoch sayısını (20) ve aynı artırmayı (yalnız yatay çevirme) görür. Üç ayrı yaklaşım seçilir: YOLO26n (Ultralytics, ağ içinde bire-bir uç başlık), RT-DETR-R18 (Hugging Face), D-FINE-nano (Hugging Face). Hepsi COCO ön eğitimli ağırlıktan başlar; sınıf başlıkları 5 sınıfa (person, bicycle, car, bus, truck) yeniden kurulur.</p>
+  <p><strong>Belirsizlik iki ayrı kaynaktan gelir.</strong> (1) <em>Eğitim rastgeleliği</em>: tohum 0, 1, 2 ile üç ayrı eğitim; ortalama ve standart sapma. (2) <em>Doğrulama kümesi örneklemesi</em>: 18 klibin yerine koyarak yeniden çekilmesi (bootstrap); yüzdelik aralık. İkisi birbirinin yerine geçmez; Şekil 2 ikisini birlikte gösterir.</p>
+<figure>
+<svg viewBox="0 0 700 250" role="img" aria-label="Üç modelin AP değeri: tohum noktaları, tohum ortalaması ve klip düzeyinde bootstrap yüzde 95 aralığı; aralıklar büyük ölçüde çakışır">
+<line class="eksen" x1="150" y1="200" x2="630" y2="200"/>
+<g class="ince">
+<line x1="150" y1="30" x2="150" y2="200"/><line x1="230" y1="30" x2="230" y2="200"/><line x1="310" y1="30" x2="310" y2="200"/><line x1="390" y1="30" x2="390" y2="200"/><line x1="470" y1="30" x2="470" y2="200"/><line x1="550" y1="30" x2="550" y2="200"/><line x1="630" y1="30" x2="630" y2="200"/>
+</g>
+<text x="150" y="216" text-anchor="middle" class="kucuk">0</text><text x="230" y="216" text-anchor="middle" class="kucuk">10</text><text x="310" y="216" text-anchor="middle" class="kucuk">20</text><text x="390" y="216" text-anchor="middle" class="kucuk">30</text><text x="470" y="216" text-anchor="middle" class="kucuk">40</text><text x="550" y="216" text-anchor="middle" class="kucuk">50</text><text x="630" y="216" text-anchor="middle" class="kucuk">60</text>
+<text x="390" y="236" text-anchor="middle" class="kucuk">AP@[.5:.95]</text>
+<text x="8" y="70">YOLO26n</text>
+<line class="s1" x1="247.4" y1="70" x2="477.7" y2="70"/><line class="s1" x1="247.4" y1="63" x2="247.4" y2="77"/><line class="s1" x1="477.7" y1="63" x2="477.7" y2="77"/>
+<circle class="d1" cx="373.4" cy="70" r="4"/><circle class="d1" cx="353.5" cy="70" r="4"/><circle class="d1" cx="378.6" cy="70" r="4"/>
+<text x="8" y="120">RT-DETR-R18</text>
+<line class="s2" x1="437.1" y1="120" x2="577.7" y2="120"/><line class="s2" x1="437.1" y1="113" x2="437.1" y2="127"/><line class="s2" x1="577.7" y1="113" x2="577.7" y2="127"/>
+<circle class="d2" cx="515.4" cy="120" r="4"/><circle class="d2" cx="573.5" cy="120" r="4"/><circle class="d2" cx="523.9" cy="120" r="4"/>
+<text x="8" y="170">D-FINE-nano</text>
+<line class="s3" x1="400.4" y1="170" x2="583.9" y2="170"/><line class="s3" x1="400.4" y1="163" x2="400.4" y2="177"/><line class="s3" x1="583.9" y1="163" x2="583.9" y2="177"/>
+<circle class="d3" cx="511.4" cy="170" r="4"/><circle class="d3" cx="478.8" cy="170" r="4"/><circle class="d3" cx="478.6" cy="170" r="4"/>
+<text x="150" y="20" class="kucuk soluk">çizgi: klip düzeyinde bootstrap %95 aralığı (tohum 0); nokta: tohum başına AP (FP32)</text>
+</svg>
+<figcaption>Şekil 2. AP, tohum noktaları ve bootstrap aralığı (Bölüm 3-4 çıktısı). RT-DETR-R18 ve D-FINE-nano aralıkları neredeyse tamamen çakışır; YOLO26n'in aralığı ikisinin altında ama RT-DETR ile D-FINE'ın alt uçlarına değer.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(K\): klip sayısı; \(m\): klip başına kare. \(p\): bir karenin eğitimde olma olasılığı. \(\mathrm{AP}_t\): IoU eşiği \(t\) için AP; \(r\): geri çağırma; \(p_{\text{ara}}(r)\): ara değerli kesinlik. \(x_1,\dots,x_n\): \(n\) tohumun AP'leri; \(\bar x\) ortalama; \(s\) örnek standart sapması. \(t_i\): gecikme ölçümü. Ders 0014'ün IoU ve AP tanımları, Ders 0020'nin üst-\(K\) ve NMS'siz çıktı biçimi aynen kullanılır.</p>
+
+  <h3>1. Sızıntı olasılığı ve sızıntı ölçüsü</h3>
+  <ol class="adim">
+    <li><strong>Model.</strong> Klip başına en çok \(m = 8\) kare; bir doğrulama karesinin \(m-1 = 7\) kardeşi vardır. Kare düzeyinde rastgele bölmede her kardeşin eğitimde olma olasılığı yaklaşık \(p = n_{\text{eğ}}/n = 305/449 = 0{,}6793\) (yerine koymasız çekimi bağımsız saymak bir yaklaşımdır; kesin dağılım hipergeometriktir).</li>
+    <li><strong>Hiç kardeşin eğitimde olmaması.</strong> \((1-p)^7 = 0{,}3207^7\). \(\ln 0{,}3207 = -1{,}1372\); \(7\times(-1{,}1372) = -7{,}960\); \(e^{-7{,}960} = 0{,}00035\).</li>
+    <li><strong>Sonuç.</strong> Doğrulama karesinin en az bir kardeşi eğitimde olma olasılığı \(1 - 0{,}00035 = 0{,}99965\). Yani sızıntı istisna değil kuraldır. Klip düzeyinde bölmede bu olasılık yapı gereği \(0\)'dır: bölme birimi klip olduğu için bir klibin kareleri tek tarafa düşer.</li>
+    <li><strong>Ölçüm.</strong> Her kare 32×32 gri küçük resme indirilir, ortalaması çıkarılıp birim normlanır (\(\hat v\)); doğrulama karesi \(i\) için \(\min_{j\in\text{eğitim}}\|\hat v_i - \hat v_j\|_2\) hesaplanır (\([0,2]\) aralığında; \(0\) aynı görüntü). Ayrıca en yakın eğitim karesinin aynı klipten olma oranı.</li>
+  </ol>
+
+  <h3>2. Etiket dönüşümü: kutuyu kırpmaya taşıma ve COCO biçimi</h3>
+  <ol class="adim">
+    <li><strong>Kırpma.</strong> Kare, özgün görüntüden \((x_0, y_0, c_w, c_h)\) penceresi kırpılıp \(640\times640\)'a yeniden boyutlanarak üretilir. COCO kutusu \((x, y, w, h)\) önce köşe biçimine çevrilir: \(x_2 = x + w\), \(y_2 = y + h\).</li>
+    <li><strong>Kesme.</strong> \(x_1' = \max(x_1, x_0)\), \(x_2' = \min(x_2, x_0 + c_w)\) (y için aynı). Kesilmiş alan özgün alanın yarısından azsa kutu atılır; \(4\) pikselden dar kutu atılır.</li>
+    <li><strong>Ölçekleme.</strong> \(\tilde x = (x' - x_0)\cdot 640/c_w\), \(\tilde y = (y' - y_0)\cdot 640/c_h\). Ölçek iki eksende farklıdır (\(640/c_w \neq 640/c_h\)): kare yeniden boyutlanırken en-boy oranı bozulur; kutular aynı dönüşümü aldığı için tutarlıdır.</li>
+    <li><strong>COCO biçimi.</strong> \(\text{bbox} = [\tilde x_1, \tilde y_1, \tilde x_2 - \tilde x_1, \tilde y_2 - \tilde y_1]\), \(\text{alan} = w\cdot h\), <code>iscrowd = 0</code>; kategori kimlikleri COCO'daki \([1, 2, 3, 6, 8]\). Alan \(w\cdot h\)'dir (bölütleme alanı değil); küçük/orta/büyük sınırları COCO'daki gibi \(32^2 = 1024\) ve \(96^2 = 9216\) (Ders 0014).</li>
+  </ol>
+
+  <h3>3. AP'nin tanımı (Ders 0014) ve bu projedeki seçimler</h3>
+  <ol class="adim">
+    <li><strong>Eşik başına AP.</strong> Tespitler skora göre azalan sıralanır; her tespit, eşleşmemiş aynı sınıf gerçek kutularla IoU \(\ge t\) olanlardan en yüksek IoU'ludur ya da yanlış pozitiftir. Birikimli kesinlik ve geri çağırma eğrisi çıkar. Ara değerli kesinlik: \(p_{\text{ara}}(r) = \max_{r' \ge r} p(r')\).</li>
+    <li><strong>101 nokta.</strong> \(\mathrm{AP}_t = \dfrac{1}{101}\sum_{r \in \{0, 0{,}01, \dots, 1\}} p_{\text{ara}}(r)\).</li>
+    <li><strong>10 eşik.</strong> \(\mathrm{AP} = \dfrac{1}{10}\sum_{t \in \{0{,}50, \dots, 0{,}95\}} \mathrm{AP}_t\). AP50 yalnız \(t = 0{,}50\); AP75 yalnız \(t = 0{,}75\).</li>
+    <li><strong>Boyut dilimleri.</strong> \(\mathrm{AP}_S\), \(\mathrm{AP}_M\), \(\mathrm{AP}_L\): gerçek kutunun alanı \(<32^2\), \([32^2, 96^2)\), \(\ge 96^2\) olanlarla hesaplanan AP. Doğrulama kümesinde 19 küçük, 380 orta, 270 büyük kutu vardır: \(\mathrm{AP}_S\) 19 kutuya dayanır ve güvenilmezdir.</li>
+    <li><strong>Güven eşiği.</strong> AP için çıktı kuyruğu kesilmez: skor eşiği \(0{,}001\). Düşük eşik, geri çağırma eğrisini uzatır; eşiği \(0{,}3\)'e koymak AP'yi değil tek bir (kesinlik, anma) noktasını verir (Bölüm 9).</li>
+    <li><strong>Doğrulama.</strong> Ders 0014'ün <code>coco_degerlendir</code> işlevi ile <code>pycocotools</code> 12 istatistikte en büyük mutlak farkı \(0\) verdi (Bölüm 3 çıktısı).</li>
+  </ol>
+
+  <h3>4. Üç modelin çıktısını ortak biçime getirmek</h3>
+  <ol class="adim">
+    <li><strong>DETR ailesi (RT-DETR, D-FINE).</strong> Çıktı: \(Q = 300\) sorgu, \(C = 5\) sınıf. Skor \(\sigma(\text{logit})\); \(Q\cdot C = 1500\) (sorgu, sınıf) çiftinden en yüksek 300 alınır; \(q = \lfloor i / C \rfloor\), \(c = i \bmod C\). Kutu \((c_x, c_y, w, h) \to (c_x - w/2,\ c_y - h/2,\ c_x + w/2,\ c_y + h/2)\) ve \(\times 640\). NMS yok (Ders 0020, Hata 3).</li>
+    <li><strong>YOLO26n, NMS'siz yol.</strong> Uç başlık (<code>end2end</code>) üst-300 çıktısını ağın içinde üretir: \((x_1, y_1, x_2, y_2, \text{skor}, \text{sınıf})\); yalnız skor \(> 0{,}001\) tutulur.</li>
+    <li><strong>YOLO26n, NMS'li yol.</strong> Aynı ağırlıkta bire-çok dalı açılır ve Ultralytics <code>non_max_suppression</code> (IoU \(0{,}7\)) çalıştırılır. Aynı eğitimden iki çıkarım yolu elde edilir; fark "son işleme" ve doğruluk bedelidir.</li>
+    <li><strong>Sınıf kimliği.</strong> Üç modelde de sınıf \(0..4\), COCO kimliğine \([1, 2, 3, 6, 8]\) eşlemesiyle taşınır; böylece <code>pycocotools</code> aynı kategori kümesini görür.</li>
+  </ol>
+
+  <h3>5. Tohum belirsizliği: ortalama, \(s\), standart hata, \(t\) aralığı</h3>
+  <ol class="adim">
+    <li><strong>Ortalama.</strong> \(\bar x = \dfrac{1}{n}\sum_i x_i\).</li>
+    <li><strong>Örnek standart sapması.</strong> \(s = \sqrt{\dfrac{1}{n-1}\sum_i (x_i - \bar x)^2}\). \(n-1\) (Bessel) çünkü ortalama aynı veriden tahmin edildi; \(n = 3\) için bölen 2'dir.</li>
+    <li><strong>Standart hata.</strong> \(\mathrm{SE} = s/\sqrt{n}\): ortalamanın belirsizliği, tek tohumun değil.</li>
+    <li><strong>\(\%95\) aralığı.</strong> \(\bar x \pm t_{0{,}975;\,n-1}\cdot \mathrm{SE}\). \(n = 3\) için serbestlik derecesi 2 ve \(t_{0{,}975;\,2} = 4{,}303\): çok az tohumda aralık çok geniştir. Bu dürüst bir sonuçtur; 3 tohum "kesin" bir sıralama kuramaz.</li>
+    <li><strong>Karar kuralı.</strong> İki modelin aralıkları ayrık değilse "model A, B'den iyi" iddiası bu tohum sayısıyla desteklenmez. Bu kural temkinlidir: çakışan iki aralık farkın sıfırdan ayrılmadığını tek başına kanıtlamaz, ayrık aralık ise kesin ayrımdır; asıl ölçü farkın kendi aralığıdır (Bölüm 6).</li>
+  </ol>
+
+  <h3>6. Doğrulama kümesi belirsizliği: klip düzeyinde bootstrap</h3>
+  <ol class="adim">
+    <li><strong>Birim klip.</strong> Kareler bağımsız değildir; bir klibin kareleri ilişkilidir. Bu yüzden yeniden örnekleme birimi karedir değil, klip: \(K = 18\) klipten yerine koyarak \(18\) klip çekilir.</li>
+    <li><strong>Her yeniden örnekleme.</strong> Çekilen kliplerin kareleri (ve tespitleri) kopyalanır, yeni kimlik verilir; <code>pycocotools</code> AP'yi hesaplar. \(B = 100\) yeniden örnekleme.</li>
+    <li><strong>Fark.</strong> Aynı çekimde iki modelin farkı \(\Delta_b = \mathrm{AP}^A_b - \mathrm{AP}^B_b\) alınır (eşleştirilmiş fark; doğrulama zorluğu iki modelde ortak olduğundan farkın varyansı küçülür). %95 yüzdelik aralığı \([\Delta_{(2{,}5)}, \Delta_{(97{,}5)}]\) ve \(\Delta_b > 0\) oranı raporlanır.</li>
+    <li><strong>Sınır.</strong> Bootstrap yalnız doğrulama klibinin örneklenmesini temsil eder; eğitim tohumunu ve eğitim kümesinin seçimini temsil etmez. \(B = 100\) yüzdelik uçları için kabadır.</li>
+  </ol>
+
+  <h3>7. Gecikme: eşzamansız GPU ve uçtan uca süre</h3>
+  <ol class="adim">
+    <li><strong>Eşzamansızlık.</strong> CUDA çekirdekleri kuyruğa atılır, CPU devam eder. <code>time.perf_counter()</code> yalnız atma süresini ölçer; iş sonra bir senkron noktasında (<code>.cpu()</code>, <code>synchronize</code>) ödenir. Her aşamanın başında ve sonunda <code>torch.cuda.synchronize()</code> çağrılır.</li>
+    <li><strong>Aşamalar.</strong> \(t = t_{\text{ön}} + t_{\text{ağ}} + t_{\text{son}}\): ön işleme (uint8 NumPy \(\to\) GPU, \(\times 1/255\), tür dönüşümü), ağ, son işleme (üst-300 ya da NMS, CPU'ya kopya).</li>
+    <li><strong>Ortanca ve yüzdelikler.</strong> Ortalama kuyruk değerinden etkilenir; ortanca, \(\mathrm{p}90\), \(\mathrm{p}99\) ve en küçük değer raporlanır. \(\mathrm{FPS} = 1000/\text{ortanca (ms)}\). En küçük değer, GPU'da çekişme olmayan alt sınıra yakındır.</li>
+    <li><strong>Adil dizilim.</strong> Ölçüm dönüşümlüdür: her turda her varyant bir kare işler; paylaşımlı GPU'daki çekişme varyantlara eşit dağılır. Isınma 30 tur, ölçüm 300 tur, batch 1.</li>
+    <li><strong>Ön koşul.</strong> Ölçüm öncesi <code>nvidia-smi</code> ile GPU boşluğu beklenir (en çok 60 sn); bu makinede canlı bir hizmet GPU'yu paylaştığı için kullanım \(\%47\) kaldı. Sonuçlar bu çekişmeyi taşır (Bölüm 6 yorumu).</li>
+  </ol>
+
+  <h3>8. Bellek</h3>
+  <ol class="adim">
+    <li><strong>Ağırlık.</strong> \(M_{\text{ağ}} = P \cdot b\) (\(P\) parametre sayısı, \(b\) bayt: FP32 için 4, FP16 için 2). RT-DETR-R18: \(20{,}08\times10^6 \cdot 4 / 2^{20} = 76{,}6\) MB (kodda MB \(= 2^{20}\) bayt).</li>
+    <li><strong>Tepe etkinleştirme.</strong> <code>torch.cuda.max_memory_allocated</code> farkı: bir çıkarımdan önceki ayrılmış bellek düşülür. Ağırlığı içermez; ara etkinleştirme tensörlerini ve çıktıyı sayar. FP16'da yarıya inmesi garanti değildir (bazı işlemler FP32'de kalır, çıktı ve son işleme tensörleri vardır).</li>
+  </ol>
+
+  <h3>9. Hata dökümü: sabit eşikte kesinlik ve anma</h3>
+  <ol class="adim">
+    <li><strong>Eşik.</strong> Güven \(\ge 0{,}3\), IoU eşiği \(0{,}5\). Tespitler skora göre azalan işlenir.</li>
+    <li><strong>Sınıflama kuralı (sırayla).</strong> (a) aynı sınıfta, henüz eşleşmemiş bir gerçek kutuyla IoU \(\ge 0{,}5\): <em>doğru pozitif</em> (TP); (b) aynı sınıf ve IoU \(\ge 0{,}5\) ama o gerçek kutu zaten eşleşmiş: <em>yinelenen</em>; (c) başka sınıfın gerçek kutusuyla IoU \(\ge 0{,}5\): <em>sınıf karışıklığı</em>; (d) aynı sınıf, \(0{,}1 \le \mathrm{IoU} < 0{,}5\): <em>konumlama</em>; (e) hiçbiri: <em>arka plan</em>.</li>
+    <li><strong>Kaçanlar.</strong> Eşleşmemiş her gerçek kutu bir yanlış negatif (FN); boyuta göre sayılır. \(\mathrm{TP} + \mathrm{FN} = 669\) (gerçek kutu sayısı) her model için tutmalıdır.</li>
+    <li><strong>Ölçüler.</strong> \(\text{kesinlik} = \mathrm{TP}/(\mathrm{TP}+\mathrm{FP})\), \(\text{anma} = \mathrm{TP}/(\mathrm{TP}+\mathrm{FN})\), \(F_1 = 2\mathrm{TP}/(2\mathrm{TP}+\mathrm{FP}+\mathrm{FN})\). Bunlar tek bir eşikteki noktadır; AP bütün eşikleri toplar. İkisi çelişebilir.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Her ara sayı kodla doğrulanmıştır (Bölüm 8 çıktısı: <code>--asama elle</code>).</p>
+  <p><strong>A. Bir kutuyu kırpmaya taşı.</strong> Özgün görüntü \(640\times480\); COCO kutusu \((x, y, w, h) = (100, 50, 200, 100)\), yani \(x_2 = 300\), \(y_2 = 150\). Kırpma \((x_0, y_0, c_w, c_h) = (20, 10, 576, 432)\) (\(s = 0{,}9\)). Kutu pencere içinde kalır, kesilme yok. Ölçekler: \(640/576 = 1{,}1111\), \(640/432 = 1{,}4815\).</p>
+  <table>
+    <tr><th>nicelik</th><th>hesap</th><th>değer</th></tr>
+    <tr><td>\(\tilde x_1\)</td><td>\((100-20)\cdot 1{,}1111\)</td><td>88,889</td></tr>
+    <tr><td>\(\tilde y_1\)</td><td>\((50-10)\cdot 1{,}4815\)</td><td>59,259</td></tr>
+    <tr><td>\(\tilde x_2\)</td><td>\((300-20)\cdot 1{,}1111\)</td><td>311,111</td></tr>
+    <tr><td>\(\tilde y_2\)</td><td>\((150-10)\cdot 1{,}4815\)</td><td>207,407</td></tr>
+    <tr><td>\(w\)</td><td>\(311{,}111 - 88{,}889\)</td><td>222,222</td></tr>
+    <tr><td>\(h\)</td><td>\(207{,}407 - 59{,}259\)</td><td>148,148</td></tr>
+    <tr><td>alan</td><td>\(222{,}222 \cdot 148{,}148\)</td><td>32 921,8</td></tr>
+  </table>
+  <p>Alan \(32\,921{,}8 \ge 9216\): kutu <em>büyük</em> dilimine girer.</p>
+
+  <p><strong>B. Sızıntı olasılığı.</strong> \(305/449 = 0{,}6793\); \(1 - 0{,}6793 = 0{,}3207\); \(\ln 0{,}3207 = -1{,}1372\); \(\times 7 = -7{,}960\); \(e^{-7{,}960} = 0{,}00035\). Çıktıdaki ölçülen değer: kare düzeyinde bölmede en yakın eğitim karesinin aynı klipten olduğu doğrulama oranı \(1{,}00\); klip düzeyinde \(0{,}00\).</p>
+
+  <p><strong>C. Tohum ortalaması ve \(s\) (RT-DETR-R18, FP32).</strong> AP: \(45{,}68;\ 52{,}94;\ 46{,}74\).</p>
+  <ol class="adim">
+    <li>Toplam \(145{,}36\); ortalama \(145{,}36/3 = 48{,}4534\).</li>
+    <li>Sapmalar: \(-2{,}7768;\ +4{,}4889;\ -1{,}7121\) (toplamları \(0\)).</li>
+    <li>Kareleri: \(7{,}7106;\ 20{,}1502;\ 2{,}9314\); toplam \(30{,}7922\).</li>
+    <li>\(30{,}7922/(3-1) = 15{,}3961\); \(s = \sqrt{15{,}3961} = 3{,}9238\).</li>
+    <li>\(\mathrm{SE} = 3{,}9238/\sqrt3 = 2{,}2654\); yarı genişlik \(4{,}303\cdot 2{,}2654 = 9{,}747\); aralık \([38{,}71;\ 58{,}20]\).</li>
+  </ol>
+  <p>Aynı hesap D-FINE-nano için (AP \(45{,}18;\ 41{,}10;\ 41{,}08\)): ortalama \(42{,}4512\); \(s = 2{,}3625\); SE \(= 1{,}3640\); yarı genişlik \(5{,}869\); aralık \([36{,}58;\ 48{,}32]\). Ortalama farkı \(48{,}4534 - 42{,}4512 = 6{,}0022\) AP; iki aralık çakışır (\(38{,}71\)-\(48{,}32\)). YOLO26n için: ortalama \(27{,}3138\), \(s = 1{,}6581\), aralık \([23{,}19;\ 31{,}43]\): ayrık, yani YOLO26n bu reçetede iki DETR'in altındadır (reçete yan etkisi için Hata 4).</p>
+
+  <p><strong>D. Hata dökümünden kesinlik ve anma.</strong> RT-DETR-R18: TP \(= 491\), FP \(= 313\), FN \(= 178\). TP \(+\) FN \(= 669\) \(\checkmark\). Kesinlik \(491/804 = 0{,}6107\); anma \(491/669 = 0{,}7339\); \(F_1 = 982/(982+313+178) = 982/1473 = 0{,}6667\). D-FINE-nano: TP \(527\), FP \(491\), FN \(142\): kesinlik \(527/1018 = 0{,}5177\), anma \(527/669 = 0{,}7877\), \(F_1 = 0{,}6248\). YOLO26n: TP \(229\), FP \(62\), FN \(440\): kesinlik \(229/291 = 0{,}7869\), anma \(229/669 = 0{,}3423\), \(F_1 = 0{,}4771\).</p>
+  <p>Kaçan oranları (kaçan / toplam): orta kutuda YOLO26n \(254/380 = 0{,}668\), RT-DETR \(107/380 = 0{,}282\), D-FINE \(104/380 = 0{,}274\); büyük kutuda \(167/270 = 0{,}619\), \(57/270 = 0{,}211\), \(29/270 = 0{,}107\).</p>
+
+  <p><strong>E. FPS ve bellek.</strong> Ortancalar: YOLO26n NMS'siz \(16{,}74\) ms \(\to 1000/16{,}74 = 59{,}74\) FPS; RT-DETR-R18 \(20{,}32\) ms \(\to 49{,}21\) FPS; D-FINE-nano \(31{,}17\) ms \(\to 32{,}08\) FPS. NMS'in ek süresi: \(2{,}21 - 1{,}05 = 1{,}16\) ms. RT-DETR-R18 ağırlığı: \(20{,}08\times10^6 \cdot 4 = 80{,}32\times10^6\) bayt \(= 76{,}6\) MB; FP16'da yarısı \(38{,}3\) MB (oran \(2{,}00\)).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: veri hattı, üç modelin ince ayarı, ölçüm</h2>
+  <p>Dosya: <code>asama-5/kod/0021_tespit_karsilastirma.py</code>. Ders 0014'ün <code>pycoco</code> ve <code>coco_degerlendir</code> işlevleri <code>importlib</code> ile içe aktarılır (yeniden yazılmaz). Aşamalar: <code>hazirla</code> (veri), <code>egit</code> (<code>--model yolo26|rtdetr|dfine|yolo26_sizinti</code>), <code>olc</code> (değerlendirme, gecikme, bellek, şekiller), <code>elle</code> (elle örnek doğrulaması). Komut:</p>
+<pre><code>asama-5\.venv-gpu\Scripts\python.exe -X utf8 araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe asama-5\kod\0021_tespit_karsilastirma.py --asama hepsi</code></pre>
+  <p>Ortam: Python 3.12, PyTorch 2.15 (cu132), Transformers 5.24 (<code>PekingU/rtdetr_r18vd</code>, <code>ustc-community/dfine-nano-coco</code>), Ultralytics 8.4.223 (<code>yolo26n.pt</code>), NumPy, Matplotlib, pycocotools; GPU RTX 5070 Ti. Veri: COCO val2017'nin yerel 500 görüntülük alt kümesi (<code>asama-5/veri/coco</code>). <code>--asama hepsi</code> tek komuttur ama eğitimi yeniden yapar (toplam yaklaşık 25 dakika); bu derste aşamalar ayrı ayrı çalıştırıldı (<code>hazirla</code>, üç <code>egit</code> çağrısı, <code>olc</code>, <code>elle</code>) ve çıktılar <code>kod/cikti/0021_cikti.txt</code> dosyasında birleştirildi. Tek çalıştırma süreleri: her eğitim 126-222 sn, <code>olc</code> 513 sn.</p>
+  <p><strong>Parçalar, satır satır.</strong></p>
+  <ul>
+    <li><code>hazirla</code>: 58 klip (üst sınır 60; 500 görüntüden \(\ge 2\) kutulu ve \(\ge 1\) person-dışı sınıflı olanlar 58 çıktı; biri, 52 numaralı, hiç kutulu kare vermedi: kare üreten klip 57), klip başına 24 karelik yörüngenin her 3. karesi. Kutular kırpmaya taşınır (Bölüm 2). İki bölme: klip düzeyinde (temiz) ve kare düzeyinde (sızıntılı, aynı doğrulama boyu). Aşağıdaki blok bölmeyi kurar.</li>
+    <li><code>egit_hf</code> (RT-DETR, D-FINE): AdamW, \(\mathrm{lr} = 2\times10^{-4}\) (omurgada \(10\times\) küçük), ısınma 30 adım ve kosinüs; yatay çevirme (kutu \(c_x \to 1 - c_x\)); gradyan norm kırpma \(0{,}1\). 20 epoch \(\times\) 39 adım \(= 780\) adım.</li>
+    <li><code>egit_yolo</code>: Ultralytics <code>train</code>; AdamW (\(\mathrm{lr}_0 = 10^{-3}\), kosinüs); mozaik, mixup, HSV, ölçek, kaydırma kapalı; yalnız yatay çevirme; 20 epoch, yığın 8, <code>amp=False</code>. Reçete HF yolundan <em>aynı değildir</em> (Hata 4).</li>
+    <li><code>Yolo26.sonisle</code> / <code>Detr.sonisle</code>: üç modelin çıktısını \((\text{kutu}, \text{skor}, \text{sınıf})\) biçimine getirir (Bölüm 4).</li>
+    <li><code>hata_analizi</code>: Bölüm 9'daki sınıflama kuralı.</li>
+    <li><code>gecikme</code>: dönüşümlü ölçüm, aşama başına senkron.</li>
+    <li><code>olc</code> Bölüm 4: klip düzeyinde bootstrap (aşağıdaki blok).</li>
+  </ul>
+  <p>Bölmeyi kuran satırlar:</p>
+  <pre><code>    rng = np.random.default_rng(0)
+    perm = rng.permutation(len(kaynak)).tolist()
+    egit_klip = set(perm[:N_EGIT_KLIP])
+    temiz = {&quot;egit&quot;: [f[&quot;id&quot;] for f in kareler if f[&quot;clip&quot;] in egit_klip],
+             &quot;val&quot;: [f[&quot;id&quot;] for f in kareler if f[&quot;clip&quot;] not in egit_klip]}
+    n_val = len(temiz[&quot;val&quot;])
+    idx = rng.permutation(len(kareler)).tolist()                    # sızıntılı: kare düzeyinde rastgele, aynı val boyu</code></pre>
+  <p>Hata sınıflaması ve kaçan kutu sayımı:</p>
+  <pre><code>        eslesen = np.zeros(len(G), bool)
+        iou = box_iou(torch.tensor(b), G).numpy() if len(b) else np.zeros((0, len(G)))
+        for j in np.argsort(-s):
+            ayni = np.where((gc == c[j]) &amp; ~eslesen &amp; (iou[j] &gt;= 0.5))[0]
+            if len(ayni):
+                g = ayni[iou[j][ayni].argmax()]; eslesen[g] = True; tp += 1
+            elif len(G) and ((gc == c[j]) &amp; (iou[j] &gt;= 0.5)).any():
+                fp_yin += 1
+            elif len(G) and ((gc != c[j]) &amp; (iou[j] &gt;= 0.5)).any():
+                fp_sinif += 1
+            elif len(G) and ((gc == c[j]) &amp; (iou[j] &gt;= 0.1)).any():
+                fp_konum += 1
+            else:
+                fp_arka += 1
+        for g in range(len(G)):
+            a = (G[g, 2] - G[g, 0]).item() * (G[g, 3] - G[g, 1]).item()
+            boy = &quot;small&quot; if a &lt; 32 ** 2 else (&quot;medium&quot; if a &lt; 96 ** 2 else &quot;large&quot;)
+            gtn[boy] += 1
+            if not eslesen[g]:</code></pre>
+  <p>Gecikme: her aşamanın başında ve sonunda senkron:</p>
+  <pre><code>    def bir(model, dt, a):
+        sync(); t0 = time.perf_counter()
+        x = torch.from_numpy(a).to(cihaz).permute(2, 0, 1)[None].to(dt) / 255
+        sync(); t1 = time.perf_counter()
+        o = model.ileri(x)
+        sync(); t2 = time.perf_counter()
+        r = model.sonisle(o)
+        _ = [t.cpu() for t in r[0]]
+        sync(); t3 = time.perf_counter()
+        return (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3, (t3 - t0) * 1e3</code></pre>
+  <p>DETR ailesi için üst-300 çıkarımı:</p>
+  <pre><code>        lg = o.logits.float(); bx = o.pred_boxes.float()
+        C = lg.shape[-1]
+        s, idx = lg.sigmoid().flatten(1).topk(300, dim=1)
+        q, c = idx // C, idx % C
+        sonuc = []
+        for j in range(lg.shape[0]):
+            b = bx[j][q[j]]
+            xy = torch.stack([b[:, 0] - b[:, 2] / 2, b[:, 1] - b[:, 3] / 2, b[:, 0] + b[:, 2] / 2, b[:, 1] + b[:, 3] / 2], -1) * BOY</code></pre>
+  <p>Klip düzeyinde bootstrap:</p>
+  <pre><code>        cek = rng.choice(klipler, len(klipler), replace=True)
+        yeni, eski = [], {}
+        for r, c in enumerate(cek):
+            for i in kare_klip[c]:
+                nid = r * 100000 + i; yeni.append(nid); eski.setdefault(i, []).append(nid)
+        g = {&quot;images&quot;: [dict(gt_im[i], id=n) for i in eski for n in eski[i]], &quot;categories&quot;: gt_val[&quot;categories&quot;],
+             &quot;annotations&quot;: [dict(a, image_id=n, id=len(gt_val[&quot;annotations&quot;]) + n * 10 + k) for i in eski for n in eski[i] for k, a in enumerate(gt_an.get(i, []))]}
+        for ad in ADS:
+            d = [dict(x, image_id=n) for x in dets[ad] if x[&quot;image_id&quot;] in eski for n in eski[x[&quot;image_id&quot;]]]
+            bs_ap[ad].append(d14.pycoco(g, d).stats[0] * 100)</code></pre>
+
+  <p>Çıktı (<code>asama-5/kod/cikti/0021_cikti.txt</code>, birebir). Bölüm 1: veri.</p>
+  <pre class="cikti">
+val2017 yerel alt küme 500 görüntü; &gt;=2 kutulu ve &gt;=1 &#x27;person dışı&#x27; sınıflı: aday sayısı kullanıldı 58
+klip 58, kare 449 (klip başına &lt;= 8); kutu 2136
+bölme temiz (klip düzeyinde): eğitim 305 kare / 39 klip, doğrulama 144 kare / 18 klip; ortak klip 0
+bölme sızıntılı (kare düzeyinde): eğitim 305 kare / 57 klip, doğrulama 144 kare / 56 klip; ortak klip 56
+  sınıf person: 933 kutu
+  sınıf bicycle: 232 kutu
+  sınıf car: 591 kutu
+  sınıf bus: 223 kutu
+  sınıf truck: 157 kutu
+en yakın eğitim karesine uzaklık (32x32 gri, 0..2): temiz bölme ortanca 0.998, sızıntılı bölme ortanca 0.329; en yakın eğitim karesi aynı klipten olan doğrulama oranı: temiz 0.00, sızıntılı 1.00
+elle beklenti: bir doğrulama karesinin 7 kardeşinden hiçbiri eğitimde olmama olasılığı = (1 - 305/449)^7 = 0.00035
+</pre>
+  <p>Eğitim süreleri ve son epoch kaybı (RT-DETR ve D-FINE kayıpları farklı kayıp terimlerinden oluşur; birbirleriyle kıyaslanmaz). YOLO26n'in süresi Ultralytics <code>results.csv</code>'den okunur:</p>
+  <pre class="cikti">
+eğitim süreleri (sn), son epoch eğitim kaybı:
+  YOLO26n tohum 0: süre 135 sn, epoch 20, kutu kaybı 0.419
+  YOLO26n tohum 1: süre 136 sn, epoch 20, kutu kaybı 0.421
+  YOLO26n tohum 2: süre 136 sn, epoch 20, kutu kaybı 0.426
+  RT-DETR-R18 tohum 0: süre 210 sn, kayıp ilk/son epoch 41.758 / 2.523
+  RT-DETR-R18 tohum 1: süre 216 sn, kayıp ilk/son epoch 26.469 / 2.475
+  RT-DETR-R18 tohum 2: süre 218 sn, kayıp ilk/son epoch 37.829 / 2.501
+  D-FINE-nano tohum 0: süre 213 sn, kayıp ilk/son epoch 32.763 / 13.037
+  D-FINE-nano tohum 1: süre 222 sn, kayıp ilk/son epoch 32.089 / 12.803
+  D-FINE-nano tohum 2: süre 220 sn, kayıp ilk/son epoch 37.069 / 12.887
+</pre>
+  <p>Bölüm 3: doğruluk (FP32 ve FP16), tohum ortalaması \(\pm\) \(s\), AP50, AP75, boyut dilimleri ve ölçüt çapraz kontrolü.</p>
+  <pre class="cikti">
+model | duyarlılık | AP ort ± std (tohum 0,1,2) | AP50 | AP75 | APs | APm | APl | tohum başına AP
+YOLO26n | FP32 | 27.31 ± 1.66 | 40.34 ± 2.77 | 27.42 ± 1.53 | 19.40 | 29.27 | 29.80 | 27.93, 25.44, 28.58
+YOLO26n | FP16 | 27.33 ± 1.63 | 40.34 ± 2.75 | 27.42 ± 1.50 | 19.29 | 29.37 | 29.83 | 27.99, 25.47, 28.53
+RT-DETR-R18 | FP32 | 48.45 ± 3.92 | 69.43 ± 4.99 | 51.94 ± 3.70 | 6.34 | 42.06 | 55.63 | 45.68, 52.94, 46.74
+RT-DETR-R18 | FP16 | 48.47 ± 3.88 | 69.39 ± 5.02 | 51.95 ± 3.67 | 6.29 | 42.12 | 55.63 | 45.66, 52.90, 46.86
+D-FINE-nano | FP32 | 42.45 ± 2.36 | 63.87 ± 3.30 | 44.48 ± 3.20 | 4.89 | 30.85 | 51.06 | 45.18, 41.10, 41.08
+D-FINE-nano | FP16 | 42.41 ± 2.47 | 63.82 ± 3.42 | 44.49 ± 3.32 | 4.80 | 30.53 | 51.20 | 45.26, 41.06, 40.90
+FP16 - FP32 AP farkı (tohum ortalaması): YOLO26n +0.01; RT-DETR-R18 +0.02; D-FINE-nano -0.04
+Çapraz kontrol: Ders 0014 coco_degerlendir ile pycocotools (tohum 0, FP32), 12 istatistiğin en büyük mutlak farkı
+  YOLO26n: AP kendi 27.9255, pycocotools 27.9255; en büyük fark 0.00e+00
+  RT-DETR-R18: AP kendi 45.6766, pycocotools 45.6766; en büyük fark 0.00e+00
+  D-FINE-nano: AP kendi 45.1791, pycocotools 45.1791; en büyük fark 0.00e+00
+</pre>
+  <p>Bölüm 4: klip düzeyinde bootstrap.</p>
+  <pre class="cikti">
+  YOLO26n: AP ortalaması 27.30, std 9.24, %95 aralık [12.17; 40.96]
+  RT-DETR-R18: AP ortalaması 45.56, std 5.01, %95 aralık [35.88; 53.71]
+  D-FINE-nano: AP ortalaması 45.25, std 6.44, %95 aralık [31.30; 54.24]
+  fark D-FINE-nano - RT-DETR-R18: ortalama -0.31, %95 aralık [-10.68; +8.02], farkın pozitif olduğu örnekleme oranı 0.55
+  fark YOLO26n - RT-DETR-R18: ortalama -18.26, %95 aralık [-35.11; -4.79], farkın pozitif olduğu örnekleme oranı 0.00
+  fark YOLO26n - D-FINE-nano: ortalama -17.95, %95 aralık [-30.47; -7.54], farkın pozitif olduğu örnekleme oranı 0.00
+</pre>
+  <p>Bölüm 5: hata dökümü.</p>
+  <pre class="cikti">
+model | TP | FP toplam (sınıf karışıklığı / konumlama / yinelenen / arka plan) | FN (küçük / orta / büyük) | duyarlılık | anma
+YOLO26n | 229 | 62 (9 / 14 / 9 / 30) | 440 (19 / 254 / 167) | 0.787 | 0.342
+RT-DETR-R18 | 491 | 313 (43 / 39 / 9 / 222) | 178 (14 / 107 / 57) | 0.611 | 0.734
+D-FINE-nano | 527 | 491 (92 / 76 / 28 / 295) | 142 (9 / 104 / 29) | 0.518 | 0.788
+GT kutu sayısı: küçük 19, orta 380, büyük 270
+üç modelin de kaçırdığı kare sayısı (en az bir kaçan kutu): 69
+</pre>
+  <p>Bölüm 6: gecikme (batch 1, 640, FP32 ve FP16; ön, ağ, son işleme ayrı).</p>
+  <pre class="cikti">
+GPU kullanımı (ölçüm öncesi, nvidia-smi): %47; 61 sn beklendi
+varyant | ön ms | ağ ms | son ms | toplam ortanca | p90 | p99 | en küçük | FPS (1000/ortanca) | FPS (1000/en küçük)
+YOLO26n (NMS&#x27;siz) | 0.44 | 15.24 | 1.05 | 16.74 | 25.75 | 33.45 | 8.10 | 59.7 | 123.5
+YOLO26n + NMS (güven 0,001) | 0.42 | 14.63 | 2.21 | 17.74 | 26.30 | 38.97 | 8.35 | 56.4 | 119.8
+YOLO26n + NMS (güven 0,25) | 0.41 | 15.26 | 1.52 | 17.46 | 24.95 | 31.76 | 8.38 | 57.3 | 119.4
+RT-DETR-R18 | 0.43 | 17.99 | 1.58 | 20.32 | 29.17 | 38.38 | 11.10 | 49.2 | 90.1
+D-FINE-nano | 0.44 | 29.12 | 1.34 | 31.17 | 45.80 | 55.63 | 15.79 | 32.1 | 63.3
+YOLO26n (NMS&#x27;siz) FP16 | 0.39 | 19.28 | 1.02 | 20.96 | 31.78 | 40.47 | 10.39 | 47.7 | 96.2
+YOLO26n + NMS (güven 0,001) FP16 | 0.39 | 19.80 | 2.19 | 22.38 | 33.08 | 42.77 | 10.71 | 44.7 | 93.3
+YOLO26n + NMS (güven 0,25) FP16 | 0.39 | 19.71 | 1.42 | 22.08 | 31.84 | 41.09 | 9.78 | 45.3 | 102.2
+RT-DETR-R18 FP16 | 0.40 | 19.74 | 1.40 | 21.51 | 32.55 | 40.72 | 12.57 | 46.5 | 79.6
+D-FINE-nano FP16 | 0.40 | 29.06 | 1.23 | 30.88 | 45.38 | 57.28 | 16.15 | 32.4 | 61.9
+YOLO26n&#x27;in son işleme süresi (ortanca ms): NMS&#x27;siz 1.05; NMS güven 0,001: 2.21; NMS güven 0,25: 1.52
+YOLO26n bir-çok dalı + NMS (güven 0,001, IoU 0,7) AP (tohum 0): 28.87; NMS&#x27;siz uçtan uca yol: 27.93
+</pre>
+  <p>Bellek:</p>
+  <pre class="cikti">
+model | duyarlılık | ağırlık MB | etkinleştirme tepe MB (torch.cuda.max_memory_allocated farkı) | parametre M
+YOLO26n | FP32 | 9.7 | 47.6 | 2.54
+YOLO26n | FP16 | 4.8 | 40.3 | 2.54
+RT-DETR-R18 | FP32 | 76.6 | 97.5 | 20.08
+RT-DETR-R18 | FP16 | 38.3 | 49.3 | 20.08
+D-FINE-nano | FP32 | 14.2 | 51.8 | 3.72
+D-FINE-nano | FP16 | 7.1 | 43.0 | 3.72
+</pre>
+  <p>Bölüm 7: sızıntı deneyi.</p>
+  <pre class="cikti">
+sızıntılı bölme: eğitim 305, doğrulama 144 kare, AP 82.93, AP50 97.31
+temiz bölme    : eğitim 305, doğrulama 144 kare, AP 27.93, AP50 41.64
+şişme (sızıntılı - temiz): AP +55.01, AP50 +55.67  (tek tohum; doğrulama kümeleri farklı: tam eşdeğer karşılaştırma değil)
+</pre>
+  <p>Bölüm 8: elle örneğin doğrulaması.</p>
+  <pre class="cikti">
+(a) kutu xyxy [88.889, 59.259, 311.111, 207.407], w 222.222, h 148.148, alan 32921.8; küçük&lt;1024, orta&lt;9216
+(b) 305/449 = 0.6793; 1 - 305/449 = 0.3207; ln = -1.1372; x7 = -7.960; exp = 0.00035
+(c) YOLO26n: AP 27.93, 25.44, 28.58; toplam 81.94; ortalama 27.3138; sapmalar 0.6117, -1.8770, 1.2653; kareler toplamı 5.4984; /(n-1) 2.7492; kök 1.6581
+(c) RT-DETR-R18: AP 45.68, 52.94, 46.74; toplam 145.36; ortalama 48.4534; sapmalar -2.7768, 4.4889, -1.7121; kareler toplamı 30.7922; /(n-1) 15.3961; kök 3.9238
+(c) D-FINE-nano: AP 45.18, 41.10, 41.08; toplam 127.35; ortalama 42.4512; sapmalar 2.7279, -1.3530, -1.3749; kareler toplamı 11.1626; /(n-1) 5.5813; kök 2.3625
+(d) YOLO26n: TP+FN = 669; kesinlik 229/291 = 0.7869; anma 229/669 = 0.3423; F1 = 0.4771
+(d) RT-DETR-R18: TP+FN = 669; kesinlik 491/804 = 0.6107; anma 491/669 = 0.7339; F1 = 0.6667
+(d) D-FINE-nano: TP+FN = 669; kesinlik 527/1018 = 0.5177; anma 527/669 = 0.7877; F1 = 0.6248
+(e) YOLO26n NMS&#x27;siz: 1000/16.74 = 59.74 FPS
+(e) RT-DETR-R18: 1000/20.32 = 49.21 FPS
+(e) D-FINE-nano: 1000/31.17 = 32.08 FPS
+(g) YOLO26n: s 1.6581; s/kök3 0.9573; t(0,975; 2) 4.303; yarı genişlik 4.119; aralık [23.19; 31.43]
+(g) RT-DETR-R18: s 3.9238; s/kök3 2.2654; t(0,975; 2) 4.303; yarı genişlik 9.747; aralık [38.71; 58.20]
+(g) D-FINE-nano: s 2.3625; s/kök3 1.3640; t(0,975; 2) 4.303; yarı genişlik 5.869; aralık [36.58; 48.32]
+(h) YOLO26n: kaçan oranı küçük 1.000, orta 0.668, büyük 0.619
+(h) RT-DETR-R18: kaçan oranı küçük 0.737, orta 0.282, büyük 0.211
+(h) D-FINE-nano: kaçan oranı küçük 0.474, orta 0.274, büyük 0.107
+(f) son işleme: 2,21 - 1,05 = 1.16 ms; ağırlık FP32/FP16 RT-DETR-R18 = 2.00; parametre başına bayt = 4.00
+</pre>
+
+  <p>Şekiller: <code>kod/cikti/0021_karsilastirma.png</code> (sızıntı histogramı, tohum çubukları, doğruluk-gecikme düzlemi), <code>0021_gecikme_dagilimi.png</code> (kutu grafiği), <code>0021_hata_ornekleri.png</code> (üç modelin en çok kaçırdığı kareler).</p>
+  <figure>
+    <img src="../kod/cikti/0021_karsilastirma.png" alt="Sızıntı histogramı, üç modelin tohum başına AP'si ve doğruluk-gecikme düzlemi" style="max-width:100%;height:auto">
+    <figcaption>Şekil 3. Sol: en yakın eğitim karesine uzaklık; kare düzeyinde bölmede (turuncu) yoğunluk \(0{,}2\)-\(0{,}4\) civarında, klip düzeyinde (mavi) \(0{,}7\)'nin üstünde. Orta: tohum başına AP ve \(\pm s\). Sağ: ortanca gecikmeye karşı AP; YOLO26n varyantlarının etiketleri üst üste biner (aynı AP).</figcaption>
+  </figure>
+  <figure>
+    <img src="../kod/cikti/0021_gecikme_dagilimi.png" alt="Beş varyantın uçtan uca gecikme dağılımı kutu grafiği" style="max-width:100%;height:auto">
+    <figcaption>Şekil 4. Uçtan uca gecikme dağılımı (FP32, batch 1, 300 tur). Kuyruk (p90, p99) ortancanın yaklaşık 1,5 ve 2 katıdır; paylaşımlı GPU çekişmesi kutuyu sağa uzatır.</figcaption>
+  </figure>
+  <figure>
+    <img src="../kod/cikti/0021_hata_ornekleri.png" alt="Üç modelin en çok kaçırdığı üç karede gerçek ve tahmin kutuları" style="max-width:100%;height:auto">
+    <figcaption>Şekil 5. Üç modelin toplamda en çok kutu kaçırdığı üç kare (aynı kliptendir). Yeşil kesik çizgi: gerçek kutu; kırmızı: güven \(\ge 0{,}3\) tespit. Soldan sağa: YOLO26n, RT-DETR-R18, D-FINE-nano.</figcaption>
+  </figure>
+
+<figure>
+<svg viewBox="0 0 700 250" role="img" aria-label="Uçtan uca gecikme aşamaları: ön işleme, ağ ve son işleme ortanca süreleri dört varyant için; D-FINE-nano ağı en uzun">
+<g class="ince"><line x1="190" y1="30" x2="190" y2="205"/><line x1="322" y1="30" x2="322" y2="205"/><line x1="454" y1="30" x2="454" y2="205"/><line x1="586" y1="30" x2="586" y2="205"/></g>
+<line class="eksen" x1="190" y1="205" x2="640" y2="205"/>
+<text x="190" y="222" text-anchor="middle" class="kucuk">0</text><text x="322" y="222" text-anchor="middle" class="kucuk">12 ms</text><text x="454" y="222" text-anchor="middle" class="kucuk">24 ms</text><text x="586" y="222" text-anchor="middle" class="kucuk">36 ms</text>
+<text x="8" y="53">YOLO26n (NMS'siz)</text>
+<rect class="d1" x="190" y="40" width="4.8" height="22"/><rect class="d2" x="194.8" y="40" width="167.6" height="22"/><rect class="d3" x="362.4" y="40" width="11.6" height="22"/>
+<text x="382" y="55" class="kucuk">16,74 ms · 59,7 FPS</text>
+<text x="8" y="98">YOLO26n + NMS</text>
+<rect class="d1" x="190" y="85" width="4.6" height="22"/><rect class="d2" x="194.6" y="85" width="160.9" height="22"/><rect class="d3" x="355.5" y="85" width="24.3" height="22"/>
+<text x="388" y="100" class="kucuk">17,74 ms · 56,4 FPS</text>
+<text x="8" y="143">RT-DETR-R18</text>
+<rect class="d1" x="190" y="130" width="4.7" height="22"/><rect class="d2" x="194.7" y="130" width="197.9" height="22"/><rect class="d3" x="392.6" y="130" width="17.4" height="22"/>
+<text x="418" y="145" class="kucuk">20,32 ms · 49,2 FPS</text>
+<text x="8" y="188">D-FINE-nano</text>
+<rect class="d1" x="190" y="175" width="4.8" height="22"/><rect class="d2" x="194.8" y="175" width="320.3" height="22"/><rect class="d3" x="515.1" y="175" width="14.7" height="22"/>
+<text x="538" y="190" class="kucuk">31,17 ms · 32,1 FPS</text>
+<rect class="d1" x="440" y="8" width="12" height="12"/><text x="456" y="18" class="kucuk">ön</text><rect class="d2" x="490" y="8" width="12" height="12"/><text x="506" y="18" class="kucuk">ağ</text><rect class="d3" x="535" y="8" width="12" height="12"/><text x="551" y="18" class="kucuk">son (NMS ya da üst-300)</text>
+</svg>
+<figcaption>Şekil 6. Aşama ortancaları (FP32, batch 1; Bölüm 6 çıktısı). YOLO26n'in NMS'li yolunda ağ süresi aynıdır, son işleme \(1{,}05 \to 2{,}21\) ms uzar. Uçtan uca ortanca, aşama ortancalarının toplamına yaklaşıktır, eşit değildir (ortanca doğrusal değildir).</figcaption>
+</figure>
+
+  <p><strong>Çıktının okunması.</strong></p>
+  <ul>
+    <li><strong>Veri ve sızıntı.</strong> 58 aday klipten 57'si kare verdi (52 numaralı klipte hiçbir kare kutu taşımadı); 449 kare, 2136 kutu; temiz bölmede eğitim 305 kare / 39 klip, doğrulama 144 kare / 18 klip, ortak klip 0. Sızıntılı bölmede ortak klip 56: doğrulamadaki 56 klibin hepsi eğitimde de var. En yakın eğitim karesine uzaklığın ortancası temiz bölmede \(0{,}998\), sızıntılı bölmede \(0{,}329\). Elle beklenti \((1-305/449)^7 = 0{,}00035\).</li>
+    <li><strong>Sızıntı deneyi.</strong> Aynı model, aynı eğitim boyu: sızıntılı bölmede AP \(82{,}93\), temiz bölmede \(27{,}93\); fark \(+55{,}0\) AP (AP50 \(97{,}31\) ve \(41{,}64\)). Tek tohum ve iki bölmenin doğrulama kümeleri farklı; yine de büyüklük, sıralama kaygısını geçersiz kılar: kare düzeyinde bölünmüş bir AP bu projede genelleme değil yakın kopya tanımadır.</li>
+    <li><strong>Doğruluk.</strong> AP ortalaması \(\pm s\): YOLO26n \(27{,}31 \pm 1{,}66\); RT-DETR-R18 \(48{,}45 \pm 3{,}92\); D-FINE-nano \(42{,}45 \pm 2{,}36\) (3 tohum, FP32). AP50: \(40{,}34\), \(69{,}43\), \(63{,}87\). Tohum 0 tek başına RT-DETR-R18 \(45{,}68\) ve D-FINE-nano \(45{,}18\): fark \(0{,}50\) (eşit görünür); üç tohumda ortalama fark \(6{,}00\) ama iki aralık çakışır.</li>
+    <li><strong>Boyut dilimleri.</strong> AP\(_M\): \(29{,}27\), \(42{,}06\), \(30{,}85\); AP\(_L\): \(29{,}80\), \(55{,}63\), \(51{,}06\). AP\(_S\) (\(19{,}40\), \(6{,}34\), \(4{,}89\)) 19 gerçek kutuya dayanır: yorumlanmaz (Bölüm 3, adım 4).</li>
+    <li><strong>FP16.</strong> AP farkı \(+0{,}01\), \(+0{,}02\), \(-0{,}04\): ölçüm gürültüsünün (\(\pm 0{,}05\)) altında; yarım duyarlılık doğruluğu bozmadı. Ağırlık belleği tam yarıya iner (\(2{,}00\)). Gecikme ise <em>kazanç vermedi</em>: toplam ortanca YOLO26n \(16{,}74 \to 20{,}96\), RT-DETR-R18 \(20{,}32 \to 21{,}51\), D-FINE-nano \(31{,}17 \to 30{,}88\) ms. Batch 1'de küçük ağlar hesaplamadan çok çekirdek başlatma ve tür dönüşümüyle sınırlı olabilir; bu bir hipotezdir, bu derste ayrıca ölçülmedi. FP32 ve FP16 turları art arda koştuğu için GPU çekişmesinin değişmiş olması da bir açıklamadır.</li>
+    <li><strong>Gecikme sırası.</strong> Ortanca: YOLO26n NMS'siz \(16{,}74\) ms (\(59{,}7\) FPS), RT-DETR-R18 \(20{,}32\) (\(49{,}2\)), D-FINE-nano \(31{,}17\) (\(32{,}1\)). En küçük değerle sıra aynıdır: \(8{,}10\), \(11{,}10\), \(15{,}79\) ms. Mutlak sayılar tüm cihaz için güvenilir değildir: ölçüm öncesi GPU kullanımı \(\%47\), p99/ortanca \(\approx 2\) ve ortanca en küçüğün yaklaşık iki katı. Nano bir ağın 15 ms'lik ağ süresi, birleştirilmemiş (fuse edilmemiş) PyTorch çıkarımı ve paylaşımlı GPU'nun birleşik etkisidir; TensorRT ile hızlandırma Aşama 8, Ders 0019'dadır. Güvenilen şey sıralama ve aşama oranlarıdır.</li>
+    <li><strong>NMS'siz mi, NMS'li mi (YOLO26n).</strong> Aynı ağırlıkla: NMS'siz uç yolu AP \(27{,}93\), son işleme \(1{,}05\) ms; bire-çok dalı + NMS AP \(28{,}87\), son işleme \(2{,}21\) ms. NMS yolu \(+0{,}94\) AP verir ama bu fark tohum \(s = 1{,}66\) içindedir (tek tohum); son işleme farkı \(1{,}16\) ms.</li>
+    <li><strong>Bellek.</strong> Parametre: \(2{,}54\), \(20{,}08\), \(3{,}72\) milyon. Tepe etkinleştirme (FP32): \(47{,}6\), \(97{,}5\), \(51{,}8\) MB. FP16'da RT-DETR-R18 \(97{,}5 \to 49{,}3\) (yarı) ama YOLO26n \(47{,}6 \to 40{,}3\) (yalnız \(\%15\)): yarıya inmesi garanti değil (Bölüm 8, adım 2).</li>
+    <li><strong>Hata dökümü.</strong> \(0{,}3\) güven eşiğinde YOLO26n yüksek kesinlik, düşük anma (\(0{,}787\) / \(0{,}342\)); DETR'ler yüksek anma, düşük kesinlik (RT-DETR \(0{,}611\) / \(0{,}734\); D-FINE \(0{,}518\) / \(0{,}788\)). Arka plan yanlış pozitifi baskındır: \(30\), \(222\), \(295\). Şekil 5'te motosiklet sürücüleri karesinde DETR'lerin motosikletlere <code>bicycle</code> demesi görülür; bu alt kümede motosiklet etiketi yoktur. Arka plan sayısının ne kadarının etiketsiz gerçek nesne olduğu bu derste <em>sayılmadı</em>; yalnız bu örnekte gözlendi.</li>
+    <li><strong>Üç modelin ortak kaçırdığı kare.</strong> 144 doğrulama karesinin 69'unda üç modelin üçü de en az bir kutuyu kaçırdı: ortak zorluk, ortak etiket sorunu ya da çok küçük/kesik nesne.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Videonun karelerini rastgele bölmek</span>Belirti: doğrulama AP'si beklenmedik yüksek. Neden: komşu kareler neredeyse aynıdır; doğrulama karesinin en az bir kardeşi eğitimde bulunma olasılığı \(0{,}99965\). Kodda aynı model ve eğitim boyuyla kare düzeyinde bölmede AP \(82{,}93\), klip düzeyinde \(27{,}93\) (\(+55{,}0\)). Düzeltme: bölme birimi klip (kamera, sahne, video kimliği); bölmeden sonra ortak klip sayısını \(0\) olarak doğrula.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Tek tohumla model sıralamak</span>Belirti: "D-FINE, RT-DETR'e eşit" ya da "RT-DETR \(6\) AP önde" hükmü tohuma göre değişir. Neden: RT-DETR-R18'in tohum AP'leri \(45{,}68\), \(52{,}94\), \(46{,}74\) (\(s = 3{,}92\)); tek tohumla fark \(0{,}50\), üç tohumla ortalama fark \(6{,}00\). İki %95 aralığı (\([38{,}71; 58{,}20]\) ve \([36{,}58; 48{,}32]\)) çakışır; klip bootstrap farkı \([-10{,}68; +8{,}02]\), sıfırı içerir. Düzeltme: \(n\), \(\bar x\), \(s\) ve aralık yaz; çakışan aralıkla sıralama iddia etme, "ayırt edilemedi" yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Gecikmeyi senkronsuz ya da yalnız ağ için ölçmek</span>Belirti: aşama toplamı uçtan uca süreden çok küçük; YOLO "ışık hızında". Neden: CUDA eşzamansızdır, süre sonraki senkron noktasında ödenir; NMS ve CPU'ya kopya ağın dışında kalırsa YOLO26n NMS'li yolunda \(2{,}21\) ms (ağın \(\%15\)'i) görünmez. Ayrıca paylaşımlı GPU'da (%47 kullanım) ortanca en küçüğün yaklaşık iki katıdır. Düzeltme: aşama başına <code>torch.cuda.synchronize</code>, varyantları dönüşümlü ölç, ortanca ve p90/p99 yaz, ölçüm öncesi kullanımı yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: "Aynı epoch" sözünü "aynı eğitim" saymak</span>Belirti: bir model diğerinden \(15\)-\(21\) AP geride (YOLO26n \(27{,}31\) ve RT-DETR-R18 \(48{,}45\)). Neden: epoch aynı ama optimizasyon farklı: HF yolunda \(\mathrm{lr} = 2\times10^{-4}\), omurgada \(10\times\) küçük, norm kırpma; Ultralytics yolunda \(\mathrm{lr}_0 = 10^{-3}\), kendi kayıp ve eğitim döngüsü; her ikisinde yalnız 780 adım ve 305 kare. Bu derste reçete ablasyonu yapılmadı; fark model mimarisine mi, reçeteye mi ait olduğu <em>ayrılamaz</em>. Düzeltme: her model için kendi reçetesini ayrı ayarla ya da sonucu "bu reçetede, bu bütçede" diye sınırla; makale tablolarıyla karıştırma.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: AP\(_S\)'yi 19 kutudan yorumlamak</span>Belirti: "YOLO26n küçük nesnede en iyi" (AP\(_S\) \(19{,}40\) karşı \(6{,}34\) ve \(4{,}89\)). Neden: doğrulama kümesinde yalnız 19 küçük kutu var; her kutu AP'yi büyük ölçüde oynatır. Kaçan oranı da küçüklerde \(1{,}000\), \(0{,}737\), \(0{,}474\) çıktı ama 19 kutuda yön tutarlı değil. Düzeltme: dilim başına en az yüzlerce örnek; yoksa dilimi raporlama.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Etiketsiz sınıfları "yanlış pozitif" saymak</span>Belirti: DETR'lerde arka plan yanlış pozitifi çok yüksek (\(222\) ve \(295\)). Neden: COCO ön eğitimli modeller 80 sınıfı bilir; bu alt kümede yalnız 5 sınıf etiketlidir. Şekil 5'te motosikletler <code>bicycle</code> diye tespit edilir ve etiket yoktur. Bu, kesinlikte yapay kayıp yaratabilir; ne kadarının bu yüzden olduğu bu derste ölçülmedi. Düzeltme: etiket kapsamını (hangi sınıflar etiketli) rapora yaz; şüpheli yanlış pozitifleri elle incele.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Farklı kayıpların değerlerini karşılaştırmak</span>Belirti: "RT-DETR kaybı \(2{,}5\), D-FINE \(13{,}0\): RT-DETR daha iyi öğrendi". Neden: iki modelin toplam kaybı farklı terimlerin toplamıdır (D-FINE ek dağılım terimleri taşır, Ders 0020); mutlak değerler karşılaştırılmaz. Düzeltme: doğrulama AP'sini kullan; kaybı yalnız aynı model içinde eğri olarak izle.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Aynı YOLO26n, aynı 305 eğitim karesi ve aynı epoch sayısıyla: kare düzeyinde bölmede doğrulama AP'si \(82{,}93\), klip düzeyinde \(27{,}93\). Hangi yorum doğrudur?</p>
+    <button>Kare düzeyinde bölme daha fazla çeşitli klip gösterir, bu yüzden daha iyi bir model verir</button>
+    <button>Fark yalnız doğrulama kümesinin farklı boyundan gelir; iki bölmede de 144 kare olduğu için fark gürültüdür</button>
+    <button>Kare düzeyinde bölmede doğrulama karelerinin kardeşleri eğitimdedir; AP genellemeyi değil yakın kopyayı tanımayı ölçer, gerçek kullanım (yeni video) klip düzeyidir</button>
+    <button>\(82{,}93\) bir <code>pycocotools</code> hatasıdır; Ders 0014 değerlendiricisi farklı sayı verirdi</button>
+    <p class="aciklama">Doğru: Bölüm 1 ve 7'de ortak klip 56'ya karşı 0; en yakın eğitim karesine uzaklık ortancası \(0{,}329\) ve \(0{,}998\); aynı klipten en yakın komşu oranı \(1{,}00\) ve \(0{,}00\). İki doğrulama kümesi aynı boydadır (144) ve fark \(+55{,}0\) AP: gürültü ölçeği (\(s \approx 1{,}7\)) değil. İlk seçenek sızıntıyı çeşitlilik sanır. Son seçenek yanlıştır: değerlendirici iki durumda aynıdır ve Ders 0014 ile fark \(0\) ölçüldü.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Üç tohum, FP32: RT-DETR-R18 AP \(45{,}68;\ 52{,}94;\ 46{,}74\); D-FINE-nano \(45{,}18;\ 41{,}10;\ 41{,}08\). Tohum 0 farkı \(0{,}50\); üç tohum ortalama farkı \(6{,}00\); %95 \(t\) aralıkları \([38{,}71; 58{,}20]\) ve \([36{,}58; 48{,}32]\). Doğru sonuç hangisidir?</p>
+    <button>"RT-DETR-R18 daha doğru" iddiası bu veriyle kanıtlanmadı: ortalama farkı \(6{,}00\) ama aralıklar çakışır; klip bootstrap fark aralığı da sıfırı içerir (\([-10{,}68; +8{,}02]\)); daha çok tohum ve daha büyük doğrulama kümesi gerekir</button>
+    <button>RT-DETR-R18 kesin daha iyidir; ortalama farkı \(6{,}00\) tek başına yeterlidir</button>
+    <button>İki model eşittir, çünkü tohum 0'da fark yalnız \(0{,}50\)</button>
+    <button>Tohum standart sapması \(3{,}92\) ve \(2{,}36\) olduğu için hiçbir şey söylenemez; AP ölçümü anlamsızdır</button>
+    <p class="aciklama">Doğru: karar kuralı aralıkların ayrık olmasıdır (Bölüm 5, adım 5). Bu derste hem tohum hem doğrulama belirsizliği farkı kapsar. İkinci seçenek ortalamayı belirsizliksiz kullanır; üçüncüsü tek tohumu genelleştirir (tohum 1'de fark \(+11{,}84\)); sonuncusu aşırıdır: YOLO26n'in aralığı \([23{,}19; 31{,}43]\) iki DETR'den ayrıktır, yani bazı sıralamalar yine de desteklenir (reçete uyarısıyla, Hata 4).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Gecikme ölçerken her aşamanın başında ve sonunda <code>torch.cuda.synchronize()</code> çağırmanın nedeni nedir?</p>
+    <button>Senkron GPU'yu hızlandırır, ölçümü daha kısa gösterir</button>
+    <button>Senkron yalnız FP16 için gereklidir; FP32'de çekirdekler zaten bitmiş olur</button>
+    <button>Senkron belleği boşaltır ve tepe belleği düşürür</button>
+    <button>CUDA çekirdekleri eşzamansızdır: <code>perf_counter</code> senkron olmadan yalnız kuyruğa atma süresini ölçer, iş sonraki senkron noktasında (ör. <code>.cpu()</code>) ödenir; böylece süre yanlış aşamaya yazılır ve ön, ağ, son işleme ayrımı anlamsızlaşır</button>
+    <p class="aciklama">Doğru: Bölüm 7, adım 1. Senkron ölçümü yavaşlatır, hızlandırmaz; yalnız FP16'ya özgü değildir; belleğe etkisi yoktur. Kodda <code>sync()</code> her ölçüm noktasında; aşama ortancaları Şekil 6'dadır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">4. Güven \(\ge 0{,}3\), IoU \(0{,}5\): RT-DETR-R18 TP \(491\), FP \(313\), FN \(178\); D-FINE-nano TP \(527\), FP \(491\), FN \(142\). Hangi ifade doğrudur?</p>
+    <button>D-FINE-nano her iki ölçüde de daha iyidir, çünkü TP sayısı daha büyüktür</button>
+    <button>D-FINE-nano bu eşikte daha çok kutu verir: anma \(0{,}7877\) ve \(0{,}7339\) ile yüksek, kesinlik \(0{,}5177\) ve \(0{,}6107\) ile düşük; \(F_1\) \(0{,}6248\) ve \(0{,}6667\). Bu tek bir eşik noktasıdır; AP bütün eşikleri kapsar ve tohum 0'da \(45{,}18\) ve \(45{,}68\) yakındır</button>
+    <button>Kesinlik ve anma birbirinden bağımsız ölçülerdir; bu yüzden biri yükselirse diğeri de yükselir</button>
+    <button>RT-DETR-R18'in 178 kaçan kutusu AP'nin sıfır olduğunu gösterir</button>
+    <p class="aciklama">Doğru: Bölüm 9 ve Elle örnek D. TP \(+\) FN her iki modelde \(669\)'dur; fark yanlış pozitiflerden (\(313\) ve \(491\)) gelir. Eşik değişirse nokta kayar. İlk seçenek kesinliği yok sayar; üçüncüsü yanlıştır (aynı skor eşiğinde çoğu zaman tersine hareket ederler); son seçenek anmanın \(0{,}73\) olduğunu görmezden gelir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Aynı YOLO26n ağırlığıyla: NMS'siz uç yolu AP \(27{,}93\), son işleme \(1{,}05\) ms; bire-çok dalı + NMS AP \(28{,}87\), son işleme \(2{,}21\) ms. Tohum \(s = 1{,}66\) (üç tohum). Doğru değerlendirme?</p>
+    <button>NMS yolu kesin daha doğrudur (\(+0{,}94\) AP); NMS'siz yol bu yüzden terk edilmelidir</button>
+    <button>NMS'siz yol hem daha hızlıdır hem daha doğrudur; fark yoktur</button>
+    <button>\(0{,}94\) AP farkı tek tohumda ve tohum standart sapmasının (\(1{,}66\)) altındadır: doğruluk avantajı kanıtlanmadı; NMS'siz yol son işlemede \(1{,}16\) ms kazandırır ve bu kazanç ayrı senkronlu ölçümdendir, ağ süresindeki dalgalanmayla (\(14{,}63\)-\(15{,}26\) ms) karıştırılmamalıdır</button>
+    <button>NMS yalnız FP16'da AP'yi değiştirir; FP32'de iki yol aynıdır</button>
+    <p class="aciklama">Doğru: Bölüm 6 çıktısı. İlk seçenek tek tohumu kanıt sayar; ikincisi doğruluk karşılaştırmasını ters okur (NMS'li yol \(+0{,}94\)); sonuncusu ölçümde yoktur (iki yol da FP32 ölçüldü). \(1{,}16\) ms, son işlemenin ayrı senkronlu ölçümünden gelir; ağ ortancaları (aynı ağırlık) \(15{,}24\), \(14{,}63\), \(15{,}26\) ms olduğu için toplam farkları tek başına yorumlanmaz.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Sızıntı olasılığı.</strong> Her klipte \(6\) kare var, eğitim oranı \(p = 0{,}7\). (a) Bir doğrulama karesinin hiçbir kardeşinin eğitimde olmama olasılığı? (b) En az bir kardeşinin eğitimde olma olasılığı? (c) Klip başına 8 kare ve \(p = 0{,}5\) için (a)'yı tekrarla; hangi durumda sızıntı daha olası?
+      <details><summary>Cevap</summary>
+      <p>(a) Kardeş sayısı \(6-1 = 5\); \((1-p)^5 = 0{,}3^5 = 0{,}00243\).</p>
+      <p>(b) \(1 - 0{,}00243 = 0{,}99757\).</p>
+      <p>(c) Kardeş sayısı 7; \(0{,}5^7 = 1/128 = 0{,}0078\); sızıntı olasılığı \(0{,}9922\). (a)'daki durum (\(0{,}9976\)) biraz daha sızıntılıdır. İkisi de \(\approx 1\): kare düzeyinde bölme, klip başına birkaç kare olduğunda sızıntıyı kaçınılmaz kılar.</p></details></li>
+    <li><strong>Tohum aralığı.</strong> Üç tohumda AP \(40{,}0;\ 44{,}0;\ 42{,}0\). (a) \(\bar x\), \(s\), SE. (b) \(t_{0{,}975;\,2} = 4{,}303\) ile \(\%95\) aralığı. (c) Başka bir modelin aralığı \([38{,}0; 50{,}0]\) ise sıralama iddia edilebilir mi?
+      <details><summary>Cevap</summary>
+      <p>(a) \(\bar x = 126/3 = 42{,}0\). Sapmalar \(-2, +2, 0\); kareler toplamı \(4+4+0 = 8\); \(8/2 = 4\); \(s = 2{,}0\). SE \(= 2/\sqrt3 = 1{,}1547\).</p>
+      <p>(b) Yarı genişlik \(4{,}303\cdot1{,}1547 = 4{,}969\); aralık \([37{,}03;\ 46{,}97]\).</p>
+      <p>(c) \([37{,}03; 46{,}97]\) ile \([38{,}0; 50{,}0]\) çakışır (\(38{,}0\)-\(46{,}97\)): sıralama iddia edilemez; daha fazla tohum gerekir. Üç tohumda \(t\) çarpanı \(4{,}303\) olduğu için aralık geniş kalır; \(n = 10\) için çarpan \(t_{0{,}975;\,9} = 2{,}262\).</p></details></li>
+    <li><strong>Gecikme bütçesi ve kuyruk.</strong> Bir modelin uçtan uca ortancası \(20\) ms, p90 \(29\) ms, p99 \(40\) ms (batch 1). Hedef 30 FPS (kare bütçesi \(1000/30 = 33{,}3\) ms). (a) Ortanca FPS? (b) Karelerin kaçta kaçı bütçeyi aşar? (c) Aynı modelin NMS eki \(1{,}16\) ms ise yeni ortanca ve FPS?
+      <details><summary>Cevap</summary>
+      <p>(a) \(1000/20 = 50\) FPS: ortancada hedefin üstünde.</p>
+      <p>(b) \(33{,}3\) ms, p90 (\(29\)) ile p99 (\(40\)) arasındadır: karelerin \(\%1\)'inden fazlası, \(\%10\)'undan azı bütçeyi aşar. Ortanca FPS tek başına yetmez; kuyruk gerçek zamanlılığı belirler (Ders 0020, Hata 6).</p>
+      <p>(c) Yaklaşık \(20 + 1{,}16 = 21{,}16\) ms (ortancalar toplanmaz; yaklaşık). FPS \(1000/21{,}16 = 47{,}26\). Not: dağılımın kaymasıyla p90 ve p99 de yaklaşık \(1{,}16\) ms artar; \(33{,}3\) ms'yi aşan pay biraz büyür.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Üç tespitçiyi adil karşılaştırmak: sızıntı, tohum ve senkron." Üç şekil: (1) Şekil 1'deki iki bölme düzeni ve \(+55\) AP şişmesi; (2) Şekil 2'deki tohum noktaları ve bootstrap aralıkları; (3) Şekil 6'daki aşama bazlı gecikme.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li>Zhao ve ark. — <a href="https://arxiv.org/abs/2304.08069">DETRs Beat YOLOs on Real-time Object Detection</a> (RT-DETR, arXiv 2304.08069). §4 (verimli melez kodlayıcı, belirsizliği en aza indiren sorgu seçimi); bu derste RT-DETR-R18 (<code>PekingU/rtdetr_r18vd</code>).</li>
+    <li>Peng ve ark. — <a href="https://arxiv.org/abs/2410.13842">D-FINE: Redefine Regression Task in DETRs as Fine-grained Distribution Refinement</a> (arXiv 2410.13842). §4.1 FDR ve §4.2 GO-LSD (Ders 0020 numaralandırması); bu derste D-FINE-nano (<code>ustc-community/dfine-nano-coco</code>).</li>
+    <li>Robinson ve ark. — <a href="https://arxiv.org/abs/2511.09554">RF-DETR</a> (arXiv 2511.09554): gecikmenin standartlaştırılması ve Tablo 1 (FP16 ve ölçüm düzeni uyarısı; Ders 0020, Hata 2).</li>
+    <li>Carion ve ark. (DETR, arXiv 2005.12872): küme tahmini, Macar eşleme, NMS'siz tasarımın temeli (Ders 0019).</li>
+    <li>COCO değerlendirme tanımları: <code>pycocotools</code> belgesi (10 IoU eşiği, 101 geri çağırma noktası, alan dilimleri); Ders 0014 ve bu dersteki çapraz kontrol.</li>
+    <li>YOLO26: Ultralytics belgeleri (docs.ultralytics.com). Bu derste kurulu <code>ultralytics</code> 8.4.223 ve <code>yolo26n.pt</code> kullanıldı; NMS'siz uç başlık davranışı kodda <code>end2end</code> bayrağıyla gözlendi; belge sayfası bu derste yeniden okunmadı.</li>
+    <li>Tohum raporlama ve deney tekrarı için Aşama 3, <a href="../../asama-3/lessons/0030-deney-takibi-yeniden-uretilebilirlik.html">Ders 0030</a> (tohum, ortalama ve standart sapma); UDL ve D2L nesne tespiti bölümleri.</li>
+  </ul>
+  <p>Bu derste ölçülmeyenler: reçete ablasyonu (Hata 4), etiketsiz sınıfların yanlış pozitife payı (Hata 6), FP16 gecikmesinin neden kazanç vermediği, TensorRT (Aşama 8, Ders 0019).</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 21, şu adımı anlamadım". Bölüm 5'teki \(t\) aralığını ve Bölüm 9'daki kesinlik-anma-\(F_1\) hesabını kâğıtta, kendi doğrulama verinle bir kez daha çıkar.</p>
+</section>
+
+<nav class="alt">
+  <a href="0020-gercek-zamanli-detr.html">← Gerçek zamanlı DETR'ler: RT-DETR'den RF-DETR'e</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0022-clip-siglip.html">CLIP ve SigLIP: metin-görüntü hizalama →</a>
+</nav>
+
+</main>
+</body>
+</html>
