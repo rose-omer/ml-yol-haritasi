@@ -1,0 +1,1068 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 07 — Transformer bloğunun tamamı</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0006-rope-ile-baglam-uzatma.html">← RoPE ile bağlam uzatma</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0008-sifirdan-gpt-model-ve-egitim.html">Sıfırdan GPT: model ve eğitim →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 07 / 33</p>
+  <h1>Transformer bloğunun tamamı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> özgün Transformer'ın kodlayıcı, kod çözücü ve çapraz dikkat yapısını post-norm yerleşimi ve öğrenme oranı çizelgesiyle birlikte çizersin; RMSNorm, RoPE'li çok başlı dikkat ve SwiGLU içeren pre-norm bir <code>Block</code> sınıfını PyTorch'ta yazarsın; SwiGLU'nun \(\tfrac{8}{3}d\) gizli boyutunu, blok başına \(12d^2\) parametreyi ve token başına \(2N + 4MTd\) FLOP'u türetirsin; ağırlık bağlamanın ve uzman karışımının parametre etkisini hesaplarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0004): Sapmasız çok başlı dikkatin parametre sayısı nedir? Başlık sayısı \(h\) değişince neden değişmez?</summary>
+  <p>Dört matris vardır: \(W_Q, W_K, W_V, W_O\). Her biri \(d\times d\)'dir. Toplam \(4d^2\). \(h\) başlık, \(d\) sütunu \(h\) parçaya böler (\(d_h = d/h\)); sütun sayısı değişmez. Bu derste bloğun dikkat payı olarak bu \(4d^2\)'yi kullanacağız.</p></details>
+  <details><summary>Soru 2 (Ders 0005): RoPE neden \(Q\) ve \(K\)'ya uygulanır, \(V\)'ye uygulanmaz? Bütün dizi \(p\) konum kaydırılınca dikkat skoru neden değişmez?</summary>
+  <p>Skor \(\langle R_m q, R_n k\rangle = q^\top R_m^\top R_n k = q^\top R_{n-m} k\)'dir; yalnız farka \(n-m\) bağlıdır. Konum bilgisi skorda gerekir; \(V\) skora girmez. Her konuma \(p\) eklenince fark aynı kalır; skorlar ve çıktı değişmez. Bu derste bunu bütün blok için sayısal doğrulayacağız.</p></details>
+  <details><summary>Soru 3 (Aşama 3, Ders 0017): RMSNorm'un formülü nedir? Pre-norm ile post-norm bloğu nasıl yazılır?</summary>
+  <p>\(\mathrm{RMSNorm}(x) = \dfrac{x}{\mathrm{RMS}(x)}\odot g\), \(\mathrm{RMS}(x) = \sqrt{\tfrac{1}{d}\sum_i x_i^2 + \epsilon}\). Ortalama çıkarılmaz; yalnız kazanç \(g\) öğrenilir. Post-norm: \(x \leftarrow \mathrm{Norm}(x + F(x))\). Pre-norm: \(x \leftarrow x + F(\mathrm{Norm}(x))\). İkisinin gradyan davranışı o derste anlatıldı; burada yeniden anlatılmaz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Önceki dört derste parçaları tek tek kurduk: gömme ve dikkat (Ders 0003), çok başlı dikkat ve maske (Ders 0004), RoPE (Ders 0005 ve 0006). Bir dil modeli bu parçaları tek bir <em>blok</em> içinde birleştirir ve bloğu \(M\) kez üst üste koyar. Bu derste bloğun tamamını kurarız.</p>
+  <ul>
+    <li><strong>Mimari kararlar.</strong> Normun yeri, FFN'in türü, gömmelerin paylaşımı modelin boyutunu ve kararlılığını belirler. Bugünkü açık modeller 2017 tasarımından birkaç noktada ayrılır: pre-norm, RMSNorm, RoPE, SwiGLU.</li>
+    <li><strong>Bütçe hesabı.</strong> Bir modelin kaç parametresi olduğunu ve bir token'ın kaç FLOP tuttuğunu kâğıtta hesaplayabilmelisin. Ölçekleme yasaları (Ders 0010) ve bellek planı bu iki sayıya dayanır.</li>
+    <li><strong>Sonraki ders.</strong> Ders 0008'de bu bloğu kullanarak sıfırdan bir GPT eğiteceğiz.</li>
+  </ul>
+  <p>Bu derste gösterim: \(d\) model boyutu (makalede \(d_{\text{model}}\)), \(h\) başlık sayısı, \(d_h = d/h\), \(M\) blok sayısı (makalelerde \(N\) ya da \(n_{\text{layer}}\)), \(T\) bağlam uzunluğu, \(V\) sözlük boyutu, \(d_{ff}\) FFN gizli boyutu (kodda <code>h_ff</code>). Bu derste \(N\), gömme dışındaki matris parametrelerinin sayısıdır (Kaplan ve ark. gösterimi). Vektörler satır vektörüdür: \(y = xW\). PyTorch'un <code>nn.Linear</code> katmanı \(W^\top\) saklar.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bloğu bir boru hattı gibi değil, bir <strong>ortak hat</strong> gibi düşün. Her token'ın \(d\) boyutlu bir vektörü vardır: <strong>artık akış (residual stream)</strong>. Akış gömmeyle başlar ve çıkış başına kadar gider. Her alt katman akıştan bir kopya <em>okur</em> (önce normalleştirir), bir şey hesaplar ve sonucu akışa <em>ekler</em>. Akışı silen ya da değiştiren yoktur; herkes yalnız toplar.</p>
+  <ul>
+    <li><strong>Dikkat</strong> token'lar arasında bilgi taşır: bir token, önceki token'ların akışından okur.</li>
+    <li><strong>FFN</strong> her token'ı ayrı işler: aynı ağırlıklar her konuma uygulanır.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 640 380" role="img" aria-label="Pre-norm Transformer bloğu ve artık akış">
+<defs><marker id="ok07a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="zemin1" x="30" y="20" width="120" height="34" rx="6"/><text x="90" y="42" text-anchor="middle">son RMSNorm</text>
+<path class="cizgi" d="M150,37 L190,37" marker-end="url(#ok07a)"/>
+<rect class="kutu" x="190" y="20" width="150" height="34" rx="6"/><text x="265" y="42" text-anchor="middle">çıkış başı (Eᵀ)</text>
+<path class="cizgi" d="M340,37 L380,37" marker-end="url(#ok07a)"/>
+<text x="388" y="42" text-anchor="start">logit (V değer)</text>
+<rect class="ince" x="60" y="88" width="565" height="226" rx="8" stroke-dasharray="5 4"/>
+<text class="kucuk soluk" x="615" y="106" text-anchor="end">blok l (M kez tekrar)</text>
+<path class="s1" d="M90,330 L90,62" marker-end="url(#ok07a)"/>
+<text class="kucuk" x="80" y="80" text-anchor="end">akış</text>
+<circle class="kutu" cx="90" cy="225" r="11"/><text x="90" y="230" text-anchor="middle">+</text>
+<circle class="kutu" cx="90" cy="135" r="11"/><text x="90" y="140" text-anchor="middle">+</text>
+<path class="cizgi" d="M90,265 L170,265" marker-end="url(#ok07a)"/>
+<rect class="zemin1" x="170" y="247" width="100" height="36" rx="6"/><text x="220" y="270" text-anchor="middle">RMSNorm</text>
+<path class="cizgi" d="M270,265 L300,265" marker-end="url(#ok07a)"/>
+<rect class="kutu" x="300" y="247" width="190" height="36" rx="6"/><text x="395" y="270" text-anchor="middle">çok başlı dikkat + RoPE</text>
+<path class="cizgi" d="M395,247 L395,225 L103,225" marker-end="url(#ok07a)"/>
+<text class="kucuk soluk" x="130" y="258" text-anchor="middle">okur</text>
+<text class="kucuk soluk" x="250" y="218" text-anchor="middle">yazar (W_O)</text>
+<text class="kucuk" x="500" y="270" text-anchor="start">x + Attn(Norm(x))</text>
+<path class="cizgi" d="M90,175 L170,175" marker-end="url(#ok07a)"/>
+<rect class="zemin1" x="170" y="157" width="100" height="36" rx="6"/><text x="220" y="180" text-anchor="middle">RMSNorm</text>
+<path class="cizgi" d="M270,175 L300,175" marker-end="url(#ok07a)"/>
+<rect class="kutu" x="300" y="157" width="190" height="36" rx="6"/><text x="395" y="180" text-anchor="middle">SwiGLU FFN</text>
+<path class="cizgi" d="M395,157 L395,135 L103,135" marker-end="url(#ok07a)"/>
+<text class="kucuk soluk" x="130" y="168" text-anchor="middle">okur</text>
+<text class="kucuk soluk" x="250" y="128" text-anchor="middle">yazar (W₂)</text>
+<text class="kucuk" x="500" y="180" text-anchor="start">x + FFN(Norm(x))</text>
+<rect class="zemin3" x="30" y="330" width="120" height="34" rx="6"/><text x="90" y="352" text-anchor="middle">gömme E[token]</text>
+<text class="kucuk soluk" x="170" y="352" text-anchor="start">konum bilgisi gömmede yok; RoPE dikkatin içinde</text>
+</svg>
+<figcaption>Şekil 1. Pre-norm bloğu ve artık akış. Mavi çizgi akıştır. Her alt katman akışı RMSNorm ile okur, sonucunu çıkış matrisiyle (W_O ya da W₂) akışa ekler. Akış hiçbir yerde normalleştirilmez; bu yüzden çıkış başından önce bir son norm gerekir. Çıkış başı gömme tablosunu paylaşabilir (ağırlık bağlama).</figcaption>
+</figure>
+  <p>Kapılı FFN'i şöyle düşün: FFN'in gizli katmanında her birim iki sayının çarpımıdır. Biri "ne kadar geçsin" diyen kapı, öbürü "ne geçsin" diyen değerdir. Uzman karışımı bu fikri bir adım öteye taşır: token başına bütün FFN yerine, bir yönlendiricinin seçtiği birkaç küçük FFN çalışır.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Özgün mimari: kodlayıcı, kod çözücü, çapraz dikkat</h3>
+  <p>"Attention Is All You Need" (Vaswani ve ark. 2017) bir çeviri modelidir. Kaynak cümleyi okur, hedef cümleyi üretir. Mimari iki yığından oluşur (§3.1):</p>
+  <ul>
+    <li><strong>Kodlayıcı (encoder).</strong> \(M = 6\) özdeş katman. Her katmanda iki alt katman: maskesiz çok başlı öz-dikkat ve konum bazlı FFN. Kaynak cümlenin her token'ı bütün token'lara bakabilir.</li>
+    <li><strong>Kod çözücü (decoder).</strong> \(M = 6\) özdeş katman. Üç alt katman: nedensel öz-dikkat, çapraz dikkat (cross-attention), FFN. Nedensel maske (Ders 0004) \(i\). konumun yalnız \(\le i\) konumlara bakmasını sağlar. Kod çözücü girdisi bir konum sağa kaydırılır. Bu iki önlem birlikte, \(i\). tahminin yalnız \(i\)'den önceki çıktılara bağlı olmasını sağlar (§3.1).</li>
+  </ul>
+  <p><strong>Çapraz dikkat</strong> (§3.2.3, "encoder-decoder attention"). \(H \in \mathbb{R}^{T_x\times d}\) kodlayıcının son çıktısı, \(Y \in \mathbb{R}^{T_y\times d}\) kod çözücü akışı olsun. Sorgu kod çözücüden, anahtar ve değer kodlayıcıdan gelir:</p>
+  \[ Q = YW_Q \in \mathbb{R}^{T_y\times d_k},\quad K = HW_K \in \mathbb{R}^{T_x\times d_k},\quad V = HW_V \in \mathbb{R}^{T_x\times d_v},\quad \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V \in \mathbb{R}^{T_y\times d_v} \]
+  <ul>
+    <li>Skor matrisi \(T_y\times T_x\)'tir; kare olmak zorunda değildir.</li>
+    <li>Nedensel maske yoktur: kaynak cümlenin tamamı baştan bilinir. Dolgu maskesi (Ders 0004) yine gerekir.</li>
+    <li>\(H\) bir kez hesaplanır. Altı kod çözücü katmanının her biri onu kendi \(W_K, W_V\) matrisleriyle okur.</li>
+  </ul>
+  <p><strong>Post-norm yerleşimi.</strong> Her alt katmanın çıktısı \(\mathrm{LayerNorm}(x + \mathrm{Sublayer}(x))\)'tir (§3.1). Norm, toplamadan <em>sonra</em> gelir. Bütün alt katmanlar ve gömmeler \(d = 512\) boyutlu çıktı verir; toplama ancak böyle mümkündür. Her alt katman çıktısına, toplamadan önce \(P_{drop} = 0{,}1\) dropout uygulanır (§5.4). İki yerleşimin karşılaştırması Aşama 3, Ders 0017'dedir.</p>
+  <p><strong>FFN</strong> (§3.3, denklem 2): \(\mathrm{FFN}(x) = \max(0, xW_1 + b_1)W_2 + b_2\), \(d_{ff} = 2048 = 4\cdot 512\). <strong>Gömme</strong> (§3.4): iki gömme tablosu ve softmax öncesi doğrusal katman aynı matrisi paylaşır; gömme katmanında ağırlıklar \(\sqrt{d}\) ile çarpılır. Konum bilgisi sinüzoidal koddur (§3.5; Ders 0005). Temel model: \(M=6\), \(d=512\), \(d_{ff}=2048\), \(h=8\), \(d_k=d_v=64\), 65 milyon parametre (Tablo 3).</p>
+<figure>
+<svg viewBox="0 0 640 400" role="img" aria-label="Özgün Transformer kodlayıcı-kod çözücü mimarisi">
+<defs><marker id="ok07b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk soluk" x="160" y="392" text-anchor="middle">kaynak token'lar</text>
+<rect class="zemin3" x="50" y="340" width="220" height="32" rx="6"/><text x="160" y="361" text-anchor="middle">gömme ×√d + sinüzoidal konum</text>
+<path class="cizgi" d="M160,340 L160,302" marker-end="url(#ok07b)"/>
+<rect class="ince" x="40" y="150" width="240" height="172" rx="8" stroke-dasharray="5 4"/>
+<text class="kucuk soluk" x="272" y="317" text-anchor="end">×6</text>
+<text class="kucuk soluk" x="48" y="317" text-anchor="start">kodlayıcı</text>
+<rect class="kutu" x="60" y="268" width="200" height="30" rx="6"/><text x="160" y="288" text-anchor="middle">öz-dikkat (maskesiz)</text>
+<path class="cizgi" d="M160,268 L160,262" marker-end="url(#ok07b)"/>
+<rect class="zemin2" x="60" y="234" width="200" height="28" rx="6"/><text x="160" y="253" text-anchor="middle">Ekle + LayerNorm</text>
+<path class="cizgi" d="M160,234 L160,226" marker-end="url(#ok07b)"/>
+<rect class="kutu" x="60" y="196" width="200" height="30" rx="6"/><text x="160" y="216" text-anchor="middle">FFN (ReLU)</text>
+<path class="cizgi" d="M160,196 L160,190" marker-end="url(#ok07b)"/>
+<rect class="zemin2" x="60" y="162" width="200" height="28" rx="6"/><text x="160" y="181" text-anchor="middle">Ekle + LayerNorm</text>
+<path class="s1" d="M160,162 L160,118 L305,118 L305,222 L358,222" marker-end="url(#ok07b)"/>
+<text class="kucuk" x="168" y="134" text-anchor="start">kodlayıcı çıktısı H</text>
+<text class="kucuk" x="300" y="180" text-anchor="end">K, V</text>
+<text class="kucuk soluk" x="470" y="392" text-anchor="middle">hedef token'lar (bir sağa kaydırılmış)</text>
+<rect class="zemin3" x="360" y="340" width="220" height="32" rx="6"/><text x="470" y="361" text-anchor="middle">gömme ×√d + sinüzoidal konum</text>
+<path class="cizgi" d="M470,340 L470,312" marker-end="url(#ok07b)"/>
+<rect class="ince" x="350" y="90" width="240" height="232" rx="8" stroke-dasharray="5 4"/>
+<text class="kucuk soluk" x="582" y="317" text-anchor="end">×6</text>
+<text class="kucuk soluk" x="358" y="317" text-anchor="start">kod çözücü</text>
+<rect class="kutu" x="370" y="276" width="200" height="30" rx="6"/><text x="470" y="296" text-anchor="middle">nedensel öz-dikkat</text>
+<path class="cizgi" d="M470,276 L470,270" marker-end="url(#ok07b)"/>
+<rect class="zemin2" x="370" y="242" width="200" height="28" rx="6"/><text x="470" y="261" text-anchor="middle">Ekle + LayerNorm</text>
+<path class="cizgi" d="M470,242 L470,236" marker-end="url(#ok07b)"/>
+<rect class="zemin1" x="370" y="206" width="200" height="30" rx="6"/><text x="470" y="226" text-anchor="middle">çapraz dikkat (Q: kod çözücü)</text>
+<path class="cizgi" d="M470,206 L470,200" marker-end="url(#ok07b)"/>
+<rect class="zemin2" x="370" y="172" width="200" height="28" rx="6"/><text x="470" y="191" text-anchor="middle">Ekle + LayerNorm</text>
+<path class="cizgi" d="M470,172 L470,166" marker-end="url(#ok07b)"/>
+<rect class="kutu" x="370" y="136" width="200" height="30" rx="6"/><text x="470" y="156" text-anchor="middle">FFN (ReLU)</text>
+<path class="cizgi" d="M470,136 L470,130" marker-end="url(#ok07b)"/>
+<rect class="zemin2" x="370" y="102" width="200" height="28" rx="6"/><text x="470" y="121" text-anchor="middle">Ekle + LayerNorm</text>
+<path class="cizgi" d="M470,102 L470,72" marker-end="url(#ok07b)"/>
+<rect class="kutu" x="360" y="40" width="220" height="32" rx="6"/><text x="470" y="61" text-anchor="middle">doğrusal (Eᵀ) + softmax</text>
+<text class="kucuk soluk" x="470" y="28" text-anchor="middle">sonraki token olasılıkları</text>
+</svg>
+<figcaption>Şekil 2. Özgün Transformer (2017, temel model). Sol: kodlayıcı, sağ: kod çözücü. "Ekle + LayerNorm" kutusu LayerNorm(x + Sublayer(x)) demektir (post-norm); her alt katmanın artık bağlantısı bu kutuya girer. Mavi yol: kodlayıcı çıktısı H, kod çözücünün her katmanındaki çapraz dikkate K ve V olarak gider. İki gömme tablosu ve çıkış katmanı aynı matrisi paylaşır.</figcaption>
+</figure>
+
+  <h3>2. Özgün öğrenme oranı çizelgesi</h3>
+  <p>Eniyileyici Adam'dır: \(\beta_1 = 0{,}9\), \(\beta_2 = 0{,}98\), \(\epsilon = 10^{-9}\) (§5.3). Öğrenme oranı adım \(s\)'ye göre değişir (denklem 3):</p>
+  \[ \eta(s) = d^{-1/2}\cdot\min\!\left(s^{-1/2},\; s\cdot w^{-3/2}\right),\qquad w = 4000 \]
+  <ol class="adim">
+    <li><strong>İki kolun kesiştiği nokta.</strong> \(s^{-1/2} = s\,w^{-3/2}\). İki yanı \(s^{1/2}w^{3/2}\) ile çarp: \(w^{3/2} = s^{3/2}\). Kuvvet fonksiyonu \(t \mapsto t^{3/2}\) pozitif sayılarda kesin artandır; demek ki \(s = w\).</li>
+    <li><strong>Hangi kol küçük?</strong> \(s\,w^{-3/2} \lt s^{-1/2} \iff s^{3/2} \lt w^{3/2} \iff s \lt w\). Yani \(s \lt w\) iken doğrusal kol seçilir: \(\eta = d^{-1/2}w^{-3/2}\,s\). Bu doğrusal warmup'tır. \(s \gt w\) iken \(\eta = d^{-1/2}s^{-1/2}\): adımın karekökünün tersiyle azalma.</li>
+    <li><strong>Tepe değeri.</strong> \(s = w\) koy: \(\eta_{\max} = d^{-1/2}w^{-1/2} = (dw)^{-1/2}\). \(d = 512\), \(w = 4000\) için \((2\,048\,000)^{-1/2} = 6{,}9877\times10^{-4}\).</li>
+    <li><strong>Azalan kol \(w\)'den bağımsızdır.</strong> \(s \gt w\) iken formülde \(w\) yoktur. Warmup'ı uzatmak tepeyi düşürür, azalan kolu değiştirmez (Şekil 5).</li>
+  </ol>
+  <p>Çizelge \(d\)'ye bağlıdır: geniş model daha küçük öğrenme oranı alır. Warmup'ın gerekçesi Aşama 3, Ders 0013'tedir.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: özgün çizelge</span>\(s \lt w\): doğrusal artış; \(s \gt w\): \(\propto s^{-1/2}\) azalış. Tepe \(s = w\)'de, değeri \((dw)^{-1/2}\).</div>
+
+  <h3>3. Blok yapısı, pre-norm ve son normalizasyon</h3>
+  <p>Bugünkü yalnız kod çözücü modellerin bloğu (Şekil 1) iki alt katmandan oluşur. \(x^{(l)}\) bloğa giren akış olsun (\(T\times d\)):</p>
+  \[ u^{(l)} = x^{(l)} + \mathrm{Attn}\big(\mathrm{Norm}_1(x^{(l)})\big),\qquad x^{(l+1)} = u^{(l)} + \mathrm{FFN}\big(\mathrm{Norm}_2(u^{(l)})\big) \]
+  <p>Bu pre-norm yerleşimidir: norm, alt katmanın girdisine uygulanır. GPT-2 bu yerleşime geçmiştir: "LayerNorm her alt bloğun girdisine taşındı" (GPT-2 raporu §2.3). Çıkış:</p>
+  \[ \text{logit} = \mathrm{Norm}_f\big(x^{(M)}\big)\,W_{\text{out}} \]
+  <p><strong>Son norm neden gerekir?</strong> Pre-norm'da akışın kendisi hiçbir yerde normalleştirilmez. Akışın ölçeğini kestirelim.</p>
+  <ol class="adim">
+    <li><strong>Açılım.</strong> Bloğu açınca \(x^{(M)} = x^{(0)} + \sum_{j=1}^{2M} y_j\) çıkar; \(y_j\), \(j\). alt katmanın akışa yazdığıdır (Bölüm 4'te ispat).</li>
+    <li><strong>Varsayım.</strong> Yazılar birbirleriyle ve \(x^{(0)}\) ile ilişkisizdir (iç çarpımları ortalamada 0'dır). Her birinin RMS'i \(r\)'dir.</li>
+    <li><strong>Karelerin toplamı.</strong> İlişkisiz vektörlerin toplamında çapraz terimler düşer: \(\mathrm{RMS}(x^{(M)})^2 \approx \mathrm{RMS}(x^{(0)})^2 + 2M\,r^2\).</li>
+    <li><strong>Sonuç.</strong> Akışın ölçeği derinlikle ve eğitim boyunca değişir. Çıkış başı sabit ölçekli girdi bekler. Bu yüzden çıkış başından önce bir son norm \(\mathrm{Norm}_f\) konur. GPT-2: "son öz-dikkat bloğundan sonra ek bir LayerNorm eklendi" (§2.3).</li>
+  </ol>
+  <p>Kodun 6. bölümü bunu ölçer: 12 bloklu rastgele ilklendirilmiş modelde pre-norm akışın RMS'i 1,002'den 1,168'e çıkar; son normdan sonra 1,0'dır. Post-norm'da her blok çıkışı zaten normalleştirilmiştir; RMS her blokta 1,000'dır ve ek son norm gerekmez.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: blok</span>\(x \leftarrow x + \mathrm{Attn}(\mathrm{Norm}(x))\), sonra \(x \leftarrow x + \mathrm{FFN}(\mathrm{Norm}(x))\). Pre-norm modelde \(M\) bloktan sonra bir son norm gelir.</div>
+
+  <h3>4. Artık akış görüşü</h3>
+  <p><strong>Önerme.</strong> Pre-norm modelde \(2M\) alt katman sırayla \(y_j = F_j\big(\mathrm{Norm}_j(x_{j-1})\big)\) yazar ve \(x_j = x_{j-1} + y_j\) olur. O zaman \(x_{2M} = x_0 + \sum_{j=1}^{2M} y_j\).</p>
+  <p><strong>İspat</strong> (tümevarım). \(k = 0\): \(x_0 = x_0 + \sum_{j=1}^{0} y_j\) (boş toplam 0). \(x_k = x_0 + \sum_{j\le k} y_j\) doğru olsun. Tanımdan \(x_{k+1} = x_k + y_{k+1} = x_0 + \sum_{j\le k+1} y_j\). \(\blacksquare\)</p>
+  <p>Bu basit eşitliğin üç sonucu vardır:</p>
+  <ul>
+    <li><strong>Okuma ve yazma.</strong> Alt katman akışı \(\mathrm{Norm}\) ve giriş matrisleriyle (\(W_Q, W_K, W_V\) ya da \(W_1, W_3\)) okur. Çıkış matrisiyle (\(W_O\) ya da \(W_2\)) yazar. Satır vektörü yazımında \(y = zW_O\); yani her yazı \(W_O\)'nun satır uzayındadır. Akış, alt katmanların ortak iletişim kanalıdır: sonraki bir blok, öncekinin yazdığı alt uzayı okuyabilir.</li>
+    <li><strong>Gradyan yolu.</strong> \(\partial x_{2M}/\partial x_0\) ifadesinde birim matris terimi vardır. Gradyan her bloğun etrafından doğrudan akar (Aşama 3, Ders 0018).</li>
+    <li><strong>Logit'in ayrışımı.</strong> RMSNorm için \(\mathrm{Norm}_f(x) = (x/\rho)\odot g\), \(\rho = \mathrm{RMS}(x)\) bir skalerdir. Demek ki \(\text{logit} = \tfrac{1}{\rho}\big[(x_0\odot g)W_{\text{out}} + \sum_j (y_j\odot g)W_{\text{out}}\big]\). Ortak \(1/\rho\) çarpanı dışında her alt katmanın logit'e katkısı ayrı ayrı okunur. Ders 0033'te bu ayrışım yorumlanabilirlikte kullanılır.</li>
+  </ul>
+  <p>Kodun 6. bölümü önermeyi sayıyla doğrular: \(\max|x_M - (x_0 + \sum y_j)| = 6{,}66\times10^{-16}\).</p>
+
+  <h3>5. FFN: \(d \to 4d \to d\) ve GELU</h3>
+  <p>FFN her token'a ayrı ayrı ve aynı ağırlıklarla uygulanır ("position-wise", §3.3). \(X \in \mathbb{R}^{T\times d}\) için \(\mathrm{FFN}(X)\)'in \(t\). satırı yalnız \(X\)'in \(t\). satırına bağlıdır. Makale bunu "çekirdek boyutu 1 olan iki evrişim" diye de anlatır. Token'lar arasında bilgi yalnız dikkatte taşınır.</p>
+  \[ \mathrm{FFN}_{\text{GELU}}(x) = \mathrm{GELU}(xW_1)\,W_2,\qquad W_1 \in \mathbb{R}^{d\times 4d},\; W_2 \in \mathbb{R}^{4d\times d},\qquad \mathrm{GELU}(x) = x\,\Phi(x) \]
+  <p>\(\Phi\) standart normal dağılımın birikimli dağılım fonksiyonudur (GLU makalesi denklem 3; GELU'nun ayrıntısı Aşama 3, Ders 0002). Parametre: \(d\cdot 4d + 4d\cdot d = 8d^2\) (sapmasız). Sapmalarla \(8d^2 + 5d\). GPT-3 her boyutta \(d_{ff} = 4d\) kullanır (GPT-3 makalesi §2.1).</p>
+
+  <h3>6. Kapılı FFN: GLU ve SwiGLU</h3>
+  <p><strong>GLU</strong> (Dauphin ve ark.; GLU makalesi denklem 4): iki doğrusal izdüşümün eleman bazlı çarpımı; biri sigmoid'den geçer:</p>
+  \[ \mathrm{GLU}(x) = \sigma(xW + b)\otimes(xV + c) \]
+  <p>Sigmoid yerine başka fonksiyon da konabilir (denklem 5). Swish: \(\mathrm{Swish}_\beta(x) = x\,\sigma(\beta x)\). \(\beta = 1\) için bu SiLU'dur (PyTorch'ta <code>F.silu</code>). FFN içinde, sapmasız (denklem 6):</p>
+  \[ \mathrm{FFN}_{\text{SwiGLU}}(x) = \big(\mathrm{Swish}_1(xW)\otimes xV\big)W_2,\qquad W, V \in \mathbb{R}^{d\times d_{ff}},\; W_2 \in \mathbb{R}^{d_{ff}\times d} \]
+  <p>Kodda \(W\) = <code>W1</code> (kapı kolu), \(V\) = <code>W3</code> (değer kolu). Gizli birim \(j\): \(z_j = \mathrm{Swish}(x\cdot w_j)\,(x\cdot v_j)\). İki doğrusal formun çarpımıdır; girdide çarpımsal etkileşim kurar.</p>
+  <p><strong>\(\tfrac{8}{3}d\) gizli boyutunun türetmesi.</strong> Amaç: GELU FFN ile aynı parametre sayısı.</p>
+  <ol class="adim">
+    <li><strong>GELU FFN.</strong> İki matris: \(d\cdot 4d + 4d\cdot d = 8d^2\).</li>
+    <li><strong>SwiGLU.</strong> Üç matris: \(W\) (\(d\times d_{ff}\)), \(V\) (\(d\times d_{ff}\)), \(W_2\) (\(d_{ff}\times d\)). Toplam \(3\,d\,d_{ff}\).</li>
+    <li><strong>Eşitle.</strong> \(3\,d\,d_{ff} = 8d^2 \Rightarrow d_{ff} = \tfrac{8d^2}{3d} = \tfrac{8}{3}d\). Bu, \(4d\)'nin \(\tfrac{2}{3}\)'üdür.</li>
+    <li><strong>FLOP da eşittir.</strong> Token başına matris çarpımı maliyeti parametrenin 2 katıdır (Bölüm 10): \(2\cdot 3d\cdot\tfrac{8}{3}d = 16d^2 = 2\cdot 8d^2\). Eleman bazlı çarpım ve Swish bunun yanında küçüktür.</li>
+    <li><strong>Kaynakla karşılaştır.</strong> GLU makalesi (§2): "parametre ve hesap sayısını sabit tutmak için \(d_{ff}\)'yi \(\tfrac{2}{3}\) çarpanıyla küçülttük". Deneyde (§3.1, T5 temel modeli, \(d = 768\)) \(d_{ff} = 3072\) yerine \(2048\) kullanılır. Denetim: \(\tfrac{8}{3}\cdot 768 = 2048\).</li>
+  </ol>
+  <p><strong>Yuvarlama.</strong> \(\tfrac{8}{3}d\) çoğu zaman tam sayı değildir. Uygulamada donanım verimi için bir katına yukarı yuvarlanır. \(d = 4096\): \(\tfrac{8}{3}\cdot4096 = 10922{,}67\); 256'nın katına yuvarlanınca 11008. Bu, <code>transformers</code> kitaplığındaki <code>LlamaConfig</code> varsayılanıdır (kod, 3. bölüm). Yuvarlama parametreyi \(8d^2\)'nin biraz üstüne çıkarır.</p>
+  <p><strong>Sonuç ne kazandırır?</strong> GLU makalesi Tablo 1: aynı parametre ve hesapta, 65 536 adım sonra ayrılmış kümede log-perplexity ReLU FFN'de 1,997, GELU'da 1,983, SwiGLU'da 1,944'tür. 524 288 adımda 1,677'ye karşı 1,636. Makale bu farkın nedenine kuramsal bir açıklama vermez.</p>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="GELU FFN, SwiGLU ve uzman karışımı karşılaştırması">
+<defs><marker id="ok07c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="20" y="50" text-anchor="start">GELU FFN</text>
+<text x="98" y="50" text-anchor="middle">x</text>
+<path class="cizgi" d="M104,45 L110,45" marker-end="url(#ok07c)"/>
+<rect class="kutu" x="110" y="30" width="110" height="30" rx="6"/><text x="165" y="50" text-anchor="middle">W₁ (d×4d)</text>
+<path class="cizgi" d="M220,45 L250,45" marker-end="url(#ok07c)"/>
+<rect class="zemin1" x="250" y="30" width="70" height="30" rx="6"/><text x="285" y="50" text-anchor="middle">GELU</text>
+<path class="cizgi" d="M320,45 L350,45" marker-end="url(#ok07c)"/>
+<rect class="kutu" x="350" y="30" width="110" height="30" rx="6"/><text x="405" y="50" text-anchor="middle">W₂ (4d×d)</text>
+<path class="cizgi" d="M460,45 L490,45" marker-end="url(#ok07c)"/>
+<text x="496" y="50" text-anchor="start">8d² parametre</text>
+<text x="20" y="142" text-anchor="start">SwiGLU</text>
+<text x="92" y="142" text-anchor="middle">x</text>
+<path class="cizgi" d="M98,134 L110,112" marker-end="url(#ok07c)"/>
+<path class="cizgi" d="M98,142 L110,163" marker-end="url(#ok07c)"/>
+<rect class="kutu" x="110" y="95" width="110" height="30" rx="6"/><text x="165" y="115" text-anchor="middle">W₁ (d×d_ff)</text>
+<path class="cizgi" d="M220,110 L250,110" marker-end="url(#ok07c)"/>
+<rect class="zemin1" x="250" y="95" width="70" height="30" rx="6"/><text x="285" y="115" text-anchor="middle">Swish</text>
+<rect class="kutu" x="110" y="150" width="110" height="30" rx="6"/><text x="165" y="170" text-anchor="middle">W₃ (d×d_ff)</text>
+<circle class="zemin2" cx="370" cy="138" r="14"/><text x="370" y="143" text-anchor="middle">⊙</text>
+<path class="cizgi" d="M320,112 L357,130" marker-end="url(#ok07c)"/>
+<path class="cizgi" d="M220,165 L356,145" marker-end="url(#ok07c)"/>
+<path class="cizgi" d="M384,138 L410,138" marker-end="url(#ok07c)"/>
+<rect class="kutu" x="410" y="123" width="100" height="30" rx="6"/><text x="460" y="143" text-anchor="middle">W₂ (d_ff×d)</text>
+<path class="cizgi" d="M510,138 L530,138" marker-end="url(#ok07c)"/>
+<text x="536" y="134" text-anchor="start">3·d·d_ff</text>
+<text class="kucuk" x="536" y="152" text-anchor="start">d_ff = 8d/3 → 8d²</text>
+<text x="20" y="260" text-anchor="start">MoE</text>
+<text x="98" y="260" text-anchor="middle">x</text>
+<path class="cizgi" d="M104,255 L110,255" marker-end="url(#ok07c)"/>
+<rect class="kutu" x="110" y="240" width="110" height="30" rx="6"/><text x="165" y="260" text-anchor="middle">yönlendirici</text>
+<path class="cizgi" d="M220,255 L250,255" marker-end="url(#ok07c)"/>
+<rect class="zemin1" x="250" y="240" width="90" height="30" rx="6"/><text x="295" y="260" text-anchor="middle">top-k (k=2)</text>
+<path class="cizgi" d="M340,255 L366,255" marker-end="url(#ok07c)"/>
+<rect class="kutu" x="370" y="240" width="26" height="30" rx="4"/><text x="383" y="260" text-anchor="middle">1</text>
+<rect class="kutu" x="400" y="240" width="26" height="30" rx="4"/><text x="413" y="260" text-anchor="middle">2</text>
+<rect class="zemin3" x="430" y="240" width="26" height="30" rx="4"/><text x="443" y="260" text-anchor="middle">3</text>
+<rect class="kutu" x="460" y="240" width="26" height="30" rx="4"/><text x="473" y="260" text-anchor="middle">4</text>
+<rect class="kutu" x="490" y="240" width="26" height="30" rx="4"/><text x="503" y="260" text-anchor="middle">5</text>
+<rect class="zemin3" x="520" y="240" width="26" height="30" rx="4"/><text x="533" y="260" text-anchor="middle">6</text>
+<rect class="kutu" x="550" y="240" width="26" height="30" rx="4"/><text x="563" y="260" text-anchor="middle">7</text>
+<rect class="kutu" x="580" y="240" width="26" height="30" rx="4"/><text x="593" y="260" text-anchor="middle">8</text>
+<text class="kucuk soluk" x="488" y="230" text-anchor="middle">8 uzman (her biri SwiGLU)</text>
+<text class="kucuk" x="488" y="290" text-anchor="middle">y = Σ gᵢ·Eᵢ(x); yalnız seçilen 2 uzman çalışır</text>
+</svg>
+<figcaption>Şekil 3. Üç FFN türü. Üstte klasik FFN (iki matris). Ortada SwiGLU: kapı kolu (W₁, Swish) ile değer kolu (W₃) eleman bazlı çarpılır (⊙), sonra W₂ ile akışa yazılır. Altta uzman karışımı: yönlendirici her token için en yüksek puanlı k uzmanı seçer (yeşil); çıktı, seçilen uzmanların kapı ağırlıklı toplamıdır.</figcaption>
+</figure>
+  <div class="kutu ozet"><span class="etiket">Sonuç: SwiGLU</span>\(\mathrm{FFN}(x) = (\mathrm{Swish}_1(xW_1)\otimes xW_3)W_2\). GELU FFN ile aynı parametre ve FLOP için \(d_{ff} = \tfrac{8}{3}d\).</div>
+
+  <h3>7. Üç aile: yalnız kod çözücü, yalnız kodlayıcı, kodlayıcı-kod çözücü</h3>
+  <p>Özgün mimariyi ikiye bölünce iki aile çıkar. Üçüncüsü bütün mimaridir.</p>
+  <table>
+    <tr><th></th><th>Yalnız kod çözücü (GPT)</th><th>Yalnız kodlayıcı (BERT)</th><th>Kodlayıcı-kod çözücü (T5, 2017 Transformer)</th></tr>
+    <tr><td>Dikkat maskesi</td><td>nedensel</td><td>çift yönlü (maskesiz)</td><td>kodlayıcıda çift yönlü; kod çözücüde nedensel + çapraz</td></tr>
+    <tr><td>Alt katman / blok</td><td>2</td><td>2</td><td>kodlayıcı 2, kod çözücü 3</td></tr>
+    <tr><td>Eğitim hedefi</td><td>sonraki token</td><td>maskelenmiş token'ı tahmin</td><td>girdi dizisinden çıktı dizisi</td></tr>
+    <tr><td>Bir dizide tahmin sayısı</td><td>\(T\) (her konum)</td><td>yalnız maskelenen konumlar</td><td>çıktı dizisinin her konumu</td></tr>
+    <tr><td>Üretim</td><td>doğal (otoregresif)</td><td>doğrudan üretmez</td><td>kod çözücü tarafında otoregresif</td></tr>
+    <tr><td>Tipik iş</td><td>genel dil modeli, sohbet</td><td>sınıflandırma, gömme, arama</td><td>çeviri, özet</td></tr>
+  </table>
+  <p>Örnekler: GPT-2 (raporun §2.3'ü) ve GPT-3 (makalenin §2.1'i: "GPT-2 ile aynı model ve mimari") yalnız kod çözücüdür. GLU makalesi deneylerini bir kodlayıcı-kod çözücü olan T5'te yapar (§3.1: kodlayıcı ve kod çözücüde 12'şer katman, \(d = 768\)). BERT tarzı çift yönlü dikkat Ders 0004'te maskeyle karşılaştırıldı. Bu dersin <code>Block</code> sınıfı yalnız kod çözücü bloğudur: çapraz dikkat yoktur.</p>
+
+  <h3>8. Giriş ve çıkış gömmesinin bağlanması</h3>
+  <p>\(E \in \mathbb{R}^{V\times d}\) gömme tablosu olsun. Giriş tarafı satır okur: \(x^{(0)}_t = e_{i_t}^\top E\) (\(e_{i_t}\): token \(i_t\)'nin one-hot vektörü; Ders 0003). Çıkış başı \(\hat x_t W_{\text{out}}\) hesaplar, \(W_{\text{out}} \in \mathbb{R}^{d\times V}\). <strong>Ağırlık bağlama (weight tying)</strong>: \(W_{\text{out}} = E^\top\). Logit \(\hat x_t E^\top\) olur; \(v\). logit, \(\hat x_t\) ile \(v\). gömme satırının iç çarpımıdır.</p>
+  <ul>
+    <li><strong>Tasarruf.</strong> \(V\cdot d\) parametre. GPT-2 small'da \(50257\cdot768 = 38\,597\,376\); toplam 124 439 808'in yaklaşık %31'i.</li>
+    <li><strong>Gradyan.</strong> Kayıp \(E\)'ye iki yoldan bağlıdır. Toplam türev iki yolun toplamıdır (çok değişkenli zincir kuralı):
+      \[ \frac{\partial L}{\partial E} = \underbrace{\sum_t e_{i_t}\,\frac{\partial L}{\partial x^{(0)}_t}}_{\text{giriş: yalnız görülen satırlar}} + \underbrace{\sum_t \Big(\frac{\partial L}{\partial\,\text{logit}_t}\Big)^{\!\top}\hat x_t}_{\text{çıkış: bütün satırlar}} \]
+      Çıkış yolunda \(\partial L/\partial\,\text{logit}_{t,v} = p_{t,v} - y_{t,v}\)'dir (Aşama 3, Ders 0007). Softmax her \(v\) için \(p_{t,v} \gt 0\) verir. Bu yüzden bağlı tabloda her satır gradyan alır. Bağsız gömmede yalnız görülen satırlar güncellenirdi (Ders 0003). Kodun 4. bölümü: 1000 satırın 1000'i gradyan alır.</li>
+    <li><strong>PyTorch'ta.</strong> <code>self.bas.weight = self.emb.weight</code>. İki modül aynı <code>Parameter</code> nesnesini tutar; autograd iki yolun gradyanını aynı tensörde toplar. <code>model.parameters()</code> paylaşılan tensörü bir kez verir.</li>
+    <li><strong>Herkes bağlamaz.</strong> Özgün Transformer (§3.4) ve GPT-2 bağlar. <code>LlamaConfig</code> varsayılanı <code>tie_word_embeddings=False</code>'tur; kodun 4. bölümündeki LLaMA-7B sayımı bağsız formülle tutar. Sözlük \(V\) büyük, \(d\) küçükse tasarruf oranı büyüktür.</li>
+  </ul>
+
+  <h3>9. Parametre sayımı: blok başına yaklaşık \(12d^2\)</h3>
+  <ol class="adim">
+    <li><strong>Dikkat.</strong> \(W_Q, W_K, W_V, W_O\): \(4d^2\) (Ders 0004). RoPE parametresizdir.</li>
+    <li><strong>FFN.</strong> GELU ile \(d_{ff} = 4d\): \(8d^2\). SwiGLU ile \(d_{ff} = \tfrac{8}{3}d\): yine \(8d^2\).</li>
+    <li><strong>Normlar.</strong> İki RMSNorm: \(2d\) (yalnız kazanç). LayerNorm olsaydı \(4d\) (kazanç ve kaydırma).</li>
+    <li><strong>Toplam.</strong> \(4d^2 + 8d^2 + 2d = 12d^2 + 2d \approx 12d^2\). \(d = 768\)'de \(2d\) terimi toplamın \(2\cdot768/(12\cdot768^2) = 0{,}02\)%'sidir.</li>
+    <li><strong>Model.</strong> \(N_{\text{toplam}} = \underbrace{Vd}_{\text{gömme}} + M(12d^2 + 2d) + \underbrace{d}_{\text{son norm}}\) (bağlı); bağsızsa bir \(Vd\) daha.</li>
+  </ol>
+  <p>Kaplan ve ark. (2020) aynı sayımı genel biçimde yazar (§2.1, denklem 2.1): \(N \approx 2\,d\,n_{\text{layer}}(2d_{\text{attn}} + d_{ff}) = 12\,n_{\text{layer}}\,d^2\), \(d_{\text{attn}} = d_{ff}/4 = d\) için. Denetim: \(2d(2d + 4d) = 12d^2\). Bu \(N\) gömmeleri ve sapma, norm gibi küçük terimleri dışarıda bırakır.</p>
+  <p><strong>Gerçek modellerle denetim</strong> (kodun 4. bölümü, ağırlık indirmeden, yalnız yapılandırmadan):</p>
+  <ul>
+    <li><strong>GPT-2 small</strong> (\(M=12\), \(d=768\), \(V=50257\), \(T=1024\); LayerNorm ve sapmalı GELU FFN). Blok başına \(12d^2 + 13d\): sapmalar \(3d + d + 4d + d = 9d\), iki LayerNorm \(4d\). Toplam: \(Vd + Td + M(12d^2+13d) + 2d = 124\,439\,808\). HF <code>numel</code> ile aynı. GPT-2 raporu Tablo 2 bu modele 117M der; tam sayım 124,4M'dir.</li>
+    <li><strong>LLaMA-7B</strong> (<code>LlamaConfig</code> varsayılanı: \(M=32\), \(d=4096\), \(d_{ff}=11008\), \(V=32000\), bağsız). Formül: \(2Vd + M(4d^2 + 3d\,d_{ff} + 2d) + d = 6\,738\,415\,616\). HF <code>numel</code> ile aynı. \(12Md^2\) yaklaşımı 6,44 milyar verir; fark yuvarlanmış \(d_{ff}\) ve iki gömme tablosundan gelir.</li>
+    <li><strong>GPT-3 175B</strong> (Tablo 2.1: \(M=96\), \(d=12288\)). \(12Md^2 = 173{,}9\) milyar. GPT-2 düzeniyle tam sayım 174,6 milyar; tablo 175,0B der.</li>
+    <li><strong>Özgün Transformer</strong> (temel model). Kodlayıcı katmanı: \(4(d^2+d)\) + FFN \((2d\cdot2048 + 2048 + d)\) + iki LayerNorm \(4d\) = 3 152 384. Kod çözücü katmanı: iki dikkat, FFN, üç LayerNorm = 4 204 032. <code>nn.Transformer</code> ile aynı (son iki norm dahil 44 140 544). Paylaşılan gömme \(37000\cdot512\) eklenince 63,1M; Tablo 3: 65M. Fark, makalenin sözlüğü "yaklaşık 37000" diye vermesinden ve sayım ayrıntısının yazılmamasından gelebilir; kesin nedenini kaynaktan çıkaramıyoruz.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç: parametre</span>Blok başına \(12d^2\) (+ küçük terimler). Model: \(12Md^2 + Vd\) (bağlı). Kaplan denklem 2.1.</div>
+
+  <h3>10. İleri geçiş FLOP sayımı: token başına \(2N\) ve dikkat terimi</h3>
+  <p><strong>Kural.</strong> \(x \in \mathbb{R}^{1\times d_{in}}\), \(W \in \mathbb{R}^{d_{in}\times d_{out}}\). \(y = xW\)'nin her elemanı \(d_{in}\) çarpma ve \(d_{in}-1\) toplama ister. Toplam \(d_{out}(2d_{in} - 1) \approx 2\,d_{in}d_{out}\). Yani bir token için bir matris çarpımı, matrisin parametre sayısının 2 katı FLOP tutar: her parametre bir çarpma ve bir toplamaya girer. (Kaplan: "2 çarpanı çarp-topla işleminden gelir", §2.1.)</p>
+  <ol class="adim">
+    <li><strong>Parametre terimi.</strong> Bloktaki bütün matrisler (\(W_Q, W_K, W_V, W_O, W_1, W_3, W_2\)) her token'a bir kez uygulanır. Bloklar toplamı: \(2N\), \(N = M(4d^2 + 3d\,d_{ff}) \approx 12Md^2\).</li>
+    <li><strong>Gömme.</strong> Tablodan satır okuma çarpım değildir: 0 matris FLOP'u.</li>
+    <li><strong>Çıkış başı.</strong> \(d\times V\) matris: \(2dV\). Ağırlık bağlı olsa da bu çarpım yapılır; bağlama parametreyi azaltır, FLOP'u azaltmaz.</li>
+    <li><strong>Dikkat skorları.</strong> Bir sorgu \(T\) anahtarla iç çarpılır. Başlık başına \(T\) iç çarpım × \(2d_h\) FLOP; \(h\) başlıkta \(2Td\). Ağırlıklı toplam \(AV\) de aynı: \(2Td\). Katman başına \(4Td\); \(M\) katmanda \(4MTd\). Bu terim parametreye değil \(T\)'ye bağlıdır.</li>
+    <li><strong>Toplam (yoğun hesap).</strong>
+      \[ C_{\text{ileri}} \approx 2N + 4MTd + 2dV \quad\text{FLOP / token} \]</li>
+    <li><strong>Nedensel maskeyle.</strong> \(t\). konum (1'den sayarak) yalnız \(t\) anahtara bakar. Maskeli işler atlanırsa ortalama \(\tfrac1T\sum_{t=1}^{T} t = \tfrac{T+1}{2}\) anahtar düşer ve terim \(\approx 2MTd\) olur. Kaplan denklem 2.2: \(C_{\text{forward}} \approx 2N + 2\,n_{\text{layer}}n_{\text{ctx}}d_{\text{model}}\). Bu, yarıya inen nedensel sayıma uyar (makale gerekçeyi yazmaz; bu bir yorumdur). <code>FlopCounterMode</code> ise <code>is_causal=True</code> olan <code>scaled_dot_product_attention</code>'ı yoğun sayar: kodun 5. bölümünde ölçüm \(4MTd\) ile birebir tutar.</li>
+    <li><strong>Dikkat ne zaman baskın?</strong> \(\dfrac{4MTd}{2N} = \dfrac{4MTd}{24Md^2} = \dfrac{T}{6d}\). Yoğun sayımda \(T \gt 6d\) olunca dikkat terimi parametre terimini geçer. Kaplan'ın sayımında oran \(T/(12d)\)'dir; makale "\(d_{\text{model}} \gt n_{\text{ctx}}/12\) iken bağlama bağlı maliyet küçüktür" der (§2.1).</li>
+  </ol>
+  <p>Eğitimde geri geçiş ileri geçişin yaklaşık iki katıdır; toplam \(\approx 6N\) FLOP / token (Kaplan §2.1). Ayrıntısı Ders 0010'da.</p>
+<figure>
+<img src="../kod/cikti/0007_flop_terimleri.png" alt="GPT-2 small boyutlarında token başına FLOP terimleri, bağlam uzunluğuna göre" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. GPT-2 small boyutlarında (M = 12, d = 768) token başına ileri geçiş FLOP'u, log-log. Mavi: 2N, T'den bağımsız. Turuncu: yoğun dikkat 4MTd. Yeşil kesikli: Kaplan'ın 2MTd terimi. Turuncu çizgi T = 6d = 4608'de maviyi keser. GPT-2'nin kendi bağlamında (T = 1024) dikkat terimi 2N'nin 0,22 katıdır.</figcaption>
+</figure>
+  <div class="kutu ozet"><span class="etiket">Sonuç: FLOP</span>İleri geçiş \(\approx 2N + 4MTd + 2dV\) FLOP / token (yoğun). Dikkat terimi \(T/(6d)\) oranında; uzun bağlamda baskınlaşır.</div>
+
+  <h3>11. Uzman karışımı (MoE) FFN</h3>
+  <p>Fikir: FFN'i \(E\) küçük ağa (uzman, expert) böl. Her token için bir <strong>yönlendirici (router)</strong> birkaç uzman seçer. Yalnız seçilen uzmanlar çalışır.</p>
+  <ol class="adim">
+    <li><strong>Yönlendirici.</strong> \(W_r \in \mathbb{R}^{d\times E}\). Puanlar \(s = xW_r \in \mathbb{R}^E\).</li>
+    <li><strong>Top-k.</strong> En büyük \(k\) puanın indis kümesi \(\mathcal{K}(x)\).</li>
+    <li><strong>Kapı ağırlıkları.</strong> Seçilenler üzerinde softmax: \(g_i = \dfrac{e^{s_i}}{\sum_{j\in\mathcal{K}(x)} e^{s_j}}\), \(i \in \mathcal{K}(x)\). (Başka bir tasarım önce bütün \(E\) üzerinde softmax alır, sonra top-k seçer. Kodda birincisi var.)</li>
+    <li><strong>Çıktı.</strong> \(y = \sum_{i\in\mathcal{K}(x)} g_i\,E_i(x)\); her \(E_i\) bir SwiGLU'dur.</li>
+    <li><strong>Toplam ve etkin parametre.</strong> Uzman başına \(P_e = 3\,d\,d_{ff}\). Toplam: \(E\,P_e + dE\). Token başına çalışan (etkin): \(k\,P_e + dE\). FLOP: \(2(k\,P_e + dE)\) / token.</li>
+  </ol>
+  <p>Örnek (kodun 7. bölümü): \(d = 64\), \(d_{ff} = 171\), \(E = 8\), \(k = 2\). Toplam 263 168, etkin 66 176 parametre (%25,1). Ölçülen FLOP \(2\cdot n\cdot 66\,176\)'ya birebir eşit.</p>
+  <ul>
+    <li><strong>Kazanç.</strong> Toplam parametre (kapasite) \(E\) ile büyür; token başına hesap \(k\) ile büyür.</li>
+    <li><strong>Bedel.</strong> Bellekte bütün \(E\) uzman tutulur. Yönlendirici türevlenemez bir seçim yapar: gradyan yalnız seçilen uzmanlara ve kapı ağırlıkları \(g_i\) üzerinden yönlendiriciye gider.</li>
+    <li><strong>Yük dengesi.</strong> Yönlendirici hep aynı uzmanları seçebilir. Yük dengeleme kaybı ve yönlendirici çöküşü Ders 0011'dedir.</li>
+  </ul>
+  <div class="kutu ozet"><span class="etiket">Sonuç: MoE</span>Toplam \(E\,P_e\), etkin \(k\,P_e\) parametre. Hesap etkin parametreyle, bellek toplam parametreyle ölçeklenir.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>A. Tek token'lık blok (\(T = 1\), \(d = 4\), \(h = 1\), \(d_{ff} = 2\))</h3>
+  <p>Ağırlıklar: \(W_Q = W_K = W_V = I\), \(W_O = 0{,}5\,I\). RMSNorm kazançları 1, \(\epsilon = 10^{-6}\) (etkisi altıncı basamağın altında). FFN (satır vektörü yazımı; matrislerin sütunları):</p>
+  <ul>
+    <li>\(W_1\): sütun 1 \(= (0{,}75; 0; 0; 0)\), sütun 2 \(= (0; 0; -1{,}5; 0)\).</li>
+    <li>\(W_3\): sütun 1 \(= (0; 0; 1{,}5; 0)\), sütun 2 \(= (0; -1{,}5; 0; 0)\).</li>
+    <li>\(W_2\): satır 1 \(= (1; 0; 0; 0)\), satır 2 \(= (0; 1; 0; 0)\).</li>
+  </ul>
+  <p>Girdi \(x_0 = (4; -4; 2; 0)\).</p>
+  <ol class="adim">
+    <li><strong>RMS.</strong> \(\tfrac14(16 + 16 + 4 + 0) = 9\); \(\mathrm{RMS}(x_0) = 3\).</li>
+    <li><strong>Norm.</strong> \(n_1 = x_0/3 = (1{,}333333; -1{,}333333; 0{,}666667; 0)\).</li>
+    <li><strong>Dikkat.</strong> \(T = 1\): tek skor vardır; softmax ona 1 verir. Çıktı \(1\cdot v = n_1W_V = n_1\). \(Q\), \(K\) ve RoPE sonucu değiştirmez (konum 0'da dönme zaten birim matristir). Akışa yazılan: \(n_1W_O = 0{,}5\,n_1 = (0{,}666667; -0{,}666667; 0{,}333333; 0)\).</li>
+    <li><strong>Artık toplam.</strong> \(x_1 = x_0 + 0{,}5\,n_1 = (4{,}666667; -4{,}666667; 2{,}333333; 0)\) \(= (14/3; -14/3; 7/3; 0)\).</li>
+    <li><strong>İkinci RMS.</strong> \(\tfrac14\cdot\tfrac{196 + 196 + 49}{9} = \tfrac{441}{36}\); kökü \(\tfrac{21}{6} = 3{,}5\).</li>
+    <li><strong>İkinci norm.</strong> \(n_2 = x_1/3{,}5 = (1{,}333333; -1{,}333333; 0{,}666667; 0)\). \(n_2 = n_1\) çıktı; çünkü \(x_1 = \tfrac76 x_0\) ve RMSNorm ölçeğe duyarsızdır.</li>
+    <li><strong>Kapı ve değer.</strong> \(a = n_2W_1 = (0{,}75\cdot1{,}333333;\; -1{,}5\cdot0{,}666667) = (1; -1)\). \(u = n_2W_3 = (1{,}5\cdot0{,}666667;\; -1{,}5\cdot(-1{,}333333)) = (1; 2)\).</li>
+    <li><strong>Swish.</strong> \(\sigma(1) = 0{,}731059\), \(\sigma(-1) = 0{,}268941\). \(\mathrm{Swish}(1) = 0{,}731059\); \(\mathrm{Swish}(-1) = -0{,}268941\).</li>
+    <li><strong>Kapılı gizli vektör.</strong> \(z = \mathrm{Swish}(a)\otimes u = (0{,}731059\cdot1;\; -0{,}268941\cdot2) = (0{,}731059; -0{,}537883)\).</li>
+    <li><strong>FFN yazısı.</strong> \(zW_2 = (0{,}731059; -0{,}537883; 0; 0)\).</li>
+    <li><strong>Blok çıktısı.</strong> \(x_2 = x_1 + zW_2 = (5{,}397725; -5{,}204549; 2{,}333333; 0)\).</li>
+    <li><strong>Parametre.</strong> Dikkat \(4\cdot4^2 = 64\), FFN \(3\cdot4\cdot2 = 24\), normlar \(2\cdot4 = 8\): 96.</li>
+  </ol>
+  <p>Kodun 1. bölümü her ara sonucu aynı değerlerle yazar; <code>Block</code> sınıfının çıktısı ile adım adım hesap arasındaki fark 0'dır.</p>
+
+  <h3>B. GPT-2 small: parametre ve FLOP</h3>
+  <p>\(M = 12\), \(d = 768\), \(V = 50257\), \(T = 1024\).</p>
+  <ul>
+    <li>\(12Md^2 = 12\cdot12\cdot589\,824 = 84\,934\,656\). Bu, \(N\)'dir.</li>
+    <li>Sapma ve LayerNorm: \(M\cdot13d = 12\cdot9984 = 119\,808\).</li>
+    <li>Gömmeler: \(Vd = 38\,597\,376\), konum tablosu \(Td = 786\,432\). Son LayerNorm \(2d = 1536\).</li>
+    <li>Toplam: \(84\,934\,656 + 119\,808 + 38\,597\,376 + 786\,432 + 1536 = 124\,439\,808\).</li>
+    <li>FLOP / token (yoğun, \(T = 1024\)): \(2N = 169\,869\,312\); \(4MTd = 4\cdot12\cdot1024\cdot768 = 37\,748\,736\); \(2dV = 77\,194\,752\). Toplam 284 812 800.</li>
+    <li>Oran: \(37\,748\,736/169\,869\,312 = 0{,}222 = 1024/(6\cdot768)\). Çıkış başı bu küçük modelde dikkatten bile pahalıdır: sözlük büyük, \(d\) küçük.</li>
+  </ul>
+
+  <h3>C. Özgün çizelgenin tepesi</h3>
+  <p>\(d = 512\), \(w = 4000\). \(dw = 2\,048\,000\); \(\sqrt{2\,048\,000} = 1431{,}08\); \(\eta_{\max} = 1/1431{,}08 = 6{,}9877\times10^{-4}\). Adım 1000'de doğrusal kol: \(512^{-1/2}\cdot1000\cdot4000^{-3/2} = 0{,}044194\cdot1000\cdot3{,}9528\times10^{-6} = 1{,}7469\times10^{-4}\) (tepenin dörtte biri, çünkü \(1000/4000 = 1/4\)). Adım 16000'de: \(0{,}044194\cdot16000^{-1/2} = 0{,}044194\cdot0{,}0079057 = 3{,}4939\times10^{-4}\) (tepenin yarısı, çünkü \(\sqrt{4000/16000} = 1/2\)). Kodun 8. bölümü aynı sayıları verir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan</h2>
+  <p>Dosya: <code>asama-7/kod/0007_transformer_blogu.py</code>. Yalnız CPU, yaklaşık 15 saniye, tohum sabit. Yapı taşları: <code>RMSNorm</code>, RoPE yardımcıları (Ders 0005'tekiyle aynı yarı bölünmüş düzen), <code>Dikkat</code>, <code>SwiGLU</code>, <code>GeluFFN</code>, <code>Block</code>, <code>MiniGPT</code>; sayım için <code>blok_formulu</code>, <code>model_formulu</code>, <code>flop_sayaci</code>. Sekiz bölüm dersteki her sonucu ölçer. Her doğrulama eşiğiyle yazılır; eşik aşılırsa betik durur.</p>
+  <p>Satır satır önemli noktalar:</p>
+  <ul>
+    <li><code>W_qkv</code> üç izdüşümü tek matriste tutar (\(d\times3d\)); <code>split</code> onları ayırır. Parametre yine \(3d^2\)'dir.</li>
+    <li><code>view(B, T, h, dh).transpose(1, 2)</code> başlıkları ayırır (Ders 0004). RoPE başlık boyutu \(d_h\) üzerinde çalışır; <code>ofset</code> konum tablosunda kaydırma yapar.</li>
+    <li><code>F.scaled_dot_product_attention(..., is_causal=True)</code> nedensel maskeyi kendisi uygular; ölçek \(1/\sqrt{d_h}\) varsayılandır.</li>
+    <li><code>F.silu(self.W1(x)) * self.W3(x)</code>: SwiGLU'nun kapı ve değer kolu; <code>W2</code> akışa yazar.</li>
+    <li><code>Block.forward</code>: <code>x = x + self.attn(self.norm1(x))</code>. <code>post_norm=True</code> özgün yerleşimi verir: <code>x = self.norm1(x + self.attn(x))</code>.</li>
+    <li><code>self.bas.weight = self.emb.weight</code>: ağırlık bağlama. <code>numel</code> fonksiyonu <code>parameters()</code> üzerinden sayar; paylaşılan tensör bir kez gelir.</li>
+    <li>GPT-2 ve LLaMA modelleri <code>torch.device("meta")</code> içinde kurulur: tensörlerin yalnız şekli vardır, bellek ayrılmaz, ağırlık indirilmez.</li>
+    <li><code>FlopCounterMode</code> matris çarpımı ve dikkat çekirdeklerinin FLOP'unu sayar; eleman bazlı işlemleri (Swish, norm, toplama) saymaz. Formül de onları saymaz; iki sayı bu yüzden tam eşit çıkabilir.</li>
+    <li><code>MoEFFN.forward</code>: <code>topk</code> seçer, seçilenler üzerinde softmax alır; her uzman yalnız kendisini seçen token'ları işler (<code>index_add_</code> sonuçları yerine toplar).</li>
+  </ul>
+<pre><code>"""Ders 0007 — Transformer bloğunun tamamı.
+
+Çalıştırma (depo kökünden):
+    asama-7\\.venv-gpu\\Scripts\\python.exe asama-7\\kod\\0007_transformer_blogu.py &gt; asama-7\\kod\\cikti\\0007_cikti.txt
+Yalnız CPU, yarım dakikadan kısa. Tohum sabit. Çıktı: kod/cikti/0007_cikti.txt ve 0007_*.png.
+"""
+import math
+import platform
+import sys
+from pathlib import Path
+
+import matplotlib
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.flop_counter import FlopCounterMode
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import transformers  # noqa: E402
+from transformers import GPT2Config, GPT2LMHeadModel, LlamaConfig, LlamaForCausalLM  # noqa: E402
+
+sys.stdout.reconfigure(encoding="utf-8")        # Windows konsolunda Türkçe harfler için
+torch.manual_seed(0)
+torch.set_default_dtype(torch.float64)          # sayısal doğrulamalar float64 ile
+CIKTI = Path(__file__).resolve().parent / "cikti"
+CIKTI.mkdir(exist_ok=True)
+
+
+def baslik(s):
+    print(f"\n=== {s} ===")
+
+
+def esik(ad, deger, sinir):
+    """Doğrulamanın sonucunu ve eşiğini yazar; eşik aşılırsa betik durur."""
+    durum = "GEÇTİ" if deger &lt; sinir else "KALDI"
+    print(f"{ad}: {deger:.2e} (eşik {sinir:.0e}) {durum}")
+    assert deger &lt; sinir, ad
+
+
+def esit(ad, a, b):
+    """Tam sayı eşitliği denetimi."""
+    durum = "GEÇTİ" if a == b else "KALDI"
+    print(f"{ad}: {a:,} = {b:,} {durum}")
+    assert a == b, ad
+
+
+# ================================================================ yapı taşları
+class RMSNorm(nn.Module):
+    """RMSNorm (Zhang, Sennrich 2019, denk. 4): x / RMS(x) * g. Aşama 3, Ders 0017."""
+    def __init__(self, d, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.g = nn.Parameter(torch.ones(d))     # kazanç (gain), başlangıç 1
+
+    def forward(self, x):
+        rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x / rms * self.g
+
+
+def rope_onbellek(T, dh, b=10000.0):
+    """Yarı bölünmüş düzen (GPT-NeoX/LLaMA) için cos, sin tablosu (T, dh). Ders 0005'teki ile aynı."""
+    theta = b ** (-torch.arange(0, dh, 2) / dh)                   # theta_i = b^(-2i/dh)
+    aci = torch.arange(T)[:, None] * theta[None, :]               # (T, dh/2): m * theta_i
+    aci = torch.cat([aci, aci], dim=-1)                           # (T, dh)
+    return aci.cos(), aci.sin()
+
+
+def dondur_yari(x):
+    """(a, b) -&gt; (-b, a); a ilk yarı, b ikinci yarı."""
+    a, b_ = x.chunk(2, dim=-1)
+    return torch.cat([-b_, a], dim=-1)
+
+
+def rope(x, cos, sin):
+    """x: (B, h, T, dh); cos, sin: (T, dh). Eleman bazlı dönme."""
+    return x * cos + dondur_yari(x) * sin
+
+
+class Dikkat(nn.Module):
+    """RoPE'li nedensel çok başlı öz-dikkat. Sapma yok: 4 d^2 parametre."""
+    def __init__(self, d, h, T_max=4096, b=10000.0):
+        super().__init__()
+        assert d % h == 0 and (d // h) % 2 == 0
+        self.d, self.h, self.dh = d, h, d // h
+        self.W_qkv = nn.Linear(d, 3 * d, bias=False)   # W_Q, W_K, W_V yan yana
+        self.W_o = nn.Linear(d, d, bias=False)         # çıkış izdüşümü: akışa yazar
+        cos, sin = rope_onbellek(T_max, self.dh, b)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+    def forward(self, x, ofset=0):
+        B, T, d = x.shape
+        q, k, v = self.W_qkv(x).split(d, dim=-1)                  # her biri (B, T, d)
+        q, k, v = (t.view(B, T, self.h, self.dh).transpose(1, 2) for t in (q, k, v))  # (B, h, T, dh)
+        cos, sin = self.cos[ofset:ofset + T], self.sin[ofset:ofset + T]
+        q, k = rope(q, cos, sin), rope(k, cos, sin)               # RoPE yalnız Q ve K'ya
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=True)   # (B, h, T, dh)
+        o = o.transpose(1, 2).reshape(B, T, d)                    # başlıkları birleştir
+        return self.W_o(o)
+
+
+def swiglu_gizli(d, kat=1):
+    """SwiGLU gizli boyutu: 8d/3, kat'ın katına yukarı yuvarlanır."""
+    return kat * math.ceil(8 * d / 3 / kat)
+
+
+class SwiGLU(nn.Module):
+    """FFN_SwiGLU(x) = (Swish(x W1) * x W3) W2 (Shazeer 2020, denk. 6). 3 d h_ff parametre."""
+    def __init__(self, d, h_ff):
+        super().__init__()
+        self.W1 = nn.Linear(d, h_ff, bias=False)   # kapı kolu (Swish'ten geçer)
+        self.W3 = nn.Linear(d, h_ff, bias=False)   # değer kolu (doğrusal)
+        self.W2 = nn.Linear(h_ff, d, bias=False)   # aşağı izdüşüm: akışa yazar
+
+    def forward(self, x):
+        return self.W2(F.silu(self.W1(x)) * self.W3(x))   # silu(z) = z * sigmoid(z) = Swish_1
+
+
+class GeluFFN(nn.Module):
+    """Klasik FFN: d -&gt; 4d -&gt; d, GELU. Sapmasız: 8 d^2 parametre."""
+    def __init__(self, d, h_ff=None):
+        super().__init__()
+        h_ff = h_ff or 4 * d
+        self.W1 = nn.Linear(d, h_ff, bias=False)
+        self.W2 = nn.Linear(h_ff, d, bias=False)
+
+    def forward(self, x):
+        return self.W2(F.gelu(self.W1(x)))
+
+
+class Block(nn.Module):
+    """Pre-norm Transformer bloğu: x + Attn(Norm(x)), sonra x + FFN(Norm(x))."""
+    def __init__(self, d, h, h_ff=None, post_norm=False):
+        super().__init__()
+        self.post_norm = post_norm
+        self.norm1, self.norm2 = RMSNorm(d), RMSNorm(d)
+        self.attn = Dikkat(d, h)
+        self.ffn = SwiGLU(d, h_ff or swiglu_gizli(d))
+
+    def forward(self, x, ofset=0):
+        if self.post_norm:                                  # özgün yerleşim (2017): Norm(x + F(x))
+            x = self.norm1(x + self.attn(x, ofset))
+            return self.norm2(x + self.ffn(x))
+        x = x + self.attn(self.norm1(x), ofset)            # akıştan oku (norm), akışa yaz (+)
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class MiniGPT(nn.Module):
+    """Gömme + M blok + son norm + çıkış başı. bagla=True: çıkış başı gömme tablosunu paylaşır."""
+    def __init__(self, V, d, h, M, h_ff=None, bagla=True, post_norm=False):
+        super().__init__()
+        self.emb = nn.Embedding(V, d)
+        self.bloklar = nn.ModuleList(Block(d, h, h_ff, post_norm) for _ in range(M))
+        self.son_norm = RMSNorm(d)
+        self.bas = nn.Linear(d, V, bias=False)
+        if bagla:
+            self.bas.weight = self.emb.weight          # ağırlık bağlama: aynı Parameter nesnesi
+
+    def forward(self, idx, akis_kaydi=None):
+        x = self.emb(idx)
+        if akis_kaydi is not None:
+            akis_kaydi.append(x)
+        for blok in self.bloklar:
+            x = blok(x)
+            if akis_kaydi is not None:
+                akis_kaydi.append(x)
+        return self.bas(self.son_norm(x))
+
+
+def numel(m):
+    return sum(p.numel() for p in m.parameters())   # parameters() paylaşılan tensörü bir kez sayar
+
+
+def blok_formulu(d, h_ff):
+    """Pre-norm SwiGLU bloğu: 4d^2 (dikkat) + 3 d h_ff (FFN) + 2d (iki RMSNorm kazancı)."""
+    return 4 * d * d + 3 * d * h_ff + 2 * d
+
+
+def model_formulu(V, d, M, h_ff, bagla=True):
+    return V * d * (1 if bagla else 2) + M * blok_formulu(d, h_ff) + d
+
+
+def flop_sayaci(V, d, M, h_ff, T, B=1):
+    """İleri geçiş matris çarpımı FLOP'u (çarpma + toplama = 2). Yoğun (maskeli kısmı da hesaplayan) dikkat."""
+    N = M * (4 * d * d + 3 * d * h_ff)          # gömmesiz matris parametresi (normlar hariç)
+    token_basi = {
+        "parametre (2N)": 2 * N,
+        "dikkat QK^T ve AV (4MTd)": 4 * M * T * d,
+        "çıkış başı (2dV)": 2 * d * V,
+    }
+    return token_basi, B * T * sum(token_basi.values())
+
+
+print(f"Python {platform.python_version()}, torch {torch.__version__}, transformers {transformers.__version__}")
+
+# ================================================================ 1
+baslik("1. Elle örnek: T=1, d=4, h=1, h_ff=2, pre-norm blok")
+blk = Block(4, 1, h_ff=2)
+with torch.no_grad():
+    blk.attn.W_qkv.weight.copy_(torch.cat([torch.eye(4), torch.eye(4), torch.eye(4)]))  # W_Q = W_K = W_V = I
+    blk.attn.W_o.weight.copy_(0.5 * torch.eye(4))                                       # W_O = 0.5 I
+    # nn.Linear y = x W^T hesaplar; weight satırları, x W yazımındaki W'nun sütunlarıdır.
+    blk.ffn.W1.weight.copy_(torch.tensor([[0.75, 0, 0, 0], [0, 0, -1.5, 0]]))
+    blk.ffn.W3.weight.copy_(torch.tensor([[0, 0, 1.5, 0], [0, -1.5, 0, 0]]))
+    blk.ffn.W2.weight.copy_(torch.tensor([[1.0, 0], [0, 1.0], [0, 0], [0, 0]]))
+x0 = torch.tensor([[[4.0, -4.0, 2.0, 0.0]]])
+torch.set_printoptions(precision=6, sci_mode=False)
+with torch.no_grad():
+    n1 = blk.norm1(x0)
+    yaz1 = blk.attn(n1)
+    x1 = x0 + yaz1
+    n2 = blk.norm2(x1)
+    a, u = blk.ffn.W1(n2), blk.ffn.W3(n2)
+    hgiz = F.silu(a) * u
+    yaz2 = blk.ffn.W2(hgiz)
+    x2 = x1 + yaz2
+    y = blk(x0)
+print("x0          :", x0[0, 0])
+print("RMS(x0)     :", round(x0.pow(2).mean().sqrt().item(), 6))
+print("n1 = Norm(x0):", n1[0, 0])
+print("dikkat yazar:", yaz1[0, 0], "(T=1: softmax tek skora 1 verir)")
+print("x1 = x0 + yaz:", x1[0, 0])
+print("RMS(x1)     :", round(x1.pow(2).mean().sqrt().item(), 6))
+print("n2 = Norm(x1):", n2[0, 0])
+print("kapı a = n2 W1:", a[0, 0], " değer u = n2 W3:", u[0, 0])
+print("Swish(a)    :", F.silu(a)[0, 0])
+print("z = Swish(a)*u:", hgiz[0, 0])
+print("FFN yazar   :", yaz2[0, 0])
+print("x2 = x1 + yaz:", x2[0, 0])
+esik("Block(x0) ile adım adım hesabın farkı", (y - x2).abs().max().item(), 1e-12)
+esit("Elle örnek bloğunun parametresi", numel(blk), 4 * 16 + 3 * 4 * 2 + 2 * 4)
+
+# ================================================================ 2
+baslik("2. Block: RMSNorm, nedensellik ve RoPE denetimleri")
+d, h, T = 64, 4, 16
+blk = Block(d, h)
+x = torch.randn(2, T, d)
+ref = nn.RMSNorm(d, eps=1e-6)
+esik("RMSNorm ile nn.RMSNorm farkı", (blk.norm1(x) - ref(x)).abs().max().item(), 1e-12)
+with torch.no_grad():
+    y = blk(x)
+    x2_ = x.clone()
+    x2_[:, 10:] = torch.randn(2, T - 10, d)            # 10. konumdan sonrasını değiştir
+    y2 = blk(x2_)
+print("girdi/çıktı şekli:", tuple(x.shape), "-&gt;", tuple(y.shape))
+esik("Sızıntı: gelecek değişince konum 0..9 çıktılarının farkı", (y[:, :10] - y2[:, :10]).abs().max().item(), 1e-12)
+print("konum 10..15 farkı (değişmeli):", f"{(y[:, 10:] - y2[:, 10:]).abs().max().item():.3f}")
+with torch.no_grad():
+    y_ofset = blk(x, ofset=37)                         # aynı diziyi 37..52 konumlarına yerleştir
+esik("RoPE: dizi 37 konum kaydırılınca çıktı farkı", (y - y_ofset).abs().max().item(), 1e-12)
+# SwiGLU'yu formülle tek tek karşılaştır: (Swish(xW1) * xW3) W2, Swish(z) = z * sigmoid(z)
+W1, W3, W2 = blk.ffn.W1.weight.T, blk.ffn.W3.weight.T, blk.ffn.W2.weight.T
+elle = ((x @ W1) * torch.sigmoid(x @ W1) * (x @ W3)) @ W2
+esik("SwiGLU sınıfı ile formül farkı", (blk.ffn(x) - elle).abs().max().item(), 1e-12)
+
+# ================================================================ 3
+baslik("3. Parametre sayısı: formül ve numel")
+print(f"{'d':&gt;5} {'h_ff':&gt;6} {'formül':&gt;12} {'numel':&gt;12} {'12d^2':&gt;12} {'oran':&gt;7}")
+for d_, h_ in [(48, 3), (384, 6), (768, 12), (1024, 16)]:
+    hff = swiglu_gizli(d_)
+    b_ = Block(d_, h_)
+    f_ = blok_formulu(d_, hff)
+    assert f_ == numel(b_)
+    print(f"{d_:&gt;5} {hff:&gt;6} {f_:&gt;12,} {numel(b_):&gt;12,} {12 * d_ * d_:&gt;12,} {f_ / (12 * d_ * d_):&gt;7.4f}")
+print("Hepsinde formül = numel: GEÇTİ")
+g = GeluFFN(384)
+s = SwiGLU(384, swiglu_gizli(384))
+print(f"d=384: GELU FFN (d-&gt;4d-&gt;d) {numel(g):,} = 8d^2 = {8 * 384 * 384:,};  SwiGLU (h_ff=8d/3=1024) {numel(s):,}")
+esit("GELU FFN ve SwiGLU parametresi", numel(g), numel(s))
+print("d=4096, 256'nın katına yuvarlanmış SwiGLU gizli boyutu:", swiglu_gizli(4096, 256),
+      "| LlamaConfig varsayılanı:", LlamaConfig().intermediate_size)
+
+# ================================================================ 4
+baslik("4. Ağırlık bağlama ve tam model sayımı")
+V, d, h, M = 1000, 384, 6, 4
+hff = swiglu_gizli(d)
+m_bagli = MiniGPT(V, d, h, M, bagla=True)
+m_ayri = MiniGPT(V, d, h, M, bagla=False)
+esit("Bağlı model: formül ve numel", model_formulu(V, d, M, hff, True), numel(m_bagli))
+esit("Ayrı model : formül ve numel", model_formulu(V, d, M, hff, False), numel(m_ayri))
+print(f"Tasarruf = {numel(m_ayri) - numel(m_bagli):,} = V*d = {V * d:,}")
+print("Bağlı modelde bas.weight ile emb.weight aynı nesne mi:", m_bagli.bas.weight is m_bagli.emb.weight)
+idx = torch.randint(0, V, (2, 8))
+m_bagli(idx).logsumexp(-1).mean().backward()
+g_emb = m_bagli.emb.weight.grad
+satir_var = (g_emb.abs().sum(1) &gt; 0).sum().item()
+print(f"Bağlı tablonun gradyanı sıfır olmayan satır: {satir_var} / {V} (çıkış başı her satıra gradyan verir)")
+
+# GPT-2 small (HF yapılandırması, ağırlık indirilmez; meta aygıtında kurulur)
+with torch.device("meta"):
+    gpt2 = GPT2LMHeadModel(GPT2Config())
+c = GPT2Config()
+Vg, dg, Mg, Tg = c.vocab_size, c.n_embd, c.n_layer, c.n_positions
+gpt2_formul = Vg * dg + Tg * dg + Mg * (12 * dg * dg + 13 * dg) + 2 * dg
+esit("GPT-2 small: formül ve HF numel", gpt2_formul, numel(gpt2))
+print("GPT-2 bas ve gömme bağlı mı:", gpt2.lm_head.weight is gpt2.transformer.wte.weight,
+      f"| bağlanmasaydı +{Vg * dg:,} parametre")
+print(f"GPT-2 small blokları: 12*M*d^2 = {12 * Mg * dg * dg:,}; gömmeler V*d + T*d = {Vg * dg + Tg * dg:,}")
+
+# GPT-3 175B (GPT-3 makalesi Tablo 2.1: M=96, d=12288, T=2048; GPT-2 mimarisi ve sözlüğü)
+M3, d3, T3 = 96, 12288, 2048
+gpt3 = Vg * d3 + T3 * d3 + M3 * (12 * d3 * d3 + 13 * d3) + 2 * d3
+print(f"GPT-3: 12*M*d^2 = {12 * M3 * d3 * d3:,}; GPT-2 düzeniyle tam sayım = {gpt3:,} (Tablo 2.1: 175.0B)")
+
+# LLaMA-7B yapılandırması (varsayılan LlamaConfig), meta aygıtında
+lc = LlamaConfig()
+with torch.device("meta"):
+    llama = LlamaForCausalLM(lc)
+llama_formul = model_formulu(lc.vocab_size, lc.hidden_size, lc.num_hidden_layers, lc.intermediate_size, bagla=False)
+esit("LLaMA-7B: formül ve HF numel", llama_formul, numel(llama))
+print(f"LLaMA-7B 12*M*d^2 yaklaşımı: {12 * lc.num_hidden_layers * lc.hidden_size ** 2:,}")
+
+# Özgün Transformer (2017, temel model): nn.Transformer + paylaşılan gömme
+tr = nn.Transformer(d_model=512, nhead=8, num_encoder_layers=6, num_decoder_layers=6, dim_feedforward=2048)
+d0 = 512
+kod_kat = 4 * (d0 * d0 + d0) + (2 * d0 * 2048 + 2048 + d0) + 2 * 2 * d0      # MHA + FFN + 2 LayerNorm
+coz_kat = 2 * 4 * (d0 * d0 + d0) + (2 * d0 * 2048 + 2048 + d0) + 3 * 2 * d0  # 2 MHA + FFN + 3 LayerNorm
+tr_formul = 6 * kod_kat + 6 * coz_kat + 2 * 2 * d0                            # + nn.Transformer'ın son iki normu
+esit("nn.Transformer: formül ve numel", tr_formul, numel(tr))
+print(f"kodlayıcı katmanı {kod_kat:,}, kod çözücü katmanı {coz_kat:,}")
+print(f"+ paylaşılan gömme 37000*512 = {37000 * 512:,} -&gt; toplam {tr_formul + 37000 * 512:,} (makale Tablo 3: 65 milyon)")
+
+# ================================================================ 5
+baslik("5. FLOP sayacı: formül ve FlopCounterMode")
+torch.set_default_dtype(torch.float32)
+V, d, h, M = 1000, 256, 4, 4
+hff = swiglu_gizli(d)
+model = MiniGPT(V, d, h, M).eval()
+N = M * (4 * d * d + 3 * d * hff)
+print(f"Model: V={V}, d={d}, h={h}, M={M}, h_ff={hff}, N (gömmesiz matris) = {N:,}")
+for T in [64, 256, 1024]:
+    B = 2
+    idx = torch.randint(0, V, (B, T))
+    with FlopCounterMode(display=False) as fc, torch.no_grad():
+        model(idx)
+    olcum = fc.get_total_flops()
+    parca, formul = flop_sayaci(V, d, M, hff, T, B)
+    tb = formul // (B * T)
+    print(f"T={T:5d}: formül {formul:&gt;14,}  ölçüm {olcum:&gt;14,}  token başı {tb:&gt;10,}"
+          f"  = 2N {parca['parametre (2N)']:,} + 4MTd {parca['dikkat QK^T ve AV (4MTd)']:,}"
+          f" + 2dV {parca['çıkış başı (2dV)']:,}")
+    esit(f"  T={T} formül ve ölçüm", formul, olcum)
+print(f"Dikkat teriminin 2N'ye oranı = 4MTd / 2N; T=1024'te {4 * M * 1024 * d / (2 * N):.3f}")
+
+# GPT-2 small ölçeğinde token başı FLOP (formül): grafik için
+dg, Mg, Vg = 768, 12, 50257
+Ng = 12 * Mg * dg * dg
+Ts = [2 ** k for k in range(7, 18)]
+print(f"GPT-2 small, N = 12Md^2 = {Ng:,}: 2N = {2 * Ng:,} FLOP/token; çıkış başı 2dV = {2 * dg * Vg:,}")
+for T in [1024, 8192, 32768]:
+    print(f"  T={T:6d}: 4MTd = {4 * Mg * T * dg:&gt;13,}  (2N'nin {4 * Mg * T * dg / (2 * Ng):.2f} katı); "
+          f"Kaplan 2MTd = {2 * Mg * T * dg:&gt;13,}")
+fig, ax = plt.subplots(figsize=(8, 4.2))
+ax.loglog(Ts, [2 * Ng] * len(Ts), label="2N (parametre terimi)")
+ax.loglog(Ts, [4 * Mg * T * dg for T in Ts], label="4MTd (yoğun dikkat)")
+ax.loglog(Ts, [2 * Mg * T * dg for T in Ts], "--", label="2MTd (Kaplan denk. 2.2)")
+ax.axvline(6 * dg, color="gray", lw=0.8)
+ax.text(6 * dg * 1.08, 3e7, "T = 6d", color="gray")
+ax.set_xlabel("bağlam uzunluğu T")
+ax.set_ylabel("ileri geçiş FLOP / token")
+ax.set_title("GPT-2 small boyutları (M=12, d=768): FLOP/token terimleri")
+ax.legend()
+ax.grid(alpha=0.3, which="both")
+fig.tight_layout()
+fig.savefig(CIKTI / "0007_flop_terimleri.png", dpi=130)
+plt.close(fig)
+
+# ================================================================ 6
+baslik("6. Artık akış: çıktı = gömme + blokların yazdıklarının toplamı")
+torch.set_default_dtype(torch.float64)
+torch.manual_seed(1)
+V, d, h, M = 1000, 128, 4, 12
+for post in (False, True):
+    m = MiniGPT(V, d, h, M, post_norm=post).eval()
+    kayit = []
+    with torch.no_grad():
+        m(torch.randint(0, V, (1, 32)), akis_kaydi=kayit)
+    rms = [k.pow(2).mean().sqrt().item() for k in kayit]
+    ad = "post-norm" if post else "pre-norm "
+    print(f"{ad}: akış RMS (gömme, blok 3, 6, 9, 12): " + ", ".join(f"{rms[i]:.3f}" for i in [0, 3, 6, 9, 12]))
+    if not post:
+        yazilar = [kayit[i + 1] - kayit[i] for i in range(M)]      # her bloğun akışa yazdığı
+        toplam = kayit[0] + sum(yazilar)
+        esik("pre-norm: x_M - (x_0 + toplam yazı)", (kayit[-1] - toplam).abs().max().item(), 1e-12)
+        print("son norm sonrası RMS:", round(m.son_norm(kayit[-1]).pow(2).mean().sqrt().item(), 6))
+
+# ================================================================ 7
+baslik("7. Uzman karışımı (MoE) FFN: top-k yönlendirme")
+torch.manual_seed(2)
+
+
+class MoEFFN(nn.Module):
+    """E uzman (her biri SwiGLU), doğrusal yönlendirici, token başına top-k uzman."""
+    def __init__(self, d, h_ff, E=8, k=2):
+        super().__init__()
+        self.k = k
+        self.yonlendirici = nn.Linear(d, E, bias=False)
+        self.uzmanlar = nn.ModuleList(SwiGLU(d, h_ff) for _ in range(E))
+
+    def forward(self, x):
+        sekil = x.shape
+        x = x.reshape(-1, sekil[-1])                         # (n, d): token'lar düzleşir
+        logit = self.yonlendirici(x)                          # (n, E)
+        ust_deger, ust_indis = logit.topk(self.k, dim=-1)     # (n, k)
+        kapi = torch.softmax(ust_deger, dim=-1)               # seçilen k uzman üzerinde yeniden normalleştir
+        y = torch.zeros_like(x)
+        for e, uzman in enumerate(self.uzmanlar):
+            satir, sira = (ust_indis == e).nonzero(as_tuple=True)   # e'yi seçen token'lar
+            if satir.numel():
+                y.index_add_(0, satir, kapi[satir, sira, None] * uzman(x[satir]))
+        return y.reshape(sekil), ust_indis
+
+
+d, E, k = 64, 8, 2
+hff = swiglu_gizli(d)
+moe = MoEFFN(d, hff, E, k)
+x = torch.randn(4, 16, d)
+with torch.no_grad():
+    y, secim = moe(x)
+    # tek tek token döngüsüyle aynı hesap
+    xd = x.reshape(-1, d)
+    y_dongu = torch.zeros_like(xd)
+    for i in range(xd.shape[0]):
+        lg = moe.yonlendirici(xd[i])
+        v, ix = lg.topk(k)
+        gk = torch.softmax(v, dim=0)
+        y_dongu[i] = sum(gk[j] * moe.uzmanlar[ix[j]](xd[i]) for j in range(k))
+esik("MoE: toplu hesap ile token döngüsü farkı", (y.reshape(-1, d) - y_dongu).abs().max().item(), 1e-12)
+uzman_p = 3 * d * hff
+toplam_p, etkin_p = numel(moe), k * uzman_p + d * E
+esit("MoE toplam parametre: E*3*d*h_ff + d*E", E * uzman_p + d * E, toplam_p)
+print(f"etkin parametre/token = k*3*d*h_ff + d*E = {etkin_p:,}  (toplamın {etkin_p / toplam_p:.3f}'i)")
+print("uzman başına seçilen token sayısı:", torch.bincount(secim.flatten(), minlength=E).tolist(),
+      f"(toplam {secim.numel()} = n*k)")
+with FlopCounterMode(display=False) as fc, torch.no_grad():
+    moe(x)
+n_tok = x.shape[0] * x.shape[1]
+esit("MoE FLOP: ölçüm ve 2 * n * (k*3*d*h_ff + d*E)", fc.get_total_flops(), 2 * n_tok * etkin_p)
+
+# ================================================================ 8
+baslik("8. Özgün öğrenme oranı çizelgesi (Vaswani ve ark. denk. 3)")
+d_model, w = 512, 4000
+
+
+def lrate(s):
+    return d_model ** -0.5 * min(s ** -0.5, s * w ** -1.5)
+
+
+for s in [1, 1000, 4000, 16000, 100000]:
+    print(f"adım {s:6d}: lrate = {lrate(s):.6e}")
+print(f"tepe (s = w) kuramı (d*w)^-0.5 = {(d_model * w) ** -0.5:.6e}")
+esik("s = w'de iki kolun farkı", abs(w ** -0.5 - w * w ** -1.5), 1e-15)
+fig, ax = plt.subplots(figsize=(8, 3.8))
+adimlar = list(range(1, 100001, 50))
+for dm, ww in [(512, 4000), (512, 8000), (1024, 4000)]:
+    ax.plot(adimlar, [dm ** -0.5 * min(s ** -0.5, s * ww ** -1.5) for s in adimlar],
+            label=f"d={dm}, warmup={ww}")
+ax.set_xlabel("adım")
+ax.set_ylabel("öğrenme oranı")
+ax.set_title("lrate = d^-0.5 · min(s^-0.5, s · w^-1.5)")
+ax.legend()
+ax.grid(alpha=0.3)
+fig.tight_layout()
+fig.savefig(CIKTI / "0007_ogrenme_orani.png", dpi=130)
+plt.close(fig)
+print("Grafikler: 0007_flop_terimleri.png, 0007_ogrenme_orani.png")</code></pre>
+  <p>Gerçek çıktı (bu makinede, son çalıştırma):</p>
+<pre class="cikti"><code>Python 3.12.10, torch 2.15.0+cu132, transformers 5.23.0
+
+=== 1. Elle örnek: T=1, d=4, h=1, h_ff=2, pre-norm blok ===
+x0          : tensor([ 4., -4.,  2.,  0.])
+RMS(x0)     : 3.0
+n1 = Norm(x0): tensor([ 1.333333, -1.333333,  0.666667,  0.000000])
+dikkat yazar: tensor([ 0.666667, -0.666667,  0.333333,  0.000000]) (T=1: softmax tek skora 1 verir)
+x1 = x0 + yaz: tensor([ 4.666667, -4.666667,  2.333333,  0.000000])
+RMS(x1)     : 3.5
+n2 = Norm(x1): tensor([ 1.333333, -1.333333,  0.666667,  0.000000])
+kapı a = n2 W1: tensor([ 1.000000, -1.000000])  değer u = n2 W3: tensor([1.000000, 2.000000])
+Swish(a)    : tensor([ 0.731059, -0.268941])
+z = Swish(a)*u: tensor([ 0.731059, -0.537883])
+FFN yazar   : tensor([ 0.731059, -0.537883,  0.000000,  0.000000])
+x2 = x1 + yaz: tensor([ 5.397725, -5.204549,  2.333333,  0.000000])
+Block(x0) ile adım adım hesabın farkı: 0.00e+00 (eşik 1e-12) GEÇTİ
+Elle örnek bloğunun parametresi: 96 = 96 GEÇTİ
+
+=== 2. Block: RMSNorm, nedensellik ve RoPE denetimleri ===
+RMSNorm ile nn.RMSNorm farkı: 4.44e-16 (eşik 1e-12) GEÇTİ
+girdi/çıktı şekli: (2, 16, 64) -&gt; (2, 16, 64)
+Sızıntı: gelecek değişince konum 0..9 çıktılarının farkı: 0.00e+00 (eşik 1e-12) GEÇTİ
+konum 10..15 farkı (değişmeli): 4.023
+RoPE: dizi 37 konum kaydırılınca çıktı farkı: 4.44e-16 (eşik 1e-12) GEÇTİ
+SwiGLU sınıfı ile formül farkı: 1.11e-16 (eşik 1e-12) GEÇTİ
+
+=== 3. Parametre sayısı: formül ve numel ===
+    d   h_ff       formül        numel        12d^2    oran
+   48    128       27,744       27,744       27,648  1.0035
+  384   1024    1,770,240    1,770,240    1,769,472  1.0004
+  768   2048    7,079,424    7,079,424    7,077,888  1.0002
+ 1024   2731   12,585,984   12,585,984   12,582,912  1.0002
+Hepsinde formül = numel: GEÇTİ
+d=384: GELU FFN (d-&gt;4d-&gt;d) 1,179,648 = 8d^2 = 1,179,648;  SwiGLU (h_ff=8d/3=1024) 1,179,648
+GELU FFN ve SwiGLU parametresi: 1,179,648 = 1,179,648 GEÇTİ
+d=4096, 256'nın katına yuvarlanmış SwiGLU gizli boyutu: 11008 | LlamaConfig varsayılanı: 11008
+
+=== 4. Ağırlık bağlama ve tam model sayımı ===
+Bağlı model: formül ve numel: 7,465,344 = 7,465,344 GEÇTİ
+Ayrı model : formül ve numel: 7,849,344 = 7,849,344 GEÇTİ
+Tasarruf = 384,000 = V*d = 384,000
+Bağlı modelde bas.weight ile emb.weight aynı nesne mi: True
+Bağlı tablonun gradyanı sıfır olmayan satır: 1000 / 1000 (çıkış başı her satıra gradyan verir)
+GPT-2 small: formül ve HF numel: 124,439,808 = 124,439,808 GEÇTİ
+GPT-2 bas ve gömme bağlı mı: True | bağlanmasaydı +38,597,376 parametre
+GPT-2 small blokları: 12*M*d^2 = 84,934,656; gömmeler V*d + T*d = 39,383,808
+GPT-3: 12*M*d^2 = 173,946,175,488; GPT-2 düzeniyle tam sayım = 174,604,259,328 (Tablo 2.1: 175.0B)
+LLaMA-7B: formül ve HF numel: 6,738,415,616 = 6,738,415,616 GEÇTİ
+LLaMA-7B 12*M*d^2 yaklaşımı: 6,442,450,944
+nn.Transformer: formül ve numel: 44,140,544 = 44,140,544 GEÇTİ
+kodlayıcı katmanı 3,152,384, kod çözücü katmanı 4,204,032
++ paylaşılan gömme 37000*512 = 18,944,000 -&gt; toplam 63,084,544 (makale Tablo 3: 65 milyon)
+
+=== 5. FLOP sayacı: formül ve FlopCounterMode ===
+Model: V=1000, d=256, h=4, M=4, h_ff=683, N (gömmesiz matris) = 3,146,752
+T=   64: formül    904,658,944  ölçüm    904,658,944  token başı  7,067,648  = 2N 6,293,504 + 4MTd 262,144 + 2dV 512,000
+  T=64 formül ve ölçüm: 904,658,944 = 904,658,944 GEÇTİ
+T=  256: formül  4,021,288,960  ölçüm  4,021,288,960  token başı  7,854,080  = 2N 6,293,504 + 4MTd 1,048,576 + 2dV 512,000
+  T=256 formül ve ölçüm: 4,021,288,960 = 4,021,288,960 GEÇTİ
+T= 1024: formül 22,527,606,784  ölçüm 22,527,606,784  token başı 10,999,808  = 2N 6,293,504 + 4MTd 4,194,304 + 2dV 512,000
+  T=1024 formül ve ölçüm: 22,527,606,784 = 22,527,606,784 GEÇTİ
+Dikkat teriminin 2N'ye oranı = 4MTd / 2N; T=1024'te 0.666
+GPT-2 small, N = 12Md^2 = 84,934,656: 2N = 169,869,312 FLOP/token; çıkış başı 2dV = 77,194,752
+  T=  1024: 4MTd =    37,748,736  (2N'nin 0.22 katı); Kaplan 2MTd =    18,874,368
+  T=  8192: 4MTd =   301,989,888  (2N'nin 1.78 katı); Kaplan 2MTd =   150,994,944
+  T= 32768: 4MTd = 1,207,959,552  (2N'nin 7.11 katı); Kaplan 2MTd =   603,979,776
+
+=== 6. Artık akış: çıktı = gömme + blokların yazdıklarının toplamı ===
+pre-norm : akış RMS (gömme, blok 3, 6, 9, 12): 1.002, 1.035, 1.074, 1.124, 1.168
+pre-norm: x_M - (x_0 + toplam yazı): 6.66e-16 (eşik 1e-12) GEÇTİ
+son norm sonrası RMS: 1.0
+post-norm: akış RMS (gömme, blok 3, 6, 9, 12): 0.999, 1.000, 1.000, 1.000, 1.000
+
+=== 7. Uzman karışımı (MoE) FFN: top-k yönlendirme ===
+MoE: toplu hesap ile token döngüsü farkı: 2.78e-16 (eşik 1e-12) GEÇTİ
+MoE toplam parametre: E*3*d*h_ff + d*E: 263,168 = 263,168 GEÇTİ
+etkin parametre/token = k*3*d*h_ff + d*E = 66,176  (toplamın 0.251'i)
+uzman başına seçilen token sayısı: [17, 19, 10, 17, 18, 14, 19, 14] (toplam 128 = n*k)
+MoE FLOP: ölçüm ve 2 * n * (k*3*d*h_ff + d*E): 8,470,528 = 8,470,528 GEÇTİ
+
+=== 8. Özgün öğrenme oranı çizelgesi (Vaswani ve ark. denk. 3) ===
+adım      1: lrate = 1.746928e-07
+adım   1000: lrate = 1.746928e-04
+adım   4000: lrate = 6.987712e-04
+adım  16000: lrate = 3.493856e-04
+adım 100000: lrate = 1.397542e-04
+tepe (s = w) kuramı (d*w)^-0.5 = 6.987712e-04
+s = w'de iki kolun farkı: 3.47e-18 (eşik 1e-15) GEÇTİ
+Grafikler: 0007_flop_terimleri.png, 0007_ogrenme_orani.png</code></pre>
+  <ul>
+    <li><strong>1. bölüm:</strong> elle örneğin her ara değeri; <code>Block</code> ile fark 0, parametre 96.</li>
+    <li><strong>2. bölüm:</strong> RMSNorm, <code>nn.RMSNorm</code> ile \(4\times10^{-16}\) farkla aynı. Gelecek token'lar değişince geçmiş çıktılar hiç değişmez (fark 0); değişen konumlarda fark 4,0. Bütün dizi 37 konum kaydırılınca blok çıktısı \(4\times10^{-16}\) farkla aynı: RoPE'nin göreli konum özelliği blok düzeyinde korunur.</li>
+    <li><strong>3. bölüm:</strong> dört boyutta formül = <code>numel</code>; \(12d^2\)'ye oran 1,0002-1,0035. GELU FFN ve SwiGLU (\(d_{ff} = 1024 = \tfrac83\cdot384\)) aynı 1 179 648 parametre. 256'ya yuvarlanmış gizli boyut <code>LlamaConfig</code> ile aynı: 11008.</li>
+    <li><strong>4. bölüm:</strong> bağlama tasarrufu tam \(Vd\). GPT-2 small, LLaMA-7B ve <code>nn.Transformer</code> sayımları formülle birebir. GPT-3 için 174,6 milyar.</li>
+    <li><strong>5. bölüm:</strong> üç bağlam uzunluğunda formül ve <code>FlopCounterMode</code> ölçümü birebir eşit. \(T = 1024\)'te dikkat terimi \(2N\)'nin 0,666 katı; bu küçük modelde \(T/(6d) = 1024/1536\).</li>
+    <li><strong>6. bölüm:</strong> artık akış ayrışımı \(7\times10^{-16}\) farkla tutar. Pre-norm akış derinlikle büyür (1,002 → 1,168); post-norm 1,000'da kalır.</li>
+    <li><strong>7. bölüm:</strong> MoE toplu hesabı token döngüsüyle aynı; toplam ve etkin parametre formülleri ve FLOP ölçümü tutar. 128 seçimin uzmanlara dağılımı 10 ile 19 arasında.</li>
+    <li><strong>8. bölüm:</strong> çizelgenin değerleri elle örnek C ile aynı; tepe \(6{,}987712\times10^{-4}\).</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0007_ogrenme_orani.png" alt="Özgün Transformer öğrenme oranı çizelgesi, üç ayar" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Özgün çizelge (denklem 3). Mavi: makalenin ayarı (d = 512, w = 4000), tepe 6,99·10⁻⁴. Turuncu: warmup iki katı; tepe √2 kat düşer, azalan kol maviyle aynıdır (w'den bağımsız). Yeşil: d iki katı; bütün eğri √2 kat aşağıdadır.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: SwiGLU'da gizli boyutu 4d bırakmak</span>Belirti: FFN beklenenden %50 büyük çıkar (blok \(12d^2\) yerine \(16d^2\)); FFN \(3\cdot d\cdot4d = 12d^2\) olur. Neden: üçüncü matris unutulur. Düzeltme: \(d_{ff} = \tfrac83 d\), donanım için bir katına yuvarla. Parametre sayısını formülle ve <code>numel</code> ile karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Ağırlığı paylaşmak yerine kopyalamak</span>Belirti: bağladığını sanırsın ama parametre sayısı \(Vd\) fazladır; iki tablo eğitimde ayrışır. Neden: <code>self.bas.weight.data = self.emb.weight.data.clone()</code> ya da ilklendirmeden sonra <code>bas</code>'ı yeniden kurmak. Düzeltme: <code>self.bas.weight = self.emb.weight</code>; denetim: <code>model.bas.weight is model.emb.weight</code> <code>True</code> vermeli. Parametreyi <code>state_dict()</code> üzerinden sayarsan paylaşılan tensör iki kez görünür; <code>parameters()</code> kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Pre-norm modelde son normu unutmak</span>Belirti: logit'lerin ölçeği derinlikle ve eğitimle kayar; kayıp kararsızlaşır. Neden: pre-norm akış hiç normalleştirilmez (Bölüm 3). Düzeltme: \(M\) bloktan sonra, çıkış başından önce bir norm koy.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: FLOP yerine çarp-topla saymak ya da dikkat terimini atlamak</span>Belirti: hesap bütçesi 2 kat ya da uzun bağlamda birkaç kat yanlış çıkar. Neden: bir çarp-topla 2 FLOP'tur; token başına maliyet \(N\) değil \(2N\)'dir. Ayrıca \(4MTd\) terimi \(T \gt 6d\)'de \(2N\)'yi geçer. Düzeltme: \(2N + 4MTd + 2dV\) yaz; nedensel hesapta atlanan işleri sayıp saymadığını belirt.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: MoE'de etkin parametreyi bellek sanmak</span>Belirti: "etkin 2 uzman" diye bellek planı yapılır, model sığmaz. Neden: her token farklı uzman seçebilir; bütün uzmanlar bellekte olmalı. Düzeltme: belleği toplam parametreyle (\(E\,P_e\)), hesabı etkin parametreyle (\(k\,P_e\)) planla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: RoPE'yi V'ye uygulamak ya da ofseti unutmak</span>Belirti: konum kaydırma testi geçmez; önbellekli üretimde çıktı bozulur. Neden: RoPE yalnız skora girmelidir; sonraki token'lar için konum tablosu doğru ofsetten okunmalıdır. Düzeltme: <code>rope</code> yalnız <code>q</code> ve <code>k</code>'ya; <code>cos[ofset:ofset+T]</code>.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. \(d = 1536\) olan bir modelde GELU FFN (\(d_{ff} = 4d\)) yerine aynı parametreli SwiGLU koyacaksın. \(d_{ff}\) kaç olmalı?</p>
+    <button>6144 (\(4d\))</button>
+    <button>4096 (\(\tfrac83 d\))</button>
+    <button>3072 (\(2d\))</button>
+    <button>2048 (\(\tfrac43 d\))</button>
+    <p class="aciklama">Doğru: \(3\,d\,d_{ff} = 8d^2 \Rightarrow d_{ff} = \tfrac83\cdot1536 = 4096\). 6144 seçersen FFN \(12d^2\) olur (%50 fazla). 3072 ve 2048 parametreyi azaltır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. \(d = 1024\), RMSNorm ve SwiGLU (\(d_{ff} = \tfrac83 d\), yuvarlamasız varsay) içeren bir bloğun parametre sayısı yaklaşık kaçtır?</p>
+    <button>4,2 milyon (\(4d^2\))</button>
+    <button>8,4 milyon (\(8d^2\))</button>
+    <button>12,6 milyon (\(12d^2\))</button>
+    <button>16,8 milyon (\(16d^2\))</button>
+    <p class="aciklama">Doğru: dikkat \(4d^2\) + FFN \(8d^2\) = \(12d^2 = 12\,582\,912\); normlar yalnız \(2d = 2048\) ekler. \(4d^2\) yalnız dikkattir, \(8d^2\) yalnız FFN'dir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. \(V = 32000\), \(d = 4096\). Giriş ve çıkış gömmesini bağlamak kaç parametre kazandırır ve token başına FLOP'u nasıl etkiler?</p>
+    <button>131 072 000 parametre; çıkış başı FLOP'u değişmez</button>
+    <button>131 072 000 parametre; çıkış başı FLOP'u yarıya iner</button>
+    <button>262 144 000 parametre; FLOP değişmez</button>
+    <button>65 536 000 parametre; FLOP yarıya iner</button>
+    <p class="aciklama">Doğru: tasarruf bir tablo, \(Vd = 131\,072\,000\). Çıkış başında \(\hat x E^\top\) çarpımı yine yapılır: \(2dV\) FLOP / token. Bağlama belleği azaltır, hesabı azaltmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(d = 4096\) olan bir modelde, yoğun dikkat hesabıyla (\(4MTd\)), dikkat terimi hangi bağlam uzunluğunda parametre terimine (\(2N \approx 24Md^2\)) eşit olur?</p>
+    <button>\(T = 4096\) (\(T = d\))</button>
+    <button>\(T = 8192\) (\(T = 2d\))</button>
+    <button>\(T = 49152\) (\(T = 12d\))</button>
+    <button>\(T = 24576\) (\(T = 6d\))</button>
+    <p class="aciklama">Doğru: \(4MTd = 24Md^2 \Rightarrow T = 6d = 24\,576\). \(T = 12d\), Kaplan'ın yarıya inmiş nedensel sayımında (\(2MTd\)) eşitlik noktasıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Bir MoE katmanında \(E = 8\) uzman, \(k = 2\); her uzman \(P_e\) parametre. Yönlendiriciyi ihmal et. Hangisi doğrudur?</p>
+    <button>Bellek \(2P_e\), token başına FLOP \(16P_e\)</button>
+    <button>Bellek \(8P_e\), token başına FLOP \(4P_e\)</button>
+    <button>Bellek \(8P_e\), token başına FLOP \(16P_e\)</button>
+    <button>Bellek \(2P_e\), token başına FLOP \(4P_e\)</button>
+    <p class="aciklama">Doğru: bütün uzmanlar bellekte durur: \(8P_e\). Token başına yalnız 2 uzman çalışır; her parametre 2 FLOP: \(2\cdot2P_e = 4P_e\).</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>GPT-2 medium'u kâğıtta say.</strong> \(M = 24\), \(d = 1024\), \(V = 50257\), \(T = 1024\); LayerNorm ve sapmalı GELU FFN. Toplam parametreyi bul. Sonra <code>GPT2Config(n_layer=24, n_embd=1024, n_head=16)</code> ile meta aygıtında kurup <code>numel</code> ile karşılaştır.
+      <details><summary>Cevap</summary><p>\(Vd = 51\,463\,168\), \(Td = 1\,048\,576\). Blok: \(12d^2 + 13d = 12\,582\,912 + 13\,312 = 12\,596\,224\); 24 blok: 302 309 376. Son norm \(2d = 2048\). Toplam: \(51\,463\,168 + 1\,048\,576 + 302\,309\,376 + 2048 = 354\,823\,168\). GPT-2 raporu Tablo 2 bu modele 345M der.</p></details></li>
+    <li><strong>Nedensel FLOP'u tam say.</strong> Maskeli işleri atlayan bir çekirdekte \(t\). konum (1'den) \(t\) anahtara bakar. Bir katmanda, bütün dizi için \(QK^\top\) ve \(AV\) FLOP'unu kesin yaz. Token başına ortalamayı bul ve Kaplan'ın \(2MTd\) terimiyle karşılaştır.
+      <details><summary>Cevap</summary><p>\(t\). konumda \(QK^\top\): \(2td\), \(AV\): \(2td\); toplam \(4td\). Dizi: \(4d\sum_{t=1}^{T} t = 4d\cdot\tfrac{T(T+1)}{2} = 2dT(T+1)\). Token başına: \(2d(T+1)\). \(M\) katmanda \(2Md(T+1) \approx 2MTd\). Bu, Kaplan denklem 2.2'deki terimdir. Yoğun hesabın \(4MTd\)'sinin yaklaşık yarısı.</p></details></li>
+    <li><strong>İnce taneli MoE.</strong> \(d = 2048\). Yoğun SwiGLU FFN \(d_{ff} = \tfrac83 d\). Bunun yerine \(E = 64\) uzman, her biri \(d_{ff} = \tfrac{1}{8}\cdot\tfrac83 d\), \(k = 8\) kullan. Toplam ve etkin FFN parametresini (yönlendirici dahil) yoğun FFN ile karşılaştır.
+      <details><summary>Cevap</summary><p>Yoğun: \(8d^2 = 33\,554\,432\). Uzman: \(3d\cdot\tfrac{1}{3}d = d^2 = 4\,194\,304\). Toplam: \(64d^2 + 64d = 268\,435\,456 + 131\,072 = 268\,566\,528\) (yoğunun 8 katı). Etkin: \(8d^2 + 64d = 33\,554\,432 + 131\,072 = 33\,685\,504\); yoğunla neredeyse aynı hesap. Kapasite 8 kat, hesap yaklaşık aynı.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Bir Transformer bloğunu kâğıtta saymak: 12d², 8d/3 ve 2N". Üç şekil: (1) Şekil 1 gibi artık akış çizimi, (2) GELU FFN ile SwiGLU'nun matris boyutlarını gösteren kutular, (3) Şekil 4'teki \(2N\) ve \(4MTd\) kesişimi.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1706.03762">Vaswani ve ark. — Attention Is All You Need (2017)</a>. §3.1 kodlayıcı ve kod çözücü yığınları, post-norm \(\mathrm{LayerNorm}(x + \mathrm{Sublayer}(x))\); §3.2.3 çapraz dikkat; §3.3 FFN, denklem 2; §3.4 gömme paylaşımı ve \(\sqrt{d}\) çarpanı; §5.3 Adam ayarı ve öğrenme oranı çizelgesi, denklem 3; §5.4 artık dropout; Tablo 3 temel model (65M).</li>
+    <li><a href="https://arxiv.org/abs/1910.07467">Zhang, Sennrich — Root Mean Square Layer Normalization (2019)</a>. §4, denklem 4: RMSNorm.</li>
+    <li><a href="https://arxiv.org/abs/2002.05202">Shazeer — GLU Variants Improve Transformer (2020)</a>. Denklem 1-3: FFN, ReLU, GELU, Swish; denklem 4: GLU; denklem 5-6: GLU türevleri ve FFN biçimleri; §2: \(\tfrac23\) küçültme; §3.1: T5 temel modeli, \(d_{ff}\) 3072 → 2048; Tablo 1: log-perplexity.</li>
+    <li><a href="https://arxiv.org/abs/2001.08361">Kaplan ve ark. — Scaling Laws for Neural Language Models (2020)</a>. §2.1, denklem 2.1 (\(N \approx 12\,n_{\text{layer}}d^2\)), denklem 2.2 (\(C_{\text{forward}} \approx 2N + 2n_{\text{layer}}n_{\text{ctx}}d\)), Tablo 1 (işlem başına parametre ve FLOP).</li>
+    <li>Radford ve ark. — Language Models are Unsupervised Multitask Learners (GPT-2 raporu, 2019). §2.3: pre-norm yerleşimi ve son LayerNorm; Tablo 2: model boyutları.</li>
+    <li><a href="https://arxiv.org/abs/2005.14165">Brown ve ark. — Language Models are Few-Shot Learners (GPT-3, 2020)</a>. §2.1 ve Tablo 2.1: model boyutları, \(d_{ff} = 4d\).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 07, şu adımı anlamadım". Her sayımı kâğıtta bir kez kendin yap.</p>
+</section>
+
+<nav class="alt">
+  <a href="0006-rope-ile-baglam-uzatma.html">← RoPE ile bağlam uzatma</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0008-sifirdan-gpt-model-ve-egitim.html">Sıfırdan GPT: model ve eğitim →</a>
+</nav>
+
+</main>
+</body>
+</html>
