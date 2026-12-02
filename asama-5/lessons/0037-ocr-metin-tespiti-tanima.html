@@ -1,0 +1,797 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 37 — OCR: metin tespiti ve tanıma</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0036-poz-tahmini-vitpose-rtmpose.html">← Poz tahmini: ViTPose ve RTMPose</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0038-tek-gozle-derinlik.html">Tek gözle derinlik: Depth Anything →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 9 · Ders 37 / 41</p>
+  <h1>OCR: metin tespiti ve tanıma</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> OCR hattının dört aşamasını (tespit, düzeltme ve kırpma, yön sınıflandırma, tanıma) çizer ve her aşamanın girdisini, çıktısını ve hata türünü söylersin; DBNet'in türevlenebilir ikilileştirmesini \(\hat B = 1/(1+e^{-k(P-T)})\) türetir, BCE türevinin \(-k(1-f)\) ve \(kf\) olduğunu autograd ile \(10^{-14}\) farkla doğrular, küçültme ofsetini \(D = A(1-r^2)/L\) ve genişletme ofsetini \(D' = A'r'/L'\) birinci mertebe alan hesabından çıkarırsın; CRNN'i (CNN sütun dizisi, çift yönlü LSTM, kapı formülleri) kurar, CTC'nin boş simgesini, \(\mathcal{B}\) eşlemesini, uzatılmış etiketi, ileri ve geri değişkenleri, atlama kuralını ve gradyan formülünü türetip log uzayında sıfırdan yazarak kaba kuvvet toplamıyla (fark \(10^{-15}\)) ve <code>torch.nn.CTCLoss</code> ile (kayıp ve gradyan farkı \(2\times10^{-14}\)) karşılaştırırsın; açgözlü kod çözmenin 300 rastgele durumun 218'inde en iyi etiketten ayrıldığını, önek ışın aramasının bunu 26'ya indirdiğini ölçersin; düzenleme uzaklığı, CER ve WER'i yazar, Türkçe için \(\texttt{I}/\texttt{ı}\), \(\texttt{İ}/\texttt{i}\) dönüşümü ve NFC/NFD tuzaklarını sayıyla gösterirsin; PP-OCRv4 tanıyıcı sözlüğünde ç, ğ, ı, İ, ö, ş harflerinin bulunmadığını modelden okur, kendi Türkçe satırlarında CER'ini ölçer, aynı satırlarda kendi eğittiğin CRNN ile karşılaştırırsın; yön sınıflandırıcısının etkisini ve plaka senaryosunda kareler arası oylamanın kazancını ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: <a href="0014-tespit-degerlendirme-iou-nms-map.html">Ders 0014</a> (IoU ve NMS), <a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a> (dikkat) ve ikili çapraz entropi ile sigmoid türevi. Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1: Sigmoid çıkışlı \(f(z)\) ve ikili çapraz entropi \(l = -y\ln f - (1-y)\ln(1-f)\) için \(\partial l/\partial z\) nedir?</summary>
+  <p>\(f' = f(1-f)\). \(y = 1\) için \(\partial l/\partial z = -f'/f = -(1-f)\); \(y = 0\) için \(f'/(1-f) = f\). Birleşik: \(f - y\). Bölüm 2'de \(z = k(P - T)\) olduğunda zincir kuralı bu sonucu \(k\) ile çarpar.</p></details>
+  <details><summary>Soru 2 (<a href="0014-tespit-degerlendirme-iou-nms-map.html">Ders 0014</a>): Tespit kutusu için IoU nasıl hesaplanır ve metin çokgeni için ne değişir?</summary>
+  <p>\(\mathrm{IoU} = |A\cap B|/|A\cup B|\). Çokgende kesişim ve birleşim alanı çokgen kırpma ile bulunur (bu derste Shapely). Hesap aynı, ama kutu ile kavisli metin arasındaki kayıp büyüktür: kavisli bir bandın sınırlayıcı kutusu bandın yanında çok miktarda boş alan da içerir, bu yüzden metin tespiti çokgen çıktı verir (Bölüm 2).</p></details>
+  <details><summary>Soru 3 (<a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>): Dikkat ile yinelemeli ağ (LSTM) arasındaki hesap farkı nedir? Bir satır görüntüsünün \(T = 80\) sütununda hangisi yeter?</summary>
+  <p>Dikkat tüm çiftleri \(O(T^2)\) bağlar ve paralel çalışır; LSTM \(T\) adımı sırayla işler, adım başına sabit iş yapar. Bir satırda \(T = 80\) sütun vardır ve sütunlar soldan sağa sıralıdır: çift yönlü LSTM yeter ve küçüktür (Bölüm 3). Dikkat tabanlı tanıyıcılar Bölüm 6'da anılır; ayrıntısı Aşama 7, Ders 0004'tedir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <ul>
+    <li><strong>Metin, görüntüden en ucuz anlamdır.</strong> Plaka, tabela, etiket, belge ve ekran görüntüsü tek bir karakter dizisine iner. Bir plaka 10 bayttır; aynı bilgi video karesinde yüzlerce kilobayttır.</li>
+    <li><strong>İki ayrı problem vardır.</strong> Tespit (nerede?) bir yoğun tahmin problemidir; tanıma (ne yazıyor?) bir dizi problemidir. İkisi farklı kayıp, farklı metrik, farklı hata türü taşır. Bir hat, en zayıf aşamasının kadar iyidir.</li>
+    <li><strong>CTC bir kez öğrenilir, her yerde çıkar.</strong> Konuşma tanıma, el yazısı, plaka ve tabela aynı kaybı kullanır. İleri algoritmasının log uzayı hesabı ve \(T \ge |l| + \text{tekrar}\) koşulu, eğitim çöktüğünde ilk bakılacak yerdir.</li>
+    <li><strong>Sözlük sessizce doğruluğu keser.</strong> Ölçüm (Bölüm 7): PP-OCRv4'ün çok dilli (Çince-İngilizce) tanıyıcısının çıktı sözlüğünde ç, ğ, ı, İ, ö, ş yoktur. Kendi Türkçe satırlarımızda CER 0,197 çıktı; aynı satırlarda küçük bir CRNN CER 0,0075 verdi. Fark mimariden değil, sözlük ve eğitim dağılımındandır.</li>
+    <li><strong>Metrik tuzağı gerçektir.</strong> <code>"İSTANBUL".lower()</code> Python'da 9 kod noktası döndürür (<code>i</code> ile birleşik nokta). CER'i bu dizgilerle hesaplayan bir betik, model hatası olmayan yerde hata sayar (Bölüm 5).</li>
+  </ul>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Hat.</strong> Bir OCR hattı dört iş yapar. (1) <em>Tespit:</em> kare içinde metin bölgelerini bul; çıktı dörtgen ya da çokgen. (2) <em>Düzeltme ve kırpma:</em> her bölgeyi sabit yükseklikte düz bir şeride çevir (eğik metin için dörtgenden perspektif dönüşümü; kavisli metin için bu derste yalnız anılır, kaynak notunda makalesi yok). (3) <em>Yön sınıflandırma:</em> şerit baş aşağı mı? 0 ya da 180 derece. (4) <em>Tanıma:</em> şeritten karakter dizisi. İki model ayrı eğitilir: tespit bir yoğun tahmin ağıdır (DBNet), tanıma bir dizi ağıdır (CRNN ve CTC). PaddleOCR'ın PP-OCR hattı bu dört adımın ortak adıdır.</p>
+  <p><strong>Tespitin püf noktası.</strong> Bitişik iki metin satırı olasılık haritasında birleşir. Sabit eşik ikisini tek kutu yapar. DBNet eşiği de öğrenir: her piksele ayrı eşik \(T_{i,j}\), ve ikilileştirmeyi yumuşak bir basamakla (sigmoid, dik) yapar. Böylece eşik haritası ağın parçası olur ve kayıp onu da eğitir.</p>
+  <p><strong>Tanımanın püf noktası.</strong> Satır görüntüsünde her karakterin tam yeri etiketli değildir; yalnız "kapı" dizgisi vardır. CTC her çerçeveye ya bir harf ya da <em>boş</em> der ve "harf, boş, tekrarlar"ı kısaltan bir eşleme ile dizgiyi geri kurar. Kayıp, dizgiyi veren <em>bütün</em> hizalamaların olasılık toplamıdır. Üstel sayıdaki hizalama dinamik programlama ile \(O(T\cdot|l|)\) adımda toplanır.</p>
+
+<figure>
+<svg viewBox="0 0 700 300" role="img" aria-label="OCR hattı: tespit, kırpma, yön sınıflandırma, tanıma, kod çözme ve kareler arası oylama">
+<defs><marker id="ok37a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="20" y="22">PP-OCR hattı (RapidOCR aynı PP-OCRv4 ONNX modellerini çalıştırır)</text>
+<rect class="zemin1" x="20" y="38" width="80" height="50"/><text class="kucuk" x="60" y="60" text-anchor="middle">kare</text><text class="kucuk soluk" x="60" y="76" text-anchor="middle">H×W×3</text>
+<path class="cizgi" d="M102,63 L128,63" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="130" y="38" width="120" height="50"/><text class="kucuk" x="190" y="58" text-anchor="middle">tespit: DBNet</text><text class="kucuk soluk" x="190" y="74" text-anchor="middle">P, T, B̂ → çokgen</text>
+<path class="cizgi" d="M252,63 L278,63" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="280" y="38" width="110" height="50"/><text class="kucuk" x="335" y="58" text-anchor="middle">kırp + düzelt</text><text class="kucuk soluk" x="335" y="74" text-anchor="middle">yükseklik 32-48</text>
+<path class="cizgi" d="M392,63 L418,63" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="420" y="38" width="110" height="50"/><text class="kucuk" x="475" y="58" text-anchor="middle">yön: 0 / 180°</text><text class="kucuk soluk" x="475" y="74" text-anchor="middle">küçük CNN</text>
+<path class="cizgi" d="M532,63 L558,63" marker-end="url(#ok37a)"/>
+<rect class="zemin3" x="560" y="38" width="120" height="50"/><text class="kucuk" x="620" y="58" text-anchor="middle">tanıma: CRNN</text><text class="kucuk soluk" x="620" y="74" text-anchor="middle">(B, T, C) → CTC</text>
+
+<text x="20" y="128">Tanıyıcı ayrıntısı (çözünürlük: 32×320 girdi, T = 80 çerçeve)</text>
+<rect class="kutu" x="20" y="142" width="120" height="48"/><text class="kucuk" x="80" y="162" text-anchor="middle">CNN: 5 evrişim</text><text class="kucuk soluk" x="80" y="178" text-anchor="middle">32×320 → 1×80</text>
+<path class="cizgi" d="M142,166 L168,166" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="170" y="142" width="130" height="48"/><text class="kucuk" x="235" y="162" text-anchor="middle">sütun dizisi</text><text class="kucuk soluk" x="235" y="178" text-anchor="middle">T = 80 vektör, 256 boyut</text>
+<path class="cizgi" d="M302,166 L328,166" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="330" y="142" width="130" height="48"/><text class="kucuk" x="395" y="162" text-anchor="middle">2 × çift yönlü LSTM</text><text class="kucuk soluk" x="395" y="178" text-anchor="middle">gizli 128 + 128</text>
+<path class="cizgi" d="M462,166 L488,166" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="490" y="142" width="90" height="48"/><text class="kucuk" x="535" y="162" text-anchor="middle">doğrusal + softmax</text><text class="kucuk soluk" x="535" y="178" text-anchor="middle">C = 76</text>
+<path class="cizgi" d="M582,166 L608,166" marker-end="url(#ok37a)"/>
+<rect class="zemin2" x="610" y="142" width="70" height="48"/><text class="kucuk" x="645" y="162" text-anchor="middle">CTC</text><text class="kucuk soluk" x="645" y="178" text-anchor="middle">kod çöz</text>
+
+<text x="20" y="226">Plaka senaryosu</text>
+<rect class="kutu" x="20" y="240" width="150" height="42"/><text class="kucuk" x="95" y="258" text-anchor="middle">N kare, her karede OCR</text><text class="kucuk soluk" x="95" y="272" text-anchor="middle">aynı plaka, aynı iz</text>
+<path class="cizgi" d="M172,261 L198,261" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="200" y="240" width="170" height="42"/><text class="kucuk" x="285" y="258" text-anchor="middle">aday dizgiler</text><text class="kucuk soluk" x="285" y="272" text-anchor="middle">açgözlü okumalar</text>
+<path class="cizgi" d="M372,261 L398,261" marker-end="url(#ok37a)"/>
+<rect class="kutu" x="400" y="240" width="170" height="42"/><text class="kucuk" x="485" y="258" text-anchor="middle">Σ log p(aday | kare)</text><text class="kucuk soluk" x="485" y="272" text-anchor="middle">CTC ileri algoritması</text>
+<path class="cizgi" d="M572,261 L598,261" marker-end="url(#ok37a)"/>
+<rect class="zemin3" x="600" y="240" width="80" height="42"/><text class="kucuk" x="640" y="265" text-anchor="middle">en iyi aday</text>
+</svg>
+<figcaption>Şekil 1. Üst: dört aşamalı OCR hattı. Orta: bu derste eğitilen CRNN'in boyutları (kod bölüm 6). Alt: kareler arası oylama; adayın skoru, her karedeki CTC olasılığının logaritmaları toplamıdır (Bölüm 9).</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Girdi görüntüsü \(I\); olasılık haritası \(P\), eşik haritası \(T\), yaklaşık ikili harita \(\hat B\) (hepsi \(H\times W\)); \(k\) büyütme çarpanı. Tanımada satır görüntüsünün \(T\) sütunu (çerçeve) vardır. DBNet'in eşik haritası da makalede \(T\) adını taşır; karışmasın diye eşik haritası hep iki indisle (\(T_{i,j}\)), çerçeve sayısı indissiz yazılır. Sınıf sayısı \(C\), boş simgesi indeks 0, çerçeve olasılıkları \(y_t(k)\), etiket \(l = (l_1,\dots,l_U)\), uzatılmış etiket \(l'\) (uzunluk \(S = 2U+1\)). Doğal logaritma \(\ln\).</p>
+
+  <h3>1. Metin tespiti: standart ve türevlenebilir ikilileştirme (DBNet §3)</h3>
+  <ol class="adim">
+    <li><strong>Standart ikilileştirme.</strong> Makale denk. (1): \(B_{i,j} = 1\) eğer \(P_{i,j}\ge t\), değilse 0. Bu basamak fonksiyonunun türevi hemen her yerde 0'dır: kayıp \(B\)'ye bağlansaydı \(P\) ve \(T\)'ye hiç gradyan akmazdı. Bu yüzden eğitimde \(B\) üzerinden değil, yaklaşığı üzerinden kayıp alınır.</li>
+    <li><strong>Yaklaşık basamak.</strong> Makale denk. (2): \(\hat B_{i,j} = \dfrac{1}{1 + e^{-k(P_{i,j} - T_{i,j})}}\), \(k = 50\). \(x = P - T\) için \(f(x) = \sigma(kx)\). \(k\to\infty\) iken \(f\) basamağa yakınsar; \(k = 50\) iken \(|x| = 0{,}1\) noktasında \(f = 0{,}0067\) (\(x<0\)) ya da \(0{,}9933\) (\(x>0\)); geçiş bandı \(\pm0{,}1\) genişliğindedir (kod bölüm 1 tablosu).</li>
+    <li><strong>Kayıplar.</strong> Makale denk. (3): \(l_+ = -\ln f(x)\) (pozitif etiket), \(l_- = -\ln(1 - f(x))\) (negatif etiket).</li>
+    <li><strong>Türev.</strong> \(f'(x) = k f(1-f)\) (sigmoid türevi, zincir kuralı \(\times k\)). Pozitif için \(\partial l_+/\partial x = -f'/f = -k(1-f)\). \(1 - f = f e^{-kx}\) olduğundan bu, makale denk. (4)'teki \(-k f e^{-kx}\) ile aynıdır. Negatif için \(\partial l_-/\partial x = f'/(1-f) = k f\).</li>
+    <li><strong>Yorum.</strong> Gradyan \(k\) ile çarpılır. Yanlış tahmin bölgesinde (\(x<0\) iken pozitif etiket, \(x>0\) iken negatif etiket) \(|\partial l/\partial x|\to k\) olur: \(x = -0{,}1\) için \(|\partial l_+/\partial x| = 49{,}665\), \(k = 1\) için \(0{,}525\). Doğru bölgede söner: \(x = +0{,}1\) için \(0{,}335\). Makale bu çarpanın "yanlış tahmin edilen bölgede belirgin olduğunu" söyler. \(x = P - T\) olduğundan gradyan \(P\)'ye \(+\), \(T\)'ye \(-\) işaretle gider ve eşik haritası kendi kendine öğrenilir.</li>
+    <li><strong>Çıkarımda.</strong> Makale: olasılık haritası ya da yaklaşık ikili harita "hemen hemen aynı sonucu verir"; verimlilik için olasılık haritası alınır ve eşik dalı atılır. İkilileştirme sabit 0,2 eşikle yapılır; bağlı bileşenler çıkarılır; bileşenler denk. (10) ile genişletilir.</li>
+    <li><strong>Neden eşik haritası?</strong> Kod bölüm 1'deki 1B kesit: iki metnin arasında \(P = 0{,}55\)-\(0{,}60\) kalıyor. Sabit eşik 0,5 ikisini birleştirir (<code>01111111110</code>); öğrenilmiş eşik bu bölgede \(T = 0{,}6\)-\(0{,}65\) olduğundan ikisini ayırır (<code>01110001110</code>).</li>
+  </ol>
+
+  <h3>2. Etiket üretimi ve çokgen çıktı (DBNet §3, denk. (6), (10))</h3>
+  <ol class="adim">
+    <li><strong>Küçültme ofseti.</strong> Etiket çokgeni \(G\), alan \(A\), çevre \(L\). Pozitif bölge \(G_s\), \(G\)'nin içe \(D\) kadar kaydırılmasıdır (Vatti kırpma). Birinci mertebe: içe kaydırma çevre boyunca \(D\) kalınlığında bir şerit siler, \(A_s \approx A - L D\). Hedef \(A_s = r^2 A\) isterse \(L D = A(1-r^2)\):
+      \[ D = \frac{A(1-r^2)}{L},\qquad r = 0{,}4 \quad\text{(denk. (6))}. \]
+      Yani \(r\) "alan oranının kareköküdür" ve bu yalnız birinci mertebede doğrudur.</li>
+    <li><strong>Doğruluk.</strong> Dikdörtgen \(200\times40\): \(A = 8000\), \(L = 480\), \(D = 8000\cdot0{,}84/480 = 14{,}0\); küçülmüş \(172\times12\). Dört dış köşe ofsette fazladan \(4D^2\) alan geri kazandırır: \(A_s = A - LD + 4D^2 = 2064\), \(r^2A = 1280\) değil. Yani ince şeritte birinci mertebe sonuç hedeften büyük alan bırakır; kod bölüm 1 bunu sayar.</li>
+    <li><strong>Genişletme ofseti.</strong> Çıkarımda küçülmüş bölge \(D'\) kadar dışa kaydırılır, denk. (10): \(D' = A' r'/L'\), \(r' = 1{,}5\). Dışa kaydırmada alan \(A'' = A' + L'D' + \pi D'^2\) (yuvarlak köşe). Birinci mertebe: \(A'' \approx A'(1 + r')\).</li>
+    <li><strong>Küçültmenin tersi değildir.</strong> Dikdörtgende \(D = 14{,}0\) küçültür, \(D' = 8{,}413\) genişletir; geri kazanılan alan özgün alanın yalnız bir kısmıdır (kod çıktısı). Kavisli bantta (yay, 140 derece, kalınlık 30) IoU 0,5775'tir; aynı çokgende IoU'yu en büyük yapan \(r' = 3{,}25\) (IoU 0,9611). \(r' = 1{,}5\) makalede ampirik bir sabittir; modelin <em>tahmin ettiği</em> küçük bölge, etiketin tam kopyası değildir ve eşik 0,2 bölgeyi zaten şişirir. Bu yüzden \(r'\) (PaddleOCR'da <code>unclip_ratio</code>) kendi veride ayarlanır.</li>
+    <li><strong>Çokgen çıktı.</strong> Bağlı bileşenin dış sınırı bir çokgendir (köşe sayısı \(n\), CTW1500'de 16). Dörtgene (en küçük dönmüş dikdörtgen) sığdırma yerine çokgen tutulursa kavisli metin kırpılırken kayıp azalır. Kırpma sonrası "düzeltme" çokgenden doğrusal şerit üretir; bunun öğrenilen biçimi (TPS tabanlı düzeltme) bu dersin kaynak notunda yoktur.</li>
+    <li><strong>Toplam kayıp.</strong> Denk. (7): \(L = L_s + \alpha L_b + \beta L_t\), \(\alpha = 1{,}0\), \(\beta = 10\). \(L_s\) ve \(L_b\) BCE (denk. (8)), pozitif:negatif oranı 1:3 olacak biçimde zor negatif madenciliğiyle; \(L_t\) genişletilmiş çokgenin içinde L1 uzaklıktır (denk. (9)).</li>
+  </ol>
+
+  <h3>3. Tanıma: CRNN ve LSTM kapıları (CRNN §2.1-2.2)</h3>
+  <ol class="adim">
+    <li><strong>Sütun dizisi.</strong> Evrişim katmanları görüntüyü sabit yüksekliğe indirir; \(i\)'inci öznitelik vektörü, bütün haritaların \(i\)'inci sütunlarının birleşimidir. Her sütun görüntüde bir alıcı alanına karşılık gelir; makale her sütunun genişliğini tek piksel alır. Bizim ağımız \(32\times320\) girdiyi iki kez \(2\times2\) ve iki kez yalnız yükseklikte (\(2\times1\), \(4\times1\)) havuzlar: yükseklik \(32\to1\), genişlik \(320\to80\). Yani \(T = W/4 = 80\) çerçeve ve her çerçeve 4 piksel genişliğindedir.</li>
+    <li><strong>Neden yinelemeli katman?</strong> Makale: sütun dizisi bağımlıdır, bağlam iki yönde de işe yarar; LSTM tek yönlüdür, bu yüzden bir ileri ve bir geri LSTM çift yönlü LSTM yapılır, ardarda dizilebilir.</li>
+    <li><strong>LSTM kapıları (tek paragraf).</strong> Bir bellek hücresi \(c_t\) ve üç sigmoid kapı vardır: giriş \(i_t\), unutma \(f_t\), çıkış \(o_t\) (d2l, denk. 12.5-12.6): \(i_t = \sigma(W_{xi}x_t + W_{hi}h_{t-1} + b_i)\), \(f_t = \sigma(W_{xf}x_t + W_{hf}h_{t-1} + b_f)\), \(o_t = \sigma(W_{xo}x_t + W_{ho}h_{t-1} + b_o)\); aday \(\tilde c_t = \tanh(W_{xc}x_t + W_{hc}h_{t-1} + b_c)\); güncelleme \(c_t = f_t\odot c_{t-1} + i_t\odot\tilde c_t\), \(h_t = o_t\odot\tanh(c_t)\). Sayı örneği: \(c_{t-1} = 0{,}8\), \(f_t = 0{,}95\), \(i_t = 0{,}1\), \(\tilde c_t = -0{,}5\) ise \(c_t = 0{,}76 - 0{,}05 = 0{,}71\); \(o_t = 0{,}2\) ile \(h_t = 0{,}2\tanh(0{,}71) = 0{,}122\). Hücre toplamsal güncellenir; kapılar sabit sayılırsa doğrudan hücre-hücre Jacobian'ı \(\mathrm{diag}(f_t)\) olur, \(f_t \approx 1\) iken gradyan bu yoldan sönmeden akar.</li>
+    <li><strong>Çıktı.</strong> Her çerçeveye doğrusal katman ve softmax: \(y_t\in\mathbb{R}^C\), \(C = |L| + 1\) (harfler + boş).</li>
+  </ol>
+
+  <h3>4. CTC: boş simgesi, yollar ve ileri algoritması (CRNN §2.3.1, Graves ve ark. 2006)</h3>
+  <ol class="adim">
+    <li><strong>Yollar ve eşleme.</strong> Yol \(\pi\in L'^T\), \(L' = L\cup\{-\}\). Eşleme \(\mathcal B\): önce ardışık tekrarları sil, sonra boşları sil. Makaledeki örnek: <code>--hh-e-l-ll-oo--</code> \(\mapsto\) <code>hello</code>. Çift "ll" için iki \(\texttt{l}\) arasında boş şarttır: <code>l-l</code> \(\mapsto\) "ll", <code>ll</code> \(\mapsto\) "l".</li>
+    <li><strong>Olasılık.</strong> Makale denk. (1): \(p(l\mid y) = \sum_{\pi:\mathcal B(\pi) = l}\prod_{t=1}^{T}y_t(\pi_t)\). Çerçeveler bağımsız varsayılır (koşullu bağımsızlık). Yol sayısı \(C^T\) mertebesindedir; \(T = 80\), \(C = 76\) için \(76^{80}\approx 10^{150}\). Doğrudan toplama olanaksız.</li>
+    <li><strong>Uzatılmış etiket.</strong> \(l' = (-, l_1, -, l_2, -, \dots, l_U, -)\), \(S = 2U+1\). \(\mathcal B(\pi) = l\) olan her yol, \(l'\) üzerinde sol-sağ tek yönlü bir gezinti olarak okunur: her çerçevede ya aynı \(l'_s\)'de kal, ya sonrakine geç, ya da (koşullu) bir sonrakini atla.</li>
+    <li><strong>İleri değişken.</strong> \(\alpha_t(s)\): ilk \(t\) çerçevede \(l'\)'nin \(s\). konumunda bitip, \(\mathcal B\) ile \(l'_{1:s}\)'in karşılığı etiket önekini veren yolların olasılık toplamı. Başlangıç: \(\alpha_1(1) = y_1(-)\), \(\alpha_1(2) = y_1(l_1)\), diğerleri 0.</li>
+    <li><strong>Özyineleme.</strong>
+      \[ \alpha_t(s) = y_t(l'_s)\,\big[\alpha_{t-1}(s) + \alpha_{t-1}(s-1) + \mathbb 1[\,l'_s\neq - \ \wedge\ l'_s\neq l'_{s-2}\,]\ \alpha_{t-1}(s-2)\big]. \]
+      İlk iki terim "kal" ve "bir ilerle" geçişleridir. Üçüncü terim \(s-2\)'den \(s\)'e atlar ve aradaki boşu atlamış olur. Bu yalnız \(l'_s\) boş değilse ve \(l'_s \neq l'_{s-2}\) ise geçerlidir: \(l'_s = l'_{s-2}\) olsaydı iki aynı harf bitişir ve \(\mathcal B\) onları tek harfe birleştirirdi (<code>ll</code> \(\to\) "l"); boş olsaydı atlanacak bir harf kalırdı.</li>
+    <li><strong>Sonuç.</strong> \(p(l\mid y) = \alpha_T(S) + \alpha_T(S-1)\) (son boşla ya da son harfle biter). Maliyet \(O(T\cdot S)\).</li>
+    <li><strong>Log uzayı.</strong> Çarpım \(T\) adımda sayısal olarak 0'a yakınsar. \(\ln\alpha_t(s) = \ln y_t(l'_s) + \mathrm{logaddexp}(\cdot,\cdot,\cdot)\), \(\mathrm{logaddexp}(a,b) = \max(a,b) + \ln(1+e^{-|a-b|})\). Olanaksız durumlar \(-\infty\) (kodda \(-10^{30}\)) ile taşınır.</li>
+    <li><strong>Geri değişken ve gradyan.</strong> \(\beta_t(s)\), \(t\) anındaki yayımı içeren geri toplamdır (\(\beta_T(S) = y_T(-)\), \(\beta_T(S-1) = y_T(l_U)\); özyineleme \(\alpha\)'nın aynası). Her \((t,s)\) düğümünden geçen yolların toplamı \(\alpha_t(s)\beta_t(s)/y_t(l'_s)\) olduğundan \(p = \sum_s\alpha_t(s)\beta_t(s)/y_t(l'_s)\) (her \(t\) için). \(p\), \(y_t(k)\)'de doğrusal: \(\partial p/\partial y_t(k) = \dfrac{1}{y_t(k)^2}\sum_{s:\,l'_s = k}\alpha_t(s)\beta_t(s)\). Softmax'ın ardından (\(y = \mathrm{softmax}(u)\), \(\sum_j y_j\,\partial p/\partial y_j = p\)):
+      \[ \frac{\partial(-\ln p)}{\partial u_t(k)} = y_t(k) - \frac{1}{p\,y_t(k)}\sum_{s:\,l'_s = k}\alpha_t(s)\,\beta_t(s). \]
+      Kod bu formülü yazar ve <code>torch.nn.CTCLoss</code> gradyanı ile \(2\times10^{-14}\) farkla uyuşur.</li>
+    <li><strong>Uygunluk koşulu.</strong> En az \(|l| + r\) çerçeve gerekir, \(r\) ardışık eş harf çifti sayısı (aralarına boş girmeli). "ll" için \(T\ge3\), \([1,1,2]\) için \(T\ge4\). Daha kısa \(T\) için \(p = 0\), kayıp \(+\infty\). PyTorch'ta <code>zero_infinity=True</code> bu örnekleri sessizce sıfır kayıp sayar; kısa \(T\)'yi gizler.</li>
+    <li><strong>Eğitim amacı.</strong> CRNN denk. (3): \(O = -\sum\ln p(l_i\mid y_i)\); yalnız görüntü ve dizgi gerekir, harf konumu etiketi gerekmez.</li>
+  </ol>
+
+  <h3>5. CTC kod çözme</h3>
+  <ol class="adim">
+    <li><strong>Açgözlü.</strong> CRNN §2.3.2: \(l^*\approx\mathcal B(\arg\max_\pi p(\pi\mid y))\), yani her çerçevede en olası simge, sonra \(\mathcal B\). Hızlıdır (\(O(T)\)); ama en olası <em>yol</em> en olası <em>etiket</em> değildir, çünkü etiketin olasılığı bütün hizalamaların toplamıdır.</li>
+    <li><strong>Karşı örnek.</strong> \(T = 2\), \(\{-, a\}\), \(y_t = (0{,}6; 0{,}4)\). En olası yol <code>--</code> (0,36), açgözlü çıktı boş dizgi. Ama \(p(\text{"a"}) = p(aa)+p(a-)+p(-a) = 0{,}16 + 0{,}24 + 0{,}24 = 0{,}64\). Doğru cevap "a"dır.</li>
+    <li><strong>Önek ışın araması.</strong> Her önek \(\ell\) için iki olasılık tutulur: boşla biten \(p_b(\ell)\), harfle biten \(p_{nb}(\ell)\). Çerçeve \(t\)'de: boş: \(\ell\) aynı kalır, \(p_b^{\text{yeni}}(\ell) \mathrel{+}= (p_b + p_{nb})\,y_t(-)\); son harfi tekrarla: \(p_{nb}^{\text{yeni}}(\ell) \mathrel{+}= p_{nb}\,y_t(\ell_{-1})\); yeni harf \(c\): \(\ell c\) için \(p_{nb}^{\text{yeni}}(\ell c) \mathrel{+}= (p_b + p_{nb})\,y_t(c)\) ve \(c = \ell_{-1}\) ise yalnız \(p_b\,y_t(c)\) (tekrar için boş şart). Her adımda en iyi \(W\) önek tutulur.</li>
+    <li><strong>Sözlüklü kod çözme.</strong> CRNN §2.3.3: sözlüksüz çıktıya düzenleme uzaklığı \(\delta\) içindeki sözlük kelimeleri BK ağacıyla bulunur; adaylar arasından \(p(l\mid y)\) en büyük olan seçilir. Türkçe için sözlük ek bir risk getirir: kelimeler ekle çekimlenir, sözlük dışı özel adlar (plaka, kişi adı) çıktıyı yanlışa çeker.</li>
+  </ol>
+
+  <h3>6. Dikkat tabanlı tanıyıcılar (kısa)</h3>
+  <ol class="adim">
+    <li><strong>Fark.</strong> CTC tek yönlü hizalama ve çerçeveler arası koşullu bağımsızlık varsayar. Dikkat tabanlı çözücü karakteri özyinelemeli üretir ve her adımda görüntü belirteçlerine dikkat eder: hizalama varsayımı gevşer, ama çözücü zayıf görüntü kanıtında dil modelinin alışkanlığıyla "uydurabilir". TrOCR (2109.10282): görüntü Transformer'ı ve metin Transformer'ı ile uçtan uca tanıma, kelime parçası düzeyinde üretim. Dikkatin ayrıntısı Aşama 7, Ders 0004'tedir; bu derste kodlanmaz.</li>
+  </ol>
+
+  <h3>7. Metrikler: düzenleme uzaklığı, CER, WER</h3>
+  <ol class="adim">
+    <li><strong>Levenshtein.</strong> \(a\) ve \(b\) dizileri için \(D_{i,j}\), \(a_{1:i}\) ile \(b_{1:j}\) arasındaki en az ikame, silme ve ekleme sayısı. Son işleme göre üç durum: \(a_i\) silinir, \(b_j\) eklenir, ya da \(a_i\) ile \(b_j\) eşlenir (ikame ya da eşleşme):
+      \[ D_{i,j} = \min\{\,D_{i-1,j}+1,\ D_{i,j-1}+1,\ D_{i-1,j-1} + \mathbb 1[a_i\ne b_j]\,\}, \quad D_{i,0} = i,\ D_{0,j} = j. \]</li>
+    <li><strong>CER ve WER.</strong> \(\mathrm{CER} = D(\text{ref},\text{hip})/|\text{ref}|\) (karakter düzeyi); WER aynı formül, ama dizi eleman olarak kelime. CER 1'i aşabilir (fazla yazılan harf): referans 19 karakter, fazladan 21 karakter yazılırsa \(21/19 = 1{,}105\). Çok satırlı veride mikro ortalama (toplam işlem / toplam referans uzunluğu) kullanılır; satır CER'lerinin ortalaması kısa satırlara aşırı ağırlık verir.</li>
+  </ol>
+
+  <h3>8. Türkçe tuzakları</h3>
+  <ol class="adim">
+    <li><strong>İ ve ı.</strong> Türkçede iki ayrı çift vardır: \(\texttt{I}\leftrightarrow\texttt{ı}\), \(\texttt{İ}\leftrightarrow\texttt{i}\). Python'un yerel olmayan <code>lower()</code> ve <code>upper()</code> işlevleri \(\texttt{I}\to\texttt{i}\) ve \(\texttt{i}\to\texttt{I}\) yapar. <code>"İ".lower()</code> ise iki kod noktalı bir dizgi döndürür (<code>i</code> + birleşik üst nokta U+0307). Doğru yol: önce \(\texttt{I},\texttt{İ}\) elle değiştirilir, sonra <code>lower()</code>; büyütmede önce \(\texttt{i},\texttt{ı}\) değiştirilir.</li>
+    <li><strong>Normalizasyon.</strong> "ş" tek kod noktası (NFC) ya da "s" + birleşik çengel (NFD) olabilir. Görünüşte aynı iki dizgi arasındaki CER 0,7273 çıkar (kodda 11 ve 15 uzunluk); karşılaştırmadan önce iki taraf da NFC'ye çevrilir.</li>
+    <li><strong>Sözlük.</strong> Tanıyıcının çıkış sözlüğünde bir harf yoksa, o harfi hiçbir zaman çıkaramaz; eğitim ne kadar iyi olursa olsun. Sözlük denetimi eğitimden <em>önce</em> yapılır: hedef dilin harflerinin her biri \(\ell \in L\) mi? Ölçüm Bölüm 7'de.</li>
+  </ol>
+</section>
+
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: DB gradyanı ve ofsetler</h3>
+  <p>\(k = 50\); \(x = P - T_{i,j}\).</p>
+  <ol class="adim">
+    <li><strong>\(x = -0{,}1\) (yanlış bölge, pozitif etiket).</strong> \(f = 1/(1 + e^{5}) = 1/149{,}41 = 0{,}0067\). \(\partial l_+/\partial x = -k(1-f) = -50\cdot0{,}9933 = -49{,}665\). \(k = 1\) için \(f = 0{,}4750\), türev \(-0{,}525\). Büyütme: 94,6 kat.</li>
+    <li><strong>\(x = +0{,}1\) (doğru bölge).</strong> \(f = 0{,}9933\); \(\partial l_+/\partial x = -50\cdot0{,}0067 = -0{,}335\). Doğru tahmine neredeyse hiç gradyan gelmez.</li>
+    <li><strong>Negatif etiket.</strong> \(x = +0{,}1\) iken \(\partial l_-/\partial x = kf = 49{,}665\) (yanlış bölge); \(x = -0{,}1\) iken \(0{,}335\).</li>
+    <li><strong>Ofset.</strong> Dikdörtgen \(200\times40\): \(A = 8000\), \(L = 480\), \(r = 0{,}4\): \(D = 8000\cdot0{,}84/480 = 14{,}0\). Küçülmüş \(172\times12\): \(A' = 2064\), \(L' = 368\). Denklem (10): \(D' = 2064\cdot1{,}5/368 = 8{,}413\). Genişletilmiş alan: \(2064 + 368\cdot8{,}413 + \pi\cdot8{,}413^2 = 2064 + 3096{,}0 + 222{,}4 = 5382{,}4\); özgün alana oranı 0,673. Kod bu sayıları poligon kırpma ile ölçer.</li>
+  </ol>
+
+  <h3>Örnek 2: CTC ileri tablosu, etiket "ab"</h3>
+  <p>Sınıflar: 0 = boş, 1 = a, 2 = b. \(T = 3\) çerçeve, \(y_1 = (0{,}2;\ 0{,}6;\ 0{,}2)\), \(y_2 = (0{,}3;\ 0{,}4;\ 0{,}3)\), \(y_3 = (0{,}1;\ 0{,}3;\ 0{,}6)\). \(l' = (-, a, -, b, -)\), \(S = 5\).</p>
+  <ol class="adim">
+    <li><strong>\(t = 1\).</strong> \(\alpha_1(1) = y_1(-) = 0{,}2\); \(\alpha_1(2) = y_1(a) = 0{,}6\); \(\alpha_1(3..5) = 0\).</li>
+    <li><strong>\(t = 2\).</strong> \(\alpha_2(1) = 0{,}2\cdot0{,}3 = 0{,}06\). \(\alpha_2(2) = (0{,}6 + 0{,}2)\cdot0{,}4 = 0{,}32\). \(\alpha_2(3) = (0 + 0{,}6)\cdot0{,}3 = 0{,}18\). \(\alpha_2(4)\): "kal" 0, "ilerle" \(\alpha_1(3) = 0\), "atla" \(\alpha_1(2) = 0{,}6\) (\(l'_4 = b\ne -\), \(l'_4\ne l'_2 = a\), atlama geçerli): \(0{,}6\cdot y_2(b) = 0{,}6\cdot0{,}3 = 0{,}18\). \(\alpha_2(5) = (\alpha_1(5) + \alpha_1(4))\cdot y_2(-) = 0\).</li>
+    <li><strong>\(t = 3\).</strong> \(\alpha_3(1) = 0{,}06\cdot0{,}1 = 0{,}006\). \(\alpha_3(2) = (0{,}32 + 0{,}06)\cdot0{,}3 = 0{,}114\). \(\alpha_3(3) = (0{,}18 + 0{,}32)\cdot0{,}1 = 0{,}050\). \(\alpha_3(4) = (0{,}18 + 0{,}18 + 0{,}32)\cdot0{,}6 = 0{,}408\). \(\alpha_3(5) = (0 + 0{,}18)\cdot0{,}1 = 0{,}018\).</li>
+    <li><strong>Toplam.</strong> \(p(\text{"ab"}\mid y) = \alpha_3(5) + \alpha_3(4) = 0{,}018 + 0{,}408 = 0{,}426\).</li>
+    <li><strong>Kaba kuvvet.</strong> \(\mathcal B(\pi) = \text{"ab"}\) olan 5 yol: <code>aab</code>, <code>abb</code>, <code>a-b</code>, <code>-ab</code>, <code>ab-</code>. Olasılıklar: <code>aab</code> \(0{,}6\cdot0{,}4\cdot0{,}6 = 0{,}144\); <code>abb</code> \(0{,}6\cdot0{,}3\cdot0{,}6 = 0{,}108\); <code>a-b</code> \(0{,}6\cdot0{,}3\cdot0{,}6 = 0{,}108\); <code>-ab</code> \(0{,}2\cdot0{,}4\cdot0{,}6 = 0{,}048\); <code>ab-</code> \(0{,}6\cdot0{,}3\cdot0{,}1 = 0{,}018\). Toplam \(0{,}144 + 0{,}108 + 0{,}108 + 0{,}048 + 0{,}018 = 0{,}426\). Tablo ile eşit (kod: aynı sayı, 5 yol).</li>
+  </ol>
+
+<figure>
+<svg viewBox="0 0 700 330" role="img" aria-label="CTC ileri ızgarası: etiket ab, T = 3, uzatılmış etiket beş konum">
+<defs><marker id="ok37b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="220" y="22" text-anchor="middle">t = 1</text>
+<text class="kucuk soluk" x="220" y="38" text-anchor="middle">y = (0,2, 0,6, 0,2)</text>
+<text x="380" y="22" text-anchor="middle">t = 2</text>
+<text class="kucuk soluk" x="380" y="38" text-anchor="middle">y = (0,3, 0,4, 0,3)</text>
+<text x="540" y="22" text-anchor="middle">t = 3</text>
+<text class="kucuk soluk" x="540" y="38" text-anchor="middle">y = (0,1, 0,3, 0,6)</text>
+<text class="kucuk" x="40" y="76">s = 1: l′ = −</text>
+<text class="kucuk" x="40" y="131">s = 2: l′ = a</text>
+<text class="kucuk" x="40" y="186">s = 3: l′ = −</text>
+<text class="kucuk" x="40" y="241">s = 4: l′ = b</text>
+<text class="kucuk" x="40" y="296">s = 5: l′ = −</text>
+<path class="ince" d="M241,72 L359,72" marker-end="url(#ok37b)"/>
+<path class="ince" d="M237,84 L363,115" marker-end="url(#ok37b)"/>
+<path class="ince" d="M241,127 L359,127" marker-end="url(#ok37b)"/>
+<path class="ince" d="M237,139 L363,170" marker-end="url(#ok37b)"/>
+<path class="cizgi" style="stroke-dasharray:5 3" d="M235,144 L365,220" marker-end="url(#ok37b)"/>
+<path class="ince" d="M241,182 L359,182" marker-end="url(#ok37b)"/>
+<path class="ince" d="M237,194 L363,225" marker-end="url(#ok37b)"/>
+<path class="ince" d="M241,237 L359,237" marker-end="url(#ok37b)"/>
+<path class="ince" d="M237,249 L363,280" marker-end="url(#ok37b)"/>
+<path class="ince" d="M241,292 L359,292" marker-end="url(#ok37b)"/>
+<path class="ince" d="M401,72 L519,72" marker-end="url(#ok37b)"/>
+<path class="ince" d="M397,84 L523,115" marker-end="url(#ok37b)"/>
+<path class="ince" d="M401,127 L519,127" marker-end="url(#ok37b)"/>
+<path class="ince" d="M397,139 L523,170" marker-end="url(#ok37b)"/>
+<path class="cizgi" style="stroke-dasharray:5 3" d="M395,144 L525,220" marker-end="url(#ok37b)"/>
+<path class="ince" d="M401,182 L519,182" marker-end="url(#ok37b)"/>
+<path class="ince" d="M397,194 L523,225" marker-end="url(#ok37b)"/>
+<path class="ince" d="M401,237 L519,237" marker-end="url(#ok37b)"/>
+<path class="ince" d="M397,249 L523,280" marker-end="url(#ok37b)"/>
+<path class="ince" d="M401,292 L519,292" marker-end="url(#ok37b)"/>
+<circle class="kutu" cx="220" cy="72" r="21"/>
+<text class="kucuk" x="220" y="76" text-anchor="middle">0,2</text>
+<circle class="kutu" cx="220" cy="127" r="21"/>
+<text class="kucuk" x="220" y="131" text-anchor="middle">0,6</text>
+<circle class="kutu" cx="220" cy="182" r="21"/>
+<text class="kucuk soluk" x="220" y="186" text-anchor="middle">0</text>
+<circle class="kutu" cx="220" cy="237" r="21"/>
+<text class="kucuk soluk" x="220" y="241" text-anchor="middle">0</text>
+<circle class="kutu" cx="220" cy="292" r="21"/>
+<text class="kucuk soluk" x="220" y="296" text-anchor="middle">0</text>
+<circle class="kutu" cx="380" cy="72" r="21"/>
+<text class="kucuk" x="380" y="76" text-anchor="middle">0,06</text>
+<circle class="kutu" cx="380" cy="127" r="21"/>
+<text class="kucuk" x="380" y="131" text-anchor="middle">0,32</text>
+<circle class="kutu" cx="380" cy="182" r="21"/>
+<text class="kucuk" x="380" y="186" text-anchor="middle">0,18</text>
+<circle class="kutu" cx="380" cy="237" r="21"/>
+<text class="kucuk" x="380" y="241" text-anchor="middle">0,18</text>
+<circle class="kutu" cx="380" cy="292" r="21"/>
+<text class="kucuk soluk" x="380" y="296" text-anchor="middle">0</text>
+<circle class="kutu" cx="540" cy="72" r="21"/>
+<text class="kucuk" x="540" y="76" text-anchor="middle">0,006</text>
+<circle class="kutu" cx="540" cy="127" r="21"/>
+<text class="kucuk" x="540" y="131" text-anchor="middle">0,114</text>
+<circle class="kutu" cx="540" cy="182" r="21"/>
+<text class="kucuk" x="540" y="186" text-anchor="middle">0,05</text>
+<circle class="zemin3" cx="540" cy="237" r="21"/>
+<text class="kucuk" x="540" y="241" text-anchor="middle">0,408</text>
+<circle class="zemin3" cx="540" cy="292" r="21"/>
+<text class="kucuk" x="540" y="296" text-anchor="middle">0,018</text>
+<text x="590" y="241">0,408</text>
+<text x="590" y="296">+ 0,018</text>
+<text class="kucuk soluk" x="590" y="314">p = 0,426</text>
+</svg>
+<figcaption>Şekil 2. Elle örnek 2: "ab" etiketi için CTC ızgarası (\(T = 3\), \(S = 5\)). Düğümdeki sayı \(\alpha_t(s)\); kesikli ok yalnız \(l'_4 = b\) için geçerli olan atlama geçişidir. Yeşil düğümler \(p = 0{,}408 + 0{,}018 = 0{,}426\) toplamına girer.</figcaption>
+</figure>
+
+  <h3>Örnek 3: açgözlü ve ışın araması</h3>
+  <ol class="adim">
+    <li>\(T = 2\), \(y_t = (0{,}6;\ 0{,}4)\) (boş, a). Açgözlü: her çerçevede boş; \(\mathcal B(\text{--}) = \varepsilon\). Yolun olasılığı 0,36.</li>
+    <li>\(p(\varepsilon) = 0{,}36\). \(p(\text{"a"}) = p(aa) + p(a\text{-}) + p(\text{-}a) = 0{,}16 + 0{,}24 + 0{,}24 = 0{,}64\).</li>
+    <li>Önek araması: \(t = 1\): \(p_b(\varepsilon) = 0{,}6\), \(p_{nb}(a) = 0{,}4\). \(t = 2\): \(\ell = a\) için tekrar \(0{,}4\cdot0{,}4 = 0{,}16\) (\(p_{nb}\)) ve boşla \(0{,}4\cdot0{,}6 = 0{,}24\) (\(p_b\)); \(\varepsilon\) önekinden yeni harf \(0{,}6\cdot0{,}4 = 0{,}24\) (\(p_{nb}\)). Toplam \(0{,}16 + 0{,}24 + 0{,}24 = 0{,}64\). "a" seçilir.</li>
+  </ol>
+
+  <h3>Örnek 4: CER ve WER</h3>
+  <ol class="adim">
+    <li>Referans "kapıyı açık bırakma" (19 karakter, 3 kelime). Hipotez "kapiyi acik birakma": 5 ikame (ı\(\to\)i: "kapıyı" 2, "açık" 1, "bırakma" 1; ç\(\to\)c: "açık" 1). CER \(= 5/19 = 0{,}2632\). Üç kelimenin üçü de yanlış: WER \(= 3/3 = 1{,}0\).</li>
+    <li>Hipotez "kapıyı açık": 8 silme (boşluk ve "bırakma"). CER \(= 8/19 = 0{,}4211\); WER \(= 1/3 = 0{,}3333\).</li>
+    <li>Hipotez 21 karakter fazla yazarsa CER \(= 21/19 = 1{,}1053\).</li>
+  </ol>
+</section>
+
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0037_ocr.py</code>. Çalıştırma (GPU kilidi ve bellek kapısıyla): <code>asama-5\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe asama-5\kod\0037_ocr.py &gt; asama-5\kod\cikti\0037_cikti.txt</code>. Toplam süre 288,7 sn, tepe GPU belleği 1,34 GB, tohum 37. Aşağıdaki çıktı blokları bu dosyadan birebir alındı.</p>
+  <p><strong>Ortam notu.</strong> Kaynak notu PaddleOCR'ı önerir. Ortak ortamda <code>pip install paddlepaddle paddleocr --dry-run</code> NumPy ve OpenCV sürümlerini değiştireceğini gösterdi (NumPy 2.3.5, opencv-contrib 4.10.0.84; kurulu opencv 5.1.0.95). Başka modüller aynı ortamı kullandığından kurulmadı. Yerine <code>rapidocr-onnxruntime</code> 1.4.4 kuruldu: paket PP-OCRv4 tespit (<code>ch_PP-OCRv4_det_infer.onnx</code>), PP-OCRv4 tanıma (<code>ch_PP-OCRv4_rec_infer.onnx</code>) ve yön sınıflandırıcısı (<code>ch_ppocr_mobile_v2.0_cls_infer.onnx</code>) modellerini ONNX Runtime ile çalıştırır. Yani ölçülen şey PP-OCR modelleridir; PaddleOCR'ın Python hattı değil. PP-OCR'ın kendi makalesi bu aşamanın kaynak notunda olmadığından hat ayrıntıları yalnız model dosyalarından ve ölçümden alındı.</p>
+  <p><strong>Fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>db_ikili</code>, <code>db_turev</code>, <code>poligon_ofset</code>, <code>alan_cevre</code>: Bölüm 1-2; denklem (2), (4), (6), (10). Ofset Vatti kırpma (pyclipper), alan ve çevre Shapely ile.</li>
+    <li><code>uzat</code>, <code>ctc_ileri</code>, <code>ctc_geri</code>, <code>ctc_kayip_grad</code>, <code>kaba_kuvvet</code>: Bölüm 4. Log uzayında \(\alpha\), \(\beta\) ve gradyan formülü; kaba kuvvet \(C^T\) yolu sayar.</li>
+    <li><code>acgozlu</code>, <code>isin_arama</code>, <code>en_iyi_etiket_kaba</code>: Bölüm 5. Önek ışın araması ve gerçek en iyi etiket.</li>
+    <li><code>duzenleme</code>, <code>cer</code>, <code>wer</code>, <code>tr_kucuk</code>, <code>tr_buyuk</code>, <code>fold</code>: Bölüm 7-8.</li>
+    <li><code>render</code>, <code>veri_uret</code>, <code>CRNN</code>, <code>egit</code>: sentetik Türkçe satırlar (PIL), CRNN ve CTC eğitimi. <code>rapid_oku</code> RapidOCR çağrısı. <code>etiket_logp</code>, <code>oy_olasilik</code>, <code>oy_cogunluk</code>: plaka oylaması.</li>
+  </ul>
+  <p><strong>Çekirdek kod.</strong> Aşağıdaki bloklar dosyadan birebir alındı.</p>
+
+  <p><strong>1. Tespit: DB ve çokgen ofseti.</strong></p>
+<pre><code>def db_ikili(P, T, k=50.0):
+    """Denklem (2): yaklaşık ikili harita 1 / (1 + exp(-k (P - T)))."""
+    return 1.0 / (1.0 + np.exp(-k * (P - T)))
+
+def db_turev(x, k=50.0):
+    """Denklem (4): dl+/dx = -k f(x) exp(-kx) ve dl-/dx = k f(x); f(x) = sigmoid(kx)."""
+    f = 1.0 / (1.0 + np.exp(-k * x))
+    return -k * f * np.exp(-k * x), k * f
+
+def poligon_ofset(pts, d, olcek=1000):
+    """Vatti kırpma (pyclipper) ile çokgeni d kadar kaydır (d &lt; 0: küçült)."""
+    import pyclipper
+    po = pyclipper.PyclipperOffset()
+    po.AddPath([(int(round(x * olcek)), int(round(y * olcek))) for x, y in pts],
+               pyclipper.JT_ROUND, pyclipper.ET_CLOSEDPOLYGON)
+    out = po.Execute(d * olcek)
+    return [[(x / olcek, y / olcek) for x, y in p] for p in out]
+
+def alan_cevre(pts):
+    from shapely.geometry import Polygon
+    p = Polygon(pts)
+    return p.area, p.length</code></pre>
+<pre class="cikti">=== 1. DBNet: türevlenebilir ikilileştirme ===
+x = P - T; k = 50 (makale); f = sigmoid(kx); dl+/dx = -k(1-f); dl-/dx = k f
+   x      f(k=1)  f(k=50)   dl+/dx(k=1) dl+/dx(k=50)  dl-/dx(k=1) dl-/dx(k=50)
+ -0.30    0.4256   0.0000       -0.5744     -50.0000       0.4256       0.0000
+ -0.10    0.4750   0.0067       -0.5250     -49.6654       0.4750       0.3346
+ -0.02    0.4950   0.2689       -0.5050     -36.5529       0.4950      13.4471
+  0.00    0.5000   0.5000       -0.5000     -25.0000       0.5000      25.0000
+  0.02    0.5050   0.7311       -0.4950     -13.4471       0.5050      36.5529
+  0.10    0.5250   0.9933       -0.4750      -0.3346       0.5250      49.6654
+  0.30    0.5744   1.0000       -0.4256      -0.0000       0.5744      50.0000
+autograd ile fark: dl+ 1.42e-14, dl- 7.11e-15
+yanlış bölgede (x=-0.1) |dl+/dx| = 49.665 (k=1: 0.525); doğru bölgede (x=+0.1) 0.33464
+1B kesit, P &gt;= T (uyarlanır eşik)  : 01110001110 (iki metin ayrı)
+1B kesit, DB &gt; 0.5                 : 01110001110 | DB değerleri: [0.0, 1.0, 1.0, 1.0, 0.076, 0.076, 0.076, 1.0, 1.0, 1.0, 0.0]
+1B kesit, sabit eşik P &gt;= 0.5      : 01111111110 (iki metin birleşir)
+kavisli bant: A = 7657.9, L = 572.5, D = A(1-r^2)/L = 11.236 (r = 0.4)
+küçültülmüş: A' = 1732.6, L' = 482.2, D' = A' r'/L' = 5.390 (r' = 1.5)
+genişletilmiş: A'' = 4422.7; özgün çokgenle IoU = 0.5775
+bu çokgende IoU'yu en büyük yapan r' = 3.25 (IoU 0.9611); r' makalede ampirik sabit, küçültmenin tersi değil
+dikdörtgen 200x40: A = 8000, L = 480, D = 14.000; küçülmüş A' = 2064.0, L' = 368.0 (A - L D + 4 D^2 = 2064.0)
+  D' = 8.413; genişletilmiş alan 5382.3 (A' + L' D' + pi D'^2 = 5382.4); özgün alana oran 0.6728</pre>
+  <p>Yorum. Autograd ile fark \(1{,}4\times10^{-14}\): denk. (4) doğru. 1B kesitte öğrenilmiş eşik iki metni ayırır (<code>01110001110</code>), sabit eşik birleştirir (<code>01111111110</code>). Dikdörtgende \(A - LD + 4D^2 = 2064\) ve ölçülen \(A' = 2064\): ofset çarpıcı biçimde tam. Genişletme formülü \(A' + L'D' + \pi D'^2 = 5382{,}4\) ölçülen 5382,3 ile uyuşur. Kavisli bantta genişletilmiş çokgenin özgün çokgenle IoU'su 0,5775'tir; \(r' = 3{,}25\) iken 0,9611: \(r'\) küçültmenin tersi değil, ayarlanan bir sabittir.</p>
+
+  <p><strong>2. CTC: ileri, geri, gradyan.</strong></p>
+<pre><code>def uzat(etiket):
+    """l -&gt; l' : boş, l1, boş, l2, ..., boş (boş = 0)."""
+    out = [0]
+    for c in etiket:
+        out += [int(c), 0]
+    return out
+
+def lse(a, axis=None):
+    m = np.max(a, axis=axis, keepdims=True)
+    m = np.where(np.isfinite(m), m, 0.0)
+    return (m + np.log(np.sum(np.exp(a - m), axis=axis, keepdims=True))).squeeze() if axis is not None \
+        else float(m.squeeze() + np.log(np.sum(np.exp(a - m))))
+
+def ctc_ileri(logp, etiket):
+    """alpha_t(s) log uzayında; logp (T, C) log-olasılık; blank = 0. Dönüş: logalpha (T, S), log p(l|y)."""
+    T = logp.shape[0]
+    lp = uzat(etiket)
+    S = len(lp)
+    la = np.full((T, S), NEG)
+    la[0, 0] = logp[0, lp[0]]
+    if S &gt; 1:
+        la[0, 1] = logp[0, lp[1]]
+    for t in range(1, T):
+        for s in range(S):
+            a = la[t - 1, s]
+            if s &gt;= 1:
+                a = np.logaddexp(a, la[t - 1, s - 1])
+            if s &gt;= 2 and lp[s] != 0 and lp[s] != lp[s - 2]:
+                a = np.logaddexp(a, la[t - 1, s - 2])
+            la[t, s] = a + logp[t, lp[s]]
+    toplam = la[T - 1, S - 1] if S == 1 else np.logaddexp(la[T - 1, S - 1], la[T - 1, S - 2])
+    return la, float(toplam)
+
+def ctc_geri(logp, etiket):
+    """beta_t(s): t anındaki yayımı içeren geri değişken (Graves 2006 gösterimi)."""
+    T = logp.shape[0]
+    lp = uzat(etiket)
+    S = len(lp)
+    lb = np.full((T, S), NEG)
+    lb[T - 1, S - 1] = logp[T - 1, lp[S - 1]]
+    if S &gt; 1:
+        lb[T - 1, S - 2] = logp[T - 1, lp[S - 2]]
+    for t in range(T - 2, -1, -1):
+        for s in range(S):
+            b = lb[t + 1, s]
+            if s + 1 &lt; S:
+                b = np.logaddexp(b, lb[t + 1, s + 1])
+            if s + 2 &lt; S and lp[s] != 0 and lp[s] != lp[s + 2]:
+                b = np.logaddexp(b, lb[t + 1, s + 2])
+            lb[t, s] = b + logp[t, lp[s]]
+    return lb
+
+def ctc_kayip_grad(logits, etiket):
+    """-log p(l|x) ve logits üzerinden gradyan: y - (1 / (p y)) sum_{s: l'_s = k} alpha beta."""
+    logits = np.asarray(logits, dtype=np.float64)
+    logp = logits - np.array([lse(r) for r in logits])[:, None]
+    la, lpl = ctc_ileri(logp, etiket)
+    lb = ctc_geri(logp, etiket)
+    lp = uzat(etiket)
+    T, C = logp.shape
+    g = np.exp(logp).copy()
+    for k in range(C):
+        idx = [s for s, c in enumerate(lp) if c == k]
+        if idx:
+            sl = np.array([lse(la[t, idx] + lb[t, idx]) for t in range(T)])
+            g[:, k] -= np.exp(sl - lpl - logp[:, k])
+    return -lpl, g
+
+def yol_birlestir(yol):
+    """B: önce tekrarları sil, sonra boşları sil."""
+    cikti, onceki = [], None
+    for c in yol:
+        if c != onceki and c != 0:
+            cikti.append(c)
+        onceki = c
+    return tuple(cikti)
+
+def kaba_kuvvet(logp, etiket):
+    """Denklem (1): B(pi) = l olan bütün yolların olasılık toplamı; C^T yol."""
+    T, C = logp.shape
+    top, sayi = 0.0, 0
+    for yol in itertools.product(range(C), repeat=T):
+        if yol_birlestir(yol) == tuple(etiket):
+            sayi += 1
+            top += math.exp(sum(logp[t, c] for t, c in enumerate(yol)))
+    return math.log(top), sayi</code></pre>
+<pre class="cikti">=== 2. CTC ileri-geri algoritması ===
+elle örnek: etiket 'ab', l' = [-, a, -, b, -], T = 3
+alpha_t(s) (olasılık uzayı), satır t, sütun s:
+[[0.2   0.6   0.    0.    0.   ]
+ [0.06  0.32  0.18  0.18  0.   ]
+ [0.006 0.114 0.05  0.408 0.018]]
+p(l|y) = alpha_3(5) + alpha_3(4) = 0.4260; kaba kuvvet: 0.4260 (5 yol)
+T=5 C=3 l=[1, 2]: ileri -1.1209637971  kaba kuvvet -1.1209637971  yol sayısı 35  fark 2.2e-16
+T=5 C=3 l=[1, 1]: ileri -4.7082135081  kaba kuvvet -4.7082135081  yol sayısı 15  fark 0.0e+00
+T=6 C=3 l=[2, 1, 2]: ileri -3.0181802737  kaba kuvvet -3.0181802737  yol sayısı 84  fark 4.4e-16
+T=4 C=4 l=[3, 1, 3]: ileri -4.2521263826  kaba kuvvet -4.2521263826  yol sayısı 7  fark 8.9e-16
+torch.nn.CTCLoss ile 6 durum: en büyük kayıp farkı 2.13e-14, en büyük gradyan farkı 2.09e-14
+T=4 (etiket [1,1,2] için en az gereken), log p = -7.4371: tek yol 1 0 1 2
+T=3, etiket [1,1,2] (en az 4 gerekir): log p = -1.000e+30 (yaklaşık -inf); torch (sıfır sonsuzluk kapalı): inf</pre>
+  <p>Yorum. Elle örnek tablosu (Bölüm "Elle örnek", Örnek 2) birebir çıkar: \(\alpha_3 = (0{,}006;\ 0{,}114;\ 0{,}05;\ 0{,}408;\ 0{,}018)\), \(p = 0{,}426\). Kaba kuvvet ile fark \(\le 8{,}9\times10^{-16}\); <code>torch.nn.CTCLoss</code> (float64, <code>blank=0</code>, <code>reduction="sum"</code>) ile 6 durumda (tekrarlı etiket \([1,1,2,3,3]\), \([2,2,2]\), \(T=20\), \(C=30\) dahil) kayıp farkı \(2{,}1\times10^{-14}\), logit gradyanı farkı \(2{,}1\times10^{-14}\). Sığmayan durumda (\(T = 3\), etiket \([1,1,2]\)) bizim log olasılık \(-10^{30}\) (yani \(\approx-\infty\)), PyTorch <code>inf</code> kayıp verir.</p>
+
+  <p><strong>3. Kod çözme.</strong></p>
+<pre><code>def acgozlu(logp):
+    """Her t için argmax, sonra B."""
+    return yol_birlestir(np.argmax(logp, axis=1).tolist())
+
+def isin_arama(logp, genislik=10):
+    """Önek ışın araması (log uzayı): her önek için (boşla biten, boşsuz biten) log olasılıkları."""
+    T, C = logp.shape
+    huzme = {(): (0.0, NEG)}
+    for t in range(T):
+        yeni = {}
+
+        def ekle(pre, pb, pnb):
+            ob, onb = yeni.get(pre, (NEG, NEG))
+            yeni[pre] = (np.logaddexp(ob, pb), np.logaddexp(onb, pnb))
+
+        for pre, (pb, pnb) in huzme.items():
+            top = np.logaddexp(pb, pnb)
+            ekle(pre, top + logp[t, 0], NEG)                      # boş: önek değişmez
+            if pre:
+                ekle(pre, NEG, pnb + logp[t, pre[-1]])            # son harf tekrarı: önek değişmez
+            for c in range(1, C):
+                p = logp[t, c]
+                if pre and pre[-1] == c:
+                    ekle(pre + (c,), NEG, pb + p)                 # tekrar ancak boştan sonra yeni harf
+                else:
+                    ekle(pre + (c,), NEG, top + p)
+        huzme = dict(sorted(yeni.items(), key=lambda kv: -np.logaddexp(*kv[1]))[:genislik])
+    en = max(huzme.items(), key=lambda kv: np.logaddexp(*kv[1]))
+    return en[0], float(np.logaddexp(*en[1]))
+
+def en_iyi_etiket_kaba(logp):
+    """Her etiket dizisinin toplam olasılığı (C^T yol); gerçek en iyi etiket."""
+    T, C = logp.shape
+    d = {}
+    for yol in itertools.product(range(C), repeat=T):
+        l = yol_birlestir(yol)
+        d[l] = d.get(l, 0.0) + math.exp(sum(logp[t, c] for t, c in enumerate(yol)))
+    return max(d.items(), key=lambda kv: kv[1])</code></pre>
+<pre class="cikti">=== 3. CTC kod çözme: açgözlü ve ışın araması ===
+T=2, {boş, a}: y_t = (0.6, 0.4)
+açgözlü: () (yol olasılığı 0.36); p('') = 0.36; p('a') = 0.16 + 0.24 + 0.24 = 0.64
+ışın araması (genişlik 4): (1,), p = 0.64
+rastgele T=7, C=4, 300 deneme: gerçek en iyi etiketten ayrılan: açgözlü 218, ışın(genişlik 16) 26, ışın(genişlik 1) 189</pre>
+  <p>Yorum. Rastgele (düşük güvenli, \(\sigma=0{,}8\) logit) \(T = 7\), \(C = 4\) durumunda açgözlü 300'ün 218'inde gerçek en iyi etiketten ayrılır; genişlik 16 ışın 26'da; genişlik 1 ışın 189'da (tek önek tutsa bile boşla biten ve boşsuz biten olasılıkları toplar, bu yüzden açgözlüden iyidir). Bu oran gerçek modelde çok daha düşüktür: eğitilmiş CRNN'de açgözlü ve genişlik 8 ışın aynı CER'i verdi (Bölüm 6): çıktılar keskin olduğunda toplam ve en olası yol aynı etikete gider.</p>
+
+  <p><strong>4. Düzenleme uzaklığı, CER, WER, Türkçe tuzakları.</strong></p>
+<pre><code>def duzenleme(a, b):
+    """Levenshtein uzaklığı (ikame, silme, ekleme maliyeti 1); a, b dizgi ya da liste."""
+    D = np.zeros((len(a) + 1, len(b) + 1), dtype=np.int64)
+    D[:, 0] = np.arange(len(a) + 1)
+    D[0, :] = np.arange(len(b) + 1)
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            D[i, j] = min(D[i - 1, j] + 1, D[i, j - 1] + 1, D[i - 1, j - 1] + (a[i - 1] != b[j - 1]))
+    return int(D[-1, -1])
+
+def cer(ref, hip):
+    return duzenleme(ref, hip) / max(len(ref), 1)
+
+def wer(ref, hip):
+    r, h = ref.split(), hip.split()
+    return duzenleme(r, h) / max(len(r), 1)
+
+def tr_kucuk(s):
+    return s.replace("I", "ı").replace("İ", "i").lower()
+
+def tr_buyuk(s):
+    return s.replace("i", "İ").replace("ı", "I").upper()
+
+def fold(s):
+    """Türkçe harfleri ASCII karşılığına katlar (sözlükte olmayan harflerin en iyi durumu)."""
+    tablo = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+    return s.translate(tablo)</code></pre>
+<pre class="cikti">=== 4. Düzenleme uzaklığı, CER, WER; Türkçe tuzakları ===
+özyinelemeli tanımla uyum: 300/300; kitten -&gt; sitting = 3
+CER 0.2632  WER 1.0000  | kapiyi acik birakma
+CER 0.0000  WER 0.0000  | kapıyı açık bırakma
+CER 0.4211  WER 0.3333  | kapıyı açık
+CER 1.1053  WER 1.0000  | kapıyı açık bırakma lütfen tekrar tekrar
+Büyük-küçük harf:
+  ISPARTA: lower() = 'isparta' (7 kod noktası), tr_kucuk = 'ısparta'; upper() = 'ISPARTA', tr_buyuk = 'ISPARTA'
+  İSTANBUL: lower() = 'i̇stanbul' (9 kod noktası), tr_kucuk = 'istanbul'; upper() = 'İSTANBUL', tr_buyuk = 'İSTANBUL'
+  ışık: lower() = 'ışık' (4 kod noktası), tr_kucuk = 'ışık'; upper() = 'IŞIK', tr_buyuk = 'IŞIK'
+  iğne: lower() = 'iğne' (4 kod noktası), tr_kucuk = 'iğne'; upper() = 'IĞNE', tr_buyuk = 'İĞNE'
+  CER(tr_kucuk, lower) = 0.2308 (3 işlem / 13); CER(lower, tr_kucuk) ters yönde: 0.2143
+  NFC uzunluk 11, NFD uzunluk 15; görünüşte aynı: CER(NFC, NFD) = 0.7273; normalize sonrası 0.0000
+  katla (ç ğ ı ö ş ü -&gt; c g i o s u): 'cagri suphe ISTANBUL'; CER(özgün, katlanmış) = 0.4545</pre>
+  <p>Yorum. Özyinelemeli tanımla 300 rastgele çiftte tam uyum. <code>"IŞIK İSTANBUL".lower()</code> ile Türkçe doğru küçültme arasında 3 işlem vardır (iki \(\texttt{I}\to\texttt{i}\) ikamesi ve <code>İ</code>'nin birleşik nokta eki): 3/13 = 0,2308. NFC/NFD farkı 11 ve 15 uzunlukta CER 0,7273 üretir.</p>
+
+  <p><strong>5. PP-OCR sözlüğü.</strong></p>
+<pre class="cikti">=== 5. PP-OCR sözlüğü ve Türkçe harf denetimi ===
+rapidocr-onnxruntime 1.4.4; modeller: ['ch_PP-OCRv4_det_infer.onnx', 'ch_PP-OCRv4_rec_infer.onnx', 'ch_ppocr_mobile_v2.0_cls_infer.onnx']
+tanıyıcı çıktı şekli: ['p2o.DynamicDimension.2', 'p2o.DynamicDimension.3', 6625] -&gt; sözlük 6623 simge + boş + boşluk = 6625
+Türkçe harf sözlükte mi: Ç:YOK Ö:YOK Ü:var ç:YOK ö:YOK ü:var Ğ:YOK ğ:YOK İ:YOK ı:YOK Ş:YOK ş:YOK
+ASCII Latin harf (A-Z a-z) sözlükte: 52/52</pre>
+  <p>Yorum. Tanıyıcının çıktısı 6625 boyutludur: 6623 sözlük simgesi, bir boş ve bir boşluk. Sözlükte <code>ü</code> ve <code>Ü</code> vardır; <code>ç ğ ı İ ö ş</code> ve büyük karşılıkları <code>Ç Ğ Ö Ş</code> yoktur. 52 ASCII Latin harfinin hepsi vardır.</p>
+
+  <p><strong>6. Kendi CRNN + CTC tanıyıcımız ve RapidOCR.</strong> Eğitim verisi PIL ile sentetik üretilir: 24 000 satır, 9 yazı tipi, 21-25 punto, kelime listesi A (87 kelime; her satırda 1-3 kelime) + rastgele karakter dizileri + plaka biçimi, ardından rastgele bulanıklık ve gürültü (güç \(\le 1{,}0\)). Test: kelime listesi B (55 kelime, A ile kesişmez), küçük harf, Başlık ve BÜYÜK harf (<code>tr_buyuk</code> ile), 60 satır; eğitimde olmayan Tahoma ve Verdana ile bir de eğitimde olan yazı tipleriyle.</p>
+<pre><code>class CRNN(nn.Module):
+    """CNN (yükseklik 32 -&gt; 1) + çift yönlü LSTM + doğrusal; T = W / 4 (CRNN, Şekil 1)."""
+
+    def __init__(self, c, gizli=128):
+        super().__init__()
+
+        def blok(i, o):
+            return [nn.Conv2d(i, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True)]
+
+        self.cnn = nn.Sequential(*blok(1, 64), nn.MaxPool2d(2, 2), *blok(64, 128), nn.MaxPool2d(2, 2),
+                                 *blok(128, 256), *blok(256, 256), nn.MaxPool2d((2, 1), (2, 1)),
+                                 *blok(256, 256), nn.MaxPool2d((4, 1), (4, 1)))
+        self.rnn = nn.LSTM(256, gizli, num_layers=2, bidirectional=True, batch_first=True)
+        self.cikis = nn.Linear(2 * gizli, c)
+
+    def forward(self, x):
+        f = self.cnn(x).squeeze(2).transpose(1, 2)        # (B, T, 256)
+        f, _ = self.rnn(f)
+        return self.cikis(f)                               # (B, T, C) logit
+
+def egit(adim=3500, tohum=37):
+    torch.manual_seed(tohum)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    Xtr, Ytr = veri_uret(24000, SOZ_A, FONT_EGITIM, tohum, guc=1.0)
+    model = CRNN(C_SAYI).to(DEV)
+    n_par = sum(p.numel() for p in model.parameters())
+    print(f"CRNN parametre: {n_par:,}; eğitim {len(Xtr)} satır, yazı tipleri: {len(FONT_EGITIM)}; T = {320 // 4}; sınıf sayısı {C_SAYI}")
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-2)
+    sch = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=2e-3, total_steps=adim, pct_start=0.15)
+    rng = np.random.default_rng(tohum)
+    Xg = torch.tensor(Xtr, device=DEV)
+    ctc = nn.CTCLoss(blank=0, zero_infinity=True)
+    for adim_i in range(adim):
+        model.train()
+        idx = rng.integers(0, len(Xtr), 64)
+        x = Xg[idx].float().unsqueeze(1) / 255.0
+        x = x + torch.randn_like(x) * 0.03 * float(rng.random())
+        hedef = [[A2I[c] for c in Ytr[i]] for i in idx]
+        flat = torch.tensor([c for h in hedef for c in h], dtype=torch.long)
+        uz = torch.tensor([len(h) for h in hedef], dtype=torch.long)
+        lg = model((x - 0.5) / 0.5)
+        lp = F.log_softmax(lg, dim=2).transpose(0, 1).cpu()      # CPU'da CTC: belirlenimci geri geçiş
+        kayip = ctc(lp, flat, torch.full((64,), lg.shape[1], dtype=torch.long), uz)
+        opt.zero_grad(set_to_none=True)
+        kayip.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        opt.step()
+        sch.step()
+        if adim_i % 500 == 0 or adim_i == adim - 1:
+            print(f"  adım {adim_i:4d}  CTC kayıp {kayip.item():.4f}")
+    return model</code></pre>
+<pre class="cikti">=== 6a. CRNN eğitimi ===
+CRNN parametre: 2,360,844; eğitim 24000 satır, yazı tipleri: 9; T = 80; sınıf sayısı 76
+  adım    0  CTC kayıp 33.9504
+  adım  500  CTC kayıp 0.2227
+  adım 1000  CTC kayıp 0.0234
+  adım 1500  CTC kayıp 0.0070
+  adım 2000  CTC kayıp 0.0053
+  adım 2500  CTC kayıp 0.0030
+  adım 3000  CTC kayıp 0.0039
+  adım 3499  CTC kayıp 0.0012</pre>
+<pre class="cikti">=== 6. Kendi CRNN + CTC tanıyıcımız ve RapidOCR (PP-OCRv4): CER ===
+[görülmemiş yazı tipi (tahoma, verdana)] 60 satır, 532 karakter
+  CRNN açgözlü   CER 0.0075  satır doğruluğu 0.933
+  CRNN ışın(8)   CER 0.0075  satır doğruluğu 0.933
+  RapidOCR       CER 0.1974  satır doğruluğu 0.267
+  RapidOCR, ASCII'ye katlanmış referansla CER 0.0733 (sözlük tavanı)
+  referansta Türkçe harf (ç ğ ı İ ö ş ü ve büyükleri): 79 adet
+  WER: CRNN 0.0417  RapidOCR 0.5917
+[görülen yazı tipi (arial, calibri, times)] 60 satır, 523 karakter
+  CRNN açgözlü   CER 0.0000  satır doğruluğu 1.000
+  CRNN ışın(8)   CER 0.0000  satır doğruluğu 1.000
+  RapidOCR       CER 0.2084  satır doğruluğu 0.367
+  RapidOCR, ASCII'ye katlanmış referansla CER 0.0956 (sözlük tavanı)
+  referansta Türkçe harf (ç ğ ı İ ö ş ü ve büyükleri): 85 adet
+  WER: CRNN 0.0000  RapidOCR 0.5417
+örnek satırlar (referans | CRNN | RapidOCR):
+  'ÇORAP GÖMLEK' | 'ÇORAP GÖMLEK' | 'CORAP GOMLEK'
+  'Buz' | 'Buz' | 'Buz'
+  'yolcu durak' | 'yolcu durak' | 'yolcu durak'
+  'Durak' | 'Durak' | 'Durak'
+  'Mağaza' | 'Mağaza' | 'Magaza'
+  'Gömlek' | 'Gömlek' | 'Gomlek'
+RapidOCR eşit uzunlukta satırlarda Türkçe harf dönüşümleri (en sık): [(('ı', 'i'), 13), (('Ç', 'C'), 6), (('ö', 'o'), 6), (('ç', 'c'), 6), (('Ğ', 'G'), 5), (('Ş', 'S'), 5), (('ü', 'u'), 5), (('Ö', 'O'), 4)]</pre>
+  <p>Yorum. (1) RapidOCR'ın ASCII'ye katlanmış referansla CER'i 0,0733: Türkçe harf farkı silinse bile yüzde 7'lik bir hata kalır; kalanın nedenini (tespit kaçakları, boşluk kararları, harf karışmaları) ayrıştırmadık. (2) Ham CER 0,1974 ile katlanmış 0,0733 arasındaki 0,124'lük fark doğrudan sözlük ve Türkçe harf dağılımıdır. En sık dönüşümler: ı\(\to\)i (13), Ç\(\to\)C, ö\(\to\)o, ç\(\to\)c (6'şar), Ğ\(\to\)G, Ş\(\to\)S (5'er). (3) CRNN görülmemiş yazı tipinde CER 0,0075 (satır doğruluğu 0,933), görülen yazı tipinde 0,0000. Bu bir <em>aynı üretecin içinde</em> ölçümdür; gerçek sahne ölçülmedi. Karşılaştırma mimari üstünlüğü değil, dağılım ve sözlük farkını gösterir: RapidOCR çok dilli genel bir modeldir. (4) Açgözlü ve ışın (8) aynı sonucu verdi.</p>
+
+  <p><strong>7. Yön sınıflandırıcısı.</strong> 30 tek kelimelik satır 180 derece döndürüldü. (Çok kelimeli döndürülmüş satırda okuma sırası da ters döner; sıra farkı CER'e karışmasın diye tek kelime kullanıldı.)</p>
+<pre class="cikti">=== 7. Yön sınıflandırıcısı (180 derece dönmüş, tek kelimelik satırlar) ===
+  dönmüş satırlar, sınıflandırıcı açık : CER 0.1635  ASCII-katlı CER 0.0314
+  dönmüş satırlar, sınıflandırıcı kapalı: CER 0.9497  ASCII-katlı CER 0.9497</pre>
+  <p>Yorum. Sınıflandırıcı kapalıyken tanıyıcı baş aşağı şeridi okuyamaz (CER 0,9497); açıkken CER 0,1635 ve katlanmış referansta 0,0314. Yani yön sınıflandırıcısı küçük ve ucuzdur, kaldırılırsa baş aşağı metin tamamen kaybolur.</p>
+
+  <p><strong>8. Plaka senaryosu.</strong> Biçim: il kodu (01-81), 1-3 harf, 2-4 rakam (örnek: <code>34 ABC 1234</code>). Her plaka için aynı görüntüden 5 kare üretilir: rastgele \(\pm2\) derece dönme, bulanıklık ve gürültü (güç 0,8). CRNN tek kare okur; oylama iki yoldan yapılır: çoğunluk (en sık görülen dizgi) ve olasılık (adayların her karedeki CTC log olasılıklarının toplamı).</p>
+<pre><code>def etiket_logp(lp, s):
+    """log p(s | y) = -CTC kayıp (torch)."""
+    hedef = torch.tensor([[A2I[c] for c in s]])
+    return -F.ctc_loss(torch.tensor(lp).unsqueeze(1), hedef, torch.tensor([lp.shape[0]]),
+                       torch.tensor([len(s)]), blank=0, reduction="sum", zero_infinity=False).item()
+
+def oy_olasilik(lp, kareler):
+    """Aday dizgiler: karelerin açgözlü okumaları; skor: sum_f log p(aday | kare f) (CTC ileri)."""
+    oku = ["".join(ALFABE[i] for i in acgozlu(lp[f])) for f in kareler]
+    aday = list(dict.fromkeys(oku))
+    skor = [sum(etiket_logp(lp[f], a) if a else -1e9 for f in kareler) for a in aday]
+    return aday[int(np.argmax(skor))]
+
+def oy_cogunluk(lp, kareler):
+    oku = ["".join(ALFABE[i] for i in acgozlu(lp[f])) for f in kareler]
+    sayac = {}
+    for o in oku:
+        sayac[o] = sayac.get(o, 0) + 1
+    return max(sayac.items(), key=lambda kv: (kv[1], -oku.index(kv[0])))[0]</code></pre>
+<pre class="cikti">=== 8. Plaka senaryosu: kareler arası oylama ===
+150 plaka x 5 kare; bozulma gücü 0.8; kare başına rastgele ±2 derece dönme
+  tek kare (750 okuma)  satır doğruluğu 0.863  CER 0.0215
+  çoğunluk oyu (5 kare)  satır doğruluğu 0.960  CER 0.0052
+  olasılık oyu (5 kare)  satır doğruluğu 0.987  CER 0.0015
+  olasılık oyu, ilk 1 kare: satır doğruluğu 0.833
+  olasılık oyu, ilk 2 kare: satır doğruluğu 0.940
+  olasılık oyu, ilk 3 kare: satır doğruluğu 0.980
+  olasılık oyu, ilk 5 kare: satır doğruluğu 0.987</pre>
+  <p>Yorum. Tek kare satır doğruluğu 0,863 (CER 0,0215). Beş kareyle çoğunluk 0,960, olasılık oyu 0,987 (CER 0,0015). Olasılık oyu çoğunluktan iyidir çünkü eşit sayıda oy alan adaylar arasında karelerin güvenini kullanır; kare sayısı arttıkça kazanç doygunlaşır (ilk 3 kare 0,980, ilk 5 kare 0,987). Bu ölçüm sentetik plakadır; gerçek kamera hareket bulanıklığı, farklı plaka yazı tipleri ve izin kopması içermez.</p>
+
+  <p><strong>9. Şekiller.</strong></p>
+  <img src="../kod/cikti/0037_db.png" alt="DB ikilileştirmesi ve türevi, kavisli metin çokgeni: özgün, küçültülmüş ve genişletilmiş" style="max-width:100%;height:auto">
+  <p>Şekil 3. Sol: DB ikilileştirmesi \(k = 1\) ve \(k = 50\) ile sert eşik. Orta: \(\partial l_+/\partial x\) ve \(\partial l_-/\partial x\). Sağ: kavisli metin çokgeni (siyah), küçültülmüş (mavi, \(r = 0{,}4\)) ve genişletilmiş (yeşil, \(r' = 1{,}5\)) hâli.</p>
+  <img src="../kod/cikti/0037_ctc_cikti.png" alt="Bir satır görüntüsü ve CRNN'in çerçeve başına CTC olasılıkları" style="max-width:100%;height:auto">
+  <p>Şekil 4. Bir test satırı ve CRNN çıktısı: her renk bir harfin çerçeve olasılığıdır. Olasılık her harf için bir ya da iki çerçevede tepe yapar, çerçevelerin çoğunda boş baskındır (CTC'nin tipik sivri çıktısı; metin bitince 40. çerçeveden sonra yalnız boş). Açgözlü çıktı, boş olmayan tepelerin sırayla birleşimidir. Renkler döngüsel olduğundan R ile boş aynı maviyi paylaşır.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Tanıyıcı sözlüğünü denetlemeden modeli seçmek</span>Belirti: Türkçe satırlarda ç, ğ, ı, ö, ş yerine c, g, i, o, s çıkar; doğru modelle ilgisiz görünür. Neden: PP-OCRv4 çok dilli tanıyıcının sözlüğünde bu harfler yok (kod bölüm 5); model onları üretemez. Ölçüm: CER 0,1974, katlanmış referansla 0,0733. Düzeltme: eğitimden ya da seçimden önce hedef alfabenin her harfini sözlükte ara; yoksa Latin ya da Türkçe sözlüklü bir model kullan ya da ince ayar yap. Dikkat: ü sözlükte var, ama yine de 5 kez <code>u</code> okundu; sözlükte var olmak yeterli değildir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Türkçe metni <code>lower()</code> ve <code>upper()</code> ile normalleştirmek</span>Belirti: CER ya da WER, model doğru okuduğu hâlde sıfırdan farklı. Neden: <code>"I".lower()</code> = <code>i</code> (Türkçe: ı), <code>"İ".lower()</code> iki kod noktası, <code>"iğne".upper()</code> = IĞNE (Türkçe: İĞNE). Ölçüm: CER(<code>tr_kucuk</code>, <code>lower</code>) = 0,2308. Düzeltme: önce \(\texttt{I},\texttt{İ},\texttt{i},\texttt{ı}\) elle eşle, sonra <code>lower()</code>/<code>upper()</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Unicode biçimini (NFC/NFD) yok saymak</span>Belirti: iki aynı görünen dizgi arasında büyük CER. Neden: "ş" tek kod noktası ya da "s" + birleşik çengel olabilir; "çağrı şüphe" NFC 11, NFD 15 uzunluktadır. Ölçüm: CER 0,7273. Düzeltme: referans ve hipotezi karşılaştırmadan önce <code>unicodedata.normalize("NFC", ...)</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: CTC'de çerçeve sayısını ve <code>zero_infinity</code>'yi gözden kaçırmak</span>Belirti: kayıp <code>inf</code> ya da <code>zero_infinity=True</code> ile kayıp "iyi" görünür ama doğruluk yükselmez. Neden: etiket \(|l|\) ve ardışık eş harf çifti sayısı \(r\) için \(T < |l| + r\) iken hiçbir yol \(l\)'yi vermez, \(p = 0\). Örnek: \([1,1,2]\) için \(T = 3\) yetmez (\(T\ge4\)). <code>zero_infinity=True</code> bu örnekleri sessizce atar. Düzeltme: \(T = W/4\) çerçevenin en uzun etikete yettiğini önce say; kaç örneğin <code>inf</code> verdiğini günlükle. Ayrıca boş simgesi indeksi (<code>blank=0</code>) etiket indekslerinden ayrı olmalı: etiketi 0'dan başlatma.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Açgözlü çıktıyı "en iyi etiket" saymak</span>Belirti: belirsiz bölgelerde boş ya da kısa dizgi. Neden: en olası yol, en olası etiket değildir. Örnek: \(y = (0{,}6; 0{,}4)\) iki çerçevede: açgözlü boş (0,36), doğru "a" (0,64). Ölçüm: 300 düşük güvenli durumun 218'inde ayrılık; ışın (16) ile 26. Düzeltme: belirsiz modelde ışın araması; keskin modelde fark azdır (bu derste CRNN'de CER eşit), ama ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Genişletme oranını küçültmenin tersi sanmak</span>Belirti: kutular metnin kenarında kırpılır ya da komşu satıra taşar. Neden: \(r' = 1{,}5\) ve \(r = 0{,}4\) birbirinin tersi değildir. Ölçüm: kavisli bantta \(r' = 1{,}5\) ile IoU 0,5775; en iyi \(r' = 3{,}25\) ile 0,9611; dikdörtgende genişletilmiş alan özgün alanın 0,6728'i. Düzeltme: <code>unclip_ratio</code> gibi parametreyi kendi doğrulama kümende tara.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Tek kare okumayla plaka kararı vermek</span>Belirti: aynı plakanın kareleri farklı dizgiler verir; sistem ardışık alarm üretir. Ölçüm: tek kare 0,863, beş kare çoğunluk 0,960, olasılık oyu 0,987. Düzeltme: iz başına kareleri topla; adayı CTC olasılıklarının toplamıyla seç; eşit uzunluk ve biçim denetimi (il kodu 01-81) ekle. Bu derste gerçek plaka verisi yok.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Yön sınıflandırıcısını atmak ya da döndürülmüş satırda okuma sırasını unutmak</span>Belirti: baş aşağı etiketlerde boş ya da anlamsız çıktı. Ölçüm: sınıflandırıcı kapalı CER 0,9497, açık 0,1635. 180 derece dönmüş satırda ayrıca kelime sırası da tersine döner; çok kelimeli satırı soldan sağa sıralayan bir betik CER'i yapay biçimde şişirir (bu yüzden deney tek kelimeyle yapıldı). Düzeltme: 90 ve 270 derece için ayrı sınıf ya da belge yönü tespiti; satırları sınıflandırıcı sonrası yeniden sırala.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 9: Sentetik başarıyı gerçek sahneye taşımak</span>Belirti: "CRNN CER 0,0075, RapidOCR 0,1974; CRNN 26 kat iyi". Neden: CRNN test satırlarını üreten aynı üretecin yazı tipi ailesinde eğitildi, RapidOCR çok dilli genel model; test yazı tipleri farklı olsa da arka plan, perspektif, lens bulanıklığı, JPEG ve dil modeli etkisi yok. Düzeltme: gerçek kamera karelerinden etiketli doğrulama kümesi kur; sentetik veriyi eğitimde destek olarak kullan, ölçümde değil.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. DB'de \(k = 50\) ve \(x = P - T_{i,j} = -0{,}1\) iken pozitif etiketli bir piksel için \(|\partial l_+/\partial x|\) nedir?</p>
+    <button>0,335</button>
+    <button>5,0</button>
+    <button>49,67</button>
+    <button>Tam olarak 50 (\(=k\))</button>
+    <p class="aciklama">Doğru: \(\partial l_+/\partial x = -k(1-f)\), \(f = 1/(1+e^{5}) = 0{,}0067\); \(50\cdot0{,}9933 = 49{,}67\) (kod: 49,665). 0,335 \(x = +0{,}1\) (doğru bölge) değeridir. \(k\) yalnız \(f\to0\) sınırında tam olarak ulaşılır; \(k = 1\) için 0,525 çıkar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. "elli" etiketini CTC ile eğitirken bir örnek en az kaç çerçeve gerektirir?</p>
+    <button>4: etiketteki harf sayısı</button>
+    <button>5: harf sayısı artı "ll" için araya girmesi gereken boş</button>
+    <button>6: her harf için bir boş</button>
+    <button>8: iki kat harf sayısı</button>
+    <p class="aciklama">Doğru: \(T\ge|l| + r\), \(r\) ardışık eş harf çifti sayısıdır. "elli": \(|l| = 4\), "ll" bir çift: 5; yol <code>e l - l i</code>. Boş olmadan <code>ll</code> \(\mathcal B\) ile tek "l" olur. Altı ve sekiz yeterli olsa da en az değildir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Etiket "aa" için \(l' = (-, a, -, a, -)\). \(\alpha_t(4)\) özyinelemesinde \(\alpha_{t-1}(2)\)'den atlama terimi neden yoktur?</p>
+    <button>\(l'_2\) bir boştur</button>
+    <button>\(l'_4\) bir boştur</button>
+    <button>\(\alpha_{t-1}(2)\) her zaman sıfırdır</button>
+    <button>\(l'_4 = l'_2\): atlarsak iki "a" bitişir ve \(\mathcal B\) onları tek "a" yapar</button>
+    <p class="aciklama">Doğru: atlama koşulu \(l'_s\ne-\) ve \(l'_s\ne l'_{s-2}\). Burada \(l'_4 = l'_2 = a\); aradaki boşu atlarsak <code>aa</code> olur ve \(\mathcal B\) tekrarı siler. Bu yüzden "aa" en az \(T = 3\) ister. \(l'_2\) ve \(l'_4\) boş değil, \(a\) harfleridir; \(\alpha_{t-1}(2)\) genel olarak sıfır değildir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. İki çerçeve ve \(\{-, a\}\) için her çerçevede \(y = (0{,}6; 0{,}4)\). \(p(\text{"a"}\mid y)\) kaçtır?</p>
+    <button>0,36</button>
+    <button>0,40</button>
+    <button>0,64</button>
+    <button>0,76</button>
+    <p class="aciklama">Doğru: \(\mathcal B(\pi) = a\) olan yollar: <code>aa</code> (0,16), <code>a-</code> (0,24), <code>-a</code> (0,24); toplam 0,64. 0,36 boş dizginin olasılığıdır (<code>--</code>); açgözlü onu seçer. 0,40 tek çerçevenin "a" olasılığıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. <code>"IŞIK İSTANBUL".lower()</code> ile Türkçe doğru küçültme (<code>tr_kucuk</code>) arasındaki CER kaçtır (13 karakterlik referans)?</p>
+    <button>0,1538 (2/13)</button>
+    <button>0,2308 (3/13)</button>
+    <button>0,3077 (4/13)</button>
+    <button>0: iki dizgi aynı görünür</button>
+    <p class="aciklama">Doğru: iki \(\texttt{I}\to\texttt{i}\) ikamesi (yerine \(\texttt{ı}\) olmalıydı) ve <code>İ</code>'nin <code>i</code> + birleşik nokta (iki kod noktası) üretmesi nedeniyle bir ek: 3 işlem, \(3/13 = 0{,}2308\) (kod bölüm 4). Görünüş aynı olsa da kod noktaları farklıdır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>DB gradyanı.</strong> \(k = 50\) ve \(k = 10\) için \(x = -0{,}04\) noktasında \(f\), \(\partial l_+/\partial x\) ve \(\partial l_-/\partial x\) değerlerini bul. Hangi \(k\) yanlış bölgede daha güçlü gradyan verir ve bunun bedeli ne olur?
+      <details><summary>Cevap</summary>
+      <p>\(k = 50\): \(f = 1/(1 + e^{2}) = 0{,}1192\); \(\partial l_+/\partial x = -50\cdot0{,}8808 = -44{,}04\); \(\partial l_-/\partial x = 50\cdot0{,}1192 = 5{,}96\). \(k = 10\): \(f = 1/(1+e^{0{,}4}) = 0{,}4013\); \(\partial l_+/\partial x = -10\cdot0{,}5987 = -5{,}99\); \(\partial l_-/\partial x = 4{,}01\). \(k\) büyüdükçe yanlış bölgedeki gradyan büyür (44,0 ve 6,0); ama geçiş bandı daralır, yani \(|x|\) küçükken (\(P\approx T\)) gradyan birden sönmeye başlar ve eğitim keskin kararlara kilitlenir. Makale \(k = 50\) seçmiştir.</p>
+<pre><code>import math
+for k in (50, 10):
+    f = 1 / (1 + math.exp(-k * -0.04))
+    print(k, round(f, 4), round(-k * (1 - f), 2), round(k * f, 2))   # 50 0.1192 -44.04 5.96 / 10 0.4013 -5.99 4.01</code></pre></details></li>
+    <li><strong>CTC elle.</strong> \(\{-, a\}\) ve her çerçevede \(y = (0{,}5; 0{,}5)\), \(T = 3\). \(p(\text{"aa"})\) ve \(p(\text{"a"})\) kaçtır? İleri tablosu ile ve yol sayarak bul.
+      <details><summary>Cevap</summary>
+      <p>"aa" için tek yol <code>a-a</code>: \(0{,}5^3 = 0{,}125\). "a" için \(\mathcal B(\pi) = a\) olan yollar: tek bir bitişik "a" öbeği; öbek uzunluğu 3 (1 yol), 2 (2 yol: <code>aa-</code>, <code>-aa</code>), 1 (3 yol): toplam 6 yol, \(6\cdot0{,}125 = 0{,}75\). İleri tablosu aynı sonucu verir; \(T = 3\) "aa" için asgari uzunluktur: tek yol.</p>
+<pre><code>import itertools
+def B(p):
+    out, prev = [], None
+    for c in p:
+        if c != prev and c != 0:
+            out.append(c)
+        prev = c
+    return tuple(out)
+for et in ((1, 1), (1,)):
+    print(et, sum(0.5 ** 3 for p in itertools.product((0, 1), repeat=3) if B(p) == et))   # (1, 1) 0.125 / (1,) 0.75</code></pre></details></li>
+    <li><strong>CER ve WER.</strong> Referans "şehir köprüsü", hipotez "sehir kopru". Düzenleme uzaklığını, CER'i ve WER'i bul. Doğru yazılmış "şehir köprüsü"yü kendisinin NFD biçimiyle normalize etmeden karşılaştırırsan CER kaç çıkar?
+      <details><summary>Cevap</summary>
+      <p>Referans 13 karakter: ş\(\to\)s (1), ö\(\to\)o (1), ü\(\to\)u (1), sondaki "sü" silinir (2): 5 işlem; CER \(= 5/13 = 0{,}3846\). İki kelimenin ikisi de yanlış: WER \(= 1{,}0\). NFD biçimde ş = s + birleşik çengel, ö = o + birleşik nokta, ü = u + birleşik nokta: 4 birleşik harf (ş, ö, ü, ü) her biri bir ikame ve bir ekleme ister, düzenleme uzaklığı 8, CER \(8/13 = 0{,}6154\) (NFD uzunluk 17). Metin aynıdır: iki tarafı da NFC'ye çevir.</p>
+<pre><code>import unicodedata
+def d(a, b):
+    D = [[i + j if i * j == 0 else 0 for j in range(len(b) + 1)] for i in range(len(a) + 1)]
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            D[i][j] = min(D[i-1][j] + 1, D[i][j-1] + 1, D[i-1][j-1] + (a[i-1] != b[j-1]))
+    return D[-1][-1]
+print(d("şehir köprüsü", "sehir kopru"), d("şehir köprüsü", unicodedata.normalize("NFD", "şehir köprüsü")))   # 5 8</code></pre></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "OCR'ın Türkçe sorunu modelde değil, sözlükte". Üç şekil: (1) PP-OCRv4 sözlüğünde olan ve olmayan Türkçe harfler; (2) ham CER 0,1974, katlanmış CER 0,0733 ve kendi CRNN'imiz 0,0075; (3) CTC ızgarası (Şekil 2) ile \(T\ge|l|+r\) kuralı.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1911.08947">Liao ve ark. 2020 — Real-time Scene Text Detection with Differentiable Binarization</a> (arXiv 1911.08947). §3 yöntem: yaklaşık basamak denk. (2), kayıp türevleri denk. (3)-(4), uyarlanır eşik, etiket üretimi denk. (6), kayıp denk. (7)-(9), çıkarım ve genişletme denk. (10).</li>
+    <li><a href="https://arxiv.org/abs/1507.05717">Shi ve ark. 2015 — An End-to-End Trainable Neural Network for Image-based Sequence Recognition and Its Application to Scene Text Recognition</a> (arXiv 1507.05717). §2.1 öznitelik dizisi çıkarma, §2.2 dizi etiketleme (çift yönlü LSTM), §2.3 çeviri katmanı: CTC olasılığı denk. (1), sözlüksüz ve sözlüklü çözme (denk. (2)), §2.4 eğitim denk. (3).</li>
+    <li><a href="https://arxiv.org/abs/2109.10282">Li ve ark. 2021 — TrOCR: Transformer-based Optical Character Recognition with Pre-trained Models</a> (arXiv 2109.10282). Özet: görüntü Transformer'ı ve metin Transformer'ı ile uçtan uca tanıma (Bölüm 6'da yalnız anıldı; kodlanmadı).</li>
+    <li>Paketler ve veri (kurulu sürümler): <code>rapidocr-onnxruntime</code> 1.4.4 ve içindeki PP-OCRv4 ONNX modelleri (<code>onnxruntime</code> 1.32.0), <code>pyclipper</code> 1.4.0 ve <code>shapely</code> 2.2.0 (Vatti ofseti, alan, çevre), PyTorch (<code>torch.nn.CTCLoss</code>), PIL (sentetik satırlar; Windows yazı tipleri). Bu ders için gerçek görüntü indirilmedi; bütün satırlar kodla üretildi.</li>
+    <li>Adla anılan, bu aşamaya indirilmeyen çalışmalar: CTC'nin özgün makalesi (Graves ve ark. 2006; denk. ve ileri-geri değişkenler Bölüm 4'te dersin kendi türetmesidir), PP-OCR (Du ve ark.), PaddleOCR, LSTM (Hochreiter ve Schmidhuber 1997; unutma kapısı Gers ve ark. 2000; kapı denklemleri ders kitabı metni <code>d2l</code> bölüm 12.1.2, denk. 12.5-12.6), BK ağacı, kavisli metin düzeltmesi (TPS tabanlı). Sayfa ve denklem numarası verilmedi.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 37, şu adımı anlamadım". Bölüm 4'teki ileri özyinelemesini ve atlama koşulunu kâğıtta "aa" ve "ab" etiketleri için bir kez kendin çiz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0036-poz-tahmini-vitpose-rtmpose.html">← Poz tahmini: ViTPose ve RTMPose</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0038-tek-gozle-derinlik.html">Tek gözle derinlik: Depth Anything →</a>
+</nav>
+
+</main>
+</body>
+</html>

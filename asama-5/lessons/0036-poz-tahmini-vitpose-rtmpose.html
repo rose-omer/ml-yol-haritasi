@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 36 — Poz tahmini: ViTPose ve RTMPose</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0035-video-anlama-videomae-vjepa2.html">← Video anlama: VideoMAE ve V-JEPA 2</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0037-ocr-metin-tespiti-tanima.html">OCR: metin tespiti ve tanıma →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 9 · Ders 36 / 41</p>
+  <h1>Poz tahmini: ViTPose ve RTMPose</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> COCO'nun 17 anahtar noktasını ve yukarıdan aşağı ile aşağıdan yukarı yaklaşımın maliyet farkını açıklarsın; Gauss ısı haritası hedefini kurar, argmax nicemleme hatasının \(\sqrt{1/12}\) ısı pikseli olduğunu türetir ve çeyrek kaydırma, log-parabol ile DARK (2B Taylor) alt piksel kod çözmeyi sıfırdan yazarak hatayı 0,41'den 0'a indirdiğini gösterirsin; Gauss standart sapmasının gürültü altındaki ödünleşimini ve yuvarlanmış merkezli hedefin kalıcı hatasını ölçersin; koordinat regresyonunu ve SimCC'yi (eksen başına sınıflandırma, sıcaklıklı yumuşak etiket, \(\sigma_{\text{etkin}}=\sigma\sqrt{\tau}\)) türetip üç başlığı aynı gövdede karşılaştırırsın; OKS'i ve anahtar nokta AP'sini sıfırdan yazıp pycocotools ile farkın \(10^{-16}\) olduğunu doğrularsın; ViTPose'un düz ViT gövdesini, basit çözücüsünü, parametre ve FLOP sayımını kurar, kendi UDP kırpma ve kod çözmemizi HF ile karşılaştırırsın; RTMPose-m'in ONNX grafiğinde SimCC başlığını ve GAU'yu bulur, gerçek zamanlı tasarım kararlarını (atlamalı tespit, OKS-NMS, One Euro) ölçersin; yatay çevirmede sol-sağ kanal değişiminin unutulmasının OKS'i 0,92'den 0,31'e düşürdüğünü görür, videoda kare başına gecikmeyi, titreşimi ve gövde açısı kuralıyla düşme ön süzgecini kendi videonda ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: <a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a> (ViT blok FLOP'u), <a href="0012-maskeli-otokodlayici-mae.html">Ders 0012</a> (MAE ön eğitimi), <a href="0014-tespit-degerlendirme-iou-nms-map.html">Ders 0014</a> (IoU, NMS, AP) ve <a href="../../asama-3/lessons/0022-veri-artirma.html">Aşama 3, Ders 0022</a> (veri artırma). Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0008-oz-dikkat-ve-vit.html">Ders 0008</a>): 192 jetonlu, \(D = 768\) genişlikli bir ViT bloğunun FLOP'u nedir ve karesel terim payı kaçtır?</summary>
+  <p>\(24nD^2 + 4n^2D\) (2 × MAC sayımı). \(24\cdot192\cdot768^2 = 2{,}718\) GFLOP, \(4\cdot192^2\cdot768 = 0{,}113\) GFLOP. Toplam 2,831 GFLOP; karesel pay 0,040. Poz için jeton sayısı küçüktür (kırpma 256×192, yama 16), bu yüzden dikkat maliyeti ihmal edilebilir (Bölüm 6).</p></details>
+  <details><summary>Soru 2 (<a href="0014-tespit-degerlendirme-iou-nms-map.html">Ders 0014</a>): Tespitte AP nasıl hesaplanır ve IoU neyi ölçer? Poz için IoU'nun karşılığı ne olmalı?</summary>
+  <p>Tespitleri skora göre sırala, her tespiti IoU eşiğiyle eşle, kesinlik-duyarlık eğrisinin altındaki alanı al; eşikler 0,50-0,95. IoU iki kutunun örtüşmesini ölçer. Anahtar noktalar için kutu örtüşmesi anlamsızdır: iki iskelet arasındaki benzerlik anahtar nokta uzaklıklarından kurulur. Bu benzerlik OKS'tir (Bölüm 5); AP'nin geri kalanı aynıdır.</p></details>
+  <details><summary>Soru 3 (<a href="../../asama-3/lessons/0022-veri-artirma.html">Aşama 3, Ders 0022</a>): Sınıflandırmada yatay çevirme neden bedavadır? Poz tahmininde neden bedava değildir?</summary>
+  <p>Sınıflandırmada etiket çevirmeye göre değişmezdir. Poz tahmininde etiket konumdur ve <em>sol</em> ve <em>sağ</em> kavramı vardır: çevrilmiş resimde sol bilek, resmin öbür yanına gider ve sağ bilek olur. Çevirme artırması ya da çevirme testi koordinatı yansıtmanın yanında 8 çift anahtar noktanın etiketini de değiştirmelidir (Bölüm 9). Bu, Ders 0022'ye eklenen bir ayrıntıdır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <ul>
+    <li><strong>İskelet, piksellerden daha az veridir.</strong> 17 nokta × 2 koordinat = 34 sayı. Bu sayılarla düşme, kavga, ergonomi, el kol hareketiyle işlem gibi olaylar kurallarla ya da küçük bir zaman modeliyle tanınır; ham videoya (Ders 0035) göre hem hafif hem açıklanabilirdir.</li>
+    <li><strong>Gecikme bütçesi.</strong> Güvenlik kamerası kişi sayısı değişen sahnedir. Yukarıdan aşağı yaklaşımda maliyet \(\propto\) kişi sayısıdır; kişi başına 8-12 ms ile 6 kişili kare 50 ms'dir (Bölüm 8). Model seçimi bu doğrusal ölçeğe göre yapılır.</li>
+    <li><strong>Küçük bir nicemleme ayrıntısı doğruluğu belirler.</strong> Isı haritası 64×48'dir; bir ısı pikseli girdide yaklaşık 4,06 piksel eder. Alt piksel kod çözme olmadan hata tabanı eksen başına 1,17 pikseldir. Modeller arasındaki bir AP farkı çoğu zaman kod çözme ayrıntısından gelir.</li>
+    <li><strong>Titreşim ve çevirme tuzakları üretim hatalarıdır.</strong> Kareler arası titreşim kuralları (düşme, sayım) bozar. Çevirme testinde sol-sağ değişimi unutmak OKS'i 0,92'den 0,31'e düşürür (Bölüm 9, ölçüldü).</li>
+  </ul>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Görev.</strong> Bir kişi için 17 anahtar nokta bul: burun, 2 göz, 2 kulak, 2 omuz, 2 dirsek, 2 bilek, 2 kalça, 2 diz, 2 ayak bileği (COCO sırası). Her nokta \((x, y, v)\); \(v\) görünürlük (0: etiketsiz, 1: görünmez ama etiketli, 2: görünür).</p>
+  <p><strong>İki yaklaşım.</strong> Yukarıdan aşağı (top-down): önce kişi tespiti (kutu), sonra her kutuyu sabit boyuta kırpıp tek kişilik poz ağından geçir. Maliyet kişi sayısıyla doğrusal artar; kutu kalitesine bağımlıdır; ama ağ tek ölçeğe ve tek kişiye uzmanlaşır, doğruluğu yüksektir. Aşağıdan yukarı (bottom-up): bütün resimdeki bütün noktaları bul, sonra noktaları kişilere grupla. Maliyet kişi sayısına neredeyse bağlı değildir; gruplama adımı ve küçük ölçek zordur. Bu ders ikinci yaklaşımı kavramsal anar (kaynak notunda makalesi yok); koda ve ölçüme yukarıdan aşağı girer. ViTPose ve RTMPose ikisi de yukarıdan aşağıdır.</p>
+  <p><strong>Üç gösterim.</strong> Aynı noktayı üç yolla gösterebilirsin:</p>
+  <ul>
+    <li><em>Isı haritası:</em> her anahtar nokta için bir \(64\times48\) harita; tepe noktanın yeri. Uzamsal yapıyı korur; evrişimlerle uyumludur; bedeli: büyük çıktı ve nicemleme.</li>
+    <li><em>Koordinat regresyonu:</em> ağ doğrudan \((x, y)\) söyler. Çıktı küçüktür ve nicemleme yoktur; ama uzamsal önyargı yoktur, tam bağlı katman gerekir, genelleme zayıftır.</li>
+    <li><em>SimCC:</em> \(x\) ekseni ve \(y\) ekseni ayrı birer sınıflandırma problemi: ekseni \(k\)-kat ince kutulara böl, hangi kutuda olduğunu seç. Isı haritasının uzamsal sezgisini (yumuşak Gauss etiket) regresyonun küçük çıktısıyla birleştirir.</li>
+  </ul>
+  <p><strong>İki model.</strong> ViTPose: düz bir ViT'i MAE ile önceden eğit, üstüne bir tek evrişimlik "basit çözücü" ekle, ısı haritası al. Güç: ölçek ve ön eğitim. RTMPose: küçük bir evrişimli gövde (CSPNeXt), SimCC başlığı ve tek bir kapılı dikkat birimi (GAU); gücü: CPU'da gerçek zamanlı.</p>
+
+<figure>
+<svg viewBox="0 0 700 330" role="img" aria-label="Yukarıdan aşağı poz hattı ve üç anahtar nokta gösterimi">
+<defs><marker id="ok36a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="20" y="22">Yukarıdan aşağı hat</text>
+<rect class="zemin1" x="20" y="34" width="86" height="44"/><text class="kucuk" x="63" y="53" text-anchor="middle">kare</text><text class="kucuk soluk" x="63" y="68" text-anchor="middle">H×W×3</text>
+<path class="cizgi" d="M108,56 L138,56" marker-end="url(#ok36a)"/>
+<rect class="kutu" x="140" y="34" width="96" height="44"/><text class="kucuk" x="188" y="53" text-anchor="middle">kişi tespiti</text><text class="kucuk soluk" x="188" y="68" text-anchor="middle">N kutu</text>
+<path class="cizgi" d="M238,56 L268,56" marker-end="url(#ok36a)"/>
+<rect class="kutu" x="270" y="34" width="110" height="44"/><text class="kucuk" x="325" y="53" text-anchor="middle">kırpma 256×192</text><text class="kucuk soluk" x="325" y="68" text-anchor="middle">kutu × 1,25 dolgu</text>
+<path class="cizgi" d="M382,56 L412,56" marker-end="url(#ok36a)"/>
+<rect class="zemin3" x="414" y="34" width="110" height="44"/><text class="kucuk" x="469" y="53" text-anchor="middle">poz ağı (N kez)</text><text class="kucuk soluk" x="469" y="68" text-anchor="middle">ViTPose / RTMPose</text>
+<path class="cizgi" d="M526,56 L556,56" marker-end="url(#ok36a)"/>
+<rect class="kutu" x="558" y="34" width="122" height="44"/><text class="kucuk" x="619" y="53" text-anchor="middle">kod çözme + ters</text><text class="kucuk soluk" x="619" y="68" text-anchor="middle">17×(x, y, skor)</text>
+<text class="kucuk soluk" x="20" y="104">maliyet ≈ tespit + N × poz; N kişi → doğrusal</text>
+
+<text x="20" y="140">Üç gösterim (bir anahtar nokta)</text>
+<rect class="kutu" x="20" y="152" width="200" height="130"/>
+<text class="kucuk" x="120" y="170" text-anchor="middle">ısı haritası 64×48</text>
+<rect class="zemin3" x="104" y="200" width="16" height="16"/><rect class="zemin3" x="120" y="200" width="16" height="16"/><rect class="zemin3" x="104" y="216" width="16" height="16"/><rect class="zemin3" x="120" y="216" width="16" height="16"/>
+<circle class="d2" cx="124" cy="212" r="3"/>
+<text class="kucuk" x="120" y="256" text-anchor="middle">argmax → tam piksel</text>
+<text class="kucuk soluk" x="120" y="272" text-anchor="middle">52 224 değer (17 nokta)</text>
+<rect class="kutu" x="250" y="152" width="200" height="130"/>
+<text class="kucuk" x="350" y="170" text-anchor="middle">koordinat regresyonu</text>
+<rect class="zemin1" x="300" y="196" width="100" height="26"/><text class="kucuk" x="350" y="213" text-anchor="middle">Linear → (x, y)</text>
+<text class="kucuk" x="350" y="250" text-anchor="middle">34 sayı, nicemleme yok</text>
+<text class="kucuk soluk" x="350" y="268" text-anchor="middle">uzamsal önyargı yok</text>
+<rect class="kutu" x="480" y="152" width="200" height="130"/>
+<text class="kucuk" x="580" y="170" text-anchor="middle">SimCC (k = 2)</text>
+<rect class="zemin1" x="500" y="190" width="160" height="22"/><text class="kucuk" x="580" y="205" text-anchor="middle">x: 384 sınıf (kutu 0,5 px)</text>
+<rect class="zemin1" x="500" y="218" width="160" height="22"/><text class="kucuk" x="580" y="233" text-anchor="middle">y: 512 sınıf</text>
+<text class="kucuk" x="580" y="258" text-anchor="middle">17 × 896 = 15 232 değer</text>
+<text class="kucuk soluk" x="580" y="274" text-anchor="middle">nicemleme 0,14 px</text>
+<text class="kucuk soluk" x="20" y="310">sayılar 256×192 girdi ve COCO 17 noktası için; Bölüm 2-3 ve kod bölüm 2 çıktısı</text>
+</svg>
+<figcaption>Şekil 1. Yukarıdan aşağı hat ve üç anahtar nokta gösterimi. Isı haritası uzamsal yapıyı korur ama tam piksel konumuna kilitlenir; regresyon küçüktür ama uzamsal önyargısızdır; SimCC iki ekseni ince kutulara böler.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Kişi kırpması \(I \in \mathbb{R}^{H\times W\times3}\), \(H = 256\), \(W = 192\). Anahtar nokta \(j\) için gerçek konum \(\mathbf p_j = (x_j, y_j)\) kırpma pikselinde. Isı haritası \(\mathbf K \in \mathbb{R}^{N_k\times H_m\times W_m}\), \(N_k = 17\), \(H_m\times W_m = 64\times48\). OKS ölçeği \(s^2\) kişi alanı; \(k_i = 2\sigma_i\) COCO sabitleri.</p>
+
+  <h3>1. Gauss hedef ve argmax nicemleme hatası</h3>
+  <ol class="adim">
+    <li><strong>Hedef.</strong> Gerçek konum ısı koordinatında \(\boldsymbol\mu = (\mu_x, \mu_y)\) (ondalık). Hedef \(G(x, y) = \exp\!\big(-\frac{(x-\mu_x)^2 + (y-\mu_y)^2}{2\sigma^2}\big)\), \(\sigma = 2\) ısı pikseli (ViTPose çıktısında ölçülen \(\sigma\): medyan 2,122, kod bölüm 5). Kayıp: \(\mathrm{MSE}(\hat{\mathbf K}, G)\); ViTPose damıtma kaybı denk. (4) de ısı haritaları arasında MSE'dir (§3.4). \(\sigma = 2\) mmpose varsayılanıdır ve kaynak metinde yazmaz; ölçümle doğrulanır.</li>
+    <li><strong>Argmax.</strong> Tepe \((\hat x, \hat y) = \arg\max G\) ızgara noktasıdır (tam sayı). Gerçek \(\mu\) ondalıktır. Hata her eksende \(\mu - \mathrm{round}(\mu)\sim U[-\tfrac12, \tfrac12]\).</li>
+    <li><strong>RMS.</strong> \(\mathbb{E}[e^2] = \int_{-1/2}^{1/2}u^2\,du = \tfrac1{12}\). Eksen başına RMS \(= 1/\sqrt{12} = 0{,}2887\) ısı pikseli; 2B: \(\sqrt{2/12} = 0{,}4082\). Kod: 0,4097. Girdi pikselinde: UDP adımı \((W-1)/(W_m-1) = 191/47 = 4{,}0638\) ile çarp: eksen başına 1,173 px.</li>
+    <li><strong>Bu bir tavandır.</strong> Model ne kadar iyi olursa olsun, ısı haritasından argmax ile okunan konum \(\pm\tfrac12\) ısı piksellik adım hatası taşır. Çözünürlüğü 4 katına çıkarmak (256×192 ısı haritası) çıktıyı 16 katlar: 835 584 değer.</li>
+  </ol>
+
+  <h3>2. Alt piksel kod çözme</h3>
+  <ol class="adim">
+    <li><strong>Çeyrek kaydırma.</strong> Tepenin yanındaki iki komşudan büyük olana doğru \(0{,}25\) piksel kaydır: \(\hat x \leftarrow \hat x + 0{,}25\,\mathrm{sign}(h_{+} - h_{-})\). Sezgiseldir; hata gürültüsüzde 0,2025'e düşer (4 katı değil, yarısı).</li>
+    <li><strong>Gauss'un logu parabol.</strong> \(\ln G = -\frac{(x-\mu)^2}{2\sigma^2}\) \(x\)'te ikinci derece polinomdur. Tepe \(m\) ve komşular \(m\pm1\) için, \(\mu = m + \delta\): \(\ln h_{-} = -\frac{(1+\delta)^2}{2\sigma^2}\), \(\ln h_0 = -\frac{\delta^2}{2\sigma^2}\), \(\ln h_{+} = -\frac{(1-\delta)^2}{2\sigma^2}\).</li>
+    <li><strong>Farklar.</strong> \(\ln h_- - \ln h_+ = -\frac{4\delta}{2\sigma^2}\); \(\ln h_- - 2\ln h_0 + \ln h_+ = -\frac{2}{2\sigma^2} = -\frac1{\sigma^2}\).</li>
+    <li><strong>Kayma.</strong> Oranı al: \(\delta = \dfrac{\ln h_- - \ln h_+}{2(\ln h_- - 2\ln h_0 + \ln h_+)}\). Gauss için <em>tam</em> sonuçtur (kod: 2B RMS 0,0000). İkinci fark ayrıca \(\sigma\)'yı ölçer: \(\sigma^2 = -1/(\ln h_- - 2\ln h_0 + \ln h_+)\).</li>
+    <li><strong>DARK (2B Taylor).</strong> \(L = \ln h\) için tepe civarında \(L(\mathbf m + \mathbf d) \approx L + \mathbf g^\top\mathbf d + \tfrac12\mathbf d^\top H\mathbf d\); gradyan sıfır: \(\mathbf d = -H^{-1}\mathbf g\). \(\mathbf g\) ve \(H\) merkezî farklarla (\(g_x = \tfrac12(L_{x+1} - L_{x-1})\), \(H_{xx} = L_{x+1} - 2L_x + L_{x-1}\), çapraz terim dört köşeden). İzotropik Gauss'ta \(\mathbf g = (\boldsymbol\mu - \mathbf m)/\sigma^2\), \(H = -I/\sigma^2\) ve \(\mathbf d = \boldsymbol\mu - \mathbf m\): tam. HF ViTPose son işlemi budur; öncesinde ısı haritasını \(\sigma_b = 0{,}8\) ile bulanıklaştırır ve \([0{,}001, 50]\) aralığına kırpar (HF kaynak kodu).</li>
+    <li><strong>Gürültüde.</strong> \(H^{-1}\) gürültülü eğriliği tersler; eğrilik sıfıra yakınsa kayma patlar. Kod bölüm 1 tablosunda bulanıklaştırmasız DARK 2B RMS: \(\sigma = 0{,}7\) için 5,789; \(\sigma = 2\) için 1,483 (birkaç aşırı sapma RMS'i taşır). Bulanık DARK: 0,062 ve 0,111. Bu yüzden bulanıklaştırma DARK'ın parçasıdır.</li>
+  </ol>
+
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="Tek boyutlu ısı haritasında argmax, çeyrek kaydırma ve log-parabol kayması">
+<path class="eksen" d="M50,220 L610,220"/>
+<rect class="kutu" x="108.0" y="207.9" width="44" height="12.1"/>
+<text class="kucuk" x="130.0" y="238" text-anchor="middle">x = 1</text>
+<text class="kucuk" x="130,0" y="202,9" text-anchor="middle">0,0710</text>
+<rect class="zemin3" x="228.0" y="147.0" width="44" height="73.0"/>
+<text class="kucuk" x="250.0" y="238" text-anchor="middle">x = 2</text>
+<text class="kucuk" x="250,0" y="142,0" text-anchor="middle">0,4296</text>
+<rect class="zemin3" x="348.0" y="57.5" width="44" height="162.5"/>
+<text class="kucuk" x="370.0" y="238" text-anchor="middle">x = 3</text>
+<text class="kucuk" x="370,0" y="52,5" text-anchor="middle">0,9560</text>
+<rect class="zemin3" x="468.0" y="86.9" width="44" height="133.1"/>
+<text class="kucuk" x="490.0" y="238" text-anchor="middle">x = 4</text>
+<text class="kucuk" x="490,0" y="81,9" text-anchor="middle">0,7827</text>
+<rect class="kutu" x="588.0" y="179.9" width="44" height="40.1"/>
+<text class="kucuk" x="610.0" y="238" text-anchor="middle">x = 5</text>
+<text class="kucuk" x="610,0" y="174,9" text-anchor="middle">0,2357</text>
+<polyline class="s1" points="70.0,216.6 82.0,215.6 94.0,214.2 106.0,212.5 118.0,210.5 130.0,207.9 142.0,204.9 154.0,201.3 166.0,197.0 178.0,192.0 190.0,186.4 202.0,179.9 214.0,172.7 226.0,164.8 238.0,156.2 250.0,147.0 262.0,137.3 274.0,127.2 286.0,116.9 298.0,106.6 310.0,96.6 322.0,86.9 334.0,78.0 346.0,70.0 358.0,63.1 370.0,57.5 382.0,53.4 394.0,50.8 406.0,50.0 418.0,50.8 430.0,53.4 442.0,57.5 454.0,63.1 466.0,70.0 478.0,78.0 490.0,86.9 502.0,96.6 514.0,106.6 526.0,116.9 538.0,127.2 550.0,137.3 562.0,147.0 574.0,156.2 586.0,164.8 598.0,172.7 610.0,179.9"/>
+<line class="s2" x1="406.0" y1="30" x2="406.0" y2="220" stroke-dasharray="4 3"/>
+<text class="kucuk" x="412.0" y="42">gerçek μ = 3,3 (= log-parabol)</text>
+<line class="s3" x1="370.0" y1="60" x2="370.0" y2="220" stroke-dasharray="2 3"/>
+<text class="kucuk" x="364.0" y="74" text-anchor="end">argmax = 3 (hata 0,3)</text>
+<line class="ince" x1="400.0" y1="85" x2="400.0" y2="220"/>
+<text class="kucuk" x="394.0" y="98" text-anchor="end">çeyrek = 3,25</text>
+<text class="kucuk soluk" x="50" y="268">çubuk: örneklenen h(x); mavi eğri: sürekli Gauss (σ = 1); ln h parabolünün tepesi gerçek μ'dür.</text>
+<text class="kucuk soluk" x="50" y="286">Üç komşu nokta (yeşil) üç bilinmeyeni (μ, σ, genlik) belirler.</text>
+</svg>
+<figcaption>Şekil 2. Elle örnek 1: 1B ısı haritası. Argmax tam piksele kilitlenir (hata 0,3); çeyrek kaydırma 0,05 hata bırakır; log-parabol tam konumu verir.</figcaption>
+</figure>
+
+  <h3>3. Standart sapma seçimi ve yuvarlanmış hedef</h3>
+  <ol class="adim">
+    <li><strong>Küçük \(\sigma\):</strong> tepe keskin, komşular küçük; gürültüde log \(\ln h\) aşırı değişir. <strong>Büyük \(\sigma\):</strong> tepe yassı; aynı gürültü argmax'ı daha çok oynatır. Kod: \(N(0;\,0{,}05)\) gürültü altında argmax RMS \(\sigma = 0{,}7\)'de 0,414, \(\sigma = 4\)'te 0,925; bulanık DARK 0,062'den 0,392'ye çıkar.</li>
+    <li><strong>Yuvarlanmış merkezli hedef.</strong> Hedefi \(\mathrm{round}(\boldsymbol\mu)\) merkezli kurarsan (kolay uygulama), modeli mükemmel eğitsen bile kod çözme tam sayıyı verir: 2B RMS 0,4060 (kuram 0,4082). Çözüm: hedefi <em>ondalık</em> merkezle kur.</li>
+    <li><strong>Koordinat eşlemesi (UDP).</strong> Klasik \(x_{\text{giriş}} = 4x_{\text{ısı}}\) ile UDP \(x_{\text{giriş}} = x_{\text{ısı}}(W-1)/(W_m-1)\) sağ kenarda 3,00 px ayrılır. UDP, kırpmanın iki ucunu ısı haritasının iki ucuna bağlar; çevirme ve yeniden boyutlandırma ile tutarlıdır (ViTPose son işlemde UDP kullanır, §4.1; HF kodu aynı eşlemeyi uygular).</li>
+  </ol>
+
+  <h3>4. Koordinat regresyonu ve SimCC</h3>
+  <ol class="adim">
+    <li><strong>Regresyon.</strong> \(\hat{\mathbf p} = f_\theta(I)\in\mathbb{R}^{2N_k}\), kayıp \(L_1\). Tam bağlı katman uzamsal komşuluğu yok sayar; parametre \(\propto\) öznitelik haritasının boyutu (kod bölüm 3: 2,12 M, ısı haritası başlığı için 18,8 K toplam).</li>
+    <li><strong>SimCC kutuları.</strong> Her eksen \(k\) kat ince bölünür: \(n_x = kW\), \(n_y = kH\) kutu; \(k = 2\) için 384 ve 512 (RTMPose Şekil 2, Tablo 1: \(512+384\)). Gerçek kutu \(r_t = k\,x\).</li>
+    <li><strong>Yumuşak etiket.</strong> Bir-sıcak yerine, \(\phi(r_t, r_i) = \exp\!\big(-\frac{(r_t - r_i)^2}{2\sigma^2}\big)\) (denk. (4)) ve \(y_i = \dfrac{e^{\phi(r_t, r_i)/\tau}}{\sum_k e^{\phi(r_t, r_k)/\tau}}\) (denk. (3), (5), SORD'dan). \(\tau = 0{,}1\) hem çıktı logitlerine hem etikete uygulanır (RTMPose §3.4; \(1/\tau = 5\): 73,1; \(10\): 73,3 AP, Tablo 3; \(1/\tau = 1\): kararsız).</li>
+    <li><strong>\(\sigma\) kuralı.</strong> \(\sigma = \sqrt{W_S/16}\) (denk. (6)): \(W_S = 384\) için 4,899; \(512\) için 5,657 kutu (kod bölüm 2).</li>
+    <li><strong>Etkin genişlik.</strong> Tepe civarında \(d = r_i - r_t\) küçükken \(\phi \approx 1 - \frac{d^2}{2\sigma^2}\), yani \(e^{\phi/\tau}\propto \exp(-\frac{d^2}{2\sigma^2\tau})\). Etkin standart sapma \(\sigma_{\text{etkin}} = \sigma\sqrt{\tau}\). \(\sigma = 4{,}899\) ve \(\tau = 0{,}1\): 1,549; kodla ölçülen 1,557. Yani \(\tau\) etiketi yaklaşık \(\sqrt{10}\) kat keskinleştirir; \(\tau = 1\) ölçümü 4,925 verir (değişmez).</li>
+    <li><strong>Kayıp.</strong> \(\mathrm{KL}(y\,\|\,\mathrm{softmax}(z/\tau))\) her eksen için, toplanır. Elle ve torch: 8,177368 ve 8,177368 (kod bölüm 2).</li>
+    <li><strong>Kod çözme ve nicemleme.</strong> \(\hat x = \arg\max_i z_i / k\). Hata \(U[-\tfrac1{2k}, \tfrac1{2k}]\): RMS \(\frac{1}{k\sqrt{12}}\): \(k = 1, 2, 3, 4\) için 0,2887; 0,1443; 0,0962; 0,0722 (ölçülen 0,2889; 0,1454; 0,0966; 0,0726). Isı haritası: 4,0638/\(\sqrt{12}\) = 1,1731. SimCC kutusu giriş pikselinden küçük olabilir ve çıktı büyümesi \(k(W+H)\) ile doğrusaldır; ısı haritası \(\propto HW/16\).</li>
+    <li><strong>Çıktı boyutu.</strong> 17 × (64·48) = 52 224 değer; SimCC \(k=2\): 17 × 896 = 15 232; aynı ~1 piksel nicemleme için 256×192 ısı haritası 835 584 değer.</li>
+  </ol>
+
+  <h3>5. OKS ve anahtar nokta AP'si</h3>
+  <ol class="adim">
+    <li><strong>Tanım.</strong> Gerçek kişi için görünür (\(v_i > 0\)) noktalar \(\mathcal V\). \(d_i\) tahmin ile gerçek arasındaki uzaklık. \(\mathrm{OKS} = \dfrac{\sum_{i\in\mathcal V} \exp\!\big(-\dfrac{d_i^2}{2s^2k_i^2}\big)}{|\mathcal V|}\), \(s^2\) kişinin segment alanı, \(k_i = 2\sigma_i\). Kaynak: COCO anahtar nokta değerlendirmesi, sabitler pycocotools'tan (kod bölüm 4).</li>
+    <li><strong>Neden Gauss?</strong> Her nokta için \(\exp(-d^2/(2\sigma_{\text{ef}}^2))\) biçimindeki benzerliktir; \(\sigma_{\text{ef}} = s k_i\) o nokta türünde "makul" insan etiketleme hatasıdır. Burun için \(k = 0{,}052\), kalça için \(0{,}214\): aynı hata kalçada 4 kat daha affedicidir. Ölçek \(s\) kişiyle büyür: büyük kişide piksel hatası daha çok affedilir.</li>
+    <li><strong>OKS, IoU rolünde.</strong> \(\mathrm{OKS}\in[0,1]\), 1: mükemmel. AP, eşikler \(\{0{,}50, 0{,}55, \dots, 0{,}95\}\) için (tespitteki gibi): tespitleri skora göre sırala, açgözlü eşle (OKS \(\ge\) eşik ve eşleşmemiş gerçek), kümülatif TP/FP'den kesinlik-duyarlık, kesinlik zarfı, 101 duyarlık noktası ortalaması; 10 eşiğin ortalaması AP.</li>
+    <li><strong>Doğrulama.</strong> Sentetik veri: 157 kişi, 165 tespit; pycocotools ve bizim kodumuz AP 0,440697, AP50 0,662059, AP75 0,460747; fark \(5{,}55\times10^{-17}\).</li>
+    <li><strong>Hata ölçeği ilişkisi.</strong> Her koordinata \(N(0, (rH)^2)\) hata eklenirse ortalama OKS: \(r = 0{,}005\) için 0,984; 0,01: 0,949; 0,02: 0,837; 0,04: 0,624; 0,08: 0,353. Boyu 200 piksel olan kişide \(r = 0{,}02\) tam 4 piksel hatadır ve OKS 0,84'tür.</li>
+  </ol>
+
+  <h3>6. ViTPose: düz ViT, basit çözücü, ölçek</h3>
+  <ol class="adim">
+    <li><strong>Gövde.</strong> Kırpma \(X\in\mathbb{R}^{H\times W\times3}\) yama gömmeyle \(F_0\in\mathbb{R}^{\frac Hd\times\frac Wd\times C}\), \(d = 16\); \(F_{i+1}' = F_i + \mathrm{MHSA}(\mathrm{LN}(F_i))\), \(F_{i+1} = F_{i+1}' + \mathrm{FFN}(\mathrm{LN}(F_{i+1}'))\) (denk. (1)); uzamsal ve kanal boyutu her katmanda sabit. \(n = 16\cdot12 = 192\) jeton, \(C = 768\).</li>
+    <li><strong>Klasik çözücü.</strong> \(K = \mathrm{Conv}_{1\times1}(\mathrm{Deconv}(\mathrm{Deconv}(F_{\text{out}})))\) (denk. (2)), iki \(\times2\) büyütme: \(\frac H4\times\frac W4\times N_k\). <strong>Basit çözücü:</strong> \(K = \mathrm{Conv}_{3\times3}(\mathrm{Bilinear}(\mathrm{ReLU}(F_{\text{out}})))\), \(\times4\) bilineer (denk. (3)). Parametre: \(768\cdot17\cdot9 + 17 = 117\,521\); kodda doğrulandı. Toplam 85 912 337; gövde 85 794 816.</li>
+    <li><strong>Maliyet.</strong> Bloklar \(12(24nD^2 + 4n^2D) = 33{,}97\) GFLOP; yama gömme \(2\cdot192\cdot768\cdot768 = 0{,}226\); çözücü \(2\cdot64\cdot48\cdot768\cdot17\cdot9 = 0{,}722\). Toplam 34,92 GFLOP; <code>FlopCounterMode</code> 34,92 G (2×MAC; MAC 17,46 G). Çözücü basit olsa da \(\times4\) büyütmeden sonra 768 kanallı evrişim FLOP'un %2'sidir.</li>
+    <li><strong>Ölçek.</strong> Yalnız blok sayısı ve genişlik değişir: ViT-L (\(D=1024\), 24 blok) ~302 M parametre ve 119,6 GFLOP; ViT-H (1280, 32 blok) ~629 M ve 247,6 GFLOP (kod bölüm 5; makale AP: -B 75,8 klasik, 75,5 basit; -L 78,3 ve 78,2; -H 79,1 ve 78,9, Tablo 2).</li>
+    <li><strong>Çözücü ve gövde.</strong> ResNet-50 ve -152 gövdede basit çözücü yaklaşık 18 AP kaybettirir (71,8 → 53,1; 73,5 → 55,3); ViT'te 0,1-0,3 AP. Yorum (makale): ViT'in temsili zaten güçlüdür (§4.2). ViTPose'un düzgün esnekliği: MAE ile yalnız poz verisinde ön eğitim, çözünürlük ve dikkat türü esnekliği, birden çok veri kümesi için çok çözücü (§3.3).</li>
+  </ol>
+
+  <h3>7. RTMPose: SimCC başlığı ve GAU</h3>
+  <ol class="adim">
+    <li><strong>Başlık maliyeti.</strong> ResNet-50 üzerinde ısı haritası başlığı 1,425 GFLOP ve 10,492 M parametre; SimCC* (yükseltme katmanı yok) 0,002 GFLOP ve 0,079 M; AP 71,8 ve 71,3 (Tablo 1; "SimCC" 72,1). Yani başlığı SimCC yapmak maliyeti hemen hemen sıfırlar.</li>
+    <li><strong>Gövde.</strong> CSPNeXt nesne tespiti için tasarlanmış bir gövdedir; makaleye göre sınıflandırma için tasarlanmış gövdeler yoğun tahmine uygun değildir, yüksek çözünürlüklü ya da dönüştürücü gövdeler ise pahalı ve kurulması zordur; CSPNeXt hız-doğruluk dengesi iyi ve kuruluma uygundur (§1). ResNet-50 yerine CSPNeXt-m: baz çizgi 69,7 AP (§3.1). Eğitim: UDP ile gövde ön eğitimi 69,7 → 70,3; EMA 70,4; düz kosinüs 70,7; güçlü sonra zayıf artırma (180 + 30 dönem) (§3.2).</li>
+    <li><strong>Modül.</strong> 1B öznitelikleri 256 boyuta genişleten tam bağlı katman (71,2 → 71,4) ve GAU: \(U = \phi_u(XW_u)\), \(V = \phi_v(XW_v)\), \(O = (U\odot AV)W_o\) (denk. (1)); \(A = \frac1n\mathrm{relu}^2\!\big(\frac{Q(X)K(Z)^\top}{\sqrt s}\big)\), \(s = 128\) (denk. (2)): +0,5 AP (71,9).</li>
+    <li><strong>Mikro tasarım.</strong> \(\tau = 0{,}1\): 71,9 → 72,7; ayrı \(\sigma\): 72,8; son evrişim çekirdeği \(7\times7\): 73,3 (1×1: 72,8). Daha çok dönem 73,5 ve 73,7; COCO + AI Challenger ile 75,3. Çevirmeli test 75,8 (özet).</li>
+    <li><strong>ONNX'te doğrulama.</strong> RTMPose-m ONNX grafiğinde başlangıç değerleri 13 576 002 (makale 13,59 M); başlık ağırlıkları \((48, 256)\), GAU \((256, 1152)\) ve \((512, 256)\), sınıflandırıcılar \((256, 384)\) ve \((256, 512)\). \(48 = 6\times8\): 17 kanallı \(7\times7\) evrişim sonrası \(6\times8\) konum, tam bağlı katman 48 → 256.</li>
+    <li><strong>Hat.</strong> Atlamalı tespit: tespit her \(K\) karede; ara karelerde kutu bir önceki poz sonucundan (BlazePose fikri). OKS tabanlı poz NMS ve One Euro süzgeci son işlemdedir (§3.5). Bölüm 8 bunu ölçer.</li>
+  </ol>
+
+  <h3>8. Yukarıdan aşağı maliyet modeli</h3>
+  <ol class="adim">
+    <li><strong>Kare başına süre.</strong> \(T(N, K) = \dfrac{t_{\text{tespit}}}{K} + N\,t_{\text{poz}}\) (atlamalı tespit, \(K\) karede bir). Parti işleyen GPU'da \(N\) küçükse \(t_{\text{poz}}\) azalır; CPU'da doğrusaldır.</li>
+    <li><strong>Ölçüm.</strong> Tek kişi: ViTPose-B GPU 12,1 ms, CPU 183,3 ms; RTMPose-m CPU 7,6 ms; tespit (RT-DETR r18) 28,4 ms. 6 kişi: ViTPose GPU 33,7 ms (parti, kişi başına 5,6), RTMPose CPU 50,1 ms (8,4).</li>
+    <li><strong>Atlamalı tespit.</strong> 5,33 kişi için \(K = 1, 3, 5, 10\): ViTPose GPU 58,4; 39,4; 35,6; 32,8 ms; RTMPose CPU 72,9; 54,0; 50,2; 47,3 ms. Tespit (28,4 ms), K = 1'de ViTPose GPU süresinin yaklaşık yarısıdır (58,4 ms), RTMPose CPU'da %39'udur (72,9 ms); K = 10'da atlamak sırasıyla %44 ve %35 kazandırır.</li>
+  </ol>
+
+  <h3>9. Yatay çevirmede sol-sağ</h3>
+  <ol class="adim">
+    <li><strong>Çevirilmiş girdi.</strong> \(I^f(x, y) = I(W-1-x, y)\). UDP ile kırpma merkezi \((W-1)/2\)'dedir; yansıma tam: \(x \to W-1-x\).</li>
+    <li><strong>Isı haritası ilişkisi.</strong> \(K^f_j(x, y) = K_{\pi(j)}(W_m-1-x, y)\), \(\pi\) sol-sağ değişimi: \((1,2),(3,4),(5,6),(7,8),(9,10),(11,12),(13,14),(15,16)\). Kanalları değiştirmezsen sol bilek haritası sağ bileğin yerinde olur.</li>
+    <li><strong>Çevirme testi.</strong> \(\bar K_j = \tfrac12\big(K_j + K^f_{\pi(j)}\text{ çevrilmiş}\big)\) ile kod çöz. Ölçüm: doğru değişimle OKS(özgün, çevrilmiş) ortalama 0,9191; değişimsiz 0,3105.</li>
+    <li><strong>Artırmada aynı.</strong> Eğitimde yatay çevirme artırması yaparken etiketlerin sırası \(\pi\) ile değiştirilir ve \(x\)-koordinatı \(W-1-x\) olur; görünürlük \(v\) de değişir. Aksi hâlde model "sol bilek"i yarı zamanda sağ elde görür ve çok-modlu bir hedef öğrenir. Bu, Ders 0022'nin eklenti notudur.</li>
+  </ol>
+
+  <h3>10. Videoda titreşim, süzgeç ve düşme kuralı</h3>
+  <ol class="adim">
+    <li><strong>Titreşim ölçüsü.</strong> İkinci fark \(J = \mathrm{ort}\,\|x_{t+1} - 2x_t + x_{t-1}\|\). Gerçek hareket düzgünse bu sıfıra yakındır; bağımsız gürültü \(\sigma\) için \(\mathrm{Var} = (1 + 4 + 1)\sigma^2 = 6\sigma^2\), 1B'de \(\mathbb{E}|\cdot| = \sqrt{6}\sigma\sqrt{2/\pi}\). \(\sigma = 1{,}5\): 2,93; sentetik ölçüm 2,758 (sinyalin kendi ikinci farkı 0,429).</li>
+    <li><strong>EMA.</strong> \(\hat x_t = a x_t + (1-a)\hat x_{t-1}\). Sabit hızda \(v\) gecikme (sapma) \(v\,T_e(1-a)/a\): \(v = 30\) px/sn, 30 fps, \(a = 0{,}3\): \(1\cdot0{,}7/0{,}3 = 2{,}3\) px; sinüs kol salınımında genlik azalır. Ölçüm: RMSE ham 1,47; EMA 0,5: 2,49; 0,3: 5,04; 0,15: 9,45.</li>
+    <li><strong>One Euro.</strong> Süzülmüş türev \(\hat{\dot x}_t = \alpha_d\dot x_t + (1-\alpha_d)\hat{\dot x}_{t-1}\); kesim frekansı \(f_c = f_{c,\min} + \beta|\hat{\dot x}_t|\); \(\alpha = \dfrac{1}{1 + \tau/T_e}\), \(\tau = \dfrac{1}{2\pi f_c}\). Yavaş harekette \(f_c\) küçük (güçlü süzme, titreşim azalır), hızlı harekette büyük (gecikme azalır). Izgara (30 fps sentetik, ilk yol): en iyi \(f_{c,\min} = 10\), \(\beta = 0{,}2\): RMSE 1,350; ikinci yolda 1,379 (ham 1,503), titreşim 2,808 → 2,080. Daha güçlü süzme (\(f_{c,\min} = 1\), \(\beta = 0{,}05\)): titreşim 1,259 ama RMSE 2,428.</li>
+    <li><strong>Gecikme ve olay tespiti.</strong> Süzgeç ne kadar güçlü, ani bir sıçramayı (düşme) o kadar geç görür. +40 px'e ulaşma farkı: EMA 0,5: 0,03 sn; 0,3: 0,10 sn; 0,15: 0,23 sn. Düşme kuralı süzgeç sonrası değil, ham ya da hafif süzülmüş nokta üstünde çalışmalıdır; ya da kural kendi zaman penceresini taşır.</li>
+    <li><strong>Gövde açısı.</strong> Omuz ortası \(\mathbf m_s\), kalça ortası \(\mathbf m_h\); \(\mathbf v = \mathbf m_s - \mathbf m_h\); \(\theta = \operatorname{atan2}(|v_x|, |v_y|)\), dikeyden sapma. Ayakta \(\theta\approx0^\circ\), yatarken \(\approx90^\circ\). Kural: \(\theta > 60^\circ\) en az 5 ardışık kare ve ondan önceki 10 karede en az bir değer \(< 30^\circ\). Bu <em>ön süzgeçtir</em>: yatay duruşu yakalar; çömelme, eğilme, kamera açısı yanlış alarm verir. Gerçek düşme tespiti zaman modeli ve sahneye göre ayar ister.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Örnek 1: 1B ısı haritasında alt piksel</h3>
+  <p>\(\sigma = 1\), \(\mu = 3{,}3\), \(x = 2, 3, 4\) noktaları.</p>
+  <ol class="adim">
+    <li><strong>Değerler.</strong> \(h(2) = e^{-(2-3{,}3)^2/2} = e^{-0{,}845} = 0{,}4296\); \(h(3) = e^{-0{,}045} = 0{,}9560\); \(h(4) = e^{-0{,}245} = 0{,}7827\).</li>
+    <li><strong>Argmax.</strong> \(x = 3\) (hata 0,3). Çeyrek kaydırma: \(h(4) > h(2)\) → \(3{,}25\) (hata 0,05).</li>
+    <li><strong>Log-parabol.</strong> \(\ln h = (-0{,}845;\ -0{,}045;\ -0{,}245)\). Pay: \(-0{,}845 - (-0{,}245) = -0{,}600\). Payda: \(2(-0{,}845 + 0{,}090 - 0{,}245) = 2(-1{,}000) = -2{,}000\). \(\delta = 0{,}3\) → \(3{,}3\): tam.</li>
+    <li><strong>\(\sigma\) kontrolü.</strong> İkinci fark \(-1{,}000 = -1/\sigma^2\): \(\sigma = 1\).</li>
+  </ol>
+
+  <h3>Örnek 2: SimCC yumuşak etiketi, 8 kutu</h3>
+  <p>\(k = 1\), \(\mu = 3{,}4\), \(\sigma = 1\), \(\tau = 0{,}1\).</p>
+  <ol class="adim">
+    <li><strong>\(\phi\).</strong> \(r = 0..7\) için \(\exp(-(3{,}4-r)^2/2)\) = \((0{,}0031;\ 0{,}0561;\ 0{,}3753;\ 0{,}9231;\ 0{,}8353;\ 0{,}2780;\ 0{,}0340;\ 0{,}0015)\).</li>
+    <li><strong>\(\tau = 1\) softmax.</strong> Değerler 0,0858 ile 0,2152 arasında: yumuşak ama sıçrama zayıf (tepe 0,2152, komşu 0,1971).</li>
+    <li><strong>\(\tau = 0{,}1\).</strong> Tepeye göre üstler: \(e^{10(\phi_r - 0{,}9231)}\): \(r=4\): \(e^{-0{,}878} = 0{,}4157\); \(r=2\): \(e^{-5{,}478} = 0{,}0042\); \(r=5\): \(0{,}0016\); \(r=1\): \(0{,}0002\); \(r=6\): \(0{,}0001\); diğerleri \(\approx 0{,}0001\). Toplam \(1 + 0{,}4157 + 0{,}0042 + 0{,}0016 + 0{,}0005 = 1{,}4220\).</li>
+    <li><strong>Etiket.</strong> \(y_3 = 1/1{,}4220 = 0{,}7032\) (kod 0,7034); \(y_4 = 0{,}4157/1{,}4220 = 0{,}2923\) (kod 0,2922); \(y_2 = 0{,}0029\). Argmax kutusu 3: \(\mu = 3{,}4\) kutu 3'ün içindedir.</li>
+  </ol>
+
+  <h3>Örnek 3: OKS</h3>
+  <p>\(s^2 = 10\,000\) (\(s = 100\)); üç görünür nokta, her birinde \(d = 6\) px.</p>
+  <ol class="adim">
+    <li><strong>Burun.</strong> \(\sigma = 0{,}026\), \(k = 0{,}052\); \(2s^2k^2 = 2\cdot10^4\cdot0{,}002704 = 54{,}08\); \(36/54{,}08 = 0{,}6657\); \(e^{-0{,}6657} = 0{,}5139\).</li>
+    <li><strong>Sol bilek.</strong> \(k = 0{,}124\); \(2s^2k^2 = 307{,}52\); \(36/307{,}52 = 0{,}1171\); \(e^{-0{,}1171} = 0{,}8895\).</li>
+    <li><strong>Sol kalça.</strong> \(k = 0{,}214\); \(915{,}92\); \(0{,}0393\); \(0{,}9615\).</li>
+    <li><strong>OKS.</strong> \((0{,}5139 + 0{,}8895 + 0{,}9615)/3 = 0{,}7883\). Bilek görünmez (\(v = 0\)) olsaydı: \((0{,}5139 + 0{,}9615)/2 = 0{,}7377\).</li>
+  </ol>
+
+  <h3>Örnek 4: gövde açısı</h3>
+  <ol class="adim">
+    <li><strong>Ayakta.</strong> \(\mathbf m_s = (110, 50)\), \(\mathbf m_h = (122, 110)\): \(\mathbf v = (-12, -60)\); \(\theta = \operatorname{atan2}(12, 60) = 11{,}3^\circ\).</li>
+    <li><strong>Yatarken.</strong> \(\mathbf m_s = (60, 200)\), \(\mathbf m_h = (120, 205)\): \(\mathbf v = (-60, -5)\); \(\theta = \operatorname{atan2}(60, 5) = 85{,}2^\circ\) \(> 60^\circ\).</li>
+  </ol>
+
+  <h3>Örnek 5: UDP kırpma uçları</h3>
+  <p>Kutu merkezi \((c_x, c_y)\), ölçek (dolgulu, oran 3:4'e sabitlenmiş) \((s_x, s_y)\); kırpma \(192\times256\).</p>
+  <ol class="adim">
+    <li><strong>İleri.</strong> \(x_{\text{kırp}} = (x - c_x + s_x/2)\,(W-1)/s_x\). Kutunun sol ucu (\(x = c_x - s_x/2\)) 0'a, sağ ucu 191'e gider.</li>
+    <li><strong>Geri (ısı haritası).</strong> \(x = x_{\text{ısı}}\,s_x/(W_m-1) + c_x - s_x/2\); \(x_{\text{ısı}} = 47\) sağ uca (\(c_x + s_x/2\)) gider. Örnek: \(s_x = 192\), \(c_x = 300\): \(x_{\text{ısı}} = 10{,}5\) → \(10{,}5\cdot192/47 + 204 = 246{,}9\).</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0036_poz_tahmini.py</code>. Çalıştırma (GPU kilidi ve bellek kapısıyla): <code>asama-5\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-5\.venv-gpu\Scripts\python.exe asama-5\kod\0036_poz_tahmini.py</code>. Ağırlıklar: HF <code>usyd-community/vitpose-base-simple</code>, RTMPose-m (rtmlib 0.0.16, <code>onnxruntime</code> CPU; bu ortamda CUDA sağlayıcısı yok), tespit için HF <code>PekingU/rtdetr_r18vd</code>. <code>rtmlib</code> ve <code>onnx</code> bu ortama pip ile kuruldu. Veri: <code>asama-5/veri/coco</code> (diskteki 500 resim) ve <code>asama-4/veri/opencv/vtest.avi</code>. COCO val2017'de yalnız <code>instances</code> açıklaması var: anahtar nokta etiketi (GT) yok. Bu yüzden iki model arasındaki <em>uyum</em> ölçülür, insan etiketine karşı AP ölçülmez.</p>
+  <p><strong>Fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>gauss_hedef</code>, <code>argmax_coz</code>, <code>ceyrek_coz</code>, <code>log_parabol_coz</code>, <code>dark_coz</code>: Bölüm 1-3. Hepsi tek ısı haritası alır.</li>
+    <li><code>simcc_etiket</code>: Bölüm 4, denklem (3)-(5). Gauss \(\phi\) ve sıcaklıklı softmax.</li>
+    <li><code>oks</code>, <code>ap_hesapla</code>: Bölüm 5. Sentetik veride pycocotools ile fark \(5\times10^{-17}\).</li>
+    <li><code>kutu_cs</code>, <code>udp_kirp</code>, <code>isi_to_resim</code>, <code>vit_isi</code>, <code>vit_poz</code>: ViTPose hattı. HF işlemcisinin yerine geçer; çevirme (<code>flip</code>, <code>flip_degis</code>) seçeneklidir.</li>
+    <li><code>RTM</code>: rtmlib ONNX oturumu; <code>kod_coz</code> SimCC argmax ve ters dönüşümü bizim.</li>
+    <li><code>BirEuro</code>, <code>ema_suz</code>, <code>titresim</code>, <code>govde_acisi</code>: Bölüm 10.</li>
+  </ul>
+  <p><strong>Çekirdek kod.</strong> Aşağıdaki bloklar dosyadan birebir alındı.</p>
+<pre><code>def gauss_hedef(mu, h, w, sigma, yuvarla=False):
+    """mu=(x, y) ısı haritası koordinatında (ondalık olabilir); (h, w) Gauss hedef."""
+    mu = np.round(mu) if yuvarla else np.asarray(mu, dtype=np.float64)
+    ys, xs = np.mgrid[0:h, 0:w]
+    return np.exp(-((xs - mu[0]) ** 2 + (ys - mu[1]) ** 2) / (2 * sigma ** 2))
+
+def ceyrek_coz(hm):
+    """Argmax + komşu farkının işaretine doğru çeyrek piksel (klasik sezgisel düzeltme)."""
+    x, y = argmax_coz(hm)
+    xi, yi = int(x), int(y)
+    h, w = hm.shape
+    if 0 &lt; xi &lt; w - 1:
+        x += 0.25 * np.sign(hm[yi, xi + 1] - hm[yi, xi - 1])
+    if 0 &lt; yi &lt; h - 1:
+        y += 0.25 * np.sign(hm[yi + 1, xi] - hm[yi - 1, xi])
+    return x, y
+
+def log_parabol_1d(a, b, c):
+    """Tepe b, komşular a (sol) ve c (sağ); ln h parabolünün tepe kayması (Gauss için tam)."""
+    la, lb, lc = np.log(max(a, 1e-3)), np.log(max(b, 1e-3)), np.log(max(c, 1e-3))
+    pay = la - lc
+    payda = 2 * (la - 2 * lb + lc)
+    return pay / payda if payda != 0 else 0.0
+
+def dark_coz(hm, bulaniklastir=False, sigma_b=0.8, yaricap=5, zirve=None):
+    """ln h için 2B Taylor açılımı: d = -H^-1 g. HF ViTPose son işlemiyle aynı adımlar (bulanıklaştırma isteğe bağlı)."""
+    if zirve is None:
+        zirve = argmax_coz(hm)
+    h = gaussian_filter(hm, sigma=sigma_b, radius=(yaricap, yaricap), axes=(0, 1)) if bulaniklastir else hm
+    lg = np.log(np.clip(h, 0.001, 50))
+    lg = np.pad(lg, 1, mode="edge")
+    x, y = int(zirve[0]), int(zirve[1])
+    xp, yp = x + 1, y + 1
+    ix1, ix_ = lg[yp, xp + 1], lg[yp, xp - 1]
+    iy1, iy_ = lg[yp + 1, xp], lg[yp - 1, xp]
+    i0 = lg[yp, xp]
+    g = np.array([0.5 * (ix1 - ix_), 0.5 * (iy1 - iy_)])
+    dxx = ix1 - 2 * i0 + ix_
+    dyy = iy1 - 2 * i0 + iy_
+    dxy = 0.5 * (lg[yp + 1, xp + 1] - ix1 - iy1 + 2 * i0 - ix_ - iy_ + lg[yp - 1, xp - 1])
+    H = np.array([[dxx, dxy], [dxy, dyy]]) + np.finfo(np.float32).eps * np.eye(2)
+    d = -np.linalg.inv(H) @ g
+    return float(zirve[0] + d[0]), float(zirve[1] + d[1])</code></pre>
+<pre><code>def simcc_etiket(mu_px, n_bin, k, sigma, tau=0.1, yumusat=True):
+    """mu_px: giriş pikseli; kutu = mu_px * k. Gauss phi (en çok 1), sonra sıcaklıklı softmax (RTMPose denk. 3-5)."""
+    r = np.arange(n_bin)
+    phi = np.exp(-((mu_px * k) - r) ** 2 / (2 * sigma ** 2))
+    if not yumusat:
+        return phi
+    e = np.exp(phi / tau - (phi / tau).max())
+    return e / e.sum()
+
+def oks(gt, dt, alan, sg):
+    """gt, dt: (17, 3) (x, y, v); alan: s^2; sg: COCO sigma dizisi (k_i = 2 sigma_i)."""
+    k = 2 * sg
+    vis = gt[:, 2] &gt; 0
+    if vis.sum() == 0:
+        return 0.0
+    d2 = ((gt[:, :2] - dt[:, :2]) ** 2).sum(1)
+    e = d2 / (2 * (alan + np.spacing(1)) * k ** 2)
+    return float(np.exp(-e[vis]).mean())</code></pre>
+<pre><code>def kutu_cs(kutu_xywh, w=192, h=256, dolgu=1.25):
+    """COCO biçimli kutu -&gt; merkez, ölçek (piksel; en-boy oranı w/h'ye sabitlenir, dolgu çarpılır)."""
+    x, y, bw, bh = kutu_xywh[:4]
+    c = np.array([x + bw / 2, y + bh / 2], np.float64)
+    oran = w / h
+    if bw &gt; oran * bh:
+        bh = bw / oran
+    else:
+        bw = bh * oran
+    return c, np.array([bw, bh]) * dolgu
+
+def udp_kirp(img, c, s, w=192, h=256, donme=0.0):
+    """UDP kırpma: kutunun iki ucu çıktı piksellerinin (0 ve w-1) ve (0 ve h-1) uçlarına gider."""
+    sx, sy = (w - 1) / s[0], (h - 1) / s[1]
+    t = math.radians(donme)
+    M = np.array([[math.cos(t) * sx, -math.sin(t) * sx, sx * (-c[0] * math.cos(t) + c[1] * math.sin(t) + 0.5 * s[0])],
+                  [math.sin(t) * sy, math.cos(t) * sy, sy * (-c[0] * math.sin(t) - c[1] * math.cos(t) + 0.5 * s[1])]])
+    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR)
+
+def isi_to_resim(p, c, s, hm_w, hm_h):
+    """ısı haritası koordinatı -&gt; özgün resim koordinatı (UDP: ölçek s/(Wm-1))."""
+    q = np.array(p, np.float64).copy()
+    q[..., 0] = q[..., 0] * s[0] / (hm_w - 1) + c[0] - s[0] / 2
+    q[..., 1] = q[..., 1] * s[1] / (hm_h - 1) + c[1] - s[1] / 2
+    return q
+
+def kod_coz(self, cikti, c, s, k=2.0):
+    sx, sy = cikti
+    x = sx[0].argmax(-1) / k
+    y = sy[0].argmax(-1) / k
+    skor = 0.5 * (sx[0].max(-1) + sy[0].max(-1))
+    kp = np.stack([x, y], -1) / np.array([192, 256]) * s + c - s / 2
+    return kp, skor</code></pre>
+<pre><code>class BirEuro:
+    """One Euro süzgeci (Casiez ve ark. 2012): hıza göre değişen kesim frekansı. Te örnekleme aralığı (sn)."""
+
+    def __init__(self, fc_min=1.0, beta=0.01, fc_d=1.0, Te=0.1):
+        self.fc_min, self.beta, self.fc_d, self.Te = fc_min, beta, fc_d, Te
+        self.x = None
+        self.dx = 0.0
+
+    @staticmethod
+    def alfa(fc, Te):
+        tau = 1 / (2 * math.pi * fc)
+        return 1 / (1 + tau / Te)
+
+    def __call__(self, v):
+        if self.x is None:
+            self.x = np.array(v, np.float64)
+            self.dx = np.zeros_like(self.x)
+            return self.x.copy()
+        d = (np.array(v) - self.x) / self.Te
+        a_d = self.alfa(self.fc_d, self.Te)
+        self.dx = a_d * d + (1 - a_d) * self.dx
+        fc = self.fc_min + self.beta * np.abs(self.dx)
+        a = 1 / (1 + (1 / (2 * math.pi * fc)) / self.Te)
+        self.x = a * np.array(v) + (1 - a) * self.x
+        return self.x.copy()
+
+def titresim(seri):
+    """ikinci fark büyüklüğü ortalaması (px): ||x_{t+1} - 2 x_t + x_{t-1}||."""
+    return float(np.linalg.norm(seri[2:] - 2 * seri[1:-1] + seri[:-2], axis=-1).mean())
+
+def govde_acisi(kp):
+    """gövde (omuz ortası - kalça ortası) ile dikey arasındaki açı, derece."""
+    om = 0.5 * (kp[5] + kp[6])
+    ka = 0.5 * (kp[11] + kp[12])
+    v = om - ka
+    return math.degrees(math.atan2(abs(v[0]), abs(v[1]) + 1e-9))</code></pre>
+  <p><strong>Bölümler ve eşikler.</strong></p>
+  <ol>
+    <li>Isı haritası: Örnek 1 (3,25 ve 3,3000); 2B RMS argmax 0,4097, çeyrek 0,2025, log-parabol ve DARK 0,0000; yuvarlak hedef 0,4060; gürültü tablosu; UDP farkı 3,00 px.</li>
+    <li>SimCC: Örnek 2 birebir; \(\sigma_{\text{etkin}}\) 1,557; nicemleme \(k\) için; KL 8,177368 (torch = elle).</li>
+    <li>Oyuncak: aynı gövde üç başlık (1500 adım). Isı haritası + argmax 1,675 px; + DARK 0,357; regresyon 0,345; SimCC 0,240.</li>
+    <li>OKS: Örnek 3 birebir (0,7883 ve 0,7377); pycocotools farkı \(5{,}55\times10^{-17}\).</li>
+    <li>ViTPose: parametre, FLOP, HF ile karşılaştırma (kırpma farkı ve kod çözme farkı \(7\times10^{-5}\) px), \(\sigma\) ölçümü.</li>
+    <li>RTMPose-m: ONNX parametre ve başlık şekilleri.</li>
+    <li>COCO: 160 kişide ViTPose-B ile RTMPose-m OKS uyumu; çevirme.</li>
+    <li>Video: gecikme, atlamalı tespit, titreşim, süzgeç, düşme kuralı.</li>
+  </ol>
+  <p><strong>Çıktı</strong> (<code>kod/cikti/0036_cikti.txt</code>, gerçek çalıştırma; süreler çalıştırmadan çalıştırmaya değişir).</p>
+<pre class="cikti">=== 1. Isı haritası hedefi, nicemleme ve alt piksel kod çözme ===
+elle örnek 1B: h(2), h(3), h(4) = [0.4296, 0.956, 0.7827]
+  ln h = [-0.845, -0.045, -0.245]
+  çeyrek kaydırma: 3 + 0.25 = 3.25
+  log-parabol: pay -0.6000, payda -2.0000, kayma 0.3000 -&gt; 3.3000 (gerçek 3.3)
+  ln h ikinci farkı: -1.0 = -1/sigma^2 = -1.0
+
+gürültüsüz Gauss hedef (sigma 2.0, ısı haritası 64x48), 2000 rastgele ondalık merkez; RMS hata (ısı haritası pikseli):
+  argmax             2B RMS 0.4097
+  çeyrek             2B RMS 0.2025
+  log-parabol        2B RMS 0.0000
+  DARK (2B Taylor)   2B RMS 0.0000
+  kuram (argmax): sqrt(2/12) = 0.4082; eksen başına 1/sqrt(12) = 0.2887
+  giriş pikseli (kırpma 192 genişlik, 48 sütun, adım ~4.06): argmax eksen başına 1.173 px
+yuvarlanmış merkezli hedefi mükemmel öğrenen model + DARK: 2B RMS 0.4060 (yuvarlama hatası kalır)
+
+gürültülü ısı haritası (N(0, 0.05) piksel gürültüsü, bulanıklaştırmasız log-parabol / DARK ve bulanık DARK), 1000 deneme:
+  sigma   argmax  çeyrek  log-par  DARK   DARK+bulanık  soft-5x5
+   0.7   0.414   0.213   0.072   5.789   0.062        0.125
+   1.0   0.429   0.223   0.094   0.133   0.058        0.092
+   1.5   0.464   0.282   0.181   0.260   0.076        0.180
+   2.0   0.550   0.363   0.285   1.483   0.111        0.327
+   3.0   0.748   0.577   0.533   0.630   0.228        0.598
+   4.0   0.925   0.781   0.762   0.827   0.392        0.819
+
+klasik (x_giriş = 4 x_ısı) ile UDP (x_giriş = x_ısı (W-1)/(Wm-1)) arasındaki fark: en çok 3.00 px (sağ kenarda); adım 4.0638
+
+=== 2. SimCC: koordinatı sınıflandırma olarak kurmak ===
+elle örnek: 8 kutu, mu=3.4, sigma=1 (k=1)
+  phi             [0.0031, 0.0561, 0.3753, 0.9231, 0.8353, 0.278, 0.034, 0.0015]
+  softmax tau=1   [0.0858, 0.0904, 0.1244, 0.2152, 0.1971, 0.1129, 0.0885, 0.0856]
+  softmax tau=0.1 [0.0001, 0.0001, 0.0029, 0.7034, 0.2922, 0.0011, 0.0001, 0.0001]  toplam 1.0
+  argmax kutusu: 3 (gerçek 3.4 -&gt; kutu 3)
+  sigma=4.899, tau=1.0: tepe yakını ölçülen sigma_etkin 4.925; kuram sigma*sqrt(tau) = 4.899
+  sigma=4.899, tau=0.1: tepe yakını ölçülen sigma_etkin 1.557; kuram sigma*sqrt(tau) = 1.549
+RTMPose sigma = sqrt(W_S/16): x (192 px, k=2): W_S=384 -&gt; 4.8990
+RTMPose sigma = sqrt(W_S/16): y (256 px, k=2): W_S=512 -&gt; 5.6569
+
+SimCC nicemleme: eksen başına RMS hata (giriş pikseli), mükemmel etiketten argmax ile:
+  k=1: RMS 0.2889; kuram 1/(k sqrt(12)) = 0.2887
+  k=2: RMS 0.1454; kuram 1/(k sqrt(12)) = 0.1443
+  k=3: RMS 0.0966; kuram 1/(k sqrt(12)) = 0.0962
+  k=4: RMS 0.0726; kuram 1/(k sqrt(12)) = 0.0722
+  ısı haritası (adım 4.06 px) için: 1.1731
+
+çıktı boyutu (256x192 giriş, 17 anahtar nokta):
+  ısı haritası 64x48: 52224 değer; SimCC k=2: 15232 değer (oran 3.43)
+  yükseltilmiş ısı haritası 256x192 (aynı nicemleme ~1 px):  835584 değer;  SimCC k=2: 15232
+KL(etiket || softmax(logit/tau)) torch 8.177368, elle 8.177368</pre>
+<pre class="cikti">=== 3. Oyuncak karşılaştırma: ısı haritası, regresyon, SimCC (aynı gövde) ===
+1500 adım, parti 128, Adam 2e-3 kosinüs; test 4000 görüntü (64x64, Gauss benek sigma 3, gürültü 0.1)
+yöntem                       RMS hata (px)   parametre
+  ısı haritası + argmax        1.675        18849
+  ısı haritası + DARK          0.357        18849
+  koordinat regresyonu (L1)    0.345        2116738
+  SimCC (k=2) + argmax         0.240        2182016
+  tek nicemleme tabanı (adım 4 argmax): 1.633 (2B)
+
+=== 4. OKS ve anahtar nokta AP'si sıfırdan ===
+COCO sigma_i (pycocotools): [0.026, 0.025, 0.025, 0.035, 0.035, 0.079, 0.079, 0.072, 0.072, 0.062, 0.062, 0.107, 0.107, 0.087, 0.087, 0.089, 0.089]
+k_i = 2 sigma_i: [0.052, 0.05, 0.05, 0.07, 0.07, 0.158, 0.158, 0.144, 0.144, 0.124, 0.124, 0.214, 0.214, 0.174, 0.174, 0.178, 0.178]
+
+elle örnek: s^2 = 10000 (s = 100), üç görünür nokta, hepsinde d = 6 px
+  burun      sigma 0.026 k 0.052  2 s^2 k^2 = 54.08  d^2/(2 s^2 k^2) = 0.66568  exp(-.) = 0.5139
+  sol bilek  sigma 0.062 k 0.124  2 s^2 k^2 = 307.52  d^2/(2 s^2 k^2) = 0.11707  exp(-.) = 0.8895
+  sol kalça  sigma 0.107 k 0.214  2 s^2 k^2 = 915.92  d^2/(2 s^2 k^2) = 0.03930  exp(-.) = 0.9615
+  OKS = ortalama = 0.7883
+  kodla oks(): 0.7883
+  sol bilek v=0 olunca: 0.7377 = (0.5139+0.9615)/2 = 0.7377
+  aynı 6 px hata nokta türüne göre farklı puan alır; ölçek s*k (piksel), s=100 için: [5.2, 5.0, 5.0, 7.0, 7.0, 15.8, 15.8, 14.4, 14.4, 12.4, 12.4, 21.4, 21.4, 17.4, 17.4, 17.8, 17.8]
+
+sentetik veri: 60 resim, 157 gerçek kişi, 165 tespit
+  pycocotools  AP 0.440697  AP50 0.662059  AP75 0.460747
+  bizim kodumuz AP 0.440697  AP50 0.662059  AP75 0.460747
+  en büyük fark 5.55e-17
+  gürültü / boy oranına göre ortalama OKS (kişi yüksekliği H, hata ~ N(0, (r H)^2) her koordinat):
+    r=0.005: OKS 0.984
+    r=0.010: OKS 0.949
+    r=0.020: OKS 0.837
+    r=0.040: OKS 0.624
+    r=0.080: OKS 0.353</pre>
+<pre class="cikti">=== 5. ViTPose (HF usyd-community/vitpose-base-simple) ===
+parametre: toplam 85,912,337; gövde (ViT-B) 85,794,816; basit çözücü 117,521 (= 768*17*9 + 17 = 117,521)
+klasik çözücü (2 x Deconv 4x4 256 + 1x1) parametresi: 4,200,209 (BN dahil, kuramsal)
+jeton sayısı: 192 (16x12); ısı haritası 64x48 (basit çözücü: x4 bilineer)
+FLOP (2 x MAC): ölçülen 34.92 G; formül bloklar 33.97 + yama gömme 0.226 + çözücü 0.722 = 34.92 G
+  MAC (yarısı): 17.46 G; karesel terim payı 0.0400
+ölçeklenme (formül, 256x192, n=192, yalnız bloklar + 12 D^2 parametre/blok):
+  ViT-B: D=768, 12 blok; parametre ~ 85 M; FLOP 34.0 G
+  ViT-L: D=1024, 24 blok; parametre ~ 302 M; FLOP 119.6 G
+  ViT-H: D=1280, 32 blok; parametre ~ 629 M; FLOP 247.6 G
+  makale Tablo 2 (COCO val, algılayıcı kutularıyla; §4.1): ViTPose-B klasik 75.8 / basit 75.5; -L 78.3 / 78.2; -H 79.1 / 78.9 AP
+
+COCO val2017 (diskteki 500 resim): iscrowd=0 ve alan &gt;= 96^2 olan kişi sayısı 285
+kendi UDP kırpmamız ile HF işlemcisi (16 kişi): normalleşmiş piksel farkı ortalama 0.0038; farkı 0.5'ten büyük piksel oranı 0.0023 (kenar piksellerinde scipy ve cv2 enterpolasyonu)
+aynı ısı haritası, kendi DARK kod çözmemiz ile HF: en çok 6.95e-05 px
+kendi kırpma + kendi kod çözme ile HF tüm hat, 272 nokta: medyan fark 0.037 px; farkı 0.5 px altında olanlar 0.904; tepe &gt; 0.5 olan noktalarda en çok 1.406 px; tepe &lt;= 0.5 olanlarda en çok 109.0 px (zayıf tepe: iki tepe arasında argmax atlaması)
+
+48 kişi: DARK ile argmax arasındaki fark: ortalama 2.742 px, en çok 8.657 px; ısı pikseli ~ 6.62 resim pikseli
+ViTPose ısı haritasında ölçülen sigma (tepe &gt;0.6, ln h ikinci farkı): medyan 2.122, 1162 ölçüm; eğitim hedefi mmpose varsayılanı 2 (ısı pikseli)
+  tepe değeri: medyan 0.840, %10-%90 aralığı 0.159-0.983
+load C:\Users\MSI\.cache\rtmlib\hub\checkpoints\rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.onnx with onnxruntime backend
+
+=== 6. RTMPose-m (ONNX, rtmlib 0.0.16, CPU) ===
+parametre (ONNX başlangıç değerleri): 13,576,002 (makale Şekil 3: 13.59 M)
+  başlık ağırlıkları: [(48, 256), (256, 1152), (512, 256), (256, 384), (256, 512)]
+  SimCC sınıflandırıcıları: x 256*384 = 98,304, y 256*512 = 131,072 ağırlık (toplam 229,376); makalede 17 x (512+384) çıktı
+  GAU öncesi tam bağlı katman: 48 -&gt; 256 (6x8 = 48 konum, 17 anahtar nokta kanalı)</pre>
+<pre class="cikti">=== 7. COCO val2017 kişilerinde ViTPose ile RTMPose uyumu; yatay çevirme ===
+160 kişi (GT kutu, alan &gt;= 96^2); OKS(ViTPose-B, RTMPose-m), s^2 = COCO alanı, 17 nokta görünür sayıldı
+  ortalama OKS 0.8195; medyan 0.9027; OKS&gt;=0.5: 0.906; &gt;=0.75: 0.738; &gt;=0.9: 0.506
+  anahtar nokta başına medyan fark / sqrt(alan) ve bunun k_i'ye oranı (OKS'te payda 2 s^2 k^2):
+    burun            0.0127   /k = 0.245
+    sol göz          0.0102   /k = 0.205
+    sağ göz          0.0102   /k = 0.204
+    sol kulak        0.0145   /k = 0.208
+    sağ kulak        0.0142   /k = 0.203
+    sol omuz         0.0170   /k = 0.108
+    sağ omuz         0.0169   /k = 0.107
+    sol dirsek       0.0225   /k = 0.156
+    sağ dirsek       0.0226   /k = 0.157
+    sol bilek        0.0256   /k = 0.206
+    sağ bilek        0.0237   /k = 0.191
+    sol kalça        0.0339   /k = 0.158
+    sağ kalça        0.0323   /k = 0.151
+    sol diz          0.0344   /k = 0.197
+    sağ diz          0.0320   /k = 0.184
+    sol ayak bileği  0.0709   /k = 0.398
+    sağ ayak bileği  0.0647   /k = 0.364
+  ViTPose-B skoru (tepe) ile RTMPose SimCC skoru arasında Spearman: 0.890
+  çevrilmiş girdi, doğru (ısı haritası çevir + sol-sağ değiştir): OKS(özgün, çevrilmiş) ortalama 0.9191, &gt;=0.9 oranı 0.719
+  çevrilmiş girdi, yanlış (yalnız çevir, kanalları değiştirme): OKS(özgün, çevrilmiş) ortalama 0.3105, &gt;=0.9 oranı 0.006
+  çevirme testi (iki ısı haritasının ortalaması): kod çözülmüş noktalar özgüne göre ortalama 3.777 px kayar
+  sol-sağ çifti indeksleri (COCO): [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16)]
+  şablon ayna görüntüsü, kanallar değişmeden: en büyük fark 0.34 ; değişimle:  0.0</pre>
+<pre class="cikti">=== 8. Kendi videosu: gecikme, titreşim, yumuşatma, düşme kuralı ===
+vtest.avi: 300 kare, 10 fps, 768x576
+örnek kare 100: 5 kişi
+tek kişi, bir kare (kırpma + ağ + kod çözme + koordinat dönüşümü), medyan:
+  RT-DETR r18 (GPU) tespit                 28.4 ms
+  ViTPose-B  GPU (fp32)                    12.1 ms
+  ViTPose-B  CPU (8 iş parçacığı)         183.3 ms
+  RTMPose-m  CPU (onnxruntime)              7.6 ms
+6 kişi, bir kare: ViTPose-B GPU parti 33.7 ms; RTMPose-m CPU döngü 50.1 ms
+ViTPose-B CPU / RTMPose-m CPU = 24.1; (makale: RTMPose-m 90+ FPS i7-11700 CPU, 430+ FPS GTX 1660 Ti)
+atlamalı tespit (RTMPose §3.5): her K karede tespit, aradaki karelerde kutu önceki pozdan; kare başına ms = tespit/K + 5.33 kişi x poz
+  K= 1: ViTPose GPU 58.4 ms; RTMPose CPU 72.9 ms
+  K= 3: ViTPose GPU 39.4 ms; RTMPose CPU 54.0 ms
+  K= 5: ViTPose GPU 35.6 ms; RTMPose CPU 50.2 ms
+  K=10: ViTPose GPU 32.8 ms; RTMPose CPU 47.3 ms
+
+300 karede 1598 kişi tespiti (kare başına ortalama 5.33); toplam süre (kişi sayısına bağlı):
+  det: kare başına ortalama 52.4 ms
+  vit: kare başına ortalama 34.5 ms
+  rtm: kare başına ortalama 52.8 ms
+31 iz; kesintisiz 30+ karelik iz sayısı 11
+titreşim = ortalama ||x_(t+1) - 2 x_t + x_(t-1)|| (px), 11 iz x 17 nokta (gerçek hareket de içerir):
+  ViTPose-B  ham 3.514  One Euro(1.0, 0.05) sonrası 2.382
+  RTMPose-m  ham 3.400  One Euro(1.0, 0.05) sonrası 2.343
+  One Euro süzgecinin ViTPose ham noktasından ortalama sapması 1.80 px
+  iki modelin aynı noktada ortalama uzaklığı 1.25 px (kişi yüksekliği ~ 84 px)
+
+sentetik yol (yürüyüş 30 px/sn + 1 Hz kol salınımı 15 px + t=10 sn'de 60 px sıçrama; gürültü sigma 1.5 px; 30 fps):
+  gerçek yol (alt sınır)     RMSE 0.000   sıçrama gecikmesi 0.00 sn   titreşim 0.429
+  ham ölçüm                  RMSE 1.470   sıçrama gecikmesi 0.00 sn   titreşim 2.758
+  EMA alfa=0.5               RMSE 2.493   sıçrama gecikmesi 0.03 sn   titreşim 1.097
+  EMA alfa=0.3               RMSE 5.035   sıçrama gecikmesi 0.10 sn   titreşim 0.657
+  EMA alfa=0.15              RMSE 9.454   sıçrama gecikmesi 0.23 sn   titreşim 0.354
+  One Euro ızgara (fc_min, beta), ilk yolda RMSE (sıçrama dışı):
+    fc_min 0.3: beta 0.0: 18.311  beta 0.01: 5.646  beta 0.05: 2.724  beta 0.2: 1.650  beta 1.0: 1.429
+    fc_min 1.0: beta 0.0: 8.485  beta 0.01: 4.514  beta 0.05: 2.440  beta 0.2: 1.583  beta 1.0: 1.418
+    fc_min 3.0: beta 0.0: 3.665  beta 0.01: 2.816  beta 0.05: 1.925  beta 0.2: 1.465  beta 1.0: 1.400
+    fc_min 10.0: beta 0.0: 1.563  beta 0.01: 1.514  beta 0.05: 1.416  beta 0.2: 1.350  beta 1.0: 1.385
+  en iyi: fc_min 10.0, beta 0.2  (ilk yolda); ikinci yolda (başka tohum):
+  ham ölçüm (2. yol)         RMSE 1.503   sıçrama gecikmesi -0.03 sn   titreşim 2.808
+  One Euro 10.0, 0.2 (2. yol) RMSE 1.379   sıçrama gecikmesi 0.00 sn   titreşim 2.080
+  One Euro 1.0, 0.05 (2. yol) RMSE 2.428   sıçrama gecikmesi 0.00 sn   titreşim 1.259
+  EMA alfa=0.3 (2. yol)      RMSE 4.968   sıçrama gecikmesi 0.10 sn   titreşim 0.664
+
+düşme kuralı: gövde açısı &gt; 60 derece en az 5 ardışık kare (10 fps: 0.5 sn) ve gövde açısı bir önceki saniyede &lt; 30 dereceydi
+  doğal kareler: 533 kişi-kare, gövde açısı medyan 2.4; &gt; 60 derece oranı 0.000
+  90 derece döndürülmüş kareler (yatay duruş benzetimi): 531 kişi-kare, medyan 87.2; &gt; 60 derece oranı 1.000
+  (gerçek düşme videosu yok: döndürme yalnız kuralın yatay duruşu yakaladığını gösterir, düşmenin doğru tespitini değil)
+  sentetik açı dizisi (60 kare dik, 6 karede yatay, 20 yatay): olay karesi 68 (düşme başlangıcı 60-66)
+
+=== 9. Şekiller ===
+yazıldı: 0036_isi_haritasi.png, 0036_iskelet.png, 0036_gecikme_titresim.png
+
+tepe GPU belleği 5.34 GB
+toplam süre 96 sn</pre>
+  <p><strong>Okuma.</strong></p>
+  <ul>
+    <li><strong>Bölüm 1.</strong> Argmax 0,4097 \(\approx\sqrt{2/12} = 0{,}4082\): kuram doğrulandı. Log-parabol ve DARK Gauss'ta tam. Gürültüde en iyisi bulanık DARK; bulanıklaştırmasız DARK \(\sigma = 0{,}7\) ve 2'de aşırı sapmalarla 5,789 ve 1,483 verir. Yuvarlak hedef 0,4060'ta kalır: hedef kodlamasındaki yuvarlama, kod çözmeyle düzelmez.</li>
+    <li><strong>Bölüm 2.</strong> \(\tau = 0{,}1\) etiketi \(\sqrt{10}\) kat keskinleştirir (4,925 → 1,557). SimCC nicemleme tabanı ısı haritasınınkinden 8 kat küçüktür (0,1454 ve 1,1731), çıktı 3,43 kat küçüktür.</li>
+    <li><strong>Bölüm 3.</strong> Oyuncakta tek başına argmax 1,675 px (taban 1,633); alt piksel kod çözme 0,357'ye indirir. SimCC k=2 en iyi (0,240) ve regresyonla aynı büyüklükte parametre (2,18 M ve 2,12 M); ısı haritası başlığı 18 849 parametre ile 0,357'ye ulaşır. Tek tohum, tek oyuncak görev: sıralama gerçek veriye genellenmez.</li>
+    <li><strong>Bölüm 4.</strong> Elle örnek ve pycocotools tam. 4 piksel hata (\(r = 0{,}02\)) ortalama OKS 0,837'dir.</li>
+    <li><strong>Bölüm 5.</strong> Ölçülen FLOP formülle birebir (34,92 G). Kendi kırpmamız HF'ninkinden ortalama 0,0038 birim farklıdır (yalnız kenar pikselleri); aynı ısı haritasında kod çözme farkı \(7\times10^{-5}\) px. Tam hatta medyan fark 0,037 px; tepesi güçlü noktalarda en çok 1,406 px. Tepesi \(\le 0{,}5\) olan noktalarda (örtülü ya da zayıf) fark 109 piksele çıkar: iki zayıf tepe arasında argmax atlar. Ölçülen \(\sigma\) 2,122: model, eğitim hedefinin \(\sigma\)'sına yakın bir tepe üretir.</li>
+    <li><strong>Bölüm 6.</strong> Parametre makaleyle (13,59 M) uyumlu. Başlık şekilleri kuramla aynı: \(48\to256\), GAU, \(256\to384\), \(256\to512\).</li>
+    <li><strong>Bölüm 7.</strong> İki model arasında ortalama OKS 0,8195, medyan 0,9027; OKS \(\ge 0{,}5\): %90,6. En çok ayrışan: ayak bilekleri (medyan fark/\(\sqrt{\text{alan}}\) 0,0709 ve 0,0647, \(k\)'ye oran 0,40 ve 0,36); en az: omuzlar (0,108). Çevirmede sol-sağ değişimi OKS'i 0,3105'ten 0,9191'e çıkarır; %72 kişide 0,9 üstü.</li>
+    <li><strong>Bölüm 8.</strong> RTMPose-m CPU tek kişide 7,6 ms; ViTPose-B GPU 12,1 ms; ViTPose-B CPU 183,3 ms (oran 24). 6 kişide ViTPose GPU 33,7, RTMPose CPU 50,1 ms. Titreşim ham 3,514 ve 3,400; One Euro (1,0; 0,05) ile 2,382 ve 2,343, süzgeç noktayı ortalama 1,80 px oynatır; iki model aynı noktada ortalama 1,25 px ayrışır. Süzgeç sapması, iki modelin birbirinden ayrılığından büyüktür: aşırı süzme model hatasından fazla hata katar. Doğal karelerde \(\theta > 60^\circ\) oranı 0,000; 90° döndürülmüş karelerde 1,000.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0036_isi_haritasi.png" alt="Gauss hedef, nicemleme hatası dağılımı ve SimCC yumuşak etiketi" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Sol: 64×48 ısı haritasında Gauss hedef (\(\sigma = 2\)), gerçek merkez ve argmax ile DARK. Orta: 1500 rastgele merkezde argmax hatası (RMS 0,411); DARK hatası \(10^{-6}\) altındadır. Sağ: SimCC etiketi (\(k = 2\), \(\sigma = 4{,}9\) kutu): \(\phi\), \(\tau = 1\) ve \(\tau = 0{,}1\) softmax (tepeye bölünmüş).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0036_iskelet.png" alt="vtest.avi karesinde ViTPose-B ve RTMPose-m iskeletleri yan yana" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. vtest.avi kare 100, dört kat büyütülmüş kesit. Sol: ViTPose-B; sağ: RTMPose-m. Aynı RT-DETR kutuları, skor eşiği 0,3. İki iskelet birbirine yakındır; ayrışma ayak bileklerinde (Bölüm 7).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0036_gecikme_titresim.png" alt="Kişi başına gecikme, sentetik süzgeç karşılaştırması ve gerçek videoda sağ bilek izi" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Sol: tek kişi için süre (log ölçek). Orta: sentetik yolda EMA 0,3 ve One Euro (10; 0,2); EMA gerçek sinyalin gerisinde kalır. Sağ: vtest.avi'de bir izin sağ bilek \(x\) koordinatı ve One Euro (1,0; 0,05) süzgeci.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Isı haritasında yalnız argmax okumak</span>Belirti: modeller ayarlandığı hâlde doğruluk tavana çarpar. Neden: argmax tam piksel verir; \(1/\sqrt{12}\) ısı pikseli, girdide eksen başına 1,17 px hata tabanıdır (Bölüm 1). Düzeltme: DARK (bulanık) ya da en az log-parabol; yeni modelle karşılaştırırken kod çözmenin aynı olduğunu doğrula.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Hedefi yuvarlanmış merkezle kurmak</span>Belirti: alt piksel kod çözme işe yaramaz. Neden: model tam sayı merkezli tepeyi öğrenir; kalıcı 2B RMS 0,4060. Düzeltme: hedef Gauss'u ondalık merkezle üret; koordinat eşlemesini UDP ile yap (klasik \(4x\) eşleme sağ kenarda 3 px kayar).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Bulanıklaştırmasız DARK ve gürültülü ısı haritası</span>Belirti: nadir noktalar çok uzağa sıçrar. Neden: \(H^{-1}\) eğriliği tersler; eğrilik sıfıra yakınsa kayma patlar (kod: \(\sigma = 0{,}7\)'de RMS 5,789). Düzeltme: \(\sigma_b = 0{,}8\) bulanıklaştırma, \([0{,}001, 50]\) kırpma ve kaymayı \(\pm1\) ile sınırla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Çevirmede sol-sağ kanallarını değiştirmemek</span>Belirti: çevirme testi ya da çevirme artırması sonrası AP birden düşer. Neden: çevrilmiş resimde sol bilek haritası sağ bileğin kanalındadır. Ölçüm: OKS(özgün, çevrilmiş) 0,9191 → 0,3105. Düzeltme: kanalları \(\pi\) ile değiştir ve \(x\) eksenini \(W-1-x\) ile yansıt; artırmada \(v\)'yi de aynı sıraya taşı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Atlamalı tespitte kutuyu eski konumdan taşımak</span>Belirti: hızlı hareket eden kişide poz kutunun dışına çıkar. Neden: ara karelerde kutu önceki pozdan üretilir; hızlı hareketle kutu eskir. Düzeltme: \(K\) küçük tut, kutuyu poz uçlarından genişlet, güven düşünce tespiti zorla çalıştır. (RTMPose §3.5 fikri; bu derste \(K\) ile süre ölçüldü, doğruluk kaybı ölçülmedi.)</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Titreşim süzgecini düşme kuralının önüne koymak</span>Belirti: düşme alarmı geç gelir ya da gelmez. Neden: güçlü süzgeç ani hareketi geciktirir (EMA 0,15: 0,23 sn) ve gerçek veride süzgeç noktayı 1,80 px oynatır (iki model arası 1,25 px). Düzeltme: kuralı ham ya da hafif süzülmüş noktada çalıştır; süzgeç parametresini gerçek veriden, gecikme ve titreşim birlikte ölçerek seç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Döndürme denemesini düşme doğruluğu sanmak</span>Belirti: "kuralımız yatay duruşu yüzde yüz yakaladı". Neden: 90° döndürülmüş kare yalnız gövde açısını sınar; gerçek düşme, sahne, mobilya, çömelme ve kameranın açısını içerir. Düzeltme: gerçek düşme klipleri ve yanlış alarm oranıyla ölç; bu derste gerçek düşme verisi yok.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: İki modeli farklı kutu ve donanımla karşılaştırıp "hızlı" demek</span>Belirti: "RTMPose 20 kat hızlı". Neden: ViTPose-B CPU 183,3 ms ve RTMPose-m CPU 7,6 ms (oran 24) karşılaştırması adildir; ViTPose GPU 12,1 ms ile RTMPose CPU 7,6 ms farklı donanımdır. Süreler kişi sayısına ve paylaşımlı GPU'ya bağlıdır. Düzeltme: aynı kutu, aynı donanım, medyan ve kişi sayısı raporla.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. 64×48 ısı haritasında argmax ile okunan nokta, ısı pikseli başına 4,0638 giriş pikseli ile eşlenir. Gerçek merkez ızgarada düzgün dağılımlıysa argmax kod çözmenin eksen başına RMS hatası girdide yaklaşık nedir?</p>
+    <button>0,29 px</button>
+    <button>1,17 px</button>
+    <button>2,03 px</button>
+    <button>4,06 px</button>
+    <p class="aciklama">Doğru: hata \(U[-\tfrac12, \tfrac12]\) ısı pikseli; RMS \(1/\sqrt{12} = 0{,}2887\) ısı pikseli. Girdide \(\times4{,}0638\) = 1,173 px. 0,29 ısı pikselidir, giriş değil. 2,03 yarı adımdır (en büyük hata, RMS değil); 4,06 tam adımdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. RTMPose soft etiketinde \(\sigma = 4{,}899\) kutu ve \(\tau = 0{,}1\) ile tepe civarında etiketin etkin standart sapması nedir?</p>
+    <button>4,899; \(\tau\) yalnız ölçeği değiştirir</button>
+    <button>0,490; \(\sigma\tau\)</button>
+    <button>15,49; \(\sigma/\sqrt{\tau}\)</button>
+    <button>1,549; \(\sigma\sqrt{\tau}\)</button>
+    <p class="aciklama">Doğru: \(\phi\approx1 - d^2/(2\sigma^2)\), \(e^{\phi/\tau}\propto\exp(-d^2/(2\sigma^2\tau))\), yani \(\sigma_{\text{etkin}} = \sigma\sqrt\tau = 1{,}549\). Kod: ölçülen 1,557; \(\tau = 1\)'de 4,925. Diğer seçenekler üstel biçimi atlar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. ViTPose'ta ViT yerine ResNet gövdeyle basit çözücü kullanılınca AP yaklaşık 18 düşer; ViT'te 0,1-0,3 düşer. Makalenin gerekçesi hangisidir?</p>
+    <button>ViT gövdenin temsili zaten güçlüdür; hafif çözücü yetmektedir</button>
+    <button>ViT'in dikkati ısı haritasını doğrudan üretir, çözücü gerekmez</button>
+    <button>ResNet'in yama boyutu 16 olduğu için ısı haritası küçülür</button>
+    <button>Basit çözücü yalnız ViT ağırlığını dondurduğunda çalışır</button>
+    <p class="aciklama">Doğru: makale, ViT'in güçlü temsil gücü sayesinde basit çözücünün klasiğe yakın sonuç verdiğini söyler (Tablo 2: -B 75,8 → 75,5). Isı haritası çözücü tarafından üretilir (bilineer \(\times4\) ve \(3\times3\) evrişim). Yama boyutu ve dondurma bu sonuçla ilgili değildir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. Yatay çevirme testinde heatmap'i yalnız uzamsal çevirip kanalları değiştirmezsen COCO val kişilerinde OKS(özgün, çevrilmiş) ne olur (ViTPose-B, bu derste ölçüldü)?</p>
+    <button>0,92 civarı; sol-sağ fark etmez</button>
+    <button>0,5 civarı; yalnız bilekler bozulur</button>
+    <button>0,31 civarı; 8 çiftin tümü yanlış taraftadır</button>
+    <button>Sıfır; model çöker</button>
+    <p class="aciklama">Doğru: doğru değişimle 0,9191; değişimsiz 0,3105 (kod bölüm 7). Burun hariç 16 nokta (8 çift) yanlış tarafa yazılır; burun doğru kalır ve simetriye yakın duran noktalar kısmen puan alır; bu yüzden OKS sıfır olmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Sentetik 30 fps yolda (gürültü \(\sigma = 1{,}5\) px) bir ekip güçlü süzgeç (EMA \(a = 0{,}15\)) seçti. Düşme gibi ani bir sıçramada ölçülen etkisi nedir?</p>
+    <button>Gecikme yok; EMA gürültüyü yalnız bastırır</button>
+    <button>Sıçramaya ulaşma 0,23 sn gecikir ve RMSE 1,47'den 9,45'e çıkar</button>
+    <button>Gecikme 2 sn; RMSE aynı kalır</button>
+    <button>Sıçrama tamamen yok olur</button>
+    <p class="aciklama">Doğru: +40 px düzeyine ulaşma farkı EMA 0,15 için 0,23 sn; sıçrama dışı RMSE 9,454 (ham 1,470). Titreşim 2,758 → 0,354 düşer ama gerçek hareket de yassılaşır (sabit hızda gecikme \(vT_e(1-a)/a\)). Bu yüzden düşme gibi olay kuralı ham ya da hafif süzülmüş veriyle çalışmalıdır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle log-parabol.</strong> \(\sigma = 1{,}5\), \(\mu = 5{,}8\), ızgara \(x = 5, 6, 7\) için \(h\) değerlerini, argmax'ı, çeyrek kaydırmayı ve log-parabol kaymasını bul. Sonra \(\sigma\)'yı ikinci farktan geri çıkar.
+      <details><summary>Cevap</summary>
+      <p>\(h(x) = \exp(-(x-5{,}8)^2/4{,}5)\): \(h(5) = e^{-0{,}1422} = 0{,}8674\); \(h(6) = e^{-0{,}00889} = 0{,}9911\); \(h(7) = e^{-0{,}32} = 0{,}7261\). Argmax 6 (hata 0,2); \(h(7) < h(5)\) olduğundan çeyrek kaydırma yönü \(-\): 5,75 (hata 0,05). \(\ln h = (-0{,}1422;\ -0{,}00889;\ -0{,}32)\). Pay: \(-0{,}1422 + 0{,}32 = 0{,}1778\); payda: \(2(-0{,}1422 + 0{,}01778 - 0{,}32) = -0{,}8889\); \(\delta = -0{,}2\) → 5,8: tam. İkinci fark \(-0{,}4444 = -1/\sigma^2\): \(\sigma^2 = 2{,}25\), \(\sigma = 1{,}5\).</p>
+<pre><code>import math
+s, mu = 1.5, 5.8
+h = [math.exp(-(x - mu) ** 2 / (2 * s * s)) for x in (5, 6, 7)]
+l = [math.log(v) for v in h]
+d = (l[0] - l[2]) / (2 * (l[0] - 2 * l[1] + l[2]))
+print(6 + d, math.sqrt(-1 / (l[0] - 2 * l[1] + l[2])))   # 5.8 1.5</code></pre></details></li>
+    <li><strong>OKS ile bilek ve kalça.</strong> \(s^2 = 22\,500\) (\(s = 150\)). Sağ bilekte (\(\sigma = 0{,}062\)) ve sağ kalçada (\(\sigma = 0{,}107\)) hata 9 px. Her biri için \(\exp(-d^2/(2s^2k^2))\) ve ikisinin OKS ortalamasını bul. Hangi noktada hata daha ucuzdur ve neden?
+      <details><summary>Cevap</summary>
+      <p>Bilek: \(k = 0{,}124\), \(2s^2k^2 = 2\cdot22500\cdot0{,}015376 = 691{,}9\); \(81/691{,}9 = 0{,}1171\); \(e^{-0{,}1171} = 0{,}8895\). Kalça: \(k = 0{,}214\), \(2s^2k^2 = 2060{,}8\); \(81/2060{,}8 = 0{,}0393\); \(0{,}9615\). OKS \((0{,}8895 + 0{,}9615)/2 = 0{,}9255\). Kalçada hata daha ucuzdur: \(k\) büyüktür (etiketleme belirsizliği, kalça eklemi cilt altında); \(s k\) piksel ölçeği 32,1 px, bilekte 18,6 px. Not: sonuç Örnek 3'teki \(d = 6\), \(s = 100\) durumuyla aynıdır, çünkü \(d/s\) oranı aynıdır (0,06).</p>
+<pre><code>import math
+s2 = 22500.0
+for sg in (0.062, 0.107):
+    k = 2 * sg
+    print(math.exp(-81 / (2 * s2 * k * k)))   # 0.8895 0.9615</code></pre></details></li>
+    <li><strong>One Euro katsayısı.</strong> \(T_e = 1/30\) sn, \(f_{c,\min} = 1\) Hz, \(\beta = 0{,}05\), süzülmüş hız 0 ve 100 px/sn için \(f_c\), \(\tau\) ve \(\alpha\)'yı bul. Hangisi daha güçlü süzer ve neden?
+      <details><summary>Cevap</summary>
+      <p>Hız 0: \(f_c = 1\) Hz; \(\tau = 1/(2\pi) = 0{,}1592\) sn; \(\alpha = 1/(1 + 0{,}1592\cdot30) = 1/5{,}775 = 0{,}1732\). Hız 100: \(f_c = 1 + 0{,}05\cdot100 = 6\) Hz; \(\tau = 0{,}02653\); \(\alpha = 1/(1 + 0{,}7958) = 0{,}5568\). Hız 0'da \(\alpha\) küçüktür: yeni ölçümün ağırlığı %17, güçlü süzme (titreşim azalır). Hızlı harekette \(\alpha\) %56: süzgeç ölçümü izler, gecikme azalır.</p>
+<pre><code>import math
+Te = 1 / 30
+for v in (0.0, 100.0):
+    fc = 1.0 + 0.05 * v
+    tau = 1 / (2 * math.pi * fc)
+    print(fc, tau, 1 / (1 + tau / Te))   # 1.0 0.159 0.1732 / 6.0 0.0265 0.5568</code></pre></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Isı haritasında yarım piksel: argmax neden poz modellerinin gizli tavanı?" Üç şekil: (1) nicemleme histogramı ve DARK (Şekil 3 orta); (2) üç başlığın oyuncak karşılaştırması tablosu; (3) çevirme testinde sol-sağ değişiminin OKS'e etkisi (0,92 ve 0,31).</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2204.12484">Xu ve ark. 2022 — ViTPose: Simple Vision Transformer Baselines for Human Pose Estimation</a> (arXiv 2204.12484). §3.1 yapı sadeliği, denklem (1)-(3) (blok, klasik ve basit çözücü); §3.2 ölçeklenebilirlik; §3.3 esneklik; §3.4 damıtma, denklem (4)-(6); §4.1 uygulama ayrıntıları ve Tablo 1; §4.2 ve Tablo 2 (çözücü ve gövde).</li>
+    <li><a href="https://arxiv.org/abs/2303.07399">Jiang ve ark. 2023 — RTMPose: Real-Time Multi-Person Pose Estimation based on MMPose</a> (arXiv 2303.07399). §3.1 SimCC ve Tablo 1; §3.2 eğitim teknikleri; §3.3 modül tasarımı, GAU, denklem (1)-(2); §3.4 mikro tasarım, denklem (3)-(6), Tablo 2 ve 3; §3.5 çıkarım hattı; Şekil 3 adım adım kazanç.</li>
+    <li>Ağırlıklar ve paketler (kurulu sürümler): HF <code>usyd-community/vitpose-base-simple</code> (<code>transformers</code> 5.24.1), HF <code>PekingU/rtdetr_r18vd</code>, RTMPose-m body7 256×192 ONNX (openmmlab, <code>rtmlib</code> 0.0.16, <code>onnxruntime</code> 1.32.0), <code>pycocotools</code> (OKS \(\sigma_i\) sabitleri ve AP karşılaştırması). Veri: COCO val2017 kişi kutuları (<code>asama-5/veri/coco</code>), <code>vtest.avi</code> (OpenCV örnek videosu, Aşama 4).</li>
+    <li>Adla anılan, bu aşamaya indirilmeyen çalışmalar: SimCC (Li ve ark. 2022), UDP (Huang ve ark. 2020), DARK (Zhang ve ark. 2020), SORD (Diaz ve Marathe 2019), One Euro süzgeci (Casiez ve ark. 2012), BlazePose, CSPNeXt, COCO anahtar nokta değerlendirmesi. Sayfa ve denklem numarası verilmedi; sayısal ifadeler yalnız yukarıdaki iki makaleden ve bu dersin çalıştırmasından alındı. Aşağıdan yukarı yaklaşımın tek tek makaleleri bu ders için indirilmedi; Bölüm "Sezgi"deki karşılaştırma kavramsaldır.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 36, şu adımı anlamadım". Bölüm 2'deki log-parabol türetmesini ve Bölüm 4'teki \(\sigma_{\text{etkin}} = \sigma\sqrt\tau\) adımını kâğıtta bir kez kendin türet.</p>
+</section>
+
+<nav class="alt">
+  <a href="0035-video-anlama-videomae-vjepa2.html">← Video anlama: VideoMAE ve V-JEPA 2</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0037-ocr-metin-tespiti-tanima.html">OCR: metin tespiti ve tanıma →</a>
+</nav>
+
+</main>
+</body>
+</html>
