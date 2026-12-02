@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 16 — Flow matching türetmesi</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0015-proje-ddpm-ddim-mnist.html">← Proje: Sıfırdan DDPM ve DDIM</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0017-rectified-flow-ve-reflow.html">Rectified flow ve düz yollar →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 4 · Ders 16 / 30</p>
+  <h1>Flow matching türetmesi</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> hız alanından akışa ve olasılık yoluna giden zinciri kurarsın; süreklilik denklemini kütle korunumundan türetirsin; anlık değişken değişimini ve Hutchinson iz kestiricisini (yansızlık ve varyans) ispatlarsın; marjinal hızın koşullu hızların sonsal ortalaması olduğunu ve süreklilik denklemini sağladığını gösterirsin; CFM ve FM kayıplarının gradyanlarının eşit olduğunu ispatlarsın; Gauss koşullu hızı \(u_t = \frac{\dot\sigma_t}{\sigma_t}(x-\mu_t)+\dot\mu_t\) olarak türetirsin; OT yolunu ve difüzyon yollarını özel durum olarak çıkarırsın; 2B veride CFM eğitir, Euler ile örnekler, marjinal yolu çizersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önkoşul: Ders 05 ve Ders 11. Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0005-normalizing-flow-degisken-degisimi.html">Ders 05</a>): Tersinir \(f\) ile \(z = f(x)\) olsun. \(\ln p_X(x)\) nedir ve tam determinantın maliyeti nedir?</summary>
+  <p>\(\ln p_X(x) = \ln p_Z(f(x)) + \ln|\det \partial f/\partial x|\) (RealNVP §3.3). \(d\times d\) bir Jacobian'ın determinantı \(O(d^3)\) işlemdir. Bu derste zamanı sürekliye taşıyacağız: determinant yerine iz (trace) çıkar. İz \(O(d)\) ile okunabilir.</p></details>
+  <details><summary>Soru 2 (<a href="0011-sde-bakisi-olasilik-akisi-ode.html">Ders 11</a>): Olasılık akışı ODE'si nedir ve neyi korur?</summary>
+  <p>\(dx = [f - \tfrac12 g^2\nabla_x\ln p_t(x)]\,dt\) (Song ve ark. 2021, denklem (13)). Deterministiktir ve SDE ile aynı marjinal yoğunlukları \(p_t\) üretir. Orada hız alanı skordan çıkıyordu. Bu derste hız alanını doğrudan regresyonla öğreneceğiz; skor ya da SDE gerekmez.</p></details>
+  <details><summary>Soru 3 (Ders 11, bölüm 9): \(z \sim \mathcal N(0, I)\) ve \(A\in\mathbb R^{d\times d}\) için \(\mathbb E[z^\top A z]\) nedir?</summary>
+  <p>\(\mathrm{tr}(A)\). Neden: \(z^\top A z = \mathrm{tr}(A zz^\top)\) ve \(\mathbb E[zz^\top] = I\), dolayısıyla \(\mathbb E[z^\top Az] = \mathrm{tr}(A\,\mathbb E[zz^\top]) = \mathrm{tr}(A)\). Bu dersin 3. bölümünde aynı kestiriciyi hız alanının Jacobian'ına uygulayacağız ve varyansını hesaplayacağız.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 06-15'te difüzyonu bir gürültü ekleme süreci olarak kurduk. Üretim, bu sürecin tersiydi. Flow matching (Lipman ve ark. 2022) başka bir yoldan gelir: gürültüden veriye giden bir <strong>hız alanı</strong> öğrenir ve örneklemeyi bir ODE çözümü yapar. Üç sebeple önemlidir:</p>
+  <ul>
+    <li><strong>Eğitim benzetim gerektirmez (simulation-free).</strong> Sürekli normalizing flow'u (CNF) olabilirlikle eğitmek her adımda ODE çözmeyi gerektirir (bölüm 3). Flow matching her adımda tek bir ağ çağrısı ve bir regresyon kaybıdır.</li>
+    <li><strong>Yol serbesttir.</strong> Gauss olasılık yollarının geniş bir ailesi kullanılabilir. Difüzyon yolları bu ailenin özel durumudur (bölüm 9). Yeni bir yol, yeni bir SDE kurmak demek değildir.</li>
+    <li><strong>Düz yol seçilebilir.</strong> Optimal taşıma (OT) yolu doğrudur ve hızı sabittir (bölüm 8). Bu, daha az adımla örnekleme için zemin hazırlar. Ders 17 (rectified flow) ve Ders 18 (proje) bunun üstüne kurulur; SD3 (Ders 21) aynı kayıpla eğitilir.</li>
+  </ul>
+  <p>Bu dersin zor kısmı ispattır: neden <em>koşullu</em> hızlara regresyon, bilinmeyen <em>marjinal</em> hızı öğretir? Her adımı yazacağız ve 1B bir örnekte sayıyla doğrulayacağız.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Her veri noktasını bir parçacık, bütün veri kümesini bir parçacık kalabalığı olarak düşün. Gürültü örneği \(x_0\) ile veri örneği \(x_1\) arasında bir yol çizeriz. Bir <strong>hız alanı</strong> \(u_t(x)\), uzayın her \((t,x)\) noktasında parçacığın hangi hızla gideceğini söyler. Parçacıklar bu alanı izlerse kalabalığın yoğunluğu \(p_t\) zamanla değişir. Yoğunluk, bir akışkandaki kütle gibi davranır: kütle yok olmaz, yalnız yer değiştirir. Bu, <strong>süreklilik denklemidir</strong>.</p>
+  <p>Zorluk: istediğimiz \(p_t\) ve ona uyan \(u_t\) tüm veri kümesine bağlıdır; kapalı biçimde bilmiyoruz. Çözüm tek bir veri noktası \(x_1\) için yolu kurmaktır. Bu <strong>koşullu</strong> yol basittir: gürültüden \(x_1\)'e küçülen bir Gauss. Koşullu hızı kapalı biçimde yazarız. Sonra bir ağı bu koşullu hızlara regresyonla eğitiriz. Aynı \((t,x)\) noktasına farklı \(x_1\)'lerden gelen farklı hedefler düşer. En küçük kareler bu hedeflerin <em>ortalamasını</em> öğrenir. Ortalama, o noktaya hangi \(x_1\)'in ne olasılıkla ait olduğuyla (sonsal) ağırlıklıdır. Bu ortalama tam da marjinal hızdır. Şekil 1 bunu iki veri noktası ile gösterir.</p>
+<figure>
+<svg viewBox="0 0 720 300" role="img" aria-label="Koşullu yollar ve marjinal hız: iki veri noktası, bir ara nokta">
+<defs>
+<marker id="ok16a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+<marker id="ok16b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="d1" d="M0,0 L8,4 L0,8 z"/></marker>
+<marker id="ok16c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="d2" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<path class="eksen" d="M80,150 L640,150" marker-end="url(#ok16a)"/>
+<path class="eksen" d="M80,270 L80,25"/>
+<polygon class="zemin1" points="80,100 600,100 80,200" opacity="0.55"/>
+<polygon class="zemin2" points="80,200 600,200 80,100" opacity="0.55"/>
+<path class="s1" d="M80,150 L600,100"/>
+<path class="s2" d="M80,150 L600,200"/>
+<circle class="d1" cx="600" cy="100" r="4"/>
+<circle class="d2" cx="600" cy="200" r="4"/>
+<text class="kucuk" x="608" y="104">x₁ = +1</text>
+<text class="kucuk" x="608" y="204">x₁ = −1</text>
+<text class="kucuk" x="40" y="154" text-anchor="end">x = 0</text>
+<text class="kucuk" x="40" y="104" text-anchor="end">x = +1</text>
+<text class="kucuk" x="40" y="204" text-anchor="end">x = −1</text>
+<text class="kucuk" x="80" y="288" text-anchor="middle">t = 0 (gürültü, σ = 1)</text>
+<text class="kucuk" x="600" y="288" text-anchor="middle">t = 1 (veri, σ → 0)</text>
+<text class="kucuk" x="340" y="288" text-anchor="middle">t = 0,5</text>
+<path class="ince" d="M340,270 L340,30"/>
+<circle class="d3" cx="340" cy="137.5" r="4.5"/>
+<text x="326" y="130" text-anchor="end" class="kucuk">P = (t, x) = (0,5; 0,25)</text>
+<path class="cizgi" d="M340,137.5 L402,128.5" marker-end="url(#ok16b)"/>
+<path class="cizgi" d="M340,137.5 L402,152.5" marker-end="url(#ok16c)"/>
+<path class="cizgi" d="M340,137.5 L402,135" marker-end="url(#ok16a)"/>
+<text class="kucuk" x="410" y="116">u(x|+1) = +1,5   ağırlık 0,731</text>
+<text class="kucuk" x="410" y="170">u(x|−1) = −2,5   ağırlık 0,269</text>
+<text class="kucuk" x="410" y="140">u_t(x) = 0,424 (marjinal)</text>
+<text class="kucuk soluk" x="120" y="60">mavi bant: p_t(x|+1), turuncu bant: p_t(x|−1)</text>
+</svg>
+<figcaption>Şekil 1. Veri \(\{+1,-1\}\), OT yolu, \(\sigma_{\min}=0\). Çizgi: koşullu ortalama \(\mu_t = t x_1\). Bant: \(\mu_t\pm\sigma_t\), \(\sigma_t = 1-t\). Bantlar kesişir: \(P\) noktası iki veriden de gelebilir. Oklar \(P\)'de koşullu hızları (mavi, turuncu) ve marjinal hızı (siyah) gösterir; ok uzunluğu hızla orantılıdır (zaman ekseni ölçeği \(0{,}12\) birim). Marjinal hız, koşullu hızların sonsal ağırlıklı ortalamasıdır: \(0{,}731\cdot1{,}5+0{,}269\cdot(-2{,}5)=0{,}424\).</figcaption>
+</figure>
+  <p>İkinci sezgi: zaman kuralı. Bu derste <strong>\(t=0\) gürültü, \(t=1\) veridir</strong> (Lipman ve ark. 2022; Liu ve ark. 2022; Flow Matching Guide). Şekil 2 kaynaklar arasındaki eşlemeyi gösterir. Dersler arası karışıklığın çoğu buradan gelir.</p>
+<figure>
+<svg viewBox="0 0 720 260" role="img" aria-label="Zaman yönü: dört kaynağın karşılaştırması">
+<defs>
+<marker id="ok16z" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="20" y="34" style="font-weight:700">Bu ders</text>
+<text class="kucuk soluk" x="20" y="50">Lipman, FMG, RF: t</text>
+<path class="cizgi" d="M250,40 L660,40" marker-end="url(#ok16z)"/>
+<circle class="d1" cx="250" cy="40" r="4"/><circle class="d3" cx="660" cy="40" r="4"/>
+<text class="kucuk" x="250" y="26" text-anchor="middle">t = 0: gürültü</text>
+<text class="kucuk" x="660" y="26" text-anchor="middle">t = 1: veri</text>
+<text class="kucuk" x="455" y="34" text-anchor="middle">X_t = t X₁ + (1−t) X₀</text>
+<text x="20" y="104" style="font-weight:700">SD3 (13)</text>
+<text class="kucuk soluk" x="20" y="120">t_SD3 = 1 − t</text>
+<path class="cizgi" d="M250,110 L660,110" marker-end="url(#ok16z)"/>
+<circle class="d3" cx="250" cy="110" r="4"/><circle class="d1" cx="660" cy="110" r="4"/>
+<text class="kucuk" x="250" y="96" text-anchor="middle">t = 0: veri</text>
+<text class="kucuk" x="660" y="96" text-anchor="middle">t = 1: gürültü</text>
+<text class="kucuk" x="455" y="104" text-anchor="middle">z_t = (1−t) x₀ + t ε</text>
+<text x="20" y="174" style="font-weight:700">Difüzyon, VP</text>
+<text class="kucuk soluk" x="20" y="190">s = 1 − t (Lipman (18))</text>
+<path class="cizgi" d="M250,180 L660,180" marker-end="url(#ok16z)"/>
+<circle class="d3" cx="250" cy="180" r="4"/><circle class="d1" cx="660" cy="180" r="4"/>
+<text class="kucuk" x="250" y="166" text-anchor="middle">s = 0: veri</text>
+<text class="kucuk" x="660" y="166" text-anchor="middle">s = 1: gürültü</text>
+<text class="kucuk" x="455" y="174" text-anchor="middle">x_s = α_s x₁ + √(1−α_s²) ε</text>
+<text class="kucuk soluk" x="20" y="240">Ok: yol yönü, kaynağın kendi zamanı artarken. Mavi: gürültü ucu. Yeşil: veri ucu.</text>
+</svg>
+<figcaption>Şekil 2. Üç yazımın zaman kuralı. Rectified Flow (2209.03003, denklem (1)) bu dersle aynıdır: \(X_0\) gürültü, \(X_1\) veri. SD3 (2403.03206, denklem (13)) \(t\)'yi ters çevirir: \(t_{\text{SD3}} = 1 - t\). Difüzyon zamanı \(s\) için Lipman'ın (18) denklemi \(\alpha_{1-t}\) yazar: \(s = 1-t\). Dersin geri kalanında yalnız \(t\) kullanılır.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(x\in\mathbb R^d\); \(t\in[0,1]\). Kaynak (gürültü) dağılımı \(p = \mathcal N(0,I)\), veri dağılımı \(q\). Marjinal olasılık yolu \(p_t\) (\(p_0 = p\), \(p_1\approx q\)). <strong>Akış</strong> \(\psi_t\), <strong>hedef hız alanı</strong> \(u_t\), <strong>model</strong> \(v_\theta(x,t)\). Koşullu nesneler \(p_t(x|x_1)\), \(u_t(x|x_1)\), \(\psi_t(x|x_1)\). Kaynaklarla eşleme:</p>
+  <ul>
+    <li>Flow Matching Guide (FMG, 2412.06264): akış \(\psi_t\), hedef \(u_t\), model \(u_t^\theta\). Bu derste \(u^\theta_t\) yerine \(v_\theta\) yazıyoruz.</li>
+    <li>Lipman ve ark. (2210.02747): model \(v_t\), hedef \(u_t\), marjinal akış \(\phi_t\), <em>koşullu</em> akış \(\psi_t\). Biz marjinal akışa \(\psi_t\) diyoruz (FMG gibi); makalenin \(\phi_t\)'si bizim \(\psi_t\)'dir.</li>
+    <li>MIT 6.S184 notları aynı zaman kuralını kullanır (\(t=0\) gürültü). Veriye \(z\), yola \(p_t(x|z)=\mathcal N(\alpha_tz,\beta_t^2I)\) der; \(\alpha_t\) bizim \(\mu_t\)'nin \(x_1\) katsayısı, \(\beta_t=\sigma_t\). Koşullu hız \(\big(\dot\alpha_t-\tfrac{\dot\beta_t}{\beta_t}\alpha_t\big)z+\tfrac{\dot\beta_t}{\beta_t}x\) olur; Teorem 3 (15) ile aynıdır.</li>
+  </ul>
+  <p>Vektör alanının diverjansı \(\mathrm{div}(w) = \sum_{i=1}^d \partial w_i/\partial x_i = \mathrm{tr}\,\partial_x w\) (iz). Skaler için \(\mathrm{div}(p\,w) = \nabla p\cdot w + p\,\mathrm{div}(w)\) (çarpım kuralı).</p>
+
+  <h3>1. Hız alanı, akış ve olasılık yolu</h3>
+  <p>Bir hız alanı \(u:[0,1]\times\mathbb R^d\to\mathbb R^d\) verilsin. <strong>Akış</strong> \(\psi_t(x)\), başlangıcı \(x\) olan ODE'nin \(t\) anındaki çözümüdür:</p>
+  \[ \frac{d}{dt}\psi_t(x) = u_t(\psi_t(x)), \qquad \psi_0(x) = x \qquad \text{(FMG (3.19); Lipman (1)-(2))} \]
+  <p>\(u\) sürekli türevlenebilir ve yerel Lipschitz ise çözüm vardır ve tektir (FMG Teorem 1; Picard-Lindelöf). Her \(t\) için \(\psi_t\) tersinir ve türevlenebilirdir (diffeomorfizm). Zaman \(t\) anındaki \(\psi_t\), noktaları taşıyan bir harita; \(t\) arttıkça nokta yörüngesini çizer.</p>
+  <p><strong>Akıştan hıza dönüş.</strong> \(\psi_t\) bilinsin; \(u\) bulmak istiyoruz. ODE'yi \(x' = \psi_t^{-1}(x)\) noktasında yaz: \(\dot\psi_t(x') = u_t(\psi_t(x'))\). \(\psi_t(x') = x\) olduğundan</p>
+  \[ u_t(x) = \dot\psi_t\big(\psi_t^{-1}(x)\big) \qquad \text{(FMG (3.20))} \]
+  <p>Bu bağıntı bölüm 7'de Gauss yolunun hızını bulmanın anahtarıdır. Kısacası: hız ile akış aynı nesnenin iki yazımıdır.</p>
+  <p><strong>Olasılık yolu.</strong> \(X_0\sim p\) ise \(X_t = \psi_t(X_0)\) bir rastgele değişkendir ve yoğunluğu \(p_t\)'dir. Bu, itme (push-forward) işlemidir:</p>
+  \[ p_t = [\psi_t]_* p, \qquad [\psi_t]_*p(x) = p\big(\psi_t^{-1}(x)\big)\,\Big|\det \frac{\partial \psi_t^{-1}}{\partial x}(x)\Big| \qquad \text{(Lipman (3)-(4); FMG (3.23))} \]
+  <p>Bu, Ders 05'in değişken değişimi formülüdür. \(u_t\) için \(X_t\sim p_t\) (tüm \(t\)) ise <em>\(u_t\), \(p_t\)'yi üretir (generates)</em> denir (FMG (3.24)). Örnekleme: \(X_0\sim p\) çek, ODE'yi \(t=1\)'e kadar çöz; \(X_1\sim p_1\approx q\). En basit çözücü Euler adımıdır: \(X_{t+h} = X_t + h\,u_t(X_t)\) (FMG (3.21)).</p>
+
+  <h3>2. Süreklilik denklemi: kütle korunumu</h3>
+  <p><strong>Teorem.</strong> \(u_t\), \(p_t\)'yi üretiyorsa (ve düzgünlük koşulları sağlanıyorsa) şu denklem geçerlidir:</p>
+  \[ \frac{\partial}{\partial t}p_t(x) + \mathrm{div}\big(p_t(x)\,u_t(x)\big) = 0 \qquad \text{(Lipman (26); FMG (3.25))} \]
+  <p><strong>Fiziksel anlam.</strong> Küçük bir bölge \(D\subset\mathbb R^d\) al. İçindeki olasılık kütlesi \(\int_D p_t\,dx\)'tir. Bölgeye giren ya da çıkan kütle yalnız sınırdan geçer. Birim zamanda sınırdan geçen kütle akısı (flux) \(j_t = p_t u_t\)'dir. Sapma teoremine (divergence theorem) göre</p>
+  \[ \frac{d}{dt}\int_D p_t\,dx = -\int_{\partial D}\langle p_t u_t, n\rangle\,ds = -\int_D \mathrm{div}(p_tu_t)\,dx \qquad \text{(FMG (3.29))} \]
+  <p>burada \(n\) dışa bakan birim normaldir. Her \(D\) için geçerli olduğundan, integrand eşit olmak zorundadır; denklem çıkar.</p>
+  <p><strong>İspat (akıştan, adım adım).</strong> Bu yol, kütle korunumunun hız alanından nasıl çıktığını gösterir. \(\varphi:\mathbb R^d\to\mathbb R\) sonsuz türevlenebilir ve kompakt taşıyıcılı (dışarıda sıfır) bir sınama (test) fonksiyonu olsun.</p>
+  <ol class="adim">
+    <li><strong>Zincir kuralı.</strong> \(\frac{d}{dt}\varphi(\psi_t(x_0)) = \nabla\varphi(\psi_t(x_0))\cdot\dot\psi_t(x_0) = \nabla\varphi(\psi_t(x_0))\cdot u_t(\psi_t(x_0))\); son adımda akış ODE'si kullanıldı.</li>
+    <li><strong>\(x_0\sim p\) üzerinden ortala.</strong> \(X_t = \psi_t(X_0)\), \(X_t\sim p_t\) olduğundan \(\frac{d}{dt}\mathbb E\varphi(X_t) = \mathbb E\big[\nabla\varphi(X_t)\cdot u_t(X_t)\big] = \int \nabla\varphi(x)\cdot u_t(x)\,p_t(x)\,dx\).</li>
+    <li><strong>Sol tarafı \(p_t\) ile yaz.</strong> \(\mathbb E\varphi(X_t) = \int\varphi\,p_t\,dx\). Türev ve integralin sırası değişir (düzgünlük koşulu): \(\frac{d}{dt}\mathbb E\varphi(X_t) = \int\varphi(x)\,\partial_t p_t(x)\,dx\).</li>
+    <li><strong>Sağ tarafa kısmi integral uygula.</strong> \(\mathrm{div}(\varphi\,p_tu_t) = \nabla\varphi\cdot(p_tu_t) + \varphi\,\mathrm{div}(p_tu_t)\) (çarpım kuralı). \(\varphi\) kompakt taşıyıcılı olduğundan sapma teoremi sınır terimini sıfırlar: \(\int\mathrm{div}(\varphi\,p_tu_t)\,dx = 0\). Demek ki \(\int \nabla\varphi\cdot(p_tu_t)\,dx = -\int\varphi\,\mathrm{div}(p_tu_t)\,dx\).</li>
+    <li><strong>Birleştir.</strong> Adım 2, 3 ve 4'ten \(\int\varphi\,\big[\partial_tp_t + \mathrm{div}(p_tu_t)\big]\,dx = 0\). Bu, her sınama fonksiyonu \(\varphi\) için geçerli. Köşeli parantez sürekli olduğundan sıfırdır (varyasyon hesabının temel lemması). \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Karşıt yön.</strong> \((u_t,p_t)\) süreklilik denklemini sağlıyorsa \(u_t\), \(p_t\)'yi üretir. Bu, yerel Lipschitz ve integrallenebilirlik \(\int_0^1\!\!\int\|u_t\|p_t\,dx\,dt<\infty\) altında FMG Teorem 2'dir (kütle korunumu formülü; Villani 2009). Biz kanıtını yeniden yazmıyoruz; denklem "gerek ve yeter" koşuldur (Lipman Ek B). Bu dersin ispatlarında yalnız şu kullanılır: süreklilik denklemi sağlanıyorsa üretim vardır.</p>
+
+  <h3>3. Anlık değişken değişimi, Hutchinson ve olabilirlik maliyeti</h3>
+  <p>Akış boyunca log-yoğunluk nasıl değişir? \(x_t = \psi_t(x_0)\) yörüngesi üzerinde \(\ln p_t(x_t)\)'yi zamana göre türet.</p>
+  <ol class="adim">
+    <li><strong>Zincir kuralı.</strong> \(\frac{d}{dt}\ln p_t(x_t) = \partial_t\ln p_t(x_t) + \nabla\ln p_t(x_t)\cdot\dot x_t\) ve \(\dot x_t = u_t(x_t)\).</li>
+    <li><strong>Logaritmayı aç.</strong> \(\partial_t\ln p_t = \partial_tp_t/p_t\), \(\nabla\ln p_t = \nabla p_t/p_t\). Toplam: \(\big[\partial_tp_t + \nabla p_t\cdot u_t\big]/p_t\).</li>
+    <li><strong>Süreklilik denklemini kullan.</strong> \(\partial_tp_t = -\mathrm{div}(p_tu_t) = -\nabla p_t\cdot u_t - p_t\,\mathrm{div}(u_t)\). Yerine koy: pay \(= -p_t\,\mathrm{div}(u_t)\).</li>
+    <li><strong>Böl.</strong> \(\frac{d}{dt}\ln p_t(x_t) = -\mathrm{div}(u_t)(x_t)\). \(\blacksquare\)</li>
+  </ol>
+  <p>\(t=0\)'dan \(1\)'e integre et:</p>
+  \[ \frac{d}{dt}\ln p_t(\psi_t(x)) = -\mathrm{div}(u_t)(\psi_t(x)), \qquad \ln p_1(\psi_1(x)) = \ln p_0(x) - \int_0^1 \mathrm{div}(u_t)(\psi_t(x))\,dt \quad \text{(FMG (3.30)-(3.31); Lipman (27))} \]
+  <p>Sezgi: \(\mathrm{div}\,u&lt;0\) ise akış noktaları sıkıştırır, yoğunluk artar; \(\mathrm{div}\,u>0\) ise açar, yoğunluk azalır. \(\mathrm{div}\,u\) hacmin göreli değişim hızıdır.</p>
+  <p><strong>Verilen bir \(x_1\)'in olabilirliği.</strong> Bir veri noktası \(x_1\) için \(p_1(x_1)\) isteniyor. Akışı <em>geriye</em> çöz: \(\tau = 1-t\) alarak \(\dot x = -u_{1-\tau}(x)\), başlangıç \(x(0)=x_1\); ilerlerken \(c = \int\mathrm{div}\,u\,dt\)'yi biriktir (Lipman (28)-(33)). Sonunda \(x(1) = x_0\) ve</p>
+  \[ \ln p_1(x_1) = \ln p_0(x_0) - \int_0^1\mathrm{div}(u_t)(x_t)\,dt \]
+  <p><strong>Hutchinson iz kestiricisi.</strong> \(\mathrm{div}(u_t) = \mathrm{tr}\,J\), \(J=\partial_xu_t\in\mathbb R^{d\times d}\). Tam iz için \(d\) geri geçiş gerekir (her köşegen elemanı için bir vektör-Jacobian çarpımı, VJP). Hutchinson'a göre \(z\) rastgele ve \(\mathbb E[zz^\top]=I\) ise</p>
+  \[ \mathbb E\big[z^\top J z\big] = \mathbb E\big[\mathrm{tr}(Jzz^\top)\big] = \mathrm{tr}\big(J\,\mathbb E[zz^\top]\big) = \mathrm{tr}\,J \qquad \text{(Lipman (34); FMG (3.32))} \]
+  <p>Bir VJP \(z^\top J\) satırını bir geri geçişle verir; sonra \(\cdot z\) ile iz kestirimi çıkar. Maliyet: tam iz \(d\) geri geçiş, Hutchinson probu başına 1 geri geçiş. \(\ln p_1\) integralden doğrusal girdiği için (iz integralin içinde) ve \(z\) yörünge boyunca sabit tutulduğundan \(\ln p_1\) tahmini yansızdır (Lipman Ek C): \(z\) yörüngeyi değiştirmez, yalnız \(c\)'yi etkiler.</p>
+  <p><strong>Varyans.</strong> Kestirici \(\hat t = z^\top Jz\). \(S=(J+J^\top)/2\) simetrik kısımdır; \(z^\top Jz = z^\top Sz\) (antisimetrik kısım sıfır verir). \(S=Q\Lambda Q^\top\) (spektral teorem, Ders 02).</p>
+  <ol class="adim">
+    <li><strong>Gauss prob, \(z\sim\mathcal N(0,I)\).</strong> \(y=Q^\top z\sim\mathcal N(0,I)\) (dik dönüşüm). \(z^\top Sz = \sum_i\lambda_iy_i^2\). \(\mathrm{Var}(y_i^2)=2\), \(y_i\) bağımsız: \(\mathrm{Var} = 2\sum\lambda_i^2 = 2\|S\|_F^2\).</li>
+    <li><strong>Rademacher prob, \(z_i=\pm1\) eşit olasılıkla.</strong> \(z^\top Sz = \sum_iS_{ii} + 2\sum_{i&lt;j}S_{ij}z_iz_j\) (\(z_i^2=1\)). \(z_iz_j\) (\(i&lt;j\)) ortalaması 0, varyansı 1, farklı çiftler ilintisizdir. \(\mathrm{Var} = 4\sum_{i&lt;j}S_{ij}^2 = 2\big(\|S\|_F^2-\sum_iS_{ii}^2\big)\). Köşegen terimler sabittir; Rademacher, Gauss'tan hep küçük varyanslıdır.</li>
+  </ol>
+  <p><strong>Maliyet özeti.</strong> CNF'i olabilirlikle eğitmek: her adım için ODE'yi ileri ve geri çöz (yüzlerce ağ çağrısı, her çağrıda iz); bu, Lipman'ın girişinde "pahalı sayısal ODE benzetimleri" dediği yüktür. Flow matching ise tek ağ çağrısı ve bir regresyon kaybıdır. Sayılar kod bölüm 11'de (RK4, 100 adım: örnek başına 400 ağ çağrısı, CFM adımı: 1).</p>
+
+  <h3>4. Koşullu yol, marjinal yol ve marjinal hız</h3>
+  <p>Her \(x_1\) için bir <strong>koşullu olasılık yolu</strong> \(p_t(x|x_1)\) seç: \(p_0(x|x_1) = p(x) = \mathcal N(x|0,I)\) ve \(p_1(x|x_1)\), \(x_1\) çevresinde yoğunlaşmış bir dağılım (Lipman §3.1). Veri üzerinden ortalamak <strong>marjinal yolu</strong> verir:</p>
+  \[ p_t(x) = \int p_t(x|x_1)\,q(x_1)\,dx_1 \qquad \text{(Lipman (6))}, \qquad p_1(x) = \int p_1(x|x_1)q(x_1)\,dx_1 \approx q(x) \quad \text{(7)} \]
+  <p>\(u_t(\cdot|x_1)\), \(p_t(\cdot|x_1)\)'yi üreten bir <strong>koşullu hız</strong> olsun. <strong>Marjinal hız</strong> onların sonsal ağırlıklı ortalamasıdır:</p>
+  \[ u_t(x) = \int u_t(x|x_1)\,\frac{p_t(x|x_1)\,q(x_1)}{p_t(x)}\,dx_1 = \int u_t(x|x_1)\,p_{1|t}(x_1|x)\,dx_1 = \mathbb E\big[u_t(X_t|X_1)\,\big|\,X_t=x\big] \quad \text{(Lipman (8); FMG (4.8)-(4.10))} \]
+  <p>Burada Bayes kuralı \(p_{1|t}(x_1|x)=p_t(x|x_1)q(x_1)/p_t(x)\) (FMG (4.9)): \(x\)'i \(t\) anında gören biri için \(x_1\)'in sonsal olasılığı. Dolayısıyla \(u_t(x)\), \(u_t(X_t|X_1)\)'in \(X_t=x\) verildiğinde <em>en küçük kareler yaklaşımıdır</em>.</p>
+  <p><strong>Teorem 1</strong> (Lipman Teorem 1; FMG Teorem 3, marjinalleştirme hilesi). Marjinal hız \(u_t\), marjinal yol \(p_t\)'yi üretir. <strong>İspat.</strong> Süreklilik denklemini doğrularız (bölüm 2'ye göre yeter koşuldur):</p>
+  <ol class="adim">
+    <li><strong>\(p_t\)'nin türevi.</strong> \(\partial_tp_t(x) = \int\partial_tp_t(x|x_1)\,q(x_1)\,dx_1\) (türev integralin içine girer; Leibniz kuralı).</li>
+    <li><strong>Koşullu denklem.</strong> \(u_t(\cdot|x_1)\), \(p_t(\cdot|x_1)\)'yi ürettiği için \(\partial_tp_t(x|x_1) = -\mathrm{div}_x\big(u_t(x|x_1)\,p_t(x|x_1)\big)\). Yerine koy: \(\partial_tp_t(x) = -\int\mathrm{div}_x\big(u_t(x|x_1)p_t(x|x_1)\big)q(x_1)\,dx_1\).</li>
+    <li><strong>Diverjansı dışarı al.</strong> \(\mathrm{div}_x\), \(x\) üzerindedir; integral \(x_1\) üzerindedir. Doğrusallıkla \(\partial_tp_t(x) = -\mathrm{div}_x\int u_t(x|x_1)\,p_t(x|x_1)\,q(x_1)\,dx_1\).</li>
+    <li><strong>Tanımı uygula.</strong> Marjinal hızın tanımından \(\int u_t(x|x_1)p_t(x|x_1)q(x_1)\,dx_1 = u_t(x)\,p_t(x)\). Sonuç: \(\partial_tp_t + \mathrm{div}(p_tu_t) = 0\). \(\blacksquare\)</li>
+  </ol>
+  <p>Sayısal doğrulama (kod bölüm 2 ve 3): 1B iki noktalı veride kalıntı \(3{,}6\cdot10^{-15}\); hız alanını örnekleyen RK4 akışı \(p_t\)'yi KS ölçüsüyle \(0{,}0015\)'e (eşik \(0{,}0030\)) tutturur. Koşullu hızları <em>önsel</em> ağırlıkla ortalarsak kalıntı \(6{,}65\) ve \(t=0{,}9\)'da KS \(0{,}5\) çıkar: sonsal ağırlık şarttır.</p>
+  <p><strong>Kapalı biçimli bir bakış (OT, \(\sigma_{\min}=0\)).</strong> Koşullu hız \(u_t(x|x_1)=(x_1-x)/(1-t)\), \(x_1\)'de doğrusaldır. Ortalama alınca \(u_t(x) = \big(\mathbb E[X_1|X_t=x]-x\big)/(1-t)\). Yani hız ile "veriyi tahmin et" (denoiser, Ders 08) aynı bilgiyi taşır. İki noktalı \(\{\pm1\}\) veride sonsal ağırlıklar \(\sigma(L)\), \(\sigma(-L)\) ve \(L=2xt/(1-t)^2\) olduğundan \(\mathbb E[X_1|x]=\sigma(L)-\sigma(-L)=\tanh(L/2)=\tanh\!\big(xt/(1-t)^2\big)\). Böylece \(u_t(x)=\big(\tanh(xt/(1-t)^2)-x\big)/(1-t)\) (kodda <code>u_marj</code>).</p>
+
+  <h3>5. FM kaybı ve neden hesaplanamaz</h3>
+  <p>Hedef: \(v_\theta\)'yı \(u_t\)'ye yaklaştırmak. <strong>FM kaybı</strong>:</p>
+  \[ \mathcal L_{FM}(\theta) = \mathbb E_{t\sim U[0,1],\,x\sim p_t}\,\|v_\theta(x,t) - u_t(x)\|^2 \qquad \text{(Lipman (5); FMG (4.22))} \]
+  <p>Kayıp sıfır olursa \(v_\theta=u_t\) olur ve CNF \(p_t\)'yi üretir (Teorem 1). Ama \(u_t(x)\) bir integraldir (bölüm 4): her \(x\) için bütün veri kümesi üzerinde \(\int u_t(x|x_1)p_t(x|x_1)q(x_1)dx_1/p_t(x)\) gerekir. Hem \(p_t\)'yi hem \(u_t\)'yi kapalı biçimde bilmiyoruz. Bu yüzden \(\mathcal L_{FM}\) pratikte hesaplanamaz.</p>
+
+  <h3>6. Teorem 2: koşullu FM'nin gradyanı FM'ninkine eşittir</h3>
+  <p><strong>CFM kaybı</strong> yalnız koşullu hıza bakar:</p>
+  \[ \mathcal L_{CFM}(\theta) = \mathbb E_{t,\,q(x_1),\,p_t(x|x_1)}\,\|v_\theta(x,t) - u_t(x|x_1)\|^2 \qquad \text{(Lipman (9); FMG (4.23))} \]
+  <p>Örnekleme kolay: \(t\), \(x_1\) çek; \(x\sim p_t(x|x_1)\) çek; hedef kapalı biçimdedir. <strong>Teorem 2</strong> (Lipman Teorem 2; FMG Teorem 4): \(p_t(x)>0\) olmak üzere \(\mathcal L_{CFM}\) ve \(\mathcal L_{FM}\) yalnız \(\theta\)'dan bağımsız bir sabitle ayrılır; bu yüzden \(\nabla_\theta\mathcal L_{FM}=\nabla_\theta\mathcal L_{CFM}\).</p>
+  <p><strong>İspat.</strong> İki kaybın karesini aç: \(\|v-u\|^2 = \|v\|^2 - 2\langle v,u\rangle + \|u\|^2\).</p>
+  <ol class="adim">
+    <li><strong>Birinci terim.</strong> \(\mathbb E_{p_t(x)}\|v_\theta(x,t)\|^2 = \int\|v_\theta\|^2\,p_t(x)\,dx = \int\!\!\int\|v_\theta\|^2\,p_t(x|x_1)\,q(x_1)\,dx_1\,dx\) (marjinal tanımı (6)). Bu, \(\mathbb E_{q(x_1),p_t(x|x_1)}\|v_\theta\|^2\)'dir. İki kayıpta aynıdır.</li>
+    <li><strong>Çapraz terim.</strong> \(\mathbb E_{p_t(x)}\langle v_\theta, u_t(x)\rangle = \int\big\langle v_\theta,\ \frac{\int u_t(x|x_1)p_t(x|x_1)q(x_1)dx_1}{p_t(x)}\big\rangle p_t(x)\,dx = \int\!\!\int\langle v_\theta,u_t(x|x_1)\rangle\,p_t(x|x_1)q(x_1)\,dx_1\,dx\). \(p_t(x)\) sadeleşti; integral sırası değişti (Fubini). Sonuç \(\mathbb E_{q(x_1),p_t(x|x_1)}\langle v_\theta,u_t(x|x_1)\rangle\). Bu da iki kayıpta aynıdır.</li>
+    <li><strong>Üçüncü terim.</strong> \(\|u_t(x)\|^2\) ve \(\|u_t(x|x_1)\|^2\) \(\theta\)'ya bağlı değildir.</li>
+    <li><strong>Sonuç.</strong> \(\mathcal L_{CFM}(\theta) = \mathcal L_{FM}(\theta) + C\), \(C = \mathbb E_{q,p_t(x|x_1)}\|u_t(x|x_1)\|^2 - \mathbb E_{p_t}\|u_t(x)\|^2\). Gradyan sabiti siler. \(\blacksquare\)</li>
+  </ol>
+  <p><strong>Sabit pozitiftir.</strong> Jensen eşitsizliği (ya da Pisagor): \(\|u_t(x)\|^2 = \|\mathbb E[u_t(X_t|X_1)|X_t=x]\|^2\le\mathbb E[\|u_t(X_t|X_1)\|^2|X_t=x]\). Ortalaması alınınca \(C\ge0\). Eşitlik yalnız \(u_t(x|x_1)\), verilen \(x\) için \(x_1\)'den bağımsızsa olur. Sonuç: \(\mathcal L_{FM}\)'in en küçük değeri 0'dır; \(\mathcal L_{CFM}\)'in en küçük değeri \(C>0\)'dır ve eğitim kaybı \(C\)'nin altına <em>inmez</em> (hata 2).</p>
+  <p><strong>Aynı sonuç, ikinci yol.</strong> \(Y=u_t(X_t|X_1)\), \(X=X_t\) olsun. Her \(g\) için \(\mathbb E\|Y-g(X)\|^2 = \mathbb E\|Y-\mathbb E[Y|X]\|^2 + \mathbb E\|\mathbb E[Y|X]-g(X)\|^2\); çapraz terim \(\mathbb E\big[\langle Y-\mathbb E[Y|X],\,\mathbb E[Y|X]-g(X)\rangle\big]\) kule özelliğiyle (tower property) sıfırdır. İlk terim \(g\)'ye bağlı değil, ikincisi \(\mathcal L_{FM}\)'dir. Demek ki \(\mathcal L_{CFM}\)'in minimize edicisi \(g^\star(x)=\mathbb E[Y|X=x]=u_t(x)\) (FMG (4.34), Önerme 1). Ağ, gürültülü hedeflerin koşullu ortalamasını öğrenir.</p>
+
+  <h3>7. Gauss koşullu yol ve koşullu hız (Teorem 3)</h3>
+  <p>Koşullu yol olarak Gauss ailesini seç:</p>
+  \[ p_t(x|x_1)=\mathcal N\big(x\,\big|\,\mu_t(x_1),\,\sigma_t(x_1)^2I\big) \qquad \text{(Lipman (10))} \]
+  <p>Sınır koşulları: \(\mu_0=0,\ \sigma_0=1\) (her yol aynı \(\mathcal N(0,I)\)'den başlar), \(\mu_1=x_1,\ \sigma_1=\sigma_{\min}\) (küçük). Bu yolu üreten sonsuz çok hız alanı vardır (sürekliliğe bir diverjanssız alan eklenebilir). En basit olanı seç: <strong>afin akış</strong></p>
+  \[ \psi_t(x) = \sigma_t(x_1)\,x + \mu_t(x_1) \qquad \text{(Lipman (11))} \]
+  <p>\(x\sim\mathcal N(0,I)\) ise \(\psi_t(x)\), ortalaması \(\mu_t\) ve kovaryansı \(\sigma_t^2I\) olan Gauss'tur (afin dönüşüm). Yani \([\psi_t]_*p = p_t(\cdot|x_1)\) (Lipman (12)).</p>
+  <p><strong>Teorem 3.</strong> \(\psi_t\)'yi üreten tek hız alanı</p>
+  \[ u_t(x|x_1) = \frac{\dot\sigma_t(x_1)}{\sigma_t(x_1)}\big(x-\mu_t(x_1)\big) + \dot\mu_t(x_1) \qquad \text{(Lipman (15))} \]
+  <p>\(\dot f = df/dt\). <strong>İspat</strong> (Lipman Ek A).</p>
+  <ol class="adim">
+    <li><strong>Bölüm 1'in tersi.</strong> \(u_t(y|x_1) = \dot\psi_t\big(\psi_t^{-1}(y)\big)\) (FMG (3.20); Lipman (25)).</li>
+    <li><strong>Ters akış.</strong> \(\psi_t(x) = \sigma_tx+\mu_t\). \(\sigma_t>0\) olduğundan tersinirdir: \(\psi_t^{-1}(y) = (y-\mu_t)/\sigma_t\).</li>
+    <li><strong>Zamana göre türev.</strong> \(\dot\psi_t(x) = \dot\sigma_t\,x + \dot\mu_t\) (\(x\) sabit).</li>
+    <li><strong>Birleştir.</strong> \(u_t(y|x_1) = \dot\sigma_t\,\frac{y-\mu_t}{\sigma_t} + \dot\mu_t\). \(\blacksquare\)</li>
+  </ol>
+  <p>Ters yönde, bu hız alanı akış \(\psi_t\)'yi üretir ve süreklilik denklemi gerekir: bölüm 2. Koşullu kayıp \(x=\psi_t(x_0)\), \(x_0\sim\mathcal N(0,I)\) ile yeniden parametrelenir. Hız hedefi \(u_t(\psi_t(x_0)|x_1) = \dot\psi_t(x_0)\) olur (adım 3):</p>
+  \[ \mathcal L_{CFM}(\theta) = \mathbb E_{t,\,q(x_1),\,p(x_0)}\,\big\|v_\theta(\psi_t(x_0),t) - \dot\psi_t(x_0)\big\|^2 \qquad \text{(Lipman (14))} \]
+  <p>Bu biçimde \(\sigma_t\)'ye bölme yoktur; sayısal olarak kararlıdır (hata 5).</p>
+
+  <h3>8. Optimal taşıma (OT) yolu</h3>
+  <p>Ortalama ve standart sapma zamanda doğrusal değişsin:</p>
+  \[ \mu_t(x_1) = t\,x_1, \qquad \sigma_t = 1-(1-\sigma_{\min})\,t \qquad \text{(Lipman (20))} \]
+  <p>Sınırlar: \(t=0\)'da \(\mu=0,\sigma=1\); \(t=1\)'de \(\mu=x_1,\sigma=\sigma_{\min}\). Teorem 3'e koy: \(\dot\sigma_t = -(1-\sigma_{\min})\), \(\dot\mu_t = x_1\).</p>
+  <ol class="adim">
+    <li><strong>Yerine koy.</strong> \(u_t = -\frac{(1-\sigma_{\min})}{\sigma_t}(x-tx_1) + x_1\).</li>
+    <li><strong>Ortak paydaya getir.</strong> \(u_t = \frac{x_1\sigma_t - (1-\sigma_{\min})x + (1-\sigma_{\min})t\,x_1}{\sigma_t}\).</li>
+    <li><strong>\(x_1\) terimlerini topla.</strong> \(x_1\big[\sigma_t + (1-\sigma_{\min})t\big] = x_1\big[1-(1-\sigma_{\min})t + (1-\sigma_{\min})t\big] = x_1\). Sonuç:</li>
+  </ol>
+  \[ u_t(x|x_1) = \frac{x_1 - (1-\sigma_{\min})\,x}{1-(1-\sigma_{\min})\,t} \qquad \text{(Lipman (21))}, \qquad \psi_t(x) = \big(1-(1-\sigma_{\min})t\big)x + t\,x_1 \quad \text{(22)} \]
+  <p><strong>Kayıp biçimi.</strong> \(x=\psi_t(x_0)\) için pay: \(x_1-(1-\sigma_{\min})\sigma_tx_0-(1-\sigma_{\min})t\,x_1 = \sigma_t\,x_1 - (1-\sigma_{\min})\sigma_t\,x_0\). \(\sigma_t\) sadeleşir:</p>
+  \[ u_t(\psi_t(x_0)|x_1) = x_1 - (1-\sigma_{\min})\,x_0, \qquad \mathcal L_{CFM}(\theta) = \mathbb E\,\big\|v_\theta(\psi_t(x_0),t) - \big(x_1-(1-\sigma_{\min})x_0\big)\big\|^2 \quad \text{(Lipman (23))} \]
+  <p>Hedef \(t\)'den bağımsızdır: koşullu yörünge düz bir doğrudur ve sabit hızla gidilir (\(\psi_t(x_0)\), \(t\)'de doğrusal). \(\sigma_{\min}\to0\) için \(x_t=(1-t)x_0+tx_1\) ve hedef \(x_1-x_0\); bu, Rectified Flow'un kaybıdır (Ders 17). <strong>OT optimalliği:</strong> \(\psi_t\), iki Gauss \(p_0(x|x_1)\) ve \(p_1(x|x_1)\) arasındaki Wasserstein-2 OT haritasının yer değiştirme enterpolasyonudur (McCann 1997, Örnek 1.7; Lipman §4.1). Biz bunu kanıtlamıyoruz; yalnız yukarıdaki doğrulukla kullanıyoruz.</p>
+  <p><strong>Uyarı.</strong> Koşullu yörüngeler doğrudur. <em>Marjinal</em> yörüngeler genelde doğru değildir: farklı \(x_1\)'lerin yolları kesişir ve marjinal hız ortalamadır. Şekil 3 (sol) bunu 1B'de gösterir. Eğrilik ve düzeltme Ders 17'nin konusudur.</p>
+
+  <h3>9. Difüzyon yollarının özel durum olarak elde edilişi</h3>
+  <p>Difüzyon modelleri bir \(s\) zamanında, \(s=0\) veri ve \(s=1\) gürültü olacak biçimde yazılır. Flow matching zamanı ters: \(t=1-s\). Aynı Gauss ailesinde \(\mu_t,\sigma_t\)'nin özel seçimleri difüzyon yollarını verir.</p>
+  <p><strong>VE (varyansı patlatan) yol.</strong> \(\mu_t=x_1\), \(\sigma_t=\sigma_{1-t}\); \(\sigma_s\) artan, \(\sigma_0=0\) (Lipman (16)). \(\dot\mu_t=0\); \(\dot\sigma_t = -\sigma'_{1-t}\) (zincir kuralı). Teorem 3:</p>
+  \[ u_t(x|x_1) = -\frac{\sigma'_{1-t}}{\sigma_{1-t}}\,(x-x_1) \qquad \text{(Lipman (17))} \]
+  <p><strong>VP (varyansı koruyan) yol.</strong> \(T(s)=\int_0^s\beta(r)\,dr\), \(\alpha_s=e^{-T(s)/2}\), \(\mu_t=\alpha_{1-t}x_1\), \(\sigma_t=\sqrt{1-\alpha_{1-t}^2}\) (Lipman (18)). Bu, Ders 06'daki \(q(x_s|x_0)=\mathcal N(\alpha_sx_0,(1-\alpha_s^2)I)\) çekirdeğidir (DDPM (4), \(\alpha_s=\sqrt{\bar\alpha}\)). Türevler (\(\alpha'=d\alpha_s/ds\), \(s=1-t\), \(ds/dt=-1\)):</p>
+  <ol class="adim">
+    <li>\(\dot\mu_t = -\alpha'_s\,x_1\).</li>
+    <li>\(\sigma_t^2 = 1-\alpha_s^2\) ise \(2\sigma_t\dot\sigma_t = -2\alpha_s\alpha'_s\,(ds/dt) = 2\alpha_s\alpha'_s\); \(\dot\sigma_t = \alpha_s\alpha'_s/\sigma_t\).</li>
+    <li>Teorem 3: \(u = \frac{\alpha_s\alpha'_s}{1-\alpha_s^2}(x-\alpha_sx_1) - \alpha'_sx_1 = \frac{\alpha'_s}{1-\alpha_s^2}\big[\alpha_sx - \alpha_s^2x_1 - (1-\alpha_s^2)x_1\big] = \frac{\alpha'_s}{1-\alpha_s^2}(\alpha_sx - x_1)\). Bu Lipman (19)'dur.</li>
+  </ol>
+  <p><strong>Olasılık akışı ile eşitlik.</strong> \(\alpha_s' = -\tfrac12\beta(s)\alpha_s\) yerine koy: \(u_t(x|x_1) = \tfrac12\beta(s)\,\alpha_s\,(x_1-\alpha_sx)/(1-\alpha_s^2)\). Öte yandan Song ve ark.'nın VP-SDE (\(f=-\tfrac12\beta x\), \(g^2=\beta\)) için olasılık akışı (Ders 11, (13)): \(dx/ds = -\tfrac12\beta\,[x+\nabla\ln p_s]\). Koşullu yoğunluk \(p_s(x|x_1)=\mathcal N(\alpha_sx_1,(1-\alpha_s^2)I)\) için skor \(-(x-\alpha_sx_1)/(1-\alpha_s^2)\). Akış zamanı \(t=1-s\) işareti çevirir:</p>
+  \[ \frac{dx}{dt} = \tfrac12\beta(s)\Big[x - \frac{x-\alpha_sx_1}{1-\alpha_s^2}\Big] = \tfrac12\beta(s)\,\frac{\alpha_sx_1-\alpha_s^2x}{1-\alpha_s^2} = \tfrac12\beta(s)\,\frac{\alpha_s(x_1-\alpha_sx)}{1-\alpha_s^2} \]
+  <p>İki ifade aynıdır. Flow matching, difüzyonun olasılık akışı koşullu hızını Gauss yollarının bir üyesi olarak içerir. Fark: eğitim hedefi skor ya da \(\epsilon\) değildir; hız alanıdır ve yol serbesttir. İki not: (a) VP yolu sonlu zamanda tam \(\mathcal N(0,I)\)'ye ulaşmaz (\(\beta\in[0{,}1;20]\) için \(\alpha_1=0{,}0066\), \(\sigma_0=0{,}99998\)); (b) VP ve VE hızları \(t\to1\)'de \(1/\sigma_t\) gibi büyür. OT yolunda hız sınırlıdır (\(x_1-(1-\sigma_{\min})x_0\)).</p>
+
+  <h3>10. Örnekleme ve bir adımlı Euler neden başarısız olur</h3>
+  <p>Euler: \(x_{k+1} = x_k + h\,v_\theta(x_k,t_k)\), \(h=1/N\), \(t_k=kh\). \(N=1\) ise \(x_1 = x_0 + v_\theta(x_0,0)\). \(t=0\)'da \(X_0\sim\mathcal N(0,I)\) ile \(X_1\) bağımsızdır (bağımsız eşleşme). Marjinal hız \(u_0(x) = \mathbb E[X_1-(1-\sigma_{\min})X_0\,|\,X_0=x] = \mathbb E[X_1] - (1-\sigma_{\min})x\). Demek ki \(x_1 = x_0 + \mathbb E[X_1] - (1-\sigma_{\min})x_0 = \mathbb E[X_1] + \sigma_{\min}x_0\). <strong>Tek adım, bütün örnekleri verinin ortalamasına yığar.</strong> Kod bölüm 9 bunu sayar. Çok adım, hız alanının yönünü zamanla düzeltir.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: iki noktalı veri</h2>
+  <p>Veri \(q=\tfrac12\delta_{+1}+\tfrac12\delta_{-1}\) (\(d=1\)), OT yolu, \(\sigma_{\min}=0\). Koşullu yol \(p_t(x|x_1)=\mathcal N(tx_1,(1-t)^2)\), koşullu hız \(u_t(x|x_1)=(x_1-x)/(1-t)\). \(t=0{,}5\) ve \(x=0{,}25\) noktasını her ara sayıyla hesaplayalım. On iki adımın hepsi kodla doğrulanır: adım 1-8 kod bölüm 1; adım 9 bölüm 2; adım 10 bölüm 4; adım 11 bölüm 5; adım 12 bölüm 6.</p>
+  <ol class="adim">
+    <li><strong>Standart sapma ve ortalamalar.</strong> \(\sigma_t=1-0{,}5=0{,}5\). Bileşen ortalamaları \(t\cdot(+1)=0{,}5\) ve \(t\cdot(-1)=-0{,}5\).</li>
+    <li><strong>Standartlaştırılmış uzaklıklar.</strong> \((0{,}25-0{,}5)/0{,}5=-0{,}5\) ve \((0{,}25+0{,}5)/0{,}5=1{,}5\).</li>
+    <li><strong>Gauss yoğunlukları.</strong> \(1/(0{,}5\sqrt{2\pi})=0{,}797885\). \(e^{-0{,}125}=0{,}882497\) ve \(e^{-1{,}125}=0{,}324652\). Yoğunluklar \(0{,}797885\cdot0{,}882497=0{,}704131\) ve \(0{,}797885\cdot0{,}324652=0{,}259035\).</li>
+    <li><strong>Marjinal yoğunluk.</strong> \(p_{0,5}(0{,}25)=\tfrac12(0{,}704131+0{,}259035)=0{,}481583\).</li>
+    <li><strong>Sonsal ağırlıklar.</strong> Önseller eşit (\(\tfrac12\)); sadeleşir: \(0{,}704131/0{,}963166=0{,}731059\) ve \(0{,}259035/0{,}963166=0{,}268941\). Log oran \(=\ln(0{,}731059/0{,}268941)=1{,}0\). Bu, \(2xt\,x_1/\sigma_t^2=2\cdot0{,}25\cdot0{,}5/0{,}25=1\) ile aynıdır; yani ağırlık \(\sigma(1)\) (sigmoid).</li>
+    <li><strong>Koşullu hızlar.</strong> \(u(x|+1)=(1-0{,}25)/0{,}5=1{,}5\); \(u(x|-1)=(-1-0{,}25)/0{,}5=-2{,}5\).</li>
+    <li><strong>Marjinal hız.</strong> \(0{,}731059\cdot1{,}5+0{,}268941\cdot(-2{,}5)=1{,}096589-0{,}672353=0{,}4242\). Kapalı biçim: \(\tanh(0{,}5)=0{,}462117\); \((0{,}462117-0{,}25)/0{,}5=0{,}424234\). İkisi aynıdır (fark yuvarlamadandır).</li>
+    <li><strong>Yanlış ortalama.</strong> Koşullu hızları eşit ağırlıkla ortalarsak \(\tfrac12\cdot1{,}5+\tfrac12\cdot(-2{,}5)=-0{,}5\): işaret bile ters. \(x=0{,}25\), \(+1\) tarafına daha yakın olduğundan sonsal \(+1\)'i tercih eder.</li>
+    <li><strong>Süreklilik denklemi.</strong> Otomatik türevle \(\partial_tp=-0{,}536314\) ve \(\partial_x(pu)=+0{,}536314\); toplam \(-1{,}1\cdot10^{-16}\).</li>
+    <li><strong>Anlık değişken değişimi.</strong> \(x_0=0{,}7\): \(\ln p_0(0{,}7)=-0{,}5\cdot0{,}49-\ln\sqrt{2\pi}=-0{,}245-0{,}918939=-1{,}163939\). RK4 ile \(t=0{,}5\)'e kadar akıtınca \(x_t=0{,}5433\) ve \(\ln p_0-\int\mathrm{div}=-0{,}814919\); kapalı \(\ln p_{0,5}(0{,}5433)\) aynı sayıdır. Demek ki \(\int_0^{0{,}5}\mathrm{div}=-1{,}163939+0{,}814919=-0{,}349020\): negatif, yoğunluk arttı. Başka bir noktada: \(t=0{,}5\), \(x=0{,}25\) için \(\mathrm{div}\,u=(2\,\mathrm{sech}^2(0{,}5)-1)/0{,}5=1{,}145791\) (kodla otomatik türev aynı sayıyı verir).</li>
+    <li><strong>Hutchinson.</strong> \(A=\begin{pmatrix}1&amp;2\\3&amp;4\end{pmatrix}\), \(\mathrm{tr}A=5\). Rademacher \(z=(z_1,z_2)\): \(z^\top Az=z_1^2+4z_2^2+(2+3)z_1z_2=5+5z_1z_2\). Dört \(z\)'den ikisinde \(z_1z_2=1\) (değer 10), ikisinde \(-1\) (değer 0). Ortalama 5 (\(=\mathrm{tr}A\)); varyans \(25\). Formül: \(S=\begin{pmatrix}1&amp;2{,}5\\2{,}5&amp;4\end{pmatrix}\), \(\|S\|_F^2=29{,}5\), \(\sum S_{ii}^2=17\), \(2(29{,}5-17)=25\). Gauss prob için \(2\cdot29{,}5=59\).</li>
+    <li><strong>OT hedefi.</strong> \(x_1=2\), \(x_0=-0{,}5\), \(t=0{,}4\). \(\sigma_{\min}=0\): \(\psi_{0,4}=0{,}6\cdot(-0{,}5)+0{,}4\cdot2=0{,}5\); (21): \((2-0{,}5)/0{,}6=2{,}5=x_1-x_0\). \(\sigma_{\min}=0{,}1\): \(\sigma_t=1-0{,}9\cdot0{,}4=0{,}64\); \(\psi=0{,}64\cdot(-0{,}5)+0{,}8=0{,}48\); (21): \((2-0{,}9\cdot0{,}48)/0{,}64=1{,}568/0{,}64=2{,}45\); (23): \(2-0{,}9\cdot(-0{,}5)=2{,}45\). Aynı sayı; iki biçim tutar.</li>
+  </ol>
+<figure>
+<img src="../kod/cikti/0016_bir_boyut.png" alt="Veri {+1,-1} için marjinal alanın yörüngeleri ve marjinal hız eğrileri" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Veri \(\{+1,-1\}\). Sol: marjinal alanın yörüngeleri (21 başlangıç, \(t=0{,}99\)'a kadar RK4). Yörüngeler birbirini kesmez (tek ODE) ama eğridir: ortada \(x\approx0\) çizgisi dışında hepsi bir yana kıvrılır. Sağ: \(u_t(x)=(\tanh(xt/(1-t)^2)-x)/(1-t)\). \(t\) büyüdükçe sıfır noktasında dikleşir: oraya gelen yörünge hangi tarafa gideceğine karar verir. \(x=0\) yörüngesi (ölçüsü sıfır) ortada kalır.</figcaption>
+</figure>
+</section>
+
+<section id="kod">
+  <h2>Kod</h2>
+  <p>Dosya: <code>asama-6/kod/0016_flow_matching.py</code>. Yalnız CPU; GPU kilidi gerekmez. Ders 05'teki <code>iki_ay</code> ve <code>aylara_uzaklik</code> içe aktarılır (yeniden yazılmadı). On iki bölüm: (1) elle örnek; (2) süreklilik denklemi kalıntısı; (3) hız alanı akışı ve KS ölçüsü; (4) anlık değişken değişimi; (5) Hutchinson; (6) Gauss koşullu hız (OT, VE, VP); (7) CFM ve FM gradyanı kuadratürle; (8) iki ayda CFM eğitimi; (9) Euler adım taraması; (10) ara \(t\)'lerde marjinal yol; (11) olabilirlik; (12) tam iz ve Hutchinson maliyeti. Tohum sabit; toplam süre yaklaşık 1 dakika. Çıktıdaki ondalık ayracı noktadır (Python); metinde virgül kullanıyoruz.</p>
+  <p>Çalıştırma:</p>
+<pre><code>asama-5/.venv-gpu/Scripts/python.exe -X utf8 asama-6/kod/0016_flow_matching.py &gt; asama-6/kod/cikti/0016_cikti.txt</code></pre>
+
+  <h3>Başlangıç: RK4 ve 1B veri tanımları</h3>
+<pre><code>def rk4(f, x, t0, t1, n):
+    """Sabit adımlı dördüncü mertebe Runge-Kutta; f(t, x) -&gt; dx/dt."""
+    h = (t1 - t0) / n
+    t = t0
+    for _ in range(n):
+        k1 = f(t, x)
+        k2 = f(t + h / 2, x + h / 2 * k1)
+        k3 = f(t + h / 2, x + h / 2 * k2)
+        k4 = f(t + h, x + h * k3)
+        x = x + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+        t += h
+    return x</code></pre>
+<pre><code>A = torch.tensor([1.0, -1.0], dtype=D)
+
+
+def npdf(x, m, s):
+    return torch.exp(-0.5 * ((x - m) / s) ** 2) / (s * SQ2PI)
+
+
+def p_marj(t, x):
+    """p_t(x) = 1/2 sum_i N(x; t a_i, (1-t)^2)  (OT yolu, sigma_min = 0)."""
+    s = 1 - t
+    return 0.5 * (npdf(x, t * A[0], s) + npdf(x, t * A[1], s))
+
+
+def u_kos(t, x, a):
+    """Koşullu hız u_t(x|a) = (a - x)/(1 - t)  (Lipman (21), sigma_min = 0)."""
+    return (a - x) / (1 - t)
+
+
+def u_marj(t, x):
+    """Marjinal hız: koşullu hızların sonsal ortalaması = (tanh(x t/(1-t)^2) - x)/(1-t)."""
+    return (torch.tanh(x * t / (1 - t) ** 2) - x) / (1 - t)</code></pre>
+  <h3>1. Elle örnek</h3>
+  <p>Kod, \(t=0{,}5\), \(x=0{,}25\) noktasında yukarıdaki sekiz adımı hesaplar.</p>
+<pre class="cikti"><code>1. Elle örnek: veri {+1, -1}, OT yolu (sigma_min = 0), t = 0,5, x = 0,25
+======================================================================
+sigma_t = 0.5; bileşen ortalamaları = +0.5 ve -0.5
+N(x; +0,5; 0,5^2) = 0.704131   N(x; -0,5; 0,5^2) = 0.259035
+p_t(x) = 0.481583   (p_marj ile: 0.481583)
+sonsal ağırlıklar p(x1=+1|x) = 0.731059   p(x1=-1|x) = 0.268941   toplam = 1.000000
+log oran = 1.000000  (2 x t a / sigma^2 = 1.000000)
+koşullu hızlar u(x|+1) = 1.500000   u(x|-1) = -2.500000
+marjinal hız u_t(x) = 0.731059 * 1.500000 + 0.268941 * -2.500000 = 0.424234
+kapalı biçim (tanh(0,5) - 0,25)/0,5 = 0.424234   tanh(0,5) = 0.462117
+önsel ağırlıklı (yanlış) ortalama 0,5 c1 + 0,5 c2 = -0.500000</code></pre>
+
+  <h3>2-3. Süreklilik denklemi ve akışın \(p_t\)'yi üretmesi</h3>
+  <p>Kalıntı \(\partial_tp+\partial_x(pu)\) otomatik türevle alınır. Sonra 200000 gürültü örneği hız alanıyla akıtılır (RK4, \(t=0{,}25;\ 0{,}5;\ 0{,}9\)) ve Kolmogorov-Smirnov uzaklığı (KS) \(p_t\)'nin kapalı dağılım fonksiyonuyla ölçülür. Karşılaştırma alanı: koşullu hızların önsel ağırlıklı ortalaması \(-x/(1-t)\).</p>
+<pre><code>def kalinti(uf):
+    ts, xs = torch.meshgrid(torch.tensor([0.1, 0.3, 0.5, 0.7, 0.9], dtype=D),
+                            torch.tensor([-1.2, -0.4, 0.25, 0.9, 1.5], dtype=D), indexing="ij")
+    ts, xs = ts.reshape(-1).requires_grad_(True), xs.reshape(-1).requires_grad_(True)
+    p = p_marj(ts, xs)
+    dp_dt = torch.autograd.grad(p.sum(), ts, retain_graph=True)[0]
+    akis = p * uf(ts, xs)
+    dj_dx = torch.autograd.grad(akis.sum(), xs)[0]
+    return (dp_dt + dj_dx).detach(), dp_dt.detach(), ts.detach(), xs.detach()
+
+
+k, dpdt, ts, xs = kalinti(u_marj)
+print(f"marjinal hız (sonsal ağırlıklı): en büyük |kalıntı| = {k.abs().max():.2e}   en büyük |dp/dt| = {dpdt.abs().max():.4f}")
+for i in (7, 12, 17):
+    print(f"  t = {ts[i]:.1f}  x = {xs[i]:+.2f}  dp/dt = {dpdt[i]:+.6f}  d(pu)/dx = {k[i] - dpdt[i]:+.6f}  toplam = {k[i]:+.1e}")</code></pre>
+<pre class="cikti"><code>2. Süreklilik denklemi: dp/dt + d(p u)/dx = 0 (otomatik türev)
+======================================================================
+marjinal hız (sonsal ağırlıklı): en büyük |kalıntı| = 3.55e-15   en büyük |dp/dt| = 19.9471
+  t = 0.3  x = +0.25  dp/dt = +0.254468  d(pu)/dx = -0.254468  toplam = -5.6e-17
+  t = 0.5  x = +0.25  dp/dt = -0.536314  d(pu)/dx = +0.536314  toplam = -1.1e-16
+  t = 0.7  x = +0.25  dp/dt = -2.158336  d(pu)/dx = +2.158336  toplam = -4.4e-16
+önsel ağırlıklı alan -x/(1-t): en büyük |kalıntı| = 6.6478
+
+======================================================================
+3. Marjinal hızın akışı p_t'yi üretir (RK4, 200000 örnek, KS ölçüsü)
+======================================================================
+KS 5% eşiği 1,36/sqrt(n) = 0.0030
+t = 0.25: KS(marjinal alan akışı, p_t) = 0.0015   KS(önsel ağırlıklı alan akışı, p_t) = 0.0136
+t = 0.5: KS(marjinal alan akışı, p_t) = 0.0015   KS(önsel ağırlıklı alan akışı, p_t) = 0.1035
+t = 0.9: KS(marjinal alan akışı, p_t) = 0.0015   KS(önsel ağırlıklı alan akışı, p_t) = 0.5000</code></pre>
+  <p>Sonsal ağırlıklı alanda kalıntı \(3{,}55\cdot10^{-15}\) (makine hatası); önsel ağırlıklıda \(6{,}65\). KS \(0{,}0015\), 5% eşiğinin (\(0{,}0030\)) yarısı: hız alanı akışı \(p_t\)'yi tutturuyor. Yanlış alanda \(t=0{,}9\)'da KS \(0{,}5\): bütün kütle sıfıra yığılıyor (\(x_t=x_0(1-t)\)).</p>
+
+  <h3>4-6. Anlık değişken değişimi, Hutchinson, Gauss koşullu hız</h3>
+  <p>Bölüm 4: artırılmış ODE \((x,\ \ln p)\) RK4 ile akıtılır; sonuç \(\ln p_t(x_t)\) kapalı biçimiyle karşılaştırılır (fark \(2\cdot10^{-10}\)). Bölüm 5: Gauss ve Rademacher probların ortalama ve varyansı kuramla karşılaştırılır; ayrıca elle örnekteki \(2\times2\) matris. Bölüm 6: Teorem 3'ün \(u_t\) alanı OT, VE, VP yolları için başlangıç \(\psi_0(x_0)\)'dan RK4 ile akıtılır ve \(\psi_t(x_0)=\sigma_tx_0+\mu_t\) ile kıyaslanır. Türevler \(\dot\sigma,\dot\mu\) otomatik alınır.</p>
+<pre><code>def yol_ot(t, x1):
+    return t * x1, 1 - (1 - SMIN_OT) * t
+
+
+def yol_ve(t, x1):
+    s = 1 - t
+    return x1 + 0 * t, VMIN * (VMAX / VMIN) ** s
+
+
+def yol_vp(t, x1):
+    a = alfa_vp(1 - t)
+    return a * x1, torch.sqrt(1 - a ** 2)
+
+
+def u_gauss(yol, t, x, x1):
+    """Denklem (15): u = sigma'/sigma (x - mu) + mu'; türevler otomatik."""
+    t = torch.as_tensor(t, dtype=D)
+    mu, sg = yol(t, x1)
+    dsg = torch.autograd.functional.jacobian(lambda tt: yol(tt, x1)[1], t)
+    dmu = torch.autograd.functional.jacobian(lambda tt: yol(tt, x1)[0], t)
+    return dsg / sg * (x - mu) + dmu</code></pre>
+<pre class="cikti"><code>4. Anlık değişken değişimi: d/dt ln p_t(psi_t(x0)) = -div u_t (1B)
+======================================================================
+t = 0.5: x_t = [-1.0569 -0.322   0.5433  0.8741]
+   ln p_0 - integral div = [-1.524688 -0.738718 -0.814919 -1.169053]
+   ln p_t(x_t) (kapalı)  = [-1.524688 -0.738718 -0.814919 -1.169053]   en büyük fark = 1.32e-12
+t = 0.9: x_t = [-1.0109 -0.8507  0.904   0.9738]
+   ln p_0 - integral div = [0.075041 0.568748 0.689687 0.417891]
+   ln p_t(x_t) (kapalı)  = [0.075041 0.568748 0.689687 0.417891]   en büyük fark = 2.17e-10
+div u_t(x) at t=0,5, x=0,25: 1.145791   (kapalı: (t/(1-t)^2 sech^2(0,5) - 1)/(1-t) = 1.145791)
+
+======================================================================
+5. Hutchinson iz kestiricisi: E[z^T M z] = tr M
+======================================================================
+tr M = 3.802008   ||S||_F^2 = 18.722613   sum S_ii^2 = 6.495021   (S = (M + M^T)/2)
+Gauss z:      ortalama 3.8030   varyans 37.5360   kuram 2||S||_F^2 = 37.4452
+Rademacher z: ortalama 3.8027   varyans 24.4485   kuram 2(||S||_F^2 - sum S_ii^2) = 24.4552
+elle örnek A = [[1,2],[3,4]], tr A = 5: z^T A z (4 Rademacher z) = [10.0, 0.0, 0.0, 10.0]   ortalama 5.0   varyans 25.0
+  ||S||_F^2 = 29.50   sum S_ii^2 = 17.0   2(||S||_F^2 - sum S_ii^2) = 25.0   Gauss kuramı 2||S||_F^2 = 59.0
+
+======================================================================
+6. Gauss koşullu hız (Teorem 3, denklem (15)): OT, VE, VP
+======================================================================
+ yol  t_son   en büyük |ODE(u) - psi_t|
+  OT    0.9                    1.91e-14
+  VE    0.9                    2.72e-10
+  VP    0.9                    3.83e-10
+VP: alpha(s=1) = 0.006572, sigma_0 = 0.999978  (t = 0'da tam N(0,I) değil)
+VP: en büyük |u (15) - 1/2 beta (x + skor)| = 1.78e-15
+OT t = 0.1: en büyük |u(psi_t(x0)|x1) - (x1 - 0.9 x0)| = 2.22e-16
+OT t = 0.5: en büyük |u(psi_t(x0)|x1) - (x1 - 0.9 x0)| = 4.44e-16
+OT t = 0.9: en büyük |u(psi_t(x0)|x1) - (x1 - 0.9 x0)| = 4.44e-16</code></pre>
+  <p>Hutchinson varyansı kuramla örtüşüyor (Gauss \(37{,}54\) ile \(37{,}45\); Rademacher \(24{,}45\) ile \(24{,}46\)). \(2\times2\) örnekte dört \(z\)'nin \(z^\top Az\) değerleri \(10,0,0,10\): ortalama 5, varyans 25. Üç yolda da koşullu hızın akışı \(\psi_t\)'ye \(4\cdot10^{-10}\) içinde uyar. VP için olasılık akışı koşullu hızıyla fark \(1{,}8\cdot10^{-15}\): bölüm 9'daki eşitlik sayısal olarak doğrulandı. OT hedefi \(x_1-0{,}9x_0\) üç farklı \(t\)'de aynı (fark \(\le4{,}4\cdot10^{-16}\)): hedef \(t\)'den bağımsız.</p>
+
+  <h3>7. CFM ve FM gradyanı: kesin kuadratür</h3>
+  <p>Teorem 2'yi sayıyla görmek için 1B iki noktalı veride beklentiler Monte Carlo ile değil kuadratürle alınır: \(t\) için 200 Gauss-Legendre, \(\varepsilon\) için 120 Gauss-Hermite düğümü; \(x=ta+(1-t)\varepsilon\), \(a=\pm1\). FM hedefi marjinal hız <code>u_marj</code>, CFM hedefi \(a-\varepsilon\) (\(=u_t(x|a)\)). Model: 16 gizli birimli küçük tanh ağı, iki farklı başlangıç.</p>
+<pre><code>def mlp_basla(tohum, h=16):
+    g = torch.Generator().manual_seed(tohum)
+    return [(torch.randn(h, 2, generator=g, dtype=D) * 0.7).requires_grad_(),
+            (torch.randn(h, generator=g, dtype=D) * 0.3).requires_grad_(),
+            (torch.randn(h, generator=g, dtype=D) * 0.5).requires_grad_(),
+            torch.zeros((), dtype=D).requires_grad_()]
+
+
+def v_kucuk(p, x, t):
+    z = torch.stack([x, t], -1) @ p[0].T + p[1]
+    return torch.tanh(z) @ p[2] + p[3]
+
+
+def kayiplar(p):
+    v = v_kucuk(p, XX, TT)
+    l_cfm = (WW * (v - (AA - EE)) ** 2).sum()                 # hedef u(x|a) = a - eps
+    l_fm = (WW * (v - u_marj(TT, XX)) ** 2).sum()             # hedef marjinal hız
+    return l_cfm, l_fm
+
+
+for tohum in (0, 1):
+    p = mlp_basla(tohum)
+    l_cfm, l_fm = kayiplar(p)
+    g_cfm = torch.autograd.grad(l_cfm, p, retain_graph=True)
+    g_fm = torch.autograd.grad(l_fm, p)
+    gerek = max(float((a - b).norm() / b.norm()) for a, b in zip(g_cfm, g_fm))
+    gn = torch.cat([g.reshape(-1) for g in g_fm]).norm()
+    print(f"tohum {tohum}: L_CFM = {l_cfm:.10f}  L_FM = {l_fm:.10f}  L_CFM - L_FM = {l_cfm - l_fm:.10f}")
+    print(f"         ||grad L_FM|| = {gn:.6f}   en büyük göreli gradyan farkı = {gerek:.2e}")</code></pre>
+<pre class="cikti"><code>7. CFM ve FM gradyanları kuadratürle (veri {+1, -1}, OT, float64)
+======================================================================
+tohum 0: L_CFM = 4.7834016172  L_FM = 3.7657999601  L_CFM - L_FM = 1.0176016572
+         ||grad L_FM|| = 7.019152   en büyük göreli gradyan farkı = 9.00e-10
+tohum 1: L_CFM = 2.6687798407  L_FM = 1.6511781837  L_CFM - L_FM = 1.0176016570
+         ||grad L_FM|| = 2.789924   en büyük göreli gradyan farkı = 1.36e-10
+E||u(x|x1)||^2 = 2.000000 (kuram: a^2 + 1 = 2)   E||u_t(x)||^2 = 0.982398</code></pre>
+  <p>İki kayıp birbirinden çok farklı (\(4{,}7834\) ile \(3{,}7658\)) ama farkları \(C=1{,}01760\) iki ayrı başlangıçta da aynı (\(10^{-10}\) hassasiyetle). Gradyanlar göreli \(9\cdot10^{-10}\) içinde eşit; kalan fark kuadratür hatasıdır. Kuramdaki \(\mathbb E\|u_t(x|x_1)\|^2=a^2+1=2\) çıktı \(2{,}000000\); demek ki \(\mathbb E\|u_t(x)\|^2=2-1{,}0176=0{,}9824\).</p>
+
+  <h3>8. İki ayda CFM eğitimi</h3>
+  <p>Ağ: girdi \((x_1,x_2,t)\), üç gizli katman (128, SiLU), çıktı 2; 33794 parametre. Kayıp ((23), \(\sigma_{\min}=0{,}01\)): \(\|v_\theta(\psi_t(x_0),t)-(x_1-0{,}99x_0)\|^2\). Her adım taze veri ve taze gürültü; 8000 adım, batch 1024, AdamW \(2\cdot10^{-3}\), kosinüs öğrenme hızı.</p>
+<pre><code>class HizAgi(nn.Module):
+    def __init__(self, d=2, h=128):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(d + 1, h), nn.SiLU(), nn.Linear(h, h), nn.SiLU(),
+                                 nn.Linear(h, h), nn.SiLU(), nn.Linear(h, d))
+
+    def forward(self, x, t):
+        if not torch.is_tensor(t):
+            t = torch.full((x.shape[0], 1), float(t))
+        return self.net(torch.cat([x, t.reshape(-1, 1)], 1))
+
+
+torch.manual_seed(0)
+gen = torch.Generator().manual_seed(0)
+model = HizAgi()
+ADIM, B = 8000, 1024
+opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.0)
+sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, ADIM)
+print(f"parametre sayısı = {sum(p.numel() for p in model.parameters())}   adım = {ADIM}   batch = {B}")
+ort = 0.0
+for adim in range(1, ADIM + 1):
+    x1 = d5.iki_ay(B, gen=gen)
+    x0 = torch.randn(B, 2, generator=gen)
+    t = torch.rand(B, 1, generator=gen)
+    xt = (1 - (1 - SMIN) * t) * x0 + t * x1                 # psi_t(x0), denklem (22)
+    hedef = x1 - (1 - SMIN) * x0                            # denklem (23)
+    kayip = ((model(xt, t) - hedef) ** 2).sum(1).mean()
+    opt.zero_grad()
+    kayip.backward()
+    opt.step()
+    sch.step()
+    ort = 0.98 * ort + 0.02 * kayip.item() if adim &gt; 1 else kayip.item()
+    if adim % 1000 == 0:
+        print(f"adım {adim:5d}  CFM kaybı (üstel ort.) {ort:.4f}")</code></pre>
+  <h3>9. Euler örnekleme</h3>
+  <p>5000 aynı gürültü örneği \(N\in\{1,2,4,8,20,100\}\) Euler adımı ve 100 adım RK4 ile (400 ağ çağrısı) akıtılır. Ölçüt: kesilmiş Wasserstein-1 (SW1; 128 yön) ve örneklerin iki ay eğrilerine ortalama uzaklığı. Taban: iki bağımsız veri örneği arası SW1.</p>
+<pre><code>def kesit_w1(a, b):
+    """Kesilmiş Wasserstein-1: 128 yönde izdüşüm, sıralı örneklerin ortalama mutlak farkı."""
+    return float((torch.sort(a @ yon.T, 0).values - torch.sort(b @ yon.T, 0).values).abs().mean())
+
+
+@torch.no_grad()
+def euler(m, x, n):
+    h = 1.0 / n
+    for k in range(n):
+        x = x + h * m(x, k * h)
+    return x
+
+
+@torch.no_grad()
+def rk4_model(m, x, t1, n):
+    return rk4(lambda t, z: m(z, t), x, 0.0, t1, n)
+
+
+print(f"gürültü tabanı: iki bağımsız veri örneği arasında SW1 = {kesit_w1(ref, ref2):.4f}; "
+      f"verinin aylara uzaklığı ortalaması = {d5.aylara_uzaklik(ref).mean():.4f}")
+print(f"{'yöntem':&gt;10}{'NFE':&gt;6}{'SW1':&gt;9}{'aylara uzaklık':&gt;16}")
+sonuc9 = {}
+for n in (1, 2, 4, 8, 20, 100):
+    xg = euler(model, x0s, n)
+    sonuc9[n] = xg
+    print(f"{'Euler':&gt;10}{n:6d}{kesit_w1(xg, ref):9.4f}{d5.aylara_uzaklik(xg).mean():16.4f}")</code></pre>
+<pre class="cikti"><code>8. İki ay verisinde CFM eğitimi (OT yolu, sigma_min = 0,01)
+======================================================================
+parametre sayısı = 33794   adım = 8000   batch = 1024
+adım  1000  CFM kaybı (üstel ort.) 1.9502
+adım  2000  CFM kaybı (üstel ort.) 1.9029
+adım  3000  CFM kaybı (üstel ort.) 1.8762
+adım  4000  CFM kaybı (üstel ort.) 1.8761
+adım  5000  CFM kaybı (üstel ort.) 1.8760
+adım  6000  CFM kaybı (üstel ort.) 1.8539
+adım  7000  CFM kaybı (üstel ort.) 1.8559
+adım  8000  CFM kaybı (üstel ort.) 1.8705
+eğitim süresi 26 sn (bölüm 1-8)
+
+======================================================================
+9. Euler örnekleme: adım sayısı taraması (5000 örnek, aynı başlangıç gürültüsü)
+======================================================================
+gürültü tabanı: iki bağımsız veri örneği arasında SW1 = 0.0210; verinin aylara uzaklığı ortalaması = 0.0407
+    yöntem   NFE      SW1  aylara uzaklık
+     Euler     1   0.5755          0.4214
+     Euler     2   0.3055          0.2170
+     Euler     4   0.1479          0.1345
+     Euler     8   0.0685          0.0563
+     Euler    20   0.0384          0.0468
+     Euler   100   0.0305          0.0451
+       RK4   400   0.0303          0.0446
+Euler 1 adım ile 100 adım örnekleri arasında ortalama uzaklık = 0.9323
+Euler 1 adım: örnek ortalaması [0.495 0.256]  std [0.027 0.026]
+veri:          ortalama        [0.475 0.252]  std [0.862 0.498]
+t = 0: v(x,0) + 0,99 x  ortalama [0.495 0.256]  std [0.035 0.031]  (kuram: E[x1] sabiti)</code></pre>
+  <p>Kayıp \(1{,}87\)'de duruyor: bölüm 7'deki \(C\) sabitinin 2B karşılığı. Sıfıra inmesi beklenmez. Örnek kalitesi adım sayısıyla düzgün artar: SW1 \(0{,}5755\to0{,}3055\to0{,}1479\to0{,}0685\to0{,}0384\to0{,}0305\) (1, 2, 4, 8, 20, 100 adım); veri-veri tabanı \(0{,}0210\). RK4 (400 çağrı) \(0{,}0303\): 100 Euler adımı çözümü zaten yakınsamış. <strong>Bir adımda örnekler çöker:</strong> ortalama \((0{,}495;\ 0{,}256)\), std \(0{,}027\) (veri ortalaması \((0{,}475;\ 0{,}252)\), std \(0{,}86\) ve \(0{,}50\)). Bu, bölüm 10'daki kuramdır: \(v(x,0)+0{,}99x\) sabittir ve veri ortalamasına yakındır (\(0{,}495;\ 0{,}256\), std \(0{,}035\) ve \(0{,}031\)). Sabit tam \(\mathbb E[X_1]\) değil çünkü model yaklaşıktır.</p>
+
+  <h3>10. Ara \(t\)'lerde marjinal yol</h3>
+  <p>Eğitimde kullanılan yoldan çekilen \(\psi_t(x_0)=\sigma_tx_0+tx_1\) (üst sıra, \(p_t\) örnekleri) ile modelin gürültüden \(t\)'ye kadar akıttığı noktalar (alt sıra) karşılaştırılır. 20000 örnek, SW1 ve tabanı (iki bağımsız \(p_t\) örneği).</p>
+<figure>
+<img src="../kod/cikti/0016_marjinal_yol.png" alt="Veriden kurulan p_t ile model akışının t=0, 0,25, 0,5, 0,75, 1 anlarında karşılaştırması" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Üst: eğitim yolunun marjinali \(p_t\) (veri ve gürültüden doğrudan kurulur). Alt: aynı \(t\)'ye kadar akıtılmış model örnekleri. Gürültü (\(t=0\)), daralan bulut, sonunda iki ay. Üç ara \(t\)'de iki sıra görsel olarak aynıdır; fark SW1 ile aşağıdaki çıktıdadır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0016_euler_adim.png" alt="Euler 1, 2, 4 ve 20 adım örnekleri" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Aynı 5000 gürültüden Euler ile 1, 2, 4 ve 20 adımda üretilen noktalar. 1 adım: tek bir küçük küme (veri ortalaması). 2-4 adım: iki ayı birleştiren bulanık bir şerit. 20 adım: iki ay seçilir.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0016_yorungeler.png" alt="Model yörüngeleri ve t=0,5 hız alanı" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Sol: 40 gürültü noktasının model yörüngeleri (RK4); gri: veri. Yörüngeler eğridir: marjinal hız koşullu hızların ortalamasıdır, yol kesişmelerinde yön değişir. Sağ: \(t=0{,}5\)'te \(v_\theta(x,0{,}5)\). Oklar verinin ortalaması çevresindeki iki aya doğru yönelir.</figcaption>
+</figure>
+
+  <h3>11. Olabilirlik</h3>
+  <p>Eğitilmiş \(v_\theta\) ile \(\ln p_1(x)\), bölüm 3'ün algoritmasıyla hesaplanır: \(x_1\)'den geriye RK4 (100 adım, \(\tau=1-t\)), artırılmış durum \((x,\ c=\int\mathrm{div})\). İki iz seçeneği: tam iz (2 geri geçiş) ve Hutchinson (Rademacher, yörünge boyunca sabit \(z\), 1 geri geçiş). Normalizasyon denetimi: \(121\times101\) ızgarada \(\sum p_1\,\Delta x\,\Delta y\).</p>
+<pre><code>def u_div(m, x, t, z=None):
+    """Hız ve diverjans. z None ise tam iz (d geri geçiş); değilse Hutchinson (1 geri geçiş)."""
+    with torch.enable_grad():
+        x = x.detach().requires_grad_(True)
+        u = m(x, t)
+        if z is None:
+            div = sum(torch.autograd.grad(u[:, i].sum(), x, retain_graph=True)[0][:, i] for i in range(x.shape[1]))
+        else:
+            div = (torch.autograd.grad((u * z).sum(), x)[0] * z).sum(1)
+    return u.detach(), div.detach()
+
+
+def ln_p1(m, x1, n=100, z=None):
+    """ln p_1(x1) = ln p_0(x_0) - integral_0^1 div u_t dt; ODE geriye (tau = 1 - t) çözülür."""
+    state = (x1, torch.zeros(x1.shape[0]))
+
+    def f(tau, s):
+        u, dv = u_div(m, s[0], 1.0 - tau, z)
+        return (-u, dv)
+
+    h = 1.0 / n
+    tau = 0.0
+    x, c = state
+    for _ in range(n):
+        k1 = f(tau, (x, c))
+        k2 = f(tau + h / 2, (x + h / 2 * k1[0], c + h / 2 * k1[1]))
+        k3 = f(tau + h / 2, (x + h / 2 * k2[0], c + h / 2 * k2[1]))
+        k4 = f(tau + h, (x + h * k3[0], c + h * k3[1]))
+        x = x + h / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0])
+        c = c + h / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1])
+        tau += h
+    return -0.5 * (x ** 2).sum(1) - math.log(2 * math.pi) - c</code></pre>
+  <h3>12. Maliyet: tam iz ve Hutchinson</h3>
+  <p>Rastgele bir MLP (\(d+1\to256\to d\), batch 128) için <code>u_div</code> tam iz ve tek Hutchinson probu ile zamanlanır. Tek prob std'si 50 bağımsız probun örnek başına standart sapmasıdır.</p>
+<pre><code>for d in (2, 64, 256):
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(d + 1, 256), nn.Tanh(), nn.Linear(256, d))
+    net.requires_grad_(False)
+
+    def mm(x, t):
+        return net(torch.cat([x, torch.full((x.shape[0], 1), float(t))], 1))
+
+    xb = torch.randn(128, d)
+    u_div(mm, xb, 0.5)                      # ısınma (ilk çağrı yavaş)
+    t_a = time.perf_counter()
+    _, dv_tam = u_div(mm, xb, 0.5)
+    t_b = time.perf_counter()
+    zb = torch.randint(0, 2, xb.shape).float() * 2 - 1
+    _, dv_h = u_div(mm, xb, 0.5, zb)
+    t_c = time.perf_counter()
+    hata = []
+    for _ in range(50):
+        zz2 = torch.randint(0, 2, xb.shape).float() * 2 - 1
+        hata.append(u_div(mm, xb, 0.5, zz2)[1])
+    hata = torch.stack(hata)
+    gos = float(hata.std(0).mean())
+    print(f"{d:5d}{d:20d}{1:24d}{(t_b - t_a) * 1000:12.1f}{(t_c - t_b) * 1000:12.1f}{dv_tam.abs().mean():11.3f}{gos:14.3f}")</code></pre>
+<pre class="cikti"><code>10. Ara t'lerde marjinal yol: veriden kurulan p_t ve model akışı (20000 örnek)
+======================================================================
+     t  SW1(model, p_t)  SW1(p_t, p_t) taban
+  0.00           0.0128               0.0139
+  0.25           0.0105               0.0111
+  0.50           0.0087               0.0084
+  0.75           0.0073               0.0057
+  1.00           0.0075               0.0044
+
+======================================================================
+11. Sürekli normalizing flow ile olabilirlik (RK4 100 adım, t = 1 -&gt; 0)
+======================================================================
+test NLL (tam iz, 2000 nokta)         = 0.3689 nat
+test NLL (Hutchinson, 1 prob)         = 0.4176 nat   (8 bağımsız koşunun ortalaması: 0.3685)
+nokta başına |tek prob - tam iz|: ortalama 1.3756   8 prob ortalaması: 0.3713
+NFE: olabilirlik hesabı = 400 ağ çağrısı / örnek (RK4, 100 adım); CFM eğitim adımı = 1 ağ çağrısı / örnek
+ızgara [-3,3] x [-2,5; 2,5] üzerinde  integral p_1 dx = 1.0000  (beklenen yakın 1)
+Gauss N(0, I) tabanı NLL (test) = 2.4849 nat
+
+======================================================================
+12. Tam iz ve Hutchinson maliyeti (rastgele MLP, batch 128)
+======================================================================
+    d   tam iz geri geçiş   Hutchinson geri geçiş   tam iz ms   Hutch. ms  |iz| ort.  tek prob std
+    2                   2                       1         0.6         0.4      0.228         0.160
+   64                  64                       1        12.7         0.7      0.058         2.115
+  256                 256                       1        69.9         0.9      0.235         4.352
+toplam süre 52 sn</code></pre>
+  <p>Sonuçlar:</p>
+  <ul>
+    <li><strong>Marjinal yol.</strong> SW1(model, \(p_t\)) \(0{,}0128;\ 0{,}0105;\ 0{,}0087;\ 0{,}0073;\ 0{,}0075\); örnekleme tabanı \(0{,}0139;\ 0{,}0111;\ 0{,}0084;\ 0{,}0057;\ 0{,}0044\). \(t=0\)'da model hatası sıfırdır (nokta aynı gürültüdür): iki değer yalnız örnekleme dalgalanmasıdır. \(t=1\)'de model, tabandan \(0{,}0031\) fazla uzakta: kalan fark model hatasıdır, küçüktür.</li>
+    <li><strong>Olabilirlik.</strong> Test NLL \(0{,}3689\) nat (tam iz), N(0, I) tabanı \(2{,}4849\). Hutchinson: 8 bağımsız koşunun ortalaması \(0{,}3685\) (yansız); tek probun nokta başına ortalama sapması \(1{,}3756\) nat. İntegral \(1{,}0000\): yoğunluk normalize.</li>
+    <li><strong>Maliyet.</strong> Olabilirlik hesabı örnek başına 400 ağ çağrısı (RK4, 100 adım) ve her çağrıda iz. CFM eğitim adımı örnek başına 1 çağrı. Tam iz \(d\) geri geçiş ister; \(d=256\)'da \(69{,}9\) ms'ye karşı Hutchinson'ın \(0{,}9\) ms'si (süreler her çalıştırmada değişir). Bedeli varyanstır: tek probun std'si \(d=2\) için \(0{,}160\), \(d=256\) için \(4{,}352\) (iz ortalaması \(0{,}235\)).</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Zaman yönünü karıştırmak</span>Belirti: örnekleme gürültü üretir ya da veri yerine gürültüye gider. Neden: bu ders, Lipman ve Rectified Flow \(t=0\) gürültü, \(t=1\) veridir; SD3'te \(z_t=(1-t)x_0+t\epsilon\) (denklem (13)) \(t=0\) veridir. SD3'ün \(t\)'sini olduğu gibi alıp \(t=0\)'dan \(1\)'e çözersen yönü ters kurarsın. Düzeltme: kaynağın formülünü kopyalamadan önce hangi ucun gürültü olduğunu yaz; \(t\mapsto1-t\) eşlemesini ve hız işaretini (\(u\mapsto-u\)) birlikte çevir. Şekil 2 eşlemeyi verir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: CFM kaybı sıfıra inmiyor diye eğitimi hatalı sanmak</span>Belirti: kayıp \(1{,}87\)'de takılır (bölüm 8). Neden: \(\mathcal L_{CFM}=\mathcal L_{FM}+C\) ve \(C>0\) (bölüm 6). En iyi \(v_\theta=u_t\) için bile \(\mathcal L_{CFM}=C\). 1B örnekte \(C=1{,}0176\). Düzeltme: kayıp tek başına kaliteyi göstermez; örnekleri, SW1'i ya da bu derste olduğu gibi akışın \(p_t\)'ye uymasını (KS) ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Marjinal hızı koşullu hızların düz ortalaması sanmak</span>Belirti: elle kurulan "ortalama alan" yoğunluğu tutturmaz. Neden: doğru ortalama sonsal ağırlıklıdır, \(p_{1|t}(x_1|x)\) ile. Düz ortalama \(-0{,}5\) verir; doğrusu \(+0{,}424\). Süreklilik kalıntısı \(6{,}65\) ve \(t=0{,}9\)'da KS \(0{,}5\) çıkar. Düzeltme: kendin ortalama alma; ağı koşullu hedeflerle eğit, en küçük kareler sonsal ortalamayı kendiliğinden öğrenir (bölüm 6).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Tek adımlı Euler'den keskin örnek beklemek</span>Belirti: bütün örnekler tek bir noktada toplanır (bölüm 9: ortalama \((0{,}495;\ 0{,}256)\), std \(0{,}027\)). Neden: \(t=0\)'da \(X_0\) ve \(X_1\) bağımsızdır; \(u_0(x)=\mathbb E[X_1]-(1-\sigma_{\min})x\), Euler tek adımda \(\mathbb E[X_1]+\sigma_{\min}x_0\) verir (bölüm 10). Düzeltme: adım sayısını artır (20 adımda SW1 \(0{,}0384\)); tek adım gerekiyorsa yolu düzleştir ya da damıt (Ders 17, 22).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Koşullu hızı \(\sigma_t\)'ye bölerek yazmak ve \(t=1\)'de NaN almak</span>Belirti: \(\sigma_{\min}=0\) ile eğitimde \(t\to1\)'de sonsuz ya da NaN kayıp. Neden: (21) hızı paydada \(1-(1-\sigma_{\min})t\) taşır. \(\sigma_{\min}=0\) iken \(t\to1\)'de payda sıfıra gider; \(x\) ayrı örneklenirse pay da sıfıra yaklaşır ve oran kararsız olur. Düzeltme: hedefi (23)'teki gibi \(x_0,x_1\) cinsinden yaz: \(x_1-(1-\sigma_{\min})x_0\). Bölme yoktur. Aynı sorun marjinal hızı \(\tanh\) biçiminde hesaplarken \(t\to1\)'de de görülür; kodda \(t\in(0,1)\) düğümleri ve float64 kullanıldı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Hutchinson ile tek prob sonucuna güvenmek ya da yoğunluğun kendisini yansız sanmak</span>Belirti: nokta başına NLL tek probla ortalama \(1{,}3756\) nat sapar (bölüm 11); 2000 noktanın ortalaması bile tek probla \(0{,}4176\), tam izle \(0{,}3689\) çıkar. 8 prob ortalaması \(0{,}3685\) verir. Neden: tahmin edilen şey \(\ln p_1\)'dir ve yansızdır; integral içinde iz doğrusal girer. \(e^{\ln\hat p}\) ortalaması ise Jensen'e göre \(p\)'yi yukarı yanlı tahmin eder. Düzeltme: log-olabilirliği ortala, olasılığı değil; çok prob ya da tam iz kullan (\(d\) küçükse). Probu yörünge boyunca sabit tut.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Veri \(\{+1,-1\}\), \(t=0{,}5\), \(x=0{,}25\), OT yolu (\(\sigma_{\min}=0\)). Koşullu hızlar \(+1{,}5\) ve \(-2{,}5\). Marjinal hız \(u_t(x)\) nedir?</p>
+    <button>\(-0{,}5\) (iki koşullu hızın düz ortalaması)</button>
+    <button>\(\approx0{,}424\) (sonsal ağırlıklı ortalama)</button>
+    <button>\(+1{,}5\) (en yakın veri noktasının hızı)</button>
+    <button>\(0{,}731\) (sonsal ağırlık)</button>
+    <p class="aciklama">Doğru: ağırlıklar \(0{,}731\) ve \(0{,}269\); \(0{,}731\cdot1{,}5+0{,}269\cdot(-2{,}5)=0{,}424\) (kapalı: \((\tanh0{,}5-0{,}25)/0{,}5\)). Düz ortalama \(-0{,}5\) sonsalı yok sayar. \(+1{,}5\), \(x\) en yakın veriye "kesin" ait olsaydı doğru olurdu; burada iki veri de olasıdır. \(0{,}731\) bir ağırlıktır, hız değil.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. SD3 makalesi \(z_t=(1-t)x_0+t\epsilon\) yazar (\(t=0\) veri). SD3'te \(t=0{,}3\) bu dersin zaman kuralında hangi \(t\)'ye denk gelir ve orada örnek neye benzer?</p>
+    <button>\(0{,}3\); veriye yakın</button>
+    <button>\(0{,}7\); gürültüye yakın</button>
+    <button>\(0{,}7\); veriye yakın</button>
+    <button>\(0{,}3\); gürültüye yakın</button>
+    <p class="aciklama">Doğru: \(t=1-t_{\text{SD3}}=0{,}7\). \(z=0{,}7x_0+0{,}3\epsilon\): veri payı \(0{,}7\), yani veriye yakın. Bu derste \(X_{0,7}=0{,}7X_1+0{,}3X_0\) aynı noktadır. "0,3; veriye yakın" yalnız kaynağın kendi \(t\)'sidir. İki gürültüye yakın seçenek, \(t=1\) ucunu karıştırır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. İki ay eğitiminde CFM kaybı 8000 adımda \(1{,}87\) civarında duruyor, sıfıra inmiyor. En doğru yorum hangisi?</p>
+    <button>Normal: \(\mathcal L_{CFM}=\mathcal L_{FM}+C\), \(C>0\); en iyi \(v_\theta=u_t\) için bile \(\mathcal L_{CFM}=C\). Kaliteyi başka ölçütle bak.</button>
+    <button>Eğitim hatalı: kayıp sıfıra inmeliydi; öğrenme hızını düşür.</button>
+    <button>Ağ çok küçük: daha çok parametre kaybı sıfırlar.</button>
+    <button>Bağımsız eşleşme yanlış: \(x_0\) ve \(x_1\) ilişkili olmalı.</button>
+    <p class="aciklama">Doğru: Teorem 2'ye göre iki kayıp bir sabitle ayrılır ve sabit \(\mathbb E\|u_t(x|x_1)\|^2-\mathbb E\|u_t(x)\|^2\ge0\)'dır. Bir \(x\) noktasına birden fazla \(x_1\) uyduğu sürece \(C>0\). 1B örnekte \(C=1{,}0176\). Daha çok parametre \(C\)'yi küçültmez. Bağımsız eşleşme yanlış değildir; kayıp yapısı gereği \(C\)'yi içerir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. \(A=\begin{pmatrix}1&amp;2\\3&amp;4\end{pmatrix}\), \(z\) Rademacher (\(z_i=\pm1\)). \(z^\top Az\)'nin ortalaması ve varyansı nedir?</p>
+    <button>Ortalama 5, varyans 59</button>
+    <button>Ortalama 10, varyans 25</button>
+    <button>Ortalama 5, varyans 25</button>
+    <button>Ortalama 5, varyans 0</button>
+    <p class="aciklama">Doğru: \(z^\top Az=5+5z_1z_2\in\{10,0\}\) eşit olasılıkla: ortalama \(5=\mathrm{tr}A\), varyans \(25\). Varyans formülü \(2(\|S\|_F^2-\sum S_{ii}^2)=2(29{,}5-17)=25\). 59, Gauss probun varyansıdır (\(2\|S\|_F^2\)). 10 değerlerden biridir, ortalama değil. Varyans 0 olsaydı kestirim tam olurdu; köşegen dışı terim varken olmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">5. OT yolu, \(\sigma_{\min}=0{,}1\), \(x_1=2\), \(x_0=-0{,}5\). \(x=\psi_t(x_0)\) noktasında koşullu hız hedefi \(u_t(x|x_1)\) nedir?</p>
+    <button>\(1{,}55\)</button>
+    <button>\(2{,}5\)</button>
+    <button>\(2{,}0\)</button>
+    <button>\(2{,}45\), \(t\)'den bağımsız</button>
+    <p class="aciklama">Doğru: \(x_1-(1-\sigma_{\min})x_0=2-0{,}9\cdot(-0{,}5)=2{,}45\) (Lipman (23)). \(1{,}55\), \(x_0\)'ın işaretini yanlış almaktır (\(2-0{,}45\)). \(2{,}5=x_1-x_0\) yalnız \(\sigma_{\min}=0\) için doğrudur. \(2{,}0\) yalnız \(x_1\)'dir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Başka bir nokta.</strong> Aynı iki noktalı veride \(t=0{,}25\), \(x=0{,}5\) için sonsal ağırlıkları, iki koşullu hızı ve marjinal hızı elle hesapla. Kapalı biçimle (\(\tanh\)) denetle.
+      <details><summary>Cevap</summary>
+      <p>\(\sigma_t=0{,}75\). Log oran \(L=2xt/\sigma_t^2=2\cdot0{,}5\cdot0{,}25/0{,}5625=0{,}4444\). Ağırlıklar \(\sigma(L)=1/(1+e^{-0{,}4444})=0{,}6093\) ve \(0{,}3907\). Koşullu hızlar \((1-0{,}5)/0{,}75=0{,}6667\) ve \((-1-0{,}5)/0{,}75=-2{,}0\). Marjinal: \(0{,}6093\cdot0{,}6667+0{,}3907\cdot(-2)=0{,}4062-0{,}7814=-0{,}3752\). Kapalı biçim: \(\tanh(xt/\sigma_t^2)=\tanh(0{,}2222)=0{,}2186\); \((0{,}2186-0{,}5)/0{,}75=-0{,}3752\). İkisi aynı. Not: \(x=0{,}5\) bu \(t\)'de \(+1\) yolunun ortalamasının (\(\mu=0{,}25\)) üstündedir ama marjinal hız eksiye gider: \(x\) veriye doğru değil, merkeze doğru çekilir; sonsal \(+1\)'i yalnız \(0{,}61\) ile seçer.</p></details></li>
+    <li><strong>Kosinüs yolu.</strong> \(\mu_t=\sin(\pi t/2)\,x_1\), \(\sigma_t=\cos(\pi t/2)\) yolu için sınır koşullarını denetle ve Teorem 3'le koşullu hızı bul. \(x=\psi_t(x_0)\) noktasında sadeleştir.
+      <details><summary>Cevap</summary>
+      <p>Sınırlar: \(t=0\): \(\mu=0\), \(\sigma=1\); \(t=1\): \(\mu=x_1\), \(\sigma=0\) (\(\sigma_{\min}=0\)). Türevler: \(\dot\mu_t=\tfrac\pi2\cos(\tfrac{\pi t}2)x_1\), \(\dot\sigma_t=-\tfrac\pi2\sin(\tfrac{\pi t}2)\). Teorem 3: \(u_t(x|x_1)=-\tfrac\pi2\tan(\tfrac{\pi t}2)\,(x-\sin(\tfrac{\pi t}2)x_1)+\tfrac\pi2\cos(\tfrac{\pi t}2)x_1\). \(x=\psi_t(x_0)=\cos(\tfrac{\pi t}2)x_0+\sin(\tfrac{\pi t}2)x_1\) ise \(x-\mu_t=\sigma_tx_0\); \(\dot\sigma_t/\sigma_t\cdot\sigma_tx_0=\dot\sigma_tx_0\). Hedef \(u_t(\psi_t(x_0)|x_1)=\dot\sigma_tx_0+\dot\mu_t=\tfrac\pi2\big[\cos(\tfrac{\pi t}2)x_1-\sin(\tfrac{\pi t}2)x_0\big]\). Bu, \(\psi_t\)'nin zamana göre türevidir; yol bir çeyrek çemberdir. Hızın büyüklüğü \(\tfrac\pi2\|(\cos\cdot x_1-\sin\cdot x_0)\|\): OT'nin sabit \(\|x_1-x_0\|\) hızından farklıdır. Hız payı \(\sigma\)'ya bölünmez: \(t=1\)'de sorun yoktur (hata 5).</p></details></li>
+    <li><strong>Doğrusal alanın diverjansı.</strong> \(u_t(x)=-a\,x\) (\(a>0\)), \(x\in\mathbb R^d\), \(p_0=\mathcal N(0,I)\). \(\mathrm{div}\,u\), akış \(\psi_t\) ve \(\ln p_t(\psi_t(x))\) nedir? \(a=1\), \(d=2\), \(t=0{,}5\) için \(\ln p_t(\psi_t(x))-\ln p_0(x)\) kaç olur? İşareti yorumla.
+      <details><summary>Cevap</summary>
+      <p>\(\mathrm{div}\,u=\sum_i\partial_i(-ax_i)=-ad\). Akış: \(\dot\psi=-a\psi\), \(\psi_t(x)=e^{-at}x\). Anlık değişken değişimi: \(\ln p_t(\psi_t(x))=\ln p_0(x)-\int_0^t(-ad)\,dr=\ln p_0(x)+adt\). Denetim: \(p_t=\mathcal N(0,e^{-2at}I)\); \(y=e^{-at}x\) noktasında \(p_t(y)=(2\pi)^{-d/2}e^{adt}e^{-\|x\|^2/2}\) (\(\det\) payı \(e^{adt}\)). \(a=1\), \(d=2\), \(t=0{,}5\): fark \(adt=1{,}0\) nat. İşaret pozitif: \(\mathrm{div}\,u&lt;0\) akışı sıkıştırır, kütle aynı kalırken hacim küçülür, yoğunluk artar.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2210.02747">Lipman, Chen, Ben-Hamu, Nickel, Le — Flow Matching for Generative Modeling (2022)</a> — §2: akış (1)-(2), itme (3)-(4); §3: FM kaybı (5), marjinal yol (6)-(7), marjinal hız (8), Teorem 1; §3.2: CFM (9), Teorem 2; §4: Gauss yol (10), akış (11)-(12), (13)-(14), Teorem 3 (15); §4.1: VE (16)-(17), VP (18)-(19), OT (20)-(23); Ek A: Teorem 1-3 ispatları, (25); Ek B: süreklilik denklemi (26); Ek C: olabilirlik (27)-(34).</li>
+    <li><a href="https://arxiv.org/abs/2412.06264">Lipman ve ark. — Flow Matching Guide and Code (2024)</a> — §3.4: akış ve hız (3.19)-(3.21); §3.5: olasılık yolu ve süreklilik denklemi (3.22)-(3.29), Teorem 1-2; §3.6: anlık değişken değişimi ve Hutchinson (3.30)-(3.33); §4.2-4.4: marjinal yol ve hız (4.4)-(4.12), Teorem 3 (marjinalleştirme), (4.14)-(4.18); §4.5: FM ve CFM kayıpları (4.22)-(4.24), Teorem 4, Önerme 1; §4.6: koşullu akışlar (4.28)-(4.34); §4.7: OT ve doğrusal koşullu akış.</li>
+    <li><a href="https://arxiv.org/abs/2209.03003">Liu, Gong, Liu — Flow Straight and Fast: Rectified Flow (2022)</a> — denklem (1): \(X_t=tX_1+(1-t)X_0\) (zaman kuralı karşılaştırması). Ders 17 ayrıntılı işler.</li>
+    <li><a href="https://arxiv.org/abs/2403.03206">Esser ve ark. — Scaling Rectified Flow Transformers (SD3, 2024)</a> — denklem (13): \(z_t=(1-t)x_0+t\epsilon\) (zaman kuralı karşılaştırması).</li>
+    <li><a href="https://arxiv.org/abs/2011.13456">Song, Sohl-Dickstein, Kingma, Kumar, Ermon, Poole — Score-Based Generative Modeling through SDEs (2021)</a> — denklem (13): olasılık akışı ODE'si (bölüm 9'daki VP eşitliği).</li>
+    <li><a href="https://arxiv.org/abs/1605.08803">Dinh, Sohl-Dickstein, Bengio — Density Estimation using Real NVP (2016)</a> — §3.3 değişken değişimi (hatırla sorusu 1).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 16, şu adımı anlamadım". Teorem 2'nin ispatını kâğıtta bir kez kendin yaz; çapraz terimdeki integral sırası değişimi tüm dersin kilit adımıdır.</p>
+</section>
+
+<nav class="alt">
+  <a href="0015-proje-ddpm-ddim-mnist.html">← Proje: Sıfırdan DDPM ve DDIM</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0017-rectified-flow-ve-reflow.html">Rectified flow ve düz yollar →</a>
+</nav>
+
+</main>
+</body>
+</html>
