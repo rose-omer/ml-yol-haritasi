@@ -13,11 +13,22 @@
 # Gist: dersteki her <pre> (8 satır ve üstü) gist\ altına dosya olur; parçada yalnız Gist adresi (ya da GIST:<dosya>
 #   yer tutucusu) durur. Adresleri gist\gistler.json içine elle yaz; betik yeniden çalışınca yerine koyar.
 # Yayın haritası: yazilar\yayin.json  {"3.01": {"1": "<Medium adresi>", "2": "..."}}  (gezinme bağlantıları)
-import argparse, hashlib, html, json, math, os, re, shutil, subprocess, sys, tempfile
+import argparse, hashlib, html, json, math, os, re, shutil, struct, subprocess, sys, tempfile
 from collections import Counter
 from html.parser import HTMLParser
 
 KOK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # asama-3
+# --modul N.M verilince kök asama-N olur (dersler, MUFREDAT.md, yazilar/ oradan); ortak CSS asama-3/assets'te kalır
+CSS_KOK = KOK
+_mm = re.search(r"--modul[= ]+(\d+)\.", " ".join(sys.argv[1:]))
+if _mm: KOK = os.path.join(os.path.dirname(KOK), f"asama-{_mm.group(1)}")
+ASAMA_NO = int(re.search(r"asama-(\d+)$", KOK.replace("\\", "/")).group(1))
+
+
+def asama_adi():
+    """MUFREDAT.md başlığındaki aşama adı (3: "Derin öğrenme çekirdeği")."""
+    ilk = open(os.path.join(KOK, "MUFREDAT.md"), encoding="utf-8").readline()
+    return re.sub(r"^#\s*Aşama\s+\d+\s*(?:müfredatı)?\s*[—-]\s*", "", ilk).strip()
 YAZI = os.path.join(KOK, "yazilar")
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 MJ = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"
@@ -29,7 +40,7 @@ DK_KELIME = 200        # dakikada kelime
 GORSEL_SN = 12         # görsel başına saniye
 INLINE_KOD = True      # satır içi kod <code> olarak yazılır (planda yok; AKTARMA.md'ye bak)
 NBSP = "\u00a0"
-DIZIN_URL = "https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html"
+DIZIN_URL = f"https://rose-omer.github.io/ml-yol-haritasi/asama-{ASAMA_NO}/index.html"
 BASLIK_MAX = 100       # Medium \u00f6nizleme ba\u015fl\u0131\u011f\u0131 \u00fcst s\u0131n\u0131r\u0131
 KISA_KOD = 8           # bundan az sat\u0131rl\u0131 <pre> Gist olmaz; sat\u0131r i\u00e7i <code> sat\u0131rlar\u0131 olur
 CIKTI_UST = [None]     # --cikti ile verilen klas\u00f6r
@@ -95,6 +106,11 @@ def find_all(n, tag=None, cls=None):
                 out.append(k)
             out += find_all(k, tag, cls)
     return out
+
+
+def hatirla_say(dom):
+    """"Önce hatırla" bölümündeki <details> sayısı (alıştırma içindeki "Cevap" ayrıntıları sayılmaz)."""
+    return sum(len(find_all(x, "details")) for x in find_all(dom, "section") if x.a.get("id") == "hatirla")
 
 
 def ser(kids):
@@ -470,6 +486,10 @@ def inl(kids):
         elif k.tag == "a": out.append(("a", k.a.get("href", ""), inl(k.kids)))
         elif k.tag == "br": out.append(("t", " "))
         elif k.tag == "span" and "etiket" in k.cls(): continue
+        elif k.tag == "details":      # alıştırma maddesindeki "Cevap" ayrıntısı: kalın başlık + metin
+            sm = [x for x in k.kids if isinstance(x, Node) and x.tag == "summary"]
+            if sm: out += [("b", strip_ends(inl(sm[0].kids)) + [("t", ":")]), ("t", " ")]
+            out += inl([x for x in k.kids if not (sm and x is sm[0])])
         else: out += inl(k.kids)
     return norm(out)
 
@@ -548,6 +568,20 @@ def marks_of(toks):
 
 
 # =========================================================== ders ayrıştırma
+def img_svg(s, kl):
+    """Dersteki <img src="x.png" alt=...> öğesini, PNG'yi gömen bir <svg>'ye çevirir; sonrası SVG şekliyle aynı yoldan gider."""
+    import base64
+    def cevir(m):
+        src = re.search(r'src="([^"]+)"', m.group(0)); al = re.search(r'alt="([^"]*)"', m.group(0))
+        yol = os.path.normpath(os.path.join(kl, src.group(1))) if src else ""
+        if not os.path.isfile(yol): return m.group(0)
+        veri = open(yol, "rb").read(); w, h = struct.unpack(">II", veri[16:24])
+        tur = "image/png" if veri[1:4] == b"PNG" else "image/jpeg"
+        return (f'<svg viewBox="0 0 {w} {h}" aria-label="{al.group(1) if al else ""}"><image width="{w}" height="{h}" '
+                f'href="data:{tur};base64,{base64.b64encode(veri).decode()}"/></svg>')
+    return re.sub(r"<img\s[^>]*>", cevir, s)
+
+
 def svg_onar(svg):
     """Dersin SVG'sindeki bozuk nokta çiftlerini onarır (örnek: '55.6,24356.5,243' = '55.6,243 56.5,243').
     Dersin kendisi değişmez; yalnız PNG'ye giden kopya düzelir. Dönüş: (svg, onarılan nokta sayısı)."""
@@ -586,6 +620,7 @@ class Ders:
         self.yol = yol
         s = open(yol, encoding="utf-8").read()
         if ON_ISLE[0]: s = ON_ISLE[0](s)      # modül kipi: "Ders 4'te" -> "Konu 4'te" / "Ders 3.2'de"
+        s = img_svg(s, os.path.dirname(os.path.abspath(yol)))     # <figure><img PNG> -> svg içinde <image> (Aşama 4+)
         self.svgs = []; self.svg_onarim = []
         for i, sv in enumerate(re.findall(r"<svg.*?</svg>", s, flags=re.S)):
             sv, n_on = svg_onar(sv)
@@ -764,7 +799,7 @@ class Ders:
             elif tg == "div" and "kutu" in k.cls():
                 et = [x for x in k.kids if isinstance(x, Node) and x.tag == "span" and "etiket" in x.cls()]
                 tur = "ozet" if "ozet" in k.cls() else "uyari" if "uyari" in k.cls() else "duz"
-                out.append({"k": "kutu", "tur": tur, "etiket": text_of(et[0]).strip() if et else "",
+                out.append({"k": "kutu", "tur": tur, "etiket": t_plain(strip_ends(inl(et[0].kids))) if et else "",
                             "bloklar": self.bloklar([x for x in k.kids if x not in et])})
             elif tg == "svgref":
                 continue
@@ -1035,7 +1070,7 @@ def sonraki_onceki(d, parca_no, N, elle):
     elif d.sonraki:
         sk = ders_kod(d.no + 1)
         o.append([("t", "Sonraki ders: ")] + bag(yurl(sk, 1), f"{SERI} {sk} — {d.sonraki}"))
-    o.append([("t", "Aşama dizini: ")] + bag(DIZIN_URL, f"{SERI} {d.asama} — Derin öğrenme çekirdeği: dizin"))
+    o.append([("t", "Aşama dizini: ")] + bag(DIZIN_URL, f"{SERI} {d.asama} — {asama_adi()}: dizin"))
     o.append([("t", "Kod (depo): "), ("a", DEPO, [("t", DEPO)])])
     return o
 
@@ -1175,7 +1210,7 @@ def parca_md(p):
 
 
 # =========================================================== PNG üretimi (Edge headless)
-css = open(os.path.join(KOK, "assets", "ders.css"), encoding="utf-8").read()
+css = open(os.path.join(CSS_KOK, "assets", "ders.css"), encoding="utf-8").read()
 css = re.sub(r"@media \(prefers-color-scheme:dark\)\{:root\{.*?\}\}", "", css, flags=re.S)
 # dersin "svg text{font-size:13px}" kuralı MathJax'ın \text çizimine (mtextInheritFont: SVG <text>) dokunmasın
 css = css.replace("svg text{", ":where(.sayfa>svg) text{")   # MathJax metni ölçerken de geçici bir <svg> kullanır
@@ -1442,6 +1477,8 @@ def yayin_yukle():
     """yayin.json: {"3.01": {"1": url, ...}}; yoksa pilot haritasıyla oluşturulur."""
     global YAYIN
     yol = os.path.join(YAZI, "yayin.json")
+    if not os.path.exists(yol) and ASAMA_NO != 3:
+        YAYIN = {}; return YAYIN
     if not os.path.exists(yol):
         json.dump({"3.01": {"1": "https://medium.com/p/bdb21e304474", "2": "https://medium.com/p/94fd13cf9217"}},
                   open(yol, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
@@ -1599,7 +1636,7 @@ def denetle(yol):
     g_gecti = set()
     ders_svg = len(d.svgs)
     ders_quiz = len(find_all(d.dom, "div", "quiz"))
-    ders_hatirla = len(find_all(d.dom, "details"))
+    ders_hatirla = len(hatirla_say(d.dom))
     ders_ali = len(find_all([s for s in find_all(d.dom, "section") if s.a.get("id") == "alistirma"][0], "li"))
     ders_kaynak = len(find_all([s for s in find_all(d.dom, "section") if s.a.get("id") == "kaynak"][0], "a"))
     ders_display = len(re.findall(r"(?<!\\)\\\[", re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)))
@@ -1952,7 +1989,7 @@ def modul_yazi(an, mo, me, konular):
         ad = f"{SERI} {an}.{no} — {m['ad']}"; u = yayin_url(f"{an}.{no}")
         return [("t", f"{etiket}: ")] + ([("a", u, [("t", ad)])] if u else [("t", ad + " (yakında)")])
     gz = [komsu(mo["no"] - 1, "Önceki ders"), komsu(mo["no"] + 1, "Sonraki ders"),
-          [("t", "Aşama dizini: "), ("a", DIZIN_URL, [("t", f"{SERI} {an} — Derin öğrenme çekirdeği: dizin")])],
+          [("t", "Aşama dizini: "), ("a", DIZIN_URL, [("t", f"{SERI} {an} — {asama_adi()}: dizin")])],
           [("t", "Kod (depo): "), ("a", DEPO, [("t", DEPO)])]]
     o.append(("list", False, gz))
     o.append(("h", 2, [("t", "Kaynaklar")]))
@@ -2117,7 +2154,7 @@ def modul_denetle(kod):
         ders_pre = [x.strip("\n") for x in (text_of(nd) for nd in find_all(d.dom, "pre"))]
         ders_pre = ["\n".join(l.rstrip() for l in x.split("\n") if l.strip()) if kisa_pre(x) else x for x in ders_pre]
         sec = {x.a.get("id"): x for x in find_all(d.dom, "section")}
-        n_quiz = len(find_all(d.dom, "div", "quiz")); n_hat = len(find_all(d.dom, "details"))
+        n_quiz = len(find_all(d.dom, "div", "quiz")); n_hat = hatirla_say(d.dom)
         n_ali = len(find_all(sec["alistirma"], "li")) if "alistirma" in sec else 0
         n_disp = len(re.findall(r"(?<!\\)\\\[", re.sub(r"<svg.*?</svg>", "", d.kaynak, flags=re.S)))
         kart_disp = sum(v.get("disp", 0) for a_, v in man.items() if a_.startswith(f"k{n}-"))
