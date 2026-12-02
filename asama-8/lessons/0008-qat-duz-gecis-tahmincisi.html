@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 08 — Nicemlemeye duyarlı eğitim ve düz-geçiş tahmincisi</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0007-ptq-kalibrasyon.html">← Eğitim sonrası nicemleme ve kalibrasyon</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0009-fp8-int8-dogruluk-kaybi.html">FP16, FP8 ve INT8: doğruluk kaybı →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 08 / 31</p>
+  <h1>Nicemlemeye duyarlı eğitim ve düz-geçiş tahmincisi</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> PTQ'nun hangi durumda yetmediğini söylersin; sahte nicemleme düğümünün ileri geçişini yazarsın; yuvarlamanın türevinin neden hemen her yerde sıfır olduğunu ispatlarsın; düz-geçiş tahmincisinin (STE) gradyanını türetir ve neden yanlı olduğunu sayıyla gösterirsin; LSQ'nun ölçek türevini \(\partial \hat x/\partial s\) adım adım çıkarırsın; BatchNorm'u eğitimde düzeltmeyle katlar ve istatistikleri dondurursun; QAT'ı PTQ ile ilklendirip öğrenme oranını, epoch sayısını ve dondurma zamanını seçersin; PyTorch PT2E QAT akışını (<code>prepare_qat_pt2e</code>) çalıştırır ve PTQ ile QAT farkını standart hatasıyla raporlarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0006): Afin nicemlemede \(q\) ve \(\hat x\) nasıl hesaplanır? Yuvarlama hatası hangi aralıktadır?</summary>
+  <p>\(q = \mathrm{clip}(\mathrm{round}(x/s) + z,\, q_{min},\, q_{max})\) ve \(\hat x = s\,(q - z)\) (Jacob ve diğ., Denklem (1)). Kırpılmayan bir değerde hata \(x - \hat x\), \([-s/2,\, s/2]\) aralığındadır. Hata düzgün dağılırsa varyansı \(s^2/12\)'dir. Bu derste aynı işlemi eğitimin içine koyacağız.</p></details>
+  <details><summary>Soru 2 (Ders 0007): BatchNorm katlama formülü nedir? Hangi istatistikler kullanılır?</summary>
+  <p>\(W' = \gamma W/\sigma\) ve \(b' = \beta + \gamma\,(b - \mu)/\sigma\). Burada \(\mu\) ve \(\sigma\) uzun dönem (hareketli ortalama) istatistikleridir; \(\sigma = \sqrt{\mathrm{Var} + \epsilon}\). Çıkarımda BN ayrı bir işlem olarak kalmaz. Bu derste aynı katlamayı eğitim sırasında yapacağız; o zaman batch istatistikleri işe karışır.</p></details>
+  <details><summary>Soru 3 (Ders 0007): Ağırlıkta tensör başına nicemleme neden kanal başına nicemlemeden kötüdür?</summary>
+  <p>Tensör başına nicemlemede bütün kanallar tek ölçeği paylaşır. Ölçek, en geniş kanala göre seçilir. Dar aralıklı kanallar birkaç seviyeye sıkışır ve göreli hataları büyür. BN katlandıktan sonra kanal aralıkları çok farklılaşabilir (\(\gamma/\sigma\) kanal kanal değişir). Kanal başına ölçek her kanala kendi ızgarasını verir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Eğitim sonrası nicemleme (post-training quantization, PTQ; Ders 0007) hızlıdır: etiket istemez, eğitim istemez. Çoğu 8 bitlik CNN'de doğruluğu korur. Ama üç durumda çöker:</p>
+  <ul>
+    <li><strong>Küçük model.</strong> Jacob ve diğ. (2017) §3 bunu açıkça yazar: kayan noktada eğitip sonra nicemlemek büyük modellerde yeterli, küçük modellerde ciddi doğruluk kaybı verir. İki neden sayar: aynı katmanın çıktı kanalları arasında 100 kattan büyük aralık farkı ve bütün ağırlıkların çözünürlüğünü düşüren aykırı değerler.</li>
+    <li><strong>Düşük bit.</strong> 4 bit simetrik ağırlıkta yalnız 15 seviye vardır (\(-7\)'den \(7\)'ye). Yuvarlama hatası 8 bite göre 16 kat büyür (\(s\) yaklaşık 16 kat). Nagel ve diğ. (2021) §4: PTQ teknikleri 4 bit ve altında yetmeyebilir; o zaman QAT gerekir.</li>
+    <li><strong>Derinlik ayrık evrişim (depthwise separable convolution).</strong> MobileNet ailesi bu yapıyı kullanır. Krishnamoorthi (2018) §3.1: katman başına nicemlemede MobileNet doğruluğu çöker; neden BN'dir: katlamadan sonra çekirdekler arasında dinamik aralık çok değişir. Derinlik evrişiminde her kanalın yalnız 9 ağırlığı vardır; tek bir kanalın aralığı bütün katmanın ölçeğini belirleyebilir. Wu ve diğ. (2020) §2 de, Krishnamoorthi'ye atıfla, MobileNet gibi ağların kanal başına nicemlemeyle bile INT8 PTQ ile taban doğruluğa ulaşmadığını ve QAT gerektirdiğini yazar.</li>
+  </ul>
+  <p>Çare: nicemleme hatasını eğitimin ileri geçişine koy ve ağın ona uyum sağlamasına izin ver. Buna nicemlemeye duyarlı eğitim (quantization-aware training, QAT) denir. Tek bir engel var: yuvarlamanın türevi hemen her yerde sıfırdır. Geri yayılım (backpropagation) bu düğümden geçemez. Bu dersin merkezi, bu engeli aşan hiledir: düz-geçiş tahmincisi (straight-through estimator, STE).</p>
+  <p>Aşama sınırı: LLM'lere özgü ağırlık nicemleme yöntemleri (GPTQ, AWQ, NF4, QLoRA) Aşama 7, Ders 0015 ve 0020'dedir. FP8 ve INT8 donanım biçimleri Ders 0009'dadır. Bu ders CNN'de QAT'ı işler.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Sahte nicemleme (fake quantization) düğümü bir merdivendir. İleri geçişte girdiyi en yakın ızgara noktasına iter. Merdivenin basamakları düzdür; eğimi sıfırdır. Basamak kenarlarında ise sıçrar; orada türev tanımsızdır. Gradyan iniş bu fonksiyonla hiçbir şey öğrenemez: ya sıfır ya sonsuz.</p>
+  <p>STE'nin fikri basittir: ileri geçişte merdiveni kullan, geri geçişte merdiveni görmezden gel. Geri geçişte düğümü özdeşlik (identity) say; yalnız kırpma aralığının dışında gradyanı kes. Ağ, nicemlenmiş değerlerle hesaplanan kaybı görür. Gradyan ise kayan noktalı bir "gölge" ağırlığa akar. Gölge ağırlık küçük adımlarla değişir. Bir basamak kenarını geçtiğinde nicemlenmiş değer bir seviye atlar.</p>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="Sahte nicemleme merdiveni ve STE türevi">
+<defs><marker id="ok08a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="160" y="20" text-anchor="middle">İleri: x̂ = s · clamp(round(x/s))</text>
+<path class="ince" d="M50,250 L270,30"/>
+<path class="eksen" d="M50,140 L270,140"/>
+<path class="eksen" d="M160,250 L160,30"/>
+<path class="s1" d="M50,222.5 L91.25,222.5 M91.25,195 L118.75,195 M118.75,167.5 L146.25,167.5 M146.25,140 L173.75,140 M173.75,112.5 L201.25,112.5 M201.25,85 L228.75,85 M228.75,57.5 L270,57.5"/>
+<path class="ince" d="M256.25,140 L256.25,57.5" stroke-dasharray="3 3"/>
+<path class="ince" d="M63.75,140 L63.75,222.5" stroke-dasharray="3 3"/>
+<text class="kucuk soluk" x="262" y="152" text-anchor="middle">kırpma</text>
+<text class="kucuk soluk" x="58" y="132" text-anchor="middle">kırpma</text>
+<text class="kucuk" x="274" y="144">x</text>
+<text class="kucuk" x="166" y="38">x̂</text>
+<text class="kucuk soluk" x="214" y="48" text-anchor="middle">özdeşlik (kesikli)</text>
+<text class="kucuk soluk" x="160" y="275" text-anchor="middle">basamak genişliği s; 7 seviye (çizim için)</text>
+<text x="480" y="20" text-anchor="middle">Geri: ∂x̂/∂x</text>
+<path class="eksen" d="M370,200 L590,200"/>
+<path class="eksen" d="M480,250 L480,30"/>
+<path class="s2" d="M370,200 L590,200"/>
+<path class="s2" d="M411.25,200 L411.25,50 M438.75,200 L438.75,50 M466.25,200 L466.25,50 M493.75,200 L493.75,50 M521.25,200 L521.25,50 M548.75,200 L548.75,50" stroke-dasharray="2 3"/>
+<path class="s3" d="M370,203 L383.75,203 L383.75,100 L576.25,100 L576.25,203 L590,203"/>
+<text class="kucuk" x="486" y="94">STE: 1</text>
+<text class="kucuk" x="372" y="218">0</text>
+<text class="kucuk" x="560" y="218">0</text>
+<text class="kucuk soluk" x="480" y="44" text-anchor="middle">sıçramalarda tanımsız (kesikli)</text>
+<text class="kucuk" x="480" y="240" text-anchor="middle">gerçek türev: basamaklarda 0</text>
+<text class="kucuk soluk" x="480" y="275" text-anchor="middle">STE aralıkta 1, kırpılan bölgede 0 verir</text>
+</svg>
+<figcaption>Şekil 1. Solda sahte nicemlemenin ileri geçişi: merdiven, kenarlarda kırpma. Sağda türev. Gerçek türev basamaklarda 0 (turuncu düz çizgi), basamak kenarlarında tanımsızdır (kesikli dikey çizgiler). STE (yeşil) bunun yerine kırpılmayan bölgede 1, kırpılan bölgede 0 kullanır; bu, kırpma fonksiyonu \(\mathrm{clamp}(x)\)'in türevidir.</figcaption>
+</figure>
+  <p>İkinci sezgi BatchNorm ile ilgilidir. Çıkarımda BN ağırlığa katlanır ve nicemlenen şey <em>katlanmış</em> ağırlıktır (Ders 0007). Eğitimde BN'yi ayrı bırakıp yalnız \(W\)'yi nicemlersen, ağ yanlış gürültüye uyum sağlar. Bu yüzden QAT, katlamayı eğitim grafiğinin içinde benzetir. Sorun şu: eğitimde BN batch istatistiği kullanır, çıkarımda uzun dönem istatistiği. Krishnamoorthi'nin çözümü: ağırlığı her zaman uzun dönem \(\sigma\) ile ölçekle, farkı çıktıda bir düzeltme çarpanıyla geri al ve eğitimin sonunda istatistikleri dondur (Şekil 2).</p>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="QAT'ta evrişim ve BatchNorm katlama grafiği">
+<defs><marker id="ok08b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="20" y="25" width="150" height="44" rx="6"/><text x="95" y="44" text-anchor="middle">W</text><text class="kucuk soluk" x="95" y="60" text-anchor="middle">FP32 gölge ağırlık</text>
+<path class="cizgi" d="M170,47 L205,47" marker-end="url(#ok08b)"/>
+<rect class="kutu" x="205" y="25" width="140" height="44" rx="6"/><text x="275" y="44" text-anchor="middle">× γ / σ</text><text class="kucuk soluk" x="275" y="60" text-anchor="middle">σ: uzun dönem</text>
+<path class="cizgi" d="M345,47 L380,47" marker-end="url(#ok08b)"/>
+<rect class="zemin1" x="380" y="25" width="150" height="44" rx="6"/><text x="455" y="44" text-anchor="middle">Q/DQ (4 bit)</text><text class="kucuk soluk" x="455" y="60" text-anchor="middle">sahte nicemleme</text>
+<path class="cizgi" d="M455,69 L455,115" marker-end="url(#ok08b)"/>
+<rect class="kutu" x="20" y="115" width="150" height="44" rx="6"/><text x="95" y="134" text-anchor="middle">x̂</text><text class="kucuk soluk" x="95" y="150" text-anchor="middle">8 bit sahte nicem girdi</text>
+<path class="cizgi" d="M170,137 L380,137" marker-end="url(#ok08b)"/>
+<rect class="kutu" x="380" y="115" width="150" height="44" rx="6"/><text x="455" y="142" text-anchor="middle">conv → y</text>
+<path class="cizgi" d="M420,159 L170,205" marker-end="url(#ok08b)"/>
+<path class="cizgi" d="M490,159 L490,205" marker-end="url(#ok08b)"/>
+<rect class="zemin2" x="20" y="205" width="290" height="56" rx="6"/><text x="165" y="225" text-anchor="middle">Dondurmadan önce (eğitim)</text><text class="kucuk" x="165" y="245" text-anchor="middle">γ (y·σ/γ − μ_B) / σ_B + β</text>
+<rect class="zemin3" x="330" y="205" width="290" height="56" rx="6"/><text x="475" y="225" text-anchor="middle">Dondurduktan sonra / çıkarım</text><text class="kucuk" x="475" y="245" text-anchor="middle">y + (β − γ μ / σ)</text>
+<text class="kucuk" x="320" y="285" text-anchor="middle">ardından ReLU ve 8 bit aktivasyon Q/DQ</text>
+<path class="s2" d="M530,40 C600,40 600,20 530,20 L170,20" stroke-dasharray="5 4" marker-end="url(#ok08b)"/>
+<text class="kucuk" x="600" y="15" text-anchor="end">geri: STE, Q/DQ atlanır</text>
+<text class="kucuk soluk" x="320" y="312" text-anchor="middle">Krishnamoorthi (2018) Denklem (22)-(31); Jacob ve diğ. (2017) Denklem (14)</text>
+</svg>
+<figcaption>Şekil 2. QAT'ta evrişim + BN. Ağırlık uzun dönem \(\sigma\) ile katlanır ve nicemlenir; böylece batch'ten batch'e nicem ağırlık titremez. Dondurmadan önce çıktı batch istatistikleriyle normalleştirilir (düzeltme); dondurduktan sonra grafik birebir çıkarım grafiğidir. Turuncu kesikli ok geri geçişi gösterir: STE sayesinde gradyan Q/DQ düğümünü atlayarak gölge ağırlığa ulaşır.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. Sahte nicemleme düğümü: nicemle-geri nicemle (Q/DQ)</h3>
+  <p>Gösterim Ders 0006 ile aynıdır. \(s &gt; 0\) ölçek, \(z\) tamsayı sıfır noktası, \([q_{min}, q_{max}]\) tamsayı aralığıdır. Sahte nicemleme, nicemle (Q) ve geri nicemle (DQ) işlemlerinin art arda uygulanmasıdır:</p>
+  \[ \hat x = \mathrm{DQ}(\mathrm{Q}(x)) = s\left[\mathrm{clamp}\!\left(\left\lfloor \tfrac{x}{s} \right\rceil + z;\; q_{min},\, q_{max}\right) - z\right] \]
+  <p>Burada \(\lfloor\cdot\rceil\) en yakın tamsayıya yuvarlamadır. Bu, Nagel ve diğ. (2021) Denklem (7)'dir. Girdi ve çıktı kayan noktalıdır; yalnız değer kümesi ızgaraya sıkışır. Wu ve diğ. (2020) Denklem (12) aynı işlemi \(\hat x = \mathrm{dequantize}(\mathrm{quantize}(x))\) diye yazar. Jacob ve diğ. (2017) Denklem (12) aynı düğümü aralık \([a; b]\) ve seviye sayısı \(n\) ile yazar:</p>
+  \[ s(a,b,n) = \frac{b-a}{n-1}, \qquad q(r; a,b,n) = \left\lfloor \frac{\mathrm{clamp}(r; a, b) - a}{s(a,b,n)} \right\rceil s(a,b,n) + a \]
+  <p>İki biçim aynıdır. Kanıt: \(a = -sz\) seç (gerçel sıfır ızgarada; Jacob §3.1 aralığı bu yüzden "iter"). O zaman \((r - a)/s = r/s + z\) olur. Kırpmayı içeride ya da dışarıda yapmak, sınırlar ızgara noktası olduğu için sonucu değiştirmez. Çıktı \(s\,(\lfloor r/s\rceil + z) - sz = s\,\lfloor r/s\rceil\), kırpılmışsa sınır değeridir. Bu, yukarıdaki formülün ta kendisidir.</p>
+  <p><strong>Düğüm nereye konur?</strong> Jacob ve diğ. §3: (1) ağırlıklar evrişimden önce nicemlenir; BN varsa önce katlanır; (2) aktivasyonlar çıkarımda nicemlenecekleri yerde nicemlenir: aktivasyon fonksiyonundan sonra, artık bağlantının toplamından sonra. Sapma nicemlenmez; çıkarımda INT32 tutulur (Ders 0006). Krishnamoorthi §3.2.1 bir kural ekler: çıkarımda kaynaşacak işlemlerin arasına düğüm koyma. Örneğin toplama + ReLU kaynaşıyorsa düğüm ReLU'dan sonra gelir, aralarına girmez.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: Q/DQ</span>\(\hat x = s\,[\mathrm{clamp}(\lfloor x/s\rceil + z; q_{min}, q_{max}) - z]\). İleri geçiş çıkarımdaki yuvarlama ve kırpmayı kayan noktada birebir benzetir.</div>
+
+  <h3>2. Yuvarlamanın türevi hemen her yerde sıfırdır</h3>
+  <p>\(R(u) = \lfloor u\rceil\) olsun. Sav: \(R\), \(\mathbb{R} \setminus \{k + \tfrac12 : k \in \mathbb{Z}\}\) üzerinde türevlidir ve türevi 0'dır; \(u = k + \tfrac12\) noktalarında süreksizdir, türev yoktur.</p>
+  <ol class="adim">
+    <li><strong>Açık aralıkta sabit.</strong> \(u \in (k - \tfrac12,\, k + \tfrac12)\) ise \(R(u) = k\). Bu aralık açıktır; \(u\)'nun küçük bir komşuluğu da aralıktadır. Sabit fonksiyonun türevi 0'dır.</li>
+    <li><strong>Sınırda sıçrama.</strong> \(u_0 = k + \tfrac12\)'de soldan limit \(k\), sağdan limit \(k+1\)'dir. Fonksiyon süreksizdir. Süreksiz noktada türev yoktur (türevlenebilirlik süreklilik gerektirir).</li>
+    <li><strong>Ölçü sıfır.</strong> Sınır noktaları sayılabilir bir kümedir; Lebesgue ölçüsü 0'dır. Yani türev "hemen her yerde" (h.h.y.) vardır ve 0'dır. \(\blacksquare\)</li>
+    <li><strong>Zincir kuralıyla sonuç.</strong> \(\hat x = s\,R(x/s)\) (kırpılmayan bölgede, \(z=0\)). \(\partial \hat x/\partial x = s\cdot R'(x/s)\cdot \tfrac1s = R'(x/s) = 0\) h.h.y. Kırpılan bölgede \(\hat x\) sabittir; türev yine 0'dır.</li>
+  </ol>
+  <p>Sonuç: kayıp \(L(\hat x)\) olsun. \(\partial L/\partial x = L'(\hat x)\cdot 0 = 0\). Gradyan iniş gölge ağırlığı hiç değiştirmez. Sayısal türev de bunu görür: kodun 3. bölümünde merkezi fark (\(\epsilon = 10^{-6}\)) basamak içinde tam 0 verir; basamak sınırında (\(x/s = 2{,}5\)) ise \(s/(2\epsilon) = 50\,000\) verir. Nagel ve diğ. §4.1 bunu şöyle özetler: yuvarlamanın gradyanı her yerde ya sıfır ya tanımsızdır; gradyan tabanlı eğitim imkânsız olur.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: türev</span>\(\partial\lfloor u\rceil/\partial u = 0\) h.h.y.; \(u = k+\tfrac12\)'de tanımsız. Sahte nicemleme düğümü gerçek gradyanı tamamen keser.</div>
+
+  <h3>3. Düz-geçiş tahmincisi (STE)</h3>
+  <p><strong>Kaynak.</strong> Bengio, Léonard ve Courville (2013) §4, Hinton'un (2012) ders notundaki bir fikre ad verir: eşik fonksiyonundan geri yayılımı, sanki özdeşlik fonksiyonuymuş gibi yap. Bengio ve diğ. açıkça şunu yazar: bu tahmin yanlıdır (biased); tek katmanda gradyanın işareti doğrudur, ama daha çok katmanda bu garanti kalkar.</p>
+  <p><strong>Tanım.</strong> Nagel ve diğ. Denklem (36): \(\partial \lfloor y\rceil/\partial y \approx 1\). Bunu Denklem (7)'ye zincir kuralıyla uygula (\(z\) sabit, \(z = 0\) alınabilir; sonuç aynıdır):</p>
+  <ol class="adim">
+    <li><strong>Kırpılmayan bölge</strong> (\(q_{min} \le \lfloor x/s\rceil + z \le q_{max}\)): \(\hat x = s\,\lfloor x/s\rceil\). Zincir kuralı: \(\dfrac{\partial \hat x}{\partial x} = s\cdot\dfrac{\partial\lfloor u\rceil}{\partial u}\cdot\dfrac{\partial u}{\partial x}\), \(u = x/s\). STE ile \(\partial\lfloor u\rceil/\partial u = 1\), \(\partial u/\partial x = 1/s\). Sonuç: \(s\cdot 1\cdot \tfrac1s = 1\).</li>
+    <li><strong>Kırpılan bölge</strong>: \(\hat x = s\,(q_{max} - z)\) ya da \(s\,(q_{min} - z)\). Bu \(x\)'e bağlı değildir. Türev tam 0'dır; yaklaşım gerekmez.</li>
+    <li><strong>Birleştir</strong> (Nagel Denklem (37)):
+    \[ \frac{\partial \hat x}{\partial x} \approx \mathbb{1}\left[q_{min} \le \lfloor x/s\rceil + z \le q_{max}\right] \]</li>
+    <li><strong>Geri geçiş.</strong> \(\delta_{\text{çıkış}} = \partial L/\partial \hat x\) gelirse \(\delta_{\text{giriş}} = \delta_{\text{çıkış}}\cdot\mathbb{1}[\cdot]\). Bu, Krishnamoorthi Denklem (15)'tir: \(\delta_{out} = \delta_{in}\, I_{x\in S}\).</li>
+  </ol>
+  <p><strong>Vekil fonksiyon yorumu.</strong> Krishnamoorthi Denklem (14), türev hesabı için nicemleyiciyi \(x_{out} = \mathrm{clamp}(x_{min}, x_{max}, x)\) diye modeller. Bu fonksiyonun gerçek türevi aralıkta 1, dışında 0'dır: STE'nin verdiği değerle aynı. Yani STE, "ileri geçişte merdiven, geri geçişte kırpma rampası" demektir. Kodun 3. bölümü bunu gösterir: STE türevi ile <code>clamp</code>'in otomatik türevi birebir aynıdır (<code>True</code>).</p>
+  <p><strong>Maske sınırında bir ayrıntı.</strong> Krishnamoorthi (15) ve Nagel (37) maskeyi gerçel aralıkla yazar: \(s(q_{min} - z) \le x \le s(q_{max} - z)\). PyTorch'un <code>fake_quantize_per_tensor_affine</code>'ı ise yuvarlanmış tamsayıyla yazar: \(\lfloor x/s\rceil + z \in [q_{min}, q_{max}]\). Fark yarım basamak genişliğinde bir banttadır: \(x/s = 7{,}4\) ve \(q_{max} = 7\) için tamsayı maskesi 1 (değer 7'ye yuvarlanır, kırpılmaz), gerçel maske 0'dır. Bu derste PyTorch'un tanımını kullanıyoruz; kod onunla birebir aynı sonucu verir (kodun 2. bölümü).</p>
+  <p><strong>Gölge ağırlık.</strong> Krishnamoorthi §3.2, Denklem (16)-(17): ağırlıklar kayan noktada tutulur ve SGD ile güncellenir:</p>
+  \[ w_{float} \leftarrow w_{float} - \eta\,\frac{\partial L}{\partial w_{out}}\,\mathbb{1}_{w_{out}\in(w_{min}, w_{max})}, \qquad w_{out} = \mathrm{SimQuant}(w_{float}) \]
+  <p>Neden kayan nokta? Tek adımın güncellemesi çoğu zaman bir basamaktan (\(s\)) çok küçüktür. Ağırlık doğrudan ızgarada tutulsaydı her güncelleme yuvarlanıp sıfırlanırdı (underflow). Gölge ağırlık küçük adımları biriktirir. Jacob ve diğ. §3 de aynı şeyi söyler: ağırlıklar ve sapmalar kayan noktada saklanır ki küçük miktarlarla itilebilsin.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: STE</span>İleri: \(\hat x = \mathrm{Q/DQ}(x)\). Geri: \(\partial L/\partial x = (\partial L/\partial\hat x)\cdot\mathbb{1}[\text{kırpılmadı}]\). Gradyan, kırpma vekilinin gerçek gradyanıdır ve kayan noktalı gölge ağırlığa uygulanır.</div>
+
+  <h3>4. STE gradyanı neden yanlıdır</h3>
+  <p>"Yanlı" kelimesi iki anlamda doğrudur.</p>
+  <p><strong>(a) Gerçek gradyana göre.</strong> Bölüm 2'ye göre gerçek gradyan h.h.y. 0'dır. STE ise genelde 0 olmayan bir sayı verir. Tahmin, tahmin ettiği şeye eşit değildir. Ama 0'ı tahmin etmenin bir yararı da yoktur; asıl soru, STE'nin "işe yarar" bir hedefe göre ne kadar saptığıdır.</p>
+  <p><strong>(b) Yumuşatılmış kayba göre.</strong> İşe yarar bir hedef kuralım. Tek bir skaler \(x\) ve türevlenebilir kayıp \(g(\hat x)\) olsun; kırpma olmasın, \(z = 0\). Yumuşatılmış kayıp: girdiye bir basamak genişliğinde düzgün gürültü ekle ve ortalamasını al.</p>
+  \[ F(x) = \mathbb{E}_{u\sim U(-s/2,\, s/2)}\big[g(Q(x+u))\big] = \frac1s\int_{x-s/2}^{x+s/2} g(Q(v))\,dv, \qquad Q(v) = s\lfloor v/s\rceil \]
+  <p>\(F\) süreklidir ve türevlenebilir; gerçek bir eğim taşır. Türevini alalım.</p>
+  <ol class="adim">
+    <li><strong>Leibniz kuralı</strong> (sınırları \(x\)'e bağlı integralin türevi; integrand sınırlarda sürekli olduğu sürece): \(F'(x) = \dfrac1s\big[g(Q(x+\tfrac s2)) - g(Q(x-\tfrac s2))\big]\).</li>
+    <li><strong>Konumu yaz.</strong> \(x = sk + \delta\), \(|\delta| &lt; s/2\), \(\delta \ne 0\). Yani \(Q(x) = sk\).</li>
+    <li><strong>\(\delta &gt; 0\).</strong> \(x + s/2 = s(k + \tfrac12) + \delta\), \(k+1\)'e yuvarlanır. \(x - s/2 = s(k - \tfrac12) + \delta\), \(k\)'ya yuvarlanır. \(F'(x) = [g(s(k+1)) - g(sk)]/s\): sağ komşuya kesen eğimi.</li>
+    <li><strong>\(\delta &lt; 0\).</strong> Benzer biçimde \(F'(x) = [g(sk) - g(s(k-1))]/s\): sol komşuya kesen eğimi.</li>
+    <li><strong>Taylor açılımı</strong> (\(g\) iki kez türevli): \(g(sk \pm s) = g(sk) \pm s\,g'(sk) + \tfrac{s^2}{2}g''(sk) + O(s^3)\). Yerine koy:
+    \[ F'(x) = g'(sk) + \mathrm{sign}(\delta)\,\frac{s}{2}\,g''(sk) + O(s^2) \]</li>
+    <li><strong>STE ile karşılaştır.</strong> STE gradyanı \(g'(\hat x)\cdot 1 = g'(sk)\)'dır. Fark:
+    \[ F'(x) - g'_{\text{STE}} = \mathrm{sign}(\delta)\,\frac{s}{2}\,g''(sk) + O(s^2) \]</li>
+  </ol>
+  <p><strong>Yorum.</strong> (1) Yanlılık \(s\) ile orantılıdır: 8 bitte küçük, 4 bitte 16 kat büyük. Düşük bitte STE daha kaba bir pusuladır. (2) İşaret, \(x\)'in basamağın hangi yarısında olduğuna bağlıdır. STE bunu hiç görmez: aynı basamaktaki bütün \(x\)'lere aynı gradyanı verir. (3) \(g\) ikinci dereceden ise (\(g'' = 2\)) \(O(s^2)\) terimi yoktur ve fark tam \(\pm s\)'dir. Kodun 4. bölümü bunu \(s = 0{,}25\) için altı noktada ölçer: fark her noktada \(\pm 0{,}2500\); tahminden en büyük sapma \(10^{-13}\) düzeyindedir. (4) Çok katmanlı ağda hata bileşir; Bengio ve diğ. §4'ün dediği gibi işaret bile garanti değildir. QAT yine de çalışır, çünkü bir epoch boyunca \(\delta\) değerleri basamak içinde dağılır ve \(\pm\) terimler kısmen birbirini götürür; ama bu bir garanti değil, gözlemdir.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: yanlılık</span>STE gradyanı \(g'(Q(x))\), yumuşatılmış kaybın gradyanından \(\mathrm{sign}(\delta)\,\tfrac s2\,g''\) kadar sapar. Sapma basamak genişliği \(s\) ile büyür.</div>
+
+  <h3>5. Öğrenilebilir ölçek: LSQ'da \(\partial\hat x/\partial s\)</h3>
+  <p>Erken QAT'ta ölçek her adımda min-max ile yeniden hesaplanırdı (Nagel §4.1, Krishnamoorthi'ye atıfla). Sonraki çalışmalar (LSQ: Esser ve diğ., 2020; Nagel'deki atıf) ölçeği de gradyanla öğrenir. Gerekli tek şey \(\partial \hat x/\partial s\)'dir. \(z = 0\) (simetrik) alalım; \(z\) sabitse sonuç \(q - z\) ile aynen geçerlidir.</p>
+  <ol class="adim">
+    <li><strong>Kırpılmayan bölge.</strong> \(\hat x = s\,\lfloor x/s\rceil\). Çarpım kuralı: \(\dfrac{\partial\hat x}{\partial s} = \lfloor x/s\rceil + s\,\dfrac{\partial \lfloor x/s\rceil}{\partial s}\).</li>
+    <li><strong>İçteki türev, STE ile.</strong> \(u = x/s\), \(\partial u/\partial s = -x/s^2\). STE: \(\partial\lfloor u\rceil/\partial u \approx 1\). O zaman \(\partial\lfloor x/s\rceil/\partial s \approx -x/s^2\).</li>
+    <li><strong>Yerine koy.</strong> \(\dfrac{\partial\hat x}{\partial s} \approx \lfloor x/s\rceil + s\cdot(-x/s^2) = \lfloor x/s\rceil - \dfrac{x}{s}\).</li>
+    <li><strong>Kırpılan bölge.</strong> \(\hat x = s\,q_{max}\) (ya da \(s\,q_{min}\)). Türev tam olarak \(q_{max}\) (ya da \(q_{min}\)); yaklaşım gerekmez.</li>
+    <li><strong>Birleştir</strong> (Nagel Denklem (38); onda \(n = q_{min}\), \(p = q_{max}\) tamsayı sınırlarıdır):
+    \[ \frac{\partial \hat x}{\partial s} \approx \begin{cases} \lfloor x/s\rceil - x/s & \text{kırpılmadıysa} \\ q_{min} & x \text{ alttan kırpıldıysa} \\ q_{max} & x \text{ üstten kırpıldıysa} \end{cases} \;=\; q - \frac{x}{s}\,\mathbb{1}[\text{kırpılmadı}] \]</li>
+    <li><strong>Batch toplamı.</strong> Ölçek birçok elemanla paylaşılır (tensör başına bütün tensör, kanal başına bir kanal). Zincir kuralı: \(\dfrac{\partial L}{\partial s} = \sum_i \dfrac{\partial L}{\partial \hat x_i}\,\dfrac{\partial\hat x_i}{\partial s}\). Kodda bu <code>sum_to_size(s.shape)</code> satırıdır.</li>
+  </ol>
+  <p><strong>Gerçek türevle karşılaştır.</strong> Kırpılmayan bölgede \(\lfloor x/s\rceil\), \(s\)'nin küçük değişiminde sabittir (sınırda değilse). Gerçek türev h.h.y. \(\partial(s\,q)/\partial s = q\)'dur. LSQ ondan \(x/s\)'yi çıkarır: kalan \(q - x/s \in [-\tfrac12, \tfrac12]\), yani eksi işaretli ve \(s\)'ye bölünmüş yuvarlama hatasıdır. Kodun 3. bölümü \(x = 0{,}37\), \(s = 0{,}1\) için sayısal türevi \(4{,}0\) (\(= q\)), LSQ türevini \(0{,}3\) (\(= q - x/s\)) bulur; <code>gradcheck</code> ölçekte de başarısız olur. Bu bir hata değildir: LSQ bilerek STE'yi kullanır, çünkü gerçek türev \(q\) bir elemanın basamak içindeki konumunu hiç görmez.</p>
+  <p><strong>Ne yapar?</strong> Kırpılmayan bir elemanın katkısı yuvarlama hatasına duyarlıdır: \(x\) basamağın üst yarısındaysa (\(q &lt; x/s\)) terim negatiftir. Kırpılan elemanın katkısı büyüktür (\(|q_{max}| = 7\)). Böylece ölçek, yuvarlama hatası ile kırpma hatası arasında gradyanla bir denge arar; bu, Ders 0007'deki MSE aralık seçiminin eğitim içi karşılığıdır.</p>
+  <p><strong>Sıfır noktası.</strong> Nagel Denklem (39)-(40): \(z\) gerçel bir parametreye dönüştürülür ve kullanılırken yuvarlanır; STE bir kez daha uygulanır. Gradyan kırpılmayan bölgede 0, kırpılan bölgede \(-s\)'dir. Bu derste aktivasyon \(z\)'si gözlemciden gelir ve öğrenilmez.</p>
+  <p><strong>Öğrenme oranı.</strong> Nagel §4.4: SGD tipi eniyileyicide (optimizer) nicemleme parametrelerinin öğrenme oranı ağın geri kalanından küçük olmalıdır; Adam gibi uyarlanabilir eniyileyicide bu ayar gerekmez. Neden: \(\partial L/\partial s\), ölçeği paylaşan \(N\) elemanın toplamıdır; büyüklüğü kabaca \(\sqrt N\) ile büyür. Bu derste ölçeğin öğrenme oranı \(1/\sqrt{N\,q_{max}}\) ile çarpıldı. Bu çarpan LSQ makalesinin gradyan ölçeğidir; makalenin kendisi bu dersin kaynak listesinde yoktur, Nagel yalnız atıf yapar. Bu yüzden bunu bir sezgisel seçim olarak oku.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: LSQ</span>\(\partial \hat x/\partial s \approx q - (x/s)\,\mathbb{1}[\text{kırpılmadı}]\). Gerçek türev \(q\)'dur; fark STE'den gelir. Ölçeğin öğrenme oranını SGD'de küçült.</div>
+
+  <h3>6. Eğitimde BatchNorm katlama, düzeltme ve dondurma</h3>
+  <p><strong>Jacob ve diğ. §3.2.</strong> Çıkarım grafiğinde BN ağırlığa katlanır. Nicemleme etkisini doğru benzetmek için ağırlık, BN ile ölçeklendikten <em>sonra</em> nicemlenmelidir. Denklem (14):</p>
+  \[ w_{fold} = \frac{\gamma\, w}{\sqrt{\mathrm{EMA}(\sigma_B^2) + \varepsilon}} \]
+  <p>Burada EMA, batch varyansının üstel hareketli ortalamasıdır. Bu dersin gösterimiyle \(\sigma = \sqrt{\mathrm{EMA}(\sigma_B^2)+\varepsilon}\) ve \(k = \gamma/\sigma\) (kanal başına).</p>
+  <p><strong>Sorun.</strong> Eğitimde BN, batch istatistikleriyle normalleştirir (Krishnamoorthi Denklem (18)): \(x_{bn} = \gamma\,(x - \mu_B)/\sigma_B + \beta\). Çıkarımda uzun dönem istatistikleriyle (Denklem (19)). Ağırlığı \(\gamma/\sigma_B\) ile katlarsan nicem ağırlık her batch'te değişir ve titrer; Krishnamoorthi §3.2.2 bunun doğruluğu bozduğunu gösterir (Şekil 14-15'teki yeşil eğri).</p>
+  <p><strong>Çözüm, 1. evre: düzeltme.</strong> Krishnamoorthi Denklem (22)-(27). \(c = \sigma_B/\sigma\) olsun.</p>
+  <ol class="adim">
+    <li><strong>Ağırlığı uzun dönem \(\sigma\) ile katla.</strong> \(w_{corrected} = c\cdot\gamma W/\sigma_B = \gamma W/\sigma\) (Denklem (23)). \(\sigma_B\) sadeleşir; nicem ağırlık batch'e bağlı değildir.</li>
+    <li><strong>Evrişim.</strong> \(y = \mathrm{conv}(Q(w_{corrected}), x)\) (Denklem (24)). Nicemleme yoksa \(y = (\gamma/\sigma)\,\mathrm{conv}(W, x)\).</li>
+    <li><strong>Ölçeği geri al.</strong> \(y_{corrected} = y/c = y\,\sigma/\sigma_B\) (Denklem (25)). Nicemleme yoksa \(y_{corrected} = (\gamma/\sigma_B)\,\mathrm{conv}(W, x)\).</li>
+    <li><strong>Sapma.</strong> \(\beta - \gamma\mu_B/\sigma_B\) (Denklem (26)). Toplam: \(\gamma\,(\mathrm{conv}(W,x) - \mu_B)/\sigma_B + \beta\). Bu, eğitim kipindeki BN'nin birebir aynısıdır. \(\blacksquare\)</li>
+  </ol>
+  <p>Yani eğitimin ilk evresinde ağ normal BN gibi davranır; tek fark, nicemleme gürültüsünün doğru (katlanmış) ağırlığa eklenmesidir.</p>
+  <p><strong>Çözüm, 2. evre: dondurma.</strong> Krishnamoorthi Denklem (28)-(31). Yeterli eğitimden sonra batch istatistiklerinden uzun dönem ortalamalarına geçilir ve uzun dönem ortalamaları dondurulur. Artık \(y_{corrected} = y\) ve toplam sapma \(\beta - \gamma\mu_B/\sigma_B + \gamma(\mu_B/\sigma_B - \mu/\sigma) = \beta - \gamma\mu/\sigma\). Çıktı:</p>
+  \[ \mathrm{conv}(Q(\gamma W/\sigma), x) + \beta - \gamma\mu/\sigma \]
+  <p>Bu, Ders 0007'deki çıkarım grafiğiyle aynıdır: katlanmış nicem ağırlık ve katlanmış sapma. Eğitimin son epoch'ları artık dağıtılacak modelin kendisini eğitir. Krishnamoorthi'nin deneylerinde dondurma 200 000 (MobileNet v1) ve 300 000 (MobileNet v2) adımda yapılmıştır; donduktan sonra doğruluk artar ve titreme kalkar (Şekil 14-15).</p>
+  <p><strong>Bu dersteki uygulama.</strong> Krishnamoorthi'nin grafiği batch istatistiklerini nicemsiz evrişimden alır; bunun için ikinci bir evrişim gerekir (Nagel §4.2 buna "çift ileri geçiş" der). PyTorch'un QAT grafiği (aşağıda PT2E grafiğinde görülür) ve bu dersin kodu tek ileri geçiş kullanır: \(y/k\)'nın batch istatistiklerini alır; \(y\) nicem ağırlıkla hesaplanmıştır. Nicemleme yoksa ikisi aynıdır; kodun 6. bölümü bunu \(10^{-6}\) düzeyinde doğrular. Nicemleme varsa \(\mu_B, \sigma_B\) nicemleme gürültüsünü de içerir.</p>
+  <p><strong>Basit alternatifler.</strong> Nagel §4.2: önceden eğitilmiş, yakınsamış bir modelden başlanıyorsa BN'yi statik katlamak (BN'yi ağdan tamamen kaldırmak) da çok etkilidir; Tablo 7'de çift ileri geçiş kadar ya da daha iyi sonuç verir. Kanal başına ağırlık nicemlemede BN ölçeği kanal ölçeğine emilebilir (Denklem (41)): \(\tilde s_{w,k} = \gamma_k s_{w,k}/\sqrt{\sigma_k^2+\epsilon}\); o zaman BN eğitimde olduğu gibi bırakılır ve sonra katlanır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: BN</span>Ağırlığı hep \(\gamma/\sigma\) (uzun dönem) ile katla ve nicemle. Dondurmadan önce çıktıyı \(\sigma/\sigma_B\) ile düzelt ve batch istatistiğiyle sapma ekle (eğitim BN'si). Dondurduktan sonra \(y + \beta - \gamma\mu/\sigma\) (çıkarım grafiği).</div>
+
+  <h3>7. QAT tarifi: ilklendirme, öğrenme oranı, epoch, dondurma</h3>
+  <ul>
+    <li><strong>Önceden eğitilmiş modelden başla.</strong> Krishnamoorthi §4, madde 2: kayan noktalı bir denetim noktasından ince ayar, sıfırdan nicem eğitimden daha iyi doğruluk verir (Şekil 13). Jacob ve diğ. Algoritma 1 ve Nagel §4.3 aynı uygulamayı izler.</li>
+    <li><strong>PTQ ile ilklendir.</strong> Nagel §4.3, Tablo 8: 4 bit ağırlıkta PTQ doğruluğu min-max ile %0,12, MSE ile %18,58'dir (ResNet-18); 20 epoch QAT'tan sonra ikisi %69,61 ve %69,76'ya çıkar. Daha iyi ilklendirme ilk epoch'larda belirgin avantaj verir; fark eğitim uzadıkça kapanır. Tablo 9: PTQ'su çok kötü olan modelde (MobileNetV2) gelişmiş PTQ (CLE) olmadan QAT hiç eğitilemez. Wu ve diğ. §6: en iyi kalibre edilmiş modelden başla.</li>
+    <li><strong>Öğrenme oranı ve epoch.</strong> Wu ve diğ. §6: QAT'ı özgün eğitim çizelgesinin yaklaşık %10'u kadar sürdür; azalan (annealing) bir çizelgeyle, özgün başlangıç öğrenme oranının %1'inden başla. Krishnamoorthi §3.2.3: SGD ile \(10^{-5}\) adım boyu. Gerekçe: model zaten iyi bir minimumdadır; QAT yalnız nicemleme gürültüsüne uyum için küçük düzeltmeler yapar. Büyük öğrenme oranı modeli minimumdan atar. Bu dersin kodu 20 epoch FP32'nin ardından 4 epoch QAT (%20) çalıştırır ve başlangıç öğrenme oranını %0,1, %1 ve %10 olarak dener.</li>
+    <li><strong>Gözlemcileri dondur.</strong> Gözlemci (observer), aktivasyon aralığını izleyen birimdir. Jacob ve diğ. §3.1: aktivasyon aralıkları eğitim boyunca EMA ile toplanır; EMA katsayısı 1'e yakındır. Aralık hızla değişirken EMA geride kalır; bu yüzden eğitimin başında aktivasyon nicemlemesi bir süre kapalı tutulabilir. Eğitimin sonunda ise aralıklar dondurulur: son epoch'larda ağ, çıkarımda kullanılacak sabit ölçeklere uyum sağlar. PyTorch tarifleri de dondurmayı son epoch'lara koyar. Bu dersin çizelgesi: 4 epoch; 2. epoch sonunda BN dondurulur, 3. epoch sonunda gözlemciler dondurulur; 4. epoch tamamen çıkarım grafiğiyle geçer (Şekil 3).</li>
+    <li><strong>Ağırlık EMA'sına dikkat.</strong> Krishnamoorthi §4, madde 4: kayan noktalı eğitimde ağırlıkların hareketli ortalaması doğruluğu artırır. QAT'ta ise gölge ağırlıklar nicemleme karar sınırlarına yakınsar; anlık ağırlıkla ortalaması arasındaki küçük fark nicem ağırlığı bir seviye değiştirebilir ve doğruluğu düşürebilir.</li>
+    <li><strong>Rastgele (stokastik) nicemleme kullanma.</strong> Krishnamoorthi §4, madde 1: eğitimde rastgele yuvarlama, çıkarımda belirlenimci yuvarlamayla uyuşmaz; belirlenimci nicemlemeden kötü sonuç verir.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 640 220" role="img" aria-label="QAT çizelgesi: PTQ ilklendirme, BN dondurma, gözlemci dondurma">
+<defs><marker id="ok08c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text class="kucuk" x="20" y="22">öğrenme oranı (kosinüs)</text>
+<path class="s1" d="M110,40 C200,42 260,60 300,80 C360,108 420,125 590,130"/>
+<path class="eksen" d="M110,140 L600,140" marker-end="url(#ok08c)"/>
+<text class="kucuk soluk" x="110" y="156" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="230" y="156" text-anchor="middle">1</text>
+<text class="kucuk soluk" x="350" y="156" text-anchor="middle">2</text>
+<text class="kucuk soluk" x="470" y="156" text-anchor="middle">3</text>
+<text class="kucuk soluk" x="590" y="156" text-anchor="middle">4</text>
+<text class="kucuk" x="606" y="144">epoch</text>
+<rect class="zemin1" x="20" y="165" width="85" height="40" rx="5"/><text class="kucuk" x="62" y="182" text-anchor="middle">PTQ ilk.</text><text class="kucuk soluk" x="62" y="197" text-anchor="middle">20 batch</text>
+<rect class="zemin2" x="110" y="165" width="238" height="40" rx="5"/><text class="kucuk" x="229" y="182" text-anchor="middle">gözlemci açık, BN batch istatistiği</text><text class="kucuk soluk" x="229" y="197" text-anchor="middle">düzeltmeli katlama</text>
+<rect class="kutu" x="352" y="165" width="116" height="40" rx="5"/><text class="kucuk" x="410" y="182" text-anchor="middle">gözlemci açık</text><text class="kucuk soluk" x="410" y="197" text-anchor="middle">BN donuk</text>
+<rect class="zemin3" x="472" y="165" width="118" height="40" rx="5"/><text class="kucuk" x="531" y="182" text-anchor="middle">hepsi donuk</text><text class="kucuk soluk" x="531" y="197" text-anchor="middle">= çıkarım grafiği</text>
+<path class="cizgi" d="M350,60 L350,140" stroke-dasharray="4 3"/><text class="kucuk" x="354" y="58">BN dondur</text>
+<path class="cizgi" d="M470,90 L470,140" stroke-dasharray="4 3"/><text class="kucuk" x="474" y="88">gözlemci dondur</text>
+<text class="kucuk soluk" x="110" y="34">%1 × FP32 başlangıcı</text>
+</svg>
+<figcaption>Şekil 3. Bu dersteki QAT çizelgesi. PTQ kalibrasyonu ölçekleri ilklendirir. Öğrenme oranı kosinüsle sıfıra iner. 2. epoch sonunda BN istatistikleri, 3. epoch sonunda gözlemciler dondurulur. Son epoch'ta eğitim grafiği çıkarım grafiğiyle aynıdır.</figcaption>
+</figure>
+
+  <h3>8. PTQ ile QAT doğruluk farkının raporlanması</h3>
+  <p>Bir "QAT +3 puan" cümlesi tek başına bir şey söylemez. Raporda şunlar bulunur:</p>
+  <ol>
+    <li><strong>Aynı taban.</strong> FP32, PTQ ve QAT aynı test kümesinde ve aynı ön işlemeyle ölçülür. FP32 farkı da yazılır.</li>
+    <li><strong>Yapılandırma.</strong> Ağırlık ve aktivasyon biti (W4A8 gibi), tensör ya da kanal başına, simetrik ya da asimetrik, hangi katmanların nicemlendiği (ilk ve son katman dahil mi), PTQ'nun aralık yöntemi ve kalibrasyon boyutu.</li>
+    <li><strong>QAT bütçesi.</strong> Epoch sayısı, öğrenme oranı ve çizelgesi, dondurma zamanları. QAT ek eğitimdir; PTQ'ya göre kazancın bir kısmı salt ince ayardan gelebilir. Wu ve diğ. §5.2 tam bu noktayı vurgular: FP32 ince ayarı bile doğruluğu değiştirir ve bazı farklar çalıştırmadan çalıştırmaya oynamanın içindedir.</li>
+    <li><strong>Belirsizlik.</strong> \(n\) test örneğinde doğruluk \(p\) ise binom standart hatası \(\mathrm{SH} = \sqrt{p(1-p)/n}\)'dir. \(n = 10\,000\), \(p = 0{,}85\) için \(\sqrt{0{,}85\cdot0{,}15/10^4} = 0{,}0036\), yani 0,36 puan. İki doğruluğun farkının standart hatası, bağımsızlık varsayımıyla \(\sqrt{\mathrm{SH}_1^2 + \mathrm{SH}_2^2}\)'dir. Aynı test kümesinde iki model ilişkilidir; bu formül ihtiyatlıdır (gerçek belirsizlik genelde daha küçüktür). Tohum değişkenliği bundan ayrıdır; güvenilir bir rapor birkaç tohumun ortalamasını ve yayılımını da verir (Nagel'in tabloları 3 çalıştırmanın ortalamasıdır).</li>
+  </ol>
+
+  <h3>9. PyTorch PT2E QAT akışı</h3>
+  <p>PT2E (PyTorch 2 Export) nicemlemesi modeli önce <code>torch.export</code> ile aten işlemlerinden oluşan bir grafiğe çevirir. Sonra bir <em>nicemleyici</em> (Quantizer) nesnesi, grafiğin hangi düğümlerinin nasıl nicemleneceğini işaretler. QAT akışı dört adımdır:</p>
+<pre><code>ex = torch.export.export(model, (ornek_girdi,)).module()     # 1. aten grafiği
+p = prepare_qat_pt2e(ex, nicemleyici)                         # 2. sahte nicemleme düğümleri + BN katlama deseni
+move_exported_model_to_train(p); egit(p)                      # 3. QAT (BN ve gözlemci dondurma burada)
+move_exported_model_to_eval(p); q = convert_pt2e(p)           # 4. Q/DQ işlemli çıkarım grafiği</code></pre>
+  <p><strong>Paket yeri (bu makinede denendi).</strong> PyTorch 2.15'te <code>torch.ao.quantization.quantize_pt2e</code> modülü yoktur (<code>ModuleNotFoundError</code>). PT2E nicemleme torchao paketine taşınmıştır: <code>torchao.quantization.pt2e.quantize_pt2e</code> içinde <code>prepare_qat_pt2e</code> ve <code>convert_pt2e</code>. torchao 0.18.0 bu ortama <code>pip install torchao==0.18.0 --no-deps</code> ile kuruldu. torchao'da gelen nicemleyiciler X86, ARM ve XPU Inductor nicemleyicileridir; eski <code>XNNPACKQuantizer</code> burada yoktur. Kod, X86 nicemleyicisinin QAT yapılandırmasını (<code>get_default_x86_inductor_quantization_config(is_qat=True)</code>: 8 bit asimetrik aktivasyon, kanal başına simetrik ağırlık) alır ve yalnız ağırlık özelliğini (QuantizationSpec) 4 bitlik \([-7, 7]\) ile değiştirir.</p>
+  <p><strong>Hazırlanan grafikte BN.</strong> <code>prepare_qat_pt2e</code>, conv + BN desenini bulur ve Bölüm 6'daki tek ileri geçişli düzeltmeyi kurar. Duman testinde basılan grafikten bir blok (düğüm adları kısaltıldı):</p>
+<pre><code>sqrt   = sqrt(running_var + 1e-05)
+div    = bn.weight / sqrt                         # k = gamma / sigma
+mul    = conv.weight * div.reshape(-1, 1, 1, 1)   # w_fold
+fq_w   = activation_post_process_1(mul)           # 4 bit sahte nicemleme
+conv2d = conv2d(fq_x, fq_w, None, ...)            # y
+div_1  = conv2d / div.reshape(1, -1, 1, 1)        # y / k
+bn     = batch_norm(div_1, gamma, beta, running_mean, running_var, True, 0.1, 1e-05)</code></pre>
+  <p>Bu, Bölüm 6'daki formülün aten grafiğidir. <code>batch_norm</code>'un altıncı argümanı (<code>True</code>) eğitim bayrağıdır. BN'yi dondurmak için bu argüman <code>False</code> yapılır ve grafik yeniden derlenir (<code>recompile</code>); o zaman BN uzun dönem istatistiğini kullanır ve onları güncellemez. Gözlemciler <code>p.apply(disable_observer)</code> ile dondurulur. Dikkat: <code>move_exported_model_to_train</code> BN düğümlerini yeniden eğitim kipine alır; kod her epoch başında dondurmayı yeniden uygular.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Örnek 1: tek ağırlık için ileri ve STE geri geçişi</h3>
+  <p>4 bit simetrik nicemleme: \(q_{min} = -7\), \(q_{max} = 7\), \(z = 0\), \(s = 0{,}1\). Tek ağırlıklı model \(y = \hat w\, x\), girdi \(x = 2\), hedef \(t = 1\), kayıp \(L = \tfrac12 (y - t)^2\).</p>
+  <p><strong>Durum A: \(w = 0{,}37\).</strong></p>
+  <ol class="adim">
+    <li>\(w/s = 0{,}37/0{,}1 = 3{,}7\). \(\lfloor 3{,}7\rceil = 4\). \(4 \in [-7, 7]\): kırpma yok, \(q = 4\).</li>
+    <li>\(\hat w = s\,q = 0{,}1\cdot 4 = 0{,}4\). Nicemleme hatası \(0{,}37 - 0{,}4 = -0{,}03\) (\(|{\cdot}| \le s/2 = 0{,}05\)).</li>
+    <li>\(y = 0{,}4\cdot 2 = 0{,}8\). \(L = \tfrac12 (0{,}8 - 1)^2 = \tfrac12\cdot 0{,}04 = 0{,}02\).</li>
+    <li>\(\partial L/\partial y = y - t = -0{,}2\). \(\partial L/\partial\hat w = -0{,}2\cdot x = -0{,}4\).</li>
+    <li>STE: kırpma yok, maske 1. \(\partial L/\partial w = -0{,}4\cdot 1 = -0{,}4\). (Gerçek türev 0 olurdu.)</li>
+    <li>LSQ: \(\partial\hat w/\partial s = q - w/s = 4 - 3{,}7 = 0{,}3\). \(\partial L/\partial s = -0{,}4\cdot 0{,}3 = -0{,}12\).</li>
+    <li>SGD, \(\eta = 0{,}1\): \(w \leftarrow 0{,}37 - 0{,}1\cdot(-0{,}4) = 0{,}41\).</li>
+    <li>Yeni ileri geçiş: \(0{,}41/0{,}1 = 4{,}1 \to q = 4\), \(\hat w = 0{,}4\). Nicem ağırlık <em>değişmedi</em>; gölge ağırlık basamağın içinde ilerledi. Gradyan aynı yönde sürerse birkaç adım sonra \(w/s\) 4,5'i geçer ve \(q\) 5 olur (\(\hat w = 0{,}5\), \(y = 1{,}0\)). Krishnamoorthi'nin "küçük güncellemeler birikir" dediği budur.</li>
+  </ol>
+  <p><strong>Durum B: \(w = 0{,}93\) (kırpma).</strong></p>
+  <ol class="adim">
+    <li>\(w/s = 9{,}3\). \(\lfloor 9{,}3\rceil = 9 &gt; 7\): kırpılır, \(q = 7\). \(\hat w = 0{,}7\).</li>
+    <li>\(y = 1{,}4\). \(L = \tfrac12 (0{,}4)^2 = 0{,}08\). \(\partial L/\partial\hat w = 0{,}4\cdot 2 = 0{,}8\).</li>
+    <li>STE: kırpıldı, maske 0. \(\partial L/\partial w = 0\). Ağırlık hiç hareket etmez: \(w = 0{,}93\) kalır.</li>
+    <li>LSQ: \(\partial\hat w/\partial s = q_{max} = 7\). \(\partial L/\partial s = 0{,}8\cdot 7 = 5{,}6\). Gradyan iniş \(s\)'yi küçültür; \(\hat w = 7s\) küçülür ve \(y\) hedefe yaklaşır. Ağırlığın tıkandığı yerde ölçek hareket eder.</li>
+  </ol>
+  <p>Kodun 1. bölümü bu sayıları float64 ile verir: \(\hat w = 0{,}4000\), \(L = 0{,}0200\), \(\partial L/\partial w = -0{,}4000\), \(\partial L/\partial s = -0{,}1200\), güncel \(w = 0{,}4100\); ve B için \(\partial L/\partial w = 0{,}0000\), \(\partial L/\partial s = 5{,}6000\).</p>
+
+  <h3>Örnek 2: STE yanlılığı, tek nokta</h3>
+  <p>\(g(v) = (v - 0{,}3)^2\), \(s = 0{,}25\), \(x = 0{,}55\).</p>
+  <ol class="adim">
+    <li>\(x/s = 2{,}2\), \(k = 2\), \(Q(x) = 0{,}5\), \(\delta = 0{,}55 - 0{,}5 = 0{,}05 &gt; 0\).</li>
+    <li>STE: \(g'(0{,}5) = 2\,(0{,}5 - 0{,}3) = 0{,}4\).</li>
+    <li>Yumuşatılmış: \(\delta &gt; 0\), sağ kesen. \(g(0{,}75) = 0{,}45^2 = 0{,}2025\), \(g(0{,}5) = 0{,}2^2 = 0{,}04\). \(F'(x) = (0{,}2025 - 0{,}04)/0{,}25 = 0{,}65\).</li>
+    <li>Fark: \(0{,}65 - 0{,}4 = 0{,}25 = s\). Formül: \(\mathrm{sign}(\delta)\,\tfrac s2\,g'' = 1\cdot 0{,}125\cdot 2 = 0{,}25\). Tutar.</li>
+    <li>\(x = 0{,}45\) için \(\delta = -0{,}05\), sol kesen: \((0{,}04 - g(0{,}25))/0{,}25 = (0{,}04 - 0{,}0025)/0{,}25 = 0{,}15\). STE yine \(0{,}4\) verir. Fark \(-0{,}25\).</li>
+  </ol>
+  <p>Aynı basamaktaki iki nokta için STE aynı gradyanı (0,4) verir; yumuşatılmış kaybın gradyanı ise 0,65 ve 0,15'tir. Kodun 4. bölümü bu iki satırı ve dört satır daha verir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: STE'yi sıfırdan yaz, sına ve küçük CNN'de PTQ ile QAT'ı karşılaştır</h2>
+<!--KOD-->
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: QAT'ta BN'yi katlamadan bırakıp tensör başına nicemlemek</span>Belirti: sahte nicemlemeli eğitim modeli iyi görünür; dağıtılan (BN katlanmış) model kötü çıkar. Neden: eğitimde nicemlenen \(W\), çıkarımda nicemlenen \(\gamma W/\sigma\)'dır; ağ yanlış gürültüye uyum sağlamıştır. Nagel §4.2 bu iki durumu sayar. Düzeltme: BN katlamayı eğitim grafiğinde benzet (Bölüm 6) ya da kanal başına nicemlemede BN ölçeğini kanal ölçeğine em (Nagel Denklem (41)).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: QAT'ı FP32 öğrenme oranıyla çalıştırmak</span>Belirti: ilk epoch'ta doğruluk PTQ'nun da altına düşer; sonra yavaş toparlanır ya da hiç toparlanmaz. Neden: model zaten iyi bir minimumdadır; büyük adım onu oradan atar. Düzeltme: özgün başlangıç öğrenme oranının yaklaşık %1'iyle ve azalan çizelgeyle başla; özgün çizelgenin yaklaşık %10'u kadar eğit (Wu ve diğ. §6). Kodun 10. bölümü %0,1, %1 ve %10'u karşılaştırır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Gözlemcileri ve BN'yi hiç dondurmamak ya da test verisiyle güncellemek</span>Belirti: değerlendirme doğruluğu epoch'tan epoch'a zıplar; dağıtılan modelin ölçekleri eğitimdekilerden farklıdır. Neden: gözlemci her ileri geçişte aralığı günceller; PyTorch'ta <code>eval()</code> gözlemciyi kapatmaz (gözlemci bayrağı ayrıdır). Test verisiyle güncellenen aralık sızıntıdır. Düzeltme: son epoch'larda <code>disable_observer</code> ve BN dondurma uygula; değerlendirme sırasında gözlemcileri kapat (kodda <code>dogruluk</code> ve <code>deg</code> fonksiyonları bunu yapar).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: <code>gradcheck</code> başarısız diye STE'yi "hatalı" sanmak</span>Belirti: özel <code>autograd.Function</code> yazıp <code>gradcheck</code> çalıştırırsın; <code>False</code> döner. Neden: <code>gradcheck</code> analitik gradyanı sayısal türevle karşılaştırır. Sahte nicemlemenin sayısal türevi basamakta 0, sınırda \(s/(2\epsilon)\)'dur; STE ise bilerek 1 verir. Düzeltme: STE'yi kırpma vekili \(\mathrm{clamp}(x)\)'e karşı denetle (gradcheck onu geçer) ve yerleşik <code>torch.fake_quantize_per_tensor_affine</code> ile karşılaştır (kodun 2. ve 3. bölümü).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Ölçek parametresini ağırlıkla aynı SGD öğrenme oranında öğrenmek</span>Belirti: LSQ ölçekleri ilk yüz adımda büyük sıçramalar yapar; kayıp patlar ya da çok sayıda ağırlık kırpılır. Neden: \(\partial L/\partial s\), ölçeği paylaşan bütün elemanların toplamıdır. Düzeltme: SGD'de ölçeğin öğrenme oranını küçült (Nagel §4.4) ya da ölçekleri Adam gibi uyarlanabilir bir eniyileyiciyle öğren.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: QAT kazancını tek tohum ve tek sayıyla raporlamak</span>Belirti: "QAT +0,4 puan" denir; tekrarında fark kaybolur. Neden: 10 000 örnekli testte standart hata 0,3-0,4 puandır; tohum değişkenliği buna eklenir. Düzeltme: FP32, PTQ, QAT'ı aynı tabloda, standart hata ve yapılandırmayla ver; küçük farklar için birkaç tohum çalıştır (Bölüm 8).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. 4 bit simetrik, \(s = 0{,}2\), \([-7, 7]\). \(w = 1{,}55\) ve \(\partial L/\partial\hat w = 0{,}5\). STE ile \(\partial L/\partial w\) kaçtır?</p>
+    <button>\(0{,}5\), çünkü STE türevi her zaman 1'dir</button>
+    <button>\(0{,}1\), çünkü gradyan \(s\) ile çarpılır</button>
+    <button>\(0\), çünkü \(\lfloor 7{,}75\rceil = 8\) aralık dışında kırpılır</button>
+    <button>\(0{,}25\), çünkü sınırda yarım gradyan geçer</button>
+    <p class="aciklama">Doğru: \(w/s = 7{,}75\), yuvarlanınca 8 olur; \(8 &gt; 7\) olduğu için kırpılır. Kırpılan bölgede \(\hat w = 0{,}2\cdot 7 = 1{,}4\) sabittir; STE maskesi 0'dır ve gradyan geçmez. STE türevi yalnız kırpılmayan bölgede 1'dir; \(s\) ile çarpma yoktur (\(s\cdot 1/s = 1\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. \(x = 0{,}37\), \(s = 0{,}1\), kırpma yok. Sayısal türev \(\partial\hat x/\partial s = 4\), LSQ türevi \(0{,}3\) çıkıyor. Hangisi doğru açıklamadır?</p>
+    <button>Kodda hata var; iki değer aynı olmalı</button>
+    <button>Gerçek türev \(q = 4\)'tür; LSQ, iç yuvarlamaya STE uygulayıp \(x/s\)'yi çıkarır: \(4 - 3{,}7\)</button>
+    <button>Sayısal türev yanlıştır, çünkü \(\epsilon\) çok küçüktür</button>
+    <button>LSQ türevi \(q^2 - x/s\) olmalıydı</button>
+    <p class="aciklama">Doğru: \(\hat x = s\lfloor x/s\rceil\). \(s\)'nin küçük değişiminde \(\lfloor x/s\rceil = 4\) sabit kalır; gerçek türev 4'tür. LSQ, \(\partial\lfloor u\rceil/\partial u \approx 1\) alır ve \(s\cdot(-x/s^2) = -x/s\) terimini ekler: \(4 - 3{,}7 = 0{,}3\). Fark bir hata değil, bilinçli bir STE seçimidir (Nagel Denklem (38)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Krishnamoorthi'nin düzeltmeli katlamasında ağırlık neden \(\gamma/\sigma_B\) yerine \(\gamma/\sigma\) (uzun dönem) ile ölçeklenir?</p>
+    <button>Hesap daha ucuz olduğu için; sonuç aynıdır</button>
+    <button>\(\sigma_B\) eğitimde hesaplanamadığı için</button>
+    <button>BN'nin eğitimde hiç batch istatistiği kullanmaması için</button>
+    <button>Nicem ağırlık batch'ten batch'e titremesin ve çıkarımdakiyle aynı olsun diye</button>
+    <p class="aciklama">Doğru: \(\gamma/\sigma_B\) her batch'te değişir; nicemlenmiş katlanmış ağırlık da titrer ve çıkarımdaki ağırlıktan farklı olur. \(\gamma/\sigma\) ile katlayıp çıktıyı \(\sigma/\sigma_B\) ile düzeltince ağ yine eğitim BN'si gibi davranır (Denklem (22)-(26)), ama nicemlenen ağırlık sabit ölçekli olur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. FP32 modeli 90 epoch, başlangıç öğrenme oranı 0,1 ile eğitildi. Wu ve diğ. (2020) önerisine göre QAT için makul başlangıç ne olur?</p>
+    <button>Yaklaşık 9 epoch, öğrenme oranı \(10^{-3}\)'ten başlayıp azalan</button>
+    <button>90 epoch, öğrenme oranı 0,1 sabit</button>
+    <button>1 epoch, öğrenme oranı 0,1'den başlayıp azalan</button>
+    <button>9 epoch, öğrenme oranı 1 (nicemleme gürültüsünü aşmak için)</button>
+    <p class="aciklama">Doğru: öneri, özgün çizelgenin yaklaşık %10'u (9 epoch) ve özgün başlangıç öğrenme oranının %1'i (\(10^{-3}\)) ile azalan bir çizelgedir. Büyük öğrenme oranı önceden eğitilmiş minimumu bozar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. PTQ %62,0, QAT %64,5 doğruluk; ikisi de 10 000 örnekli test kümesinde. Farkın standart hatası (bağımsızlık varsayımıyla) yaklaşık kaçtır?</p>
+    <button>0,05 puan</button>
+    <button>2,5 puan</button>
+    <button>0,68 puan</button>
+    <button>0,48 puan</button>
+    <p class="aciklama">Doğru: \(\mathrm{SH}_1 = \sqrt{0{,}62\cdot0{,}38/10^4} = 0{,}00485\), \(\mathrm{SH}_2 = \sqrt{0{,}645\cdot0{,}355/10^4} = 0{,}00479\). Fark: \(\sqrt{0{,}00485^2 + 0{,}00479^2} = 0{,}00682\), yani 0,68 puan. 2,5 puanlık fark bunun yaklaşık 3,7 katıdır. 0,48 tek bir doğruluğun standart hatasıdır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Öğrenilebilir sıfır noktası.</strong> <code>SahteNicemle</code>'yi Nagel Denklem (39)-(40)'a göre genişlet: \(z\) gerçel parametre olsun ve ileri geçişte \(\lfloor z\rceil\) kullanılsın. \(\partial\hat x/\partial z\)'yi türet ve kodla. 8 bit asimetrik bir tensörde <code>torch._fake_quantize_learnable_per_tensor_affine</code>'ın sıfır noktası gradyanıyla karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>\(\hat x = s\,[\mathrm{clamp}(\lfloor x/s\rceil + \lfloor z\rceil; q_{min}, q_{max}) - \lfloor z\rceil]\). Kırpılmayan bölgede \(\hat x = s\lfloor x/s\rceil\); \(z\) sadeleşir, türev 0'dır. Kırpılan bölgede \(\hat x = s\,(q_{max} - \lfloor z\rceil)\); \(\partial\lfloor z\rceil/\partial z \approx 1\) (STE) ile \(\partial\hat x/\partial z = -s\). Kodda: <code>dz = -s * (~aralikta)</code>, sonra <code>(g * dz).sum_to_size(z.shape)</code>. PyTorch'un işlevi gradyanı ayrıca <code>grad_factor</code> ile çarpar; 1,0 ver. Karşılaştırmada float32 için \(10^{-5}\) düzeyinde fark beklenir.</p></details></li>
+    <li><strong>Yanlılığı bitle ölç.</strong> Kodun 4. bölümünü \(s = 2^{-b}\) (\(b = 2, 4, 6, 8\)) ve \(g(v) = \sin(3v)\) için tekrarla. Basamak içinde düzgün dağılmış 1000 \(x\) için \(|F'(x) - g'(Q(x))|\)'in ortalamasını \(s\)'ye karşı log-log çiz. Eğim kaçtır?
+      <details><summary>Cevap</summary>
+      <p>Bölüm 4'e göre fark \(\mathrm{sign}(\delta)\,\tfrac s2\,g''(sk) + O(s^2)\). \(g'' = -9\sin(3v)\) olduğundan ortalama mutlak fark yaklaşık \(\tfrac s2\cdot 9\,\overline{|\sin(3v)|}\)'dir; \(s\) ile doğrusal. Log-log grafikte eğim 1 çıkar. 8 bitte sapma 2 bite göre \(2^6 = 64\) kat küçüktür. Not: \(F\)'yi kodda olduğu gibi parçalı tam integralle hesapla; trapez kuralı basamaklı fonksiyonda türev için yeterince doğru değildir.</p></details></li>
+    <li><strong>Statik katlama ile düzeltmeli katlamayı karşılaştır.</strong> <code>ConvBNReLU</code>'ya üçüncü bir kip ekle: QAT başında BN'yi \(W' = \gamma W/\sigma\), \(b' = \beta - \gamma\mu/\sigma\) ile tamamen katla ve BN'yi kaldır (Nagel §4.2 statik katlama). Aynı 4 epoch çizelgesiyle eğit; sonucu tablodaki STE satırıyla karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>Statik katlamada BN yoktur; eğitimde de çıkarım grafiği kullanılır, dondurulacak istatistik kalmaz. Kodda: <code>conv.weight</code>'i <code>w_kat</code> ile değiştir, ayrı bir <code>bias</code> parametresi ekle, <code>forward</code>'da yalnız <code>F.conv2d(x, wq(w), bias)</code>. Nagel Tablo 7'de ResNet-18 ve MobileNetV2 için statik katlama, çift ileri geçişle aynı ya da daha iyi sonuç verir; yakınsamış bir modelden başladığın için bu küçük CNN'de de farkın standart hata düzeyinde kalmasını bekle. Kayıp gürültüsü artarsa öğrenme oranını yarıya indir: BN'nin normalleştirme etkisi artık yoktur.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Türevi sıfır olan bir fonksiyonla nasıl eğitim yapılır? Düz-geçiş tahmincisi ve 4 bit CNN". Üç şekil: (1) Şekil 1 gibi merdiven ve STE türevi; (2) Bölüm 4'teki "aynı basamak, iki farklı gerçek eğim" örneği; (3) <code>0008_qat_egri.png</code>: PTQ'dan başlayan QAT eğrileri ve FP32 çizgisi.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1712.05877">Jacob ve diğ. (2017), Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference</a> — §3: PTQ'nun küçük modellerde başarısızlığı, sahte nicemleme düğümünün yeri, Denklem (12) (nicemleme fonksiyonu \(q(r; a,b,n)\)), Denklem (13), Algoritma 1; §3.1: ağırlık aralığı ve aktivasyon aralığının EMA ile öğrenilmesi, eğitim başında aktivasyon nicemlemesini kapatma; §3.2, Denklem (14): eğitimde BN katlama.</li>
+    <li><a href="https://arxiv.org/abs/1806.08342">Krishnamoorthi (2018), Quantizing deep convolutional networks for efficient inference: A whitepaper</a> — §2.4, Denklem (12)-(15): benzetilmiş nicemleyici ve STE; §3.1: MobileNet'te katman başına nicemlemenin çöküşü; §3.2, Denklem (16)-(17): gölge ağırlıkla güncelleme; §3.2.1: işlem dönüşümleri ve kaynaşma; §3.2.2, Denklem (18)-(31): BN düzeltmesi ve dondurma; §4: eğitim önerileri (stokastik nicemleme, FP denetim noktasından başlama, BN eşleme, ağırlık EMA'sı).</li>
+    <li><a href="https://arxiv.org/abs/2106.08295">Nagel ve diğ. (2021), A White Paper on Neural Network Quantization</a> — §2.2, Denklem (4)-(7): afin nicemleyici; §4.1, Denklem (36)-(40): STE, girdi gradyanı, ölçek gradyanı (LSQ), sıfır noktası gradyanı; §4.2, Tablo 7, Denklem (41): QAT'ta BN katlama seçenekleri; §4.3, Tablo 8-9: PTQ ile ilklendirme; §4.4, Şekil 12: standart QAT hattı ve ölçeğin öğrenme oranı.</li>
+    <li><a href="https://arxiv.org/abs/2004.09602">Wu ve diğ. (2020), Integer Quantization for Deep Learning Inference: Principles and Empirical Evaluation</a> — §5.2, Denklem (12)-(13): sahte nicemleme ve STE; §5.3: öğrenilen aralıklar (PACT); §6: önerilen iş akışı (QAT süresi ve öğrenme oranı).</li>
+    <li><a href="https://arxiv.org/abs/1308.3432">Bengio, Léonard ve Courville (2013), Estimating or Propagating Gradients Through Stochastic Neurons for Conditional Computation</a> — §4: düz-geçiş tahmincisi, yanlılığı ve tek katmanda işaret doğruluğu.</li>
+    <li>Ders 0006 (<a href="0006-nicemleme-olcek-sifir-noktasi.html">Nicemleme: ölçek ve sıfır noktası</a>) ve Ders 0007 (<a href="0007-ptq-kalibrasyon.html">Eğitim sonrası nicemleme ve kalibrasyon</a>) — afin eşleme, BN katlama, kalibrasyon yöntemleri.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 08, şu adımı anlamadım". STE gradyanını ve LSQ ölçek türevini kâğıtta bir kez kendin türet.</p>
+</section>
+
+<nav class="alt">
+  <a href="0007-ptq-kalibrasyon.html">← Eğitim sonrası nicemleme ve kalibrasyon</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0009-fp8-int8-dogruluk-kaybi.html">FP16, FP8 ve INT8: doğruluk kaybı →</a>
+</nav>
+
+</main>
+</body>
+</html>

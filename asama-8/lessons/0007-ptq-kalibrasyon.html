@@ -1,0 +1,1400 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 07 — Eğitim sonrası nicemleme ve kalibrasyon</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0006-nicemleme-olcek-sifir-noktasi.html">← Nicemleme: ölçek ve sıfır noktası</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0008-qat-duz-gecis-tahmincisi.html">Nicemlemeye duyarlı eğitim ve düz-geçiş tahmincisi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 07 / 31</p>
+  <h1>Eğitim sonrası nicemleme ve kalibrasyon</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> eğitilmiş bir modeli yeniden eğitmeden INT8'e çeviren akışı (PTQ) baştan sona kurarsın; yalnız ağırlık ile ağırlık+aktivasyon nicemlemesini, statik ile dinamik nicemlemeyi ayırırsın; kalibrasyon kümesini boyut, temsil gücü ve video karesi seçimi açısından kurarsın; kırpma eşiğini min-max, yüzdelik, KL ve MSE ile seçer, KL'nin histogram algoritmasını elle yürütürsün; BatchNorm katlama formülünü türetir, Conv+BN+ReLU füzyonunun nicemlemeye etkisini gösterirsin; katman başına duyarlılık tablosu çıkarır, hassas katmanı FP16'da bırakırsın; aynı işi PyTorch PT2E akışıyla (<code>prepare_pt2e</code>, <code>convert_pt2e</code>) yaparsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0006): \([r_{min}, r_{max}]\) aralığını 8 bitlik işaretsiz ızgaraya eşleyen ölçek ve sıfır noktası nedir? Yuvarlama hatasının varyansı neye eşittir?</summary>
+  <p>\(s = (r_{max} - r_{min})/(q_{max} - q_{min}) = (r_{max} - r_{min})/255\), \(z = \mathrm{round}(q_{min} - r_{min}/s)\). Aralığın içindeki bir değerin yuvarlama hatası \([-s/2, s/2]\) aralığındadır. Hata bu aralıkta düzgün dağılırsa varyansı \(s^2/12\) olur. Bu derste bu iki formülü her yerde kullanacağız: aralık büyürse \(s\) büyür, hata varyansı \(s^2\) ile büyür.</p></details>
+  <details><summary>Soru 2 (Aşama 3, Ders 0016): BatchNorm çıkarımda (eval kipinde) hangi işlemi yapar? Hangi istatistikleri kullanır?</summary>
+  <p>Her kanal için \(y = \gamma\,(x - \mu)/\sqrt{\sigma^2 + \epsilon} + \beta\). Burada \(\mu\) ve \(\sigma^2\) eğitimde biriktirilen hareketli ortalamalardır (running mean, running var). Çıkarımda bunlar sabittir. Yani BatchNorm çıkarımda kanal başına bir afin dönüşümdür: \(y = a x + c\). Bu ders bu gözlemden BN katlama formülünü türetecek.</p></details>
+  <details><summary>Soru 3 (Aşama 1, Ders 0006): \(D_{KL}(P\|Q) = \sum_j p_j \ln(p_j/q_j)\) hangi durumda sonsuz olur? Sıfır olması ne demektir?</summary>
+  <p>Bir \(j\) için \(p_j > 0\) ve \(q_j = 0\) ise terim sonsuzdur: \(Q\), \(P\)'nin gördüğü bir olaya sıfır olasılık verir. \(p_j = 0\) olan terimler toplama katılmaz (\(0 \ln 0 = 0\) kuralı). KL sıfırdır ancak ve ancak \(P = Q\) ise (Gibbs eşitsizliği). KL kalibrasyonu bu ölçüyü özgün histogram (\(P\)) ile nicemlenmiş histogram (\(Q\)) arasında kullanır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0006 tek bir tensörü INT8'e çevirdi: ölçek, sıfır noktası, tamsayı matris çarpımı. Gerçek bir ağda bu işi yüzlerce tensör için yapman gerekir. Ağırlıkların aralığı bellidir: dosyada dururlar. Aktivasyonların aralığı ise girdiye bağlıdır. Hangi \(r_{min}, r_{max}\)'ı seçeceğini bilmek için modeli örnek verilerle çalıştırman gerekir. Bu işe <strong>kalibrasyon (calibration)</strong> denir.</p>
+  <p>Eğitim sonrası nicemleme (post-training quantization, PTQ) bu işin tamamıdır: eğitilmiş FP32 modeli alır, gradyan hesaplamadan, küçük bir kalibrasyon kümesiyle INT8 modele çevirir. Eğitim hattına, etiketlere ya da GPU saatlerine gerek yoktur. Bu yüzden üretimde ilk denenen yoldur. TensorRT (Ders 0015), ONNX Runtime (Ders 0013) ve OpenVINO (Ders 0017) aynı adımları kendi araçlarıyla yapar. Bu ders adımları sıfırdan yazar; sonraki dersler araçları kullanır.</p>
+  <p>PTQ'nun iki tuzağı vardır. Birincisi aykırı değerdir (outlier): tek bir büyük aktivasyon ölçeği büyütür ve geri kalan bütün değerlerin çözünürlüğünü düşürür. İkincisi kalibrasyon kümesidir: kümede olmayan bir koşul (gece görüntüsü, başka kamera) sahada aralık dışına taşar. Bu ders ikisini de ölçer. PTQ yetmezse sıradaki adım nicemlemeye duyarlı eğitimdir (Ders 0008).</p>
+  <div class="kutu uyari"><span class="etiket">Bu makinede</span>ImageNet yok ve torchvision'ın ImageNet ResNet-18 ağırlıkları diskte yok. Bu yüzden ders, torchvision ResNet-18 mimarisini CIFAR-10'a uyarlar (ilk evrişim 3×3 adım 1, ilk maksimum havuzlama yok) ve bu makinede 15 epoch sıfırdan eğitir. Doğruluk CIFAR-10 test kümesinin 10 000 görüntüsünde ölçülür. Kalibrasyon görüntüleri eğitim kümesinden alınır (Wu ve ark. 2020, Ek A.1 de kalibrasyonu eğitim kümesinden yapar). Mimari, BN düzeni ve katman sayısı ImageNet ResNet-18 ile aynıdır; mutlak doğruluk değerleri ImageNet'le karşılaştırılamaz.</div>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>PTQ'yu bir boru hattı olarak düşün. Girdi eğitilmiş modeldir. Önce model sadeleşir: BatchNorm önceki evrişimin içine katlanır, Conv+BN+ReLU tek işlem olur. Sonra nicemlenecek her tensörün yanına bir gözlemci (observer) konur. Kalibrasyon görüntüleri modelden geçer; gözlemciler en küçük, en büyük değeri ya da histogramı toplar. Toplanan istatistikten her tensör için bir kırpma eşiği seçilir. Eşikten ölçek ve sıfır noktası çıkar. En sonda doğruluk ölçülür. Kayıp büyükse hassas katmanlar bulunur ve yüksek duyarlıkta bırakılır.</p>
+<figure>
+<svg viewBox="0 0 680 330" role="img" aria-label="Eğitim sonrası nicemleme akışı: katlama, gözlemci, kalibrasyon, aralık seçimi, nicemleme, doğrulama ve duyarlılık döngüsü">
+<defs><marker id="ok07a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="zemin1" x="10" y="20" width="120" height="52" rx="5"/>
+<text x="70" y="42" text-anchor="middle">FP32 model</text>
+<text class="kucuk soluk" x="70" y="60" text-anchor="middle">eğitilmiş, eval</text>
+<rect class="kutu" x="170" y="20" width="140" height="52" rx="5"/>
+<text x="240" y="42" text-anchor="middle">BN katla, füzyon</text>
+<text class="kucuk soluk" x="240" y="60" text-anchor="middle">Conv+BN+ReLU → 1</text>
+<rect class="kutu" x="350" y="20" width="140" height="52" rx="5"/>
+<text x="420" y="42" text-anchor="middle">gözlemci ekle</text>
+<text class="kucuk soluk" x="420" y="60" text-anchor="middle">her Conv/Linear girdisi</text>
+<rect class="zemin2" x="530" y="20" width="140" height="52" rx="5"/>
+<text x="600" y="42" text-anchor="middle">kalibrasyon</text>
+<text class="kucuk soluk" x="600" y="60" text-anchor="middle">~500-1000 görüntü</text>
+<path class="cizgi" d="M130,46 L166,46" marker-end="url(#ok07a)"/>
+<path class="cizgi" d="M310,46 L346,46" marker-end="url(#ok07a)"/>
+<path class="cizgi" d="M490,46 L526,46" marker-end="url(#ok07a)"/>
+<path class="cizgi" d="M600,72 L600,110" marker-end="url(#ok07a)"/>
+<rect class="kutu" x="510" y="114" width="160" height="62" rx="5"/>
+<text x="590" y="136" text-anchor="middle">aralık seç (eşik T)</text>
+<text class="kucuk soluk" x="590" y="153" text-anchor="middle">min-max · yüzdelik</text>
+<text class="kucuk soluk" x="590" y="168" text-anchor="middle">KL · MSE</text>
+<path class="cizgi" d="M510,145 L474,145" marker-end="url(#ok07a)"/>
+<rect class="kutu" x="330" y="114" width="140" height="62" rx="5"/>
+<text x="400" y="136" text-anchor="middle">nicemle</text>
+<text class="kucuk soluk" x="400" y="153" text-anchor="middle">W: simetrik, kanal başına</text>
+<text class="kucuk soluk" x="400" y="168" text-anchor="middle">A: asimetrik, tensör başına</text>
+<path class="cizgi" d="M330,145 L294,145" marker-end="url(#ok07a)"/>
+<rect class="kutu" x="150" y="114" width="140" height="62" rx="5"/>
+<text x="220" y="140" text-anchor="middle">doğrula</text>
+<text class="kucuk soluk" x="220" y="158" text-anchor="middle">doğruluk, logit SQNR</text>
+<path class="cizgi" d="M150,145 L100,145 L100,214" marker-end="url(#ok07a)"/>
+<text class="kucuk" x="108" y="196">kayıp &gt; hedef</text>
+<path class="cizgi" d="M220,176 L220,214" marker-end="url(#ok07a)"/>
+<text class="kucuk" x="228" y="200">kayıp ≤ hedef</text>
+<rect class="zemin2" x="20" y="218" width="170" height="62" rx="5"/>
+<text x="105" y="240" text-anchor="middle">duyarlılık tablosu</text>
+<text class="kucuk soluk" x="105" y="257" text-anchor="middle">tek katman nicemli,</text>
+<text class="kucuk soluk" x="105" y="272" text-anchor="middle">kayba göre sırala</text>
+<rect class="zemin3" x="200" y="218" width="120" height="62" rx="5"/>
+<text x="260" y="244" text-anchor="middle">INT8 model</text>
+<text class="kucuk soluk" x="260" y="262" text-anchor="middle">dağıt</text>
+<path class="cizgi" d="M105,280 L105,305 L400,305 L400,284" marker-end="url(#ok07a)"/>
+<rect class="kutu" x="340" y="226" width="150" height="54" rx="5"/>
+<text x="415" y="248" text-anchor="middle">hassas katman FP16</text>
+<text class="kucuk soluk" x="415" y="266" text-anchor="middle">kısmi nicemleme</text>
+<path class="cizgi" d="M490,253 L560,253 L560,190" marker-end="url(#ok07a)"/>
+<text class="kucuk" x="566" y="226">yeniden</text>
+<text class="kucuk" x="566" y="240">doğrula</text>
+<text class="kucuk soluk" x="600" y="300" text-anchor="middle">yetmezse: QAT (Ders 0008)</text>
+</svg>
+<figcaption>Şekil 1. PTQ akışı. Üst sıra modeli hazırlar ve istatistik toplar; orta sıra eşikleri seçer ve nicemler; alt sıra doğruluğu yetmeyen modeli kısmi nicemlemeyle onarır. Akış Wu ve ark. (2020) Şekil 5 ile Nagel ve ark. (2021) Şekil 8-9'un birleşimidir.</figcaption>
+</figure>
+  <p>İkinci sezgi bir ödünleşimdir (trade-off). 8 bit sana 256 düzey verir. Aralığı geniş tutarsan hiçbir değer kırpılmaz ama düzeyler seyrekleşir: her değer daha kaba yuvarlanır. Aralığı daraltırsan düzeyler sıklaşır ama aralık dışındaki değerler sınıra yapışır. Aşağıdaki şekil bunu tek bir aykırı değerle gösterir. Min-max eşiği aykırı değere kadar uzanır; yedi iç değer 8 düzeyin yalnız 3'ünü kullanır. Kırpılmış eşikte aynı yedi değer 7 düzeye yayılır; aykırı değer ise sınıra iner.</p>
+<figure>
+<svg viewBox="0 0 680 250" role="img" aria-label="Aykırı değer: min-max ızgarası ile kırpılmış ızgaranın karşılaştırılması">
+<text class="kucuk" x="10" y="30">min-max, T = 14 (s = 2)</text>
+<path class="eksen" d="M40,70 L660,70"/>
+<g class="ince"><path d="M40,60 L40,80 M128.6,60 L128.6,80 M217.1,60 L217.1,80 M305.7,60 L305.7,80 M394.3,60 L394.3,80 M482.9,60 L482.9,80 M571.4,60 L571.4,80 M660,60 L660,80"/></g>
+<text class="kucuk soluk" x="40" y="96" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="128.6" y="96" text-anchor="middle">2</text>
+<text class="kucuk soluk" x="217.1" y="96" text-anchor="middle">4</text>
+<text class="kucuk soluk" x="305.7" y="96" text-anchor="middle">6</text>
+<text class="kucuk soluk" x="394.3" y="96" text-anchor="middle">8</text>
+<text class="kucuk soluk" x="482.9" y="96" text-anchor="middle">10</text>
+<text class="kucuk soluk" x="571.4" y="96" text-anchor="middle">12</text>
+<text class="kucuk soluk" x="660" y="96" text-anchor="middle">14</text>
+<g class="d1"><circle cx="48.9" cy="56" r="4"/><circle cx="66.6" cy="56" r="4"/><circle cx="79.9" cy="56" r="4"/><circle cx="102" cy="56" r="4"/><circle cx="128.6" cy="56" r="4"/><circle cx="155.1" cy="56" r="4"/><circle cx="177.3" cy="56" r="4"/></g>
+<circle class="d2" cx="660" cy="56" r="5"/>
+<text class="kucuk" x="640" y="44" text-anchor="end">aykırı: 14,0</text>
+<text class="kucuk" x="250" y="44">7 iç değer → yalnız 3 düzey (0, 2, 4)</text>
+<text class="kucuk" x="10" y="140">kırpılmış, T = 3,5 (s = 0,5)</text>
+<path class="eksen" d="M40,180 L660,180"/>
+<g class="ince"><path d="M40,170 L40,190 M128.6,170 L128.6,190 M217.1,170 L217.1,190 M305.7,170 L305.7,190 M394.3,170 L394.3,190 M482.9,170 L482.9,190 M571.4,170 L571.4,190 M660,170 L660,190"/></g>
+<text class="kucuk soluk" x="40" y="206" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="128.6" y="206" text-anchor="middle">0,5</text>
+<text class="kucuk soluk" x="217.1" y="206" text-anchor="middle">1,0</text>
+<text class="kucuk soluk" x="305.7" y="206" text-anchor="middle">1,5</text>
+<text class="kucuk soluk" x="394.3" y="206" text-anchor="middle">2,0</text>
+<text class="kucuk soluk" x="482.9" y="206" text-anchor="middle">2,5</text>
+<text class="kucuk soluk" x="571.4" y="206" text-anchor="middle">3,0</text>
+<text class="kucuk soluk" x="660" y="206" text-anchor="middle">3,5</text>
+<g class="d1"><circle cx="75.4" cy="166" r="4"/><circle cx="146.3" cy="166" r="4"/><circle cx="199.4" cy="166" r="4"/><circle cx="288" cy="166" r="4"/><circle cx="394.3" cy="166" r="4"/><circle cx="500.6" cy="166" r="4"/><circle cx="589.1" cy="166" r="4"/></g>
+<circle class="d2" cx="660" cy="166" r="5"/>
+<text class="kucuk" x="640" y="154" text-anchor="end">14,0 → 3,5 (kırpıldı)</text>
+<text class="kucuk" x="200" y="230">7 iç değer → 7 düzey; iç değer hatası 30 kat küçük</text>
+</svg>
+<figcaption>Şekil 2. 3 bitlik işaretsiz ızgara (8 düzey, dikey çizgiler) ve Örnek 1'in sekiz değeri (mavi: iç değerler, turuncu: aykırı değer). Üstte min-max eşiği: adım \(s = 2\); iç değerler 0, 2 ve 4'e yuvarlanır. Altta \(T = 3{,}5\): adım \(s = 0{,}5\); iç değerler neredeyse kayıpsız, aykırı değer 3,5'e kırpılır. Hangisinin iyi olduğunu aykırı değerin ne kadar sık ve ne kadar önemli olduğu belirler.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. PTQ'nun girdisi ve çıktısı</h3>
+  <p>Girdi: eğitilmiş FP32 model \(f_\theta\) ve küçük, etiketsiz bir kalibrasyon kümesi \(\mathcal{D}_c = \{x_1, \dots, x_N\}\). Çıktı: aynı mimari; her nicemlenen tensör \(t\) için bir nicemleyici \((s_t, z_t, q_{min}, q_{max})\). PTQ gradyan hesaplamaz ve \(\theta\)'yı eğitmez (Nagel ve ark. 2021, §3; Krishnamoorthi 2018, §3.1). Ağırlığa dokunan tek işlem yuvarlamadır.</p>
+  <p>Nicemleyici Ders 0006'daki afin eşlemedir (Jacob ve ark. 2018, denklem (1); Nagel ve ark. 2021, denklem (7)):</p>
+  \[ \hat x = s\left[\mathrm{clamp}\left(\mathrm{round}\left(\frac{x}{s}\right) + z;\ q_{min}, q_{max}\right) - z\right] \]
+  <p>Izgaranın gerçel sınırları \(q_{min}\) ve \(q_{max}\)'ın geri eşlenmesidir: \(x_{lo} = s(q_{min} - z)\), \(x_{hi} = s(q_{max} - z)\) (Nagel ve ark. 2021, §2.2). Bu aralığın dışındaki her değer sınıra kırpılır. Bu derste "aralık seçmek", "eşik seçmek" ve "ölçek seçmek" aynı işi anlatır: \([x_{lo}, x_{hi}]\) seçilince \(s\) ve \(z\) Ders 0006'daki formüllerle hemen çıkar.</p>
+
+  <h3>2. Yalnız ağırlık ve ağırlık+aktivasyon</h3>
+  <p><strong>Yalnız ağırlık (weight-only).</strong> Yalnız \(W\) nicemlenir; aktivasyonlar FP32 kalır. Ağırlık modelde sabittir, aralığı dosyadan okunur. Bu yüzden veri gerekmez (Krishnamoorthi 2018, §3.1.1). Kazanç bellektir: 32 bitten 8 bite, model boyutu 4 kat küçülür. Hesap yine kayan noktadadır: çekirdek INT8 ağırlığı okur, \(s\) ile çarpıp FP'ye açar, sonra FP çarpım yapar. Bant genişliği sınırlı işlerde (Ders 0001'deki roofline'ın sol kolu) bu yine hız kazandırır.</p>
+  <p><strong>Ağırlık+aktivasyon (W8A8).</strong> Ağırlık ve her hesap katmanının girdisi nicemlenir. Çarpım tamsayıda yapılır, INT32'de birikir (Ders 0006). Tamsayı tensör çekirdeği bu durumda kullanılır. Aktivasyonun aralığı girdiye bağlıdır; bu yüzden kalibrasyon verisi gerekir (Krishnamoorthi 2018, §3.1.2).</p>
+  <p><strong>Neyi nicemliyoruz?</strong> Wu ve ark. (2020, §4) hesap yoğun işlemleri nicemler: evrişim, tam bağlı katman, matris çarpımı. Bir işlem, bütün girdileri nicemlenerek nicemlenir. Çıktı INT8'e çevrilmez; sıradaki hesap katmanının girdisinde nicemlenir. Bu derste aynı kuralı izliyoruz: ResNet-18'deki 20 evrişimin ve 1 tam bağlı katmanın girdisine birer nicemleyici koyuyoruz. Toplam 21 aktivasyon nicemleyicisi ve 21 ağırlık nicemleyicisi.</p>
+
+  <h3>3. Statik ve dinamik nicemleme</h3>
+  <p>Aktivasyonun \((s, z)\) değerini ne zaman seçtiğine göre iki tür vardır:</p>
+  <ul>
+    <li><strong>Statik (static):</strong> \((s, z)\) kalibrasyonda bir kez seçilir ve modele gömülür. Çıkarımda her girdi aynı ölçekle nicemlenir. Ek hesap yoktur. Derleyici yeniden nicemleme çarpanını \(M = s_1 s_2 / s_3\) (Ders 0006) önceden hesaplar ve Conv+ReLU+nicemleme işlemini tek çekirdekte kaynaştırır. GPU ve hızlandırıcıların tercihi budur.</li>
+    <li><strong>Dinamik (dynamic):</strong> \((s, z)\) çıkarım anında, her girdi için o girdinin en küçük ve en büyük değerinden hesaplanır. Kalibrasyon gerekmez; aralık her girdiye uyar. Bedeli: her katmanda önce bir azaltma (min/max) işlemi, sonra ölçek hesabı. Bu, çıktının da tamsayı kalmasını zorlaştırır, çünkü sonraki katmanın ölçeği önceden bilinmez. Dinamik nicemleme genelde CPU'da, ağırlığı büyük ve aktivasyon aralığı girdiden girdiye çok değişen katmanlarda (LSTM, Transformer'ın tam bağlı katmanları) kullanılır.</li>
+  </ul>
+  <p>Dinamik nicemlemede aktivasyon aralığı hiçbir zaman kırpılmaz: o girdinin min-max değeri kullanılır. Bu yüzden doğruluğu genelde statik min-max'tan iyi ya da ona eşittir. Kod 6. bölümde ikisini aynı modelde karşılaştırır.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: dört seçenek</span>Yalnız ağırlık: veri yok, bellek 4 kat küçük, hesap FP. W8A8 statik: kalibrasyon gerekir, tamsayı çekirdek, en hızlı. W8A8 dinamik: kalibrasyon yok, çalışma anında min/max yükü. Bu dersin geri kalanı W8A8 statiği konu alır.</div>
+
+  <h3>4. Kırpma ve yuvarlama hatası: ödünleşimin türetmesi</h3>
+  <p>Negatif olmayan bir aktivasyon (ReLU sonrası) düşün. Yoğunluğu \(p(x)\), \(x \ge 0\). Eşik \(T\), \(b\) bitlik işaretsiz ızgara: \(L = 2^b - 1\) adım, \(s = T/L\), \(z = 0\). Beklenen kare hata iki parçaya ayrılır:</p>
+  \[ \mathbb{E}[(x - \hat x)^2] = \underbrace{\int_0^T (x - \hat x)^2 p(x)\,dx}_{\text{yuvarlama}} + \underbrace{\int_T^\infty (x - T)^2 p(x)\,dx}_{\text{kırpma}} \]
+  <ol class="adim">
+    <li><strong>Bölme.</strong> İntegrali \([0, T]\) ve \((T, \infty)\) olarak ikiye ayır. İkinci parçada \(\hat x = T\)'dir, çünkü kırpma değeri sınıra taşır. Bu, Nagel ve ark. (2021, §2.2) "kırpma hatası" ve "yuvarlama hatası" ayrımıdır.</li>
+    <li><strong>Yuvarlama parçası.</strong> Varsayım: \(p\), tek bir adım genişliğinde (\(s\)) yaklaşık sabittir. O zaman her adımın içinde hata \([-s/2, s/2]\)'de düzgün dağılır ve koşullu varyansı \(s^2/12\)'dir (Ders 0006'daki türetme). Adımlar üzerinde topla: \(\int_0^T (x - \hat x)^2 p\,dx \approx \frac{s^2}{12} \int_0^T p\,dx = \frac{T^2}{12L^2} F(T)\). Burada \(F(T) = P(x \le T)\).</li>
+    <li><strong>Toplam.</strong> \(E(T) \approx \dfrac{T^2 F(T)}{12 L^2} + \displaystyle\int_T^\infty (x - T)^2 p(x)\,dx\).</li>
+    <li><strong>\(T\)'ye göre türev.</strong> Birinci terim için çarpım kuralı: \(\frac{d}{dT}\left[T^2 F(T)\right] = 2T F(T) + T^2 p(T)\). İkinci terim için Leibniz kuralı: alt sınır \(T\)'de integrand \((T - T)^2 p(T) = 0\); içerideki türev \(-2(x - T)p(x)\). Sonuç: \(E'(T) \approx \dfrac{2T F(T) + T^2 p(T)}{12L^2} - 2\displaystyle\int_T^\infty (x - T) p(x)\,dx\).</li>
+    <li><strong>Yorum.</strong> Birinci terim pozitiftir: \(T\) büyüdükçe yuvarlama hatası artar. İkinci terim negatiftir: \(T\) büyüdükçe kırpma hatası azalır. Kırpma terimi \(T\) ilerledikçe sıfıra iner. En iyi \(T\), \(E'(T) = 0\) noktasıdır: iki etki dengelenir. Min-max seçimi \(T = x_{max}\)'tır: kırpma terimi tam sıfır olur ama \(E'(x_{max}) > 0\)'dır. Yani min-max her zaman denge noktasının sağındadır; eşiği biraz içeri çekmek hatayı azaltır.</li>
+  </ol>
+  <p><strong>Aykırı değer çözünürlüğü nasıl düşürür?</strong> Değerlerin neredeyse hepsi \([0, a]\)'da olsun; tek bir aykırı değer \(M \gg a\). Min-max \(s = M/L\) verir. İç değerlerin kullandığı düzey sayısı \(a/s = aL/M\)'dir. Yuvarlama hatasının varyansı \(M^2/(12L^2)\)'dir: aykırı değer \(k\) kat büyükse hata varyansı \(k^2\) kat büyür. Örnek: 8 bitte \(L = 255\), \(a = 2\), \(M = 20\): iç değerler \(2\cdot255/20 = 25{,}5\), yani yaklaşık 26 düzeye sıkışır. 8 bit fiilen yaklaşık 4,7 bite iner (\(\log_2 26 \approx 4{,}7\)).</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: ödünleşim</span>\(E(T) \approx T^2F(T)/(12L^2) + \int_T^\infty (x-T)^2 p\,dx\). Min-max kırpmayı sıfırlar ama yuvarlamayı en büyük değerle ölçekler. Her kalibrasyon yöntemi bu iki terim arasında farklı bir denge seçer.</div>
+
+  <h3>5. Aralık seçme yöntemleri</h3>
+  <p>Kalibrasyon kümesindeki aktivasyonlardan \(|x|\) değerlerinin histogramını çıkar: \(B = 2048\) kutu, \([0, a_{max}]\) aralığı, kutu genişliği \(w = a_{max}/B\), kutu sayımları \(h_0, \dots, h_{B-1}\). Dört yöntem bu histogramdan bir eşik \(T\) seçer:</p>
+  <ol class="adim">
+    <li><strong>Min-max.</strong> \(x_{lo} = \min V\), \(x_{hi} = \max V\) (Nagel ve ark. 2021, denklem (14)-(15)). Kırpma yok; aykırı değere duyarlı. Simetrik biçimde \(T = a_{max}\) (Wu ve ark. 2020, §3.4 "Max").</li>
+    <li><strong>Yüzdelik (percentile).</strong> \(T\), \(|x|\)'in \(\%p\) yüzdeliğidir: \(T = \min\{t : P(|x| \le t) \ge p\}\) (Wu ve ark. 2020, §3.4). Histogramda: birikimli toplam \(C_k = \sum_{j \le k} h_j / \sum_j h_j\); \(C_k \ge p\) olan ilk \(k\) için \(T = (k+1)w\). \(\%99{,}99\) değerlerin en büyük \(\%0{,}01\)'ini kırpar.</li>
+    <li><strong>MSE en küçükleme.</strong> \(\arg\min_T \|V - \hat V(T)\|_F^2\) (Nagel ve ark. 2021, denklem (16)). Histogramla yaklaşık: kutu merkezi \(c_j = (j + 1/2)w\); \(\mathrm{MSE}(T) \approx \sum_j h_j\,(c_j - Q_T(c_j))^2\). Burada \(Q_T\) eşiği \(T\) olan nicemleyicidir. Aday \(T\) değerleri kutu kenarlarıdır (\(T = iw\), \(i = 1, \dots, B\)); en küçük hatayı vereni seç (ızgara araması).</li>
+    <li><strong>Entropi (KL sapmasını en küçükleme).</strong> Özgün dağılım \(P\) ile nicemlenmiş dağılım \(Q\) arasındaki \(D_{KL}(P\|Q)\)'yu en küçük yapan \(T\) (Wu ve ark. 2020, §3.4 "Entropy": TensorRT'nin varsayılanı; Krishnamoorthi 2018, §2.5). Algoritma Bölüm 6'da.</li>
+  </ol>
+  <p>MSE her değeri eşit ağırlıkla sayar. Sınıflandırmanın son katmanında bu her zaman uygun değildir: en büyük logitin sırası önemlidir. Nagel ve ark. (2021, denklem (17)) bu katman için softmax çıktıları arasında çapraz entropiyi en küçükleyen aralık önerir. Bu derste son katmanın girdisini nicemliyoruz, çıktısını değil; bu yüzden bu seçenek kodda yok.</p>
+  <div class="kutu"><span class="etiket">Simetrik ve asimetrik aktivasyon</span>Histogram \(|x|\) üzerindedir; eşik \(T\) bir büyüklüktür. Asimetrik nicemleyicide aralık \([\max(x_{min}, -T),\ \min(x_{max}, T)]\) olur; 0 her zaman aralıkta kalır. ReLU sonrası \(x_{min} = 0\): aralık \([0, T]\) ve 256 düzeyin hepsi \([0, T]\)'ye düşer. Simetrik nicemleyicide aralık \([-T, T]\), \(q \in [-127, 127]\): \([0, T]\)'ye yalnız 128 düzey düşer, negatif yarı boşa gider. Adım iki kat, hata varyansı dört kat olur (Örnek 4). Bu yüzden KL algoritmasının hedef düzey sayısı \(n_q\), \([0, T]\)'ye düşen düzey sayısıdır: işaretsiz asimetrikte \(2^b\), simetrikte ve işaretli girdide \(2^{b-1}\). TensorRT simetrik INT8 kullanır: \(n_q = 128\).</div>
+
+  <h3>6. KL kalibrasyonunun histogram algoritması</h3>
+  <p>Fikir: eşiği \(T\) olan nicemleyici histogramı ne kadar bozar? "Bozulma"yı özgün histogram \(P\) ile nicemlenmiş histogram \(Q\) arasındaki KL ile ölç. Wu ve ark. (2020, §3.4) yöntemi "özgün değerler ile nicem biçiminde gösterilebilen değerler arasındaki bilgi kaybını en küçükler" diye tanımlar. İki makale yöntemi adıyla verir, adımlarını vermez. Aşağıdaki adımlar TensorRT'nin entropi kalibratörü olarak yaygın uygulanan histogram algoritmasıdır; bu dersin kodu (<code>kl_aday</code>) tam bu adımları izler:</p>
+  <ol class="adim">
+    <li><strong>Histogram.</strong> \(|x|\) için \(B = 2048\) kutu, genişlik \(w\), sayımlar \(h_j\).</li>
+    <li><strong>Aday döngüsü.</strong> \(i = n_q, n_q + 1, \dots, B\) için aday eşik \(T_i = i\,w\) (ilk \(i\) kutunun sağ kenarı).</li>
+    <li><strong>Başvuru dağılımı \(P\).</strong> İlk \(i\) kutuyu kopyala: \(P_j = h_j\), \(j < i\). Eşiğin dışındaki bütün kütleyi son kutuya ekle: \(P_{i-1} \mathrel{+}= \sum_{j \ge i} h_j\). Gerekçe: kırpma \(T\)'den büyük her değeri \(T\)'ye taşır. Nicemleyicinin gördüğü dağılım tam budur.</li>
+    <li><strong>Birleştirme.</strong> İlk \(i\) kutuyu (kırpılmış kütle olmadan) \(n_q\) parçaya böl: parça genişliği \(m = \lfloor i/n_q \rfloor\); kalan \(i - n_q m\) kutu son parçaya katılır. Her parçanın toplamı \(S_k = \sum_{j \in \text{parça } k} h_j\). Bu, her nicem düzeyinin aldığı kütledir.</li>
+    <li><strong>Geri açma: \(Q\).</strong> Parça \(k\)'nın kütlesini, o parçada \(P_j > 0\) olan kutulara eşit dağıt: \(Q_j = S_k / n_k\), \(n_k = |\{j \in k : P_j > 0\}|\). \(P_j = 0\) olan kutularda \(Q_j = 0\). Gerekçe: nicemlenmiş değer bir düzeyin içindeki ayrıntıyı taşımaz; en iyi tahmin düzgün dağılımdır. Boş kutuya kütle vermek \(Q\)'yu boşuna seyreltir.</li>
+    <li><strong>Normalleştirme.</strong> \(p_j = P_j/\sum P\), \(q_j = Q_j/\sum Q\). \(\sum P\) bütün sayımdır; \(\sum Q\) ise kırpılan kütleyi içermez. Bu fark bilinçlidir: kırpma ne kadar çoksa \(P\) ile \(Q\) o kadar ayrışır.</li>
+    <li><strong>KL.</strong> \(D_i = \sum_{j : p_j > 0} p_j \ln(p_j/q_j)\). Bir \(j\)'de \(p_j > 0\) ve \(q_j = 0\) ise \(D_i = \infty\) (Hatırla, Soru 3) ve aday elenir. Bu durum, son parçanın \(h\) değerleri sıfırken kırpılan kütlenin son kutuya eklendiği adaylarda olur. Bazı uygulamalar bunun yerine \(P\) ve \(Q\)'ya küçük bir \(\varepsilon\) ekler (yumuşatma).</li>
+    <li><strong>Seçim.</strong> \(i^* = \arg\min_i D_i\); eşik \(T = i^* w\).</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 680 300" role="img" aria-label="KL kalibrasyonu: histogram, eşik, birleştirme ve geri açma adımları">
+<text class="kucuk" x="10" y="20">1) histogram h (8 kutu), aday i = 4</text>
+<path class="eksen" d="M20,120 L330,120"/>
+<rect class="zemin1" x="24" y="40" width="32" height="80"/><rect class="zemin1" x="60" y="60" width="32" height="60"/><rect class="zemin1" x="96" y="80" width="32" height="40"/><rect class="zemin1" x="132" y="100" width="32" height="20"/>
+<rect class="zemin2" x="168" y="110" width="32" height="10"/><rect class="zemin2" x="276" y="110" width="32" height="10"/>
+<text class="kucuk" x="40" y="35" text-anchor="middle">8</text><text class="kucuk" x="76" y="55" text-anchor="middle">6</text><text class="kucuk" x="112" y="75" text-anchor="middle">4</text><text class="kucuk" x="148" y="95" text-anchor="middle">2</text><text class="kucuk" x="184" y="105" text-anchor="middle">1</text><text class="kucuk" x="220" y="116" text-anchor="middle">0</text><text class="kucuk" x="256" y="116" text-anchor="middle">0</text><text class="kucuk" x="292" y="105" text-anchor="middle">1</text>
+<path class="s2" d="M166,30 L166,130" stroke-dasharray="4 3"/>
+<text class="kucuk" x="170" y="142">T = 4w</text>
+<text class="kucuk soluk" x="240" y="85" text-anchor="middle">eşik dışı: 2</text>
+<text class="kucuk" x="350" y="20">2) P: dış kütle son kutuya</text>
+<path class="eksen" d="M350,120 L520,120"/>
+<rect class="zemin1" x="354" y="40" width="32" height="80"/><rect class="zemin1" x="390" y="60" width="32" height="60"/><rect class="zemin1" x="426" y="80" width="32" height="40"/><rect class="zemin2" x="462" y="80" width="32" height="40"/>
+<text class="kucuk" x="370" y="35" text-anchor="middle">8</text><text class="kucuk" x="406" y="55" text-anchor="middle">6</text><text class="kucuk" x="442" y="75" text-anchor="middle">4</text><text class="kucuk" x="478" y="75" text-anchor="middle">2+2</text>
+<text class="kucuk" x="10" y="172">3) birleştir: n_q = 2 parça (m = 2)</text>
+<path class="eksen" d="M20,270 L180,270"/>
+<rect class="zemin3" x="24" y="200" width="68" height="70"/><rect class="zemin3" x="96" y="240" width="68" height="30"/>
+<text class="kucuk" x="58" y="195" text-anchor="middle">S₀ = 14</text><text class="kucuk" x="130" y="235" text-anchor="middle">S₁ = 6</text>
+<path class="cizgi" d="M190,235 L240,235" marker-end="url(#ok07a)"/>
+<text class="kucuk" x="250" y="172">4) geri aç: Q (sıfır olmayan kutulara eşit)</text>
+<path class="eksen" d="M250,270 L420,270"/>
+<rect class="zemin3" x="254" y="205" width="32" height="65"/><rect class="zemin3" x="290" y="205" width="32" height="65"/><rect class="zemin3" x="326" y="242" width="32" height="28"/><rect class="zemin3" x="362" y="242" width="32" height="28"/>
+<text class="kucuk" x="270" y="200" text-anchor="middle">7</text><text class="kucuk" x="306" y="200" text-anchor="middle">7</text><text class="kucuk" x="342" y="237" text-anchor="middle">3</text><text class="kucuk" x="378" y="237" text-anchor="middle">3</text>
+<text class="kucuk" x="440" y="200">5) p = P/22, q = Q/20</text>
+<text class="kucuk" x="440" y="222">D_KL(P‖Q) = Σ p ln(p/q)</text>
+<text class="kucuk" x="440" y="244">= 0,01582 (i = 4)</text>
+<text class="kucuk" x="440" y="266">en küçük → T = 4w</text>
+</svg>
+<figcaption>Şekil 3. KL algoritmasının tek aday için adımları (Örnek 3'ün sayıları). Turuncu kutular eşiğin dışındaki kütledir; \(P\)'de son kutuya eklenir. Yeşil: \(n_q = 2\) düzeye birleştirilmiş ve geri açılmış \(Q\). Gerçek kalibrasyonda \(B = 2048\), \(n_q = 128\) ya da \(256\) ve yaklaşık 1800-1900 aday vardır.</figcaption>
+</figure>
+  <p><strong>Neden KL, MSE değil?</strong> KL, değerlerin büyüklüğüne değil dağılımın biçimine bakar: \(P\) ve \(Q\) normalleştirilir. Kırpılan kütle \(P\)'nin son kutusunda bir tepe yapar; \(Q\)'da bu tepe yoktur. Kırpma çoksa bu tepe KL'yi büyütür. Eşik çok büyükse her nicem düzeyi çok sayıda kutuyu birleştirir ve \(Q\) \(P\)'nin biçimini kaybeder; bu da KL'yi büyütür. En iyi \(i\) ikisinin arasındadır. Bölüm 4'teki ödünleşimin dağılım biçimindeki karşılığıdır. KL doğrudan doğruluk ölçüsü değildir; bir vekildir (proxy). Wu ve ark. (2020, Tablo 5) hiçbir yöntemin bütün ağlarda en iyi olmadığını raporlar.</p>
+  <p><strong>Maliyet.</strong> Her aday \(O(i)\) iş ister; toplam \(O(B^2) \approx 4\cdot10^6\) işlem, katman başına. 21 katmanda bu, Python döngüsüyle birkaç saniye sürer. Histogram ise tek geçişte toplanır; kalibrasyon görüntü sayısı arttıkça yalnız toplama süresi artar.</p>
+  <p><strong>Sıfır tepesi sorunu (ReLU çıktısı).</strong> ReLU sonrası değerlerin büyük bir kısmı tam sıfırdır. Bu kütlenin tamamı ilk kutuya (\(h_0\)) düşer. Sıfır kutusunun payı \(\pi = h_0/\sum h\) olsun; bu derste 21 katmanda %0,2 (<code>conv1</code>, girdi görüntüdür, ReLU yok) ile %55,7 (<code>layer4.1.conv1</code>) arasındadır; örnek katmanda %52,6 (kod 6. bölüm). Algoritmaya ne olur?</p>
+  <ol class="adim">
+    <li>\(i < 2n_q\) iken \(m = \lfloor i/n_q \rfloor = 1\): ilk \(n_q - 1\) parça tek kutudur (sıfır kutusu dahil) ve \(Q_j = h_j\); son parça kalan \(i - n_q + 1\) kutuyu alır. Sıfır tepesi bozulmaz. \(P\) ile \(Q\) yalnız kuyruk kutularında (kırpılan kütle, son parçanın düzleşmesi) ve normalleştirmede ayrışır. KL yalnız kırpmayı ve kuyruğun biçimini ölçer.</li>
+    <li>\(i \ge 2n_q\) olunca \(m \ge 2\): sıfır kutusu ilk parçada \(m - 1\) komşu kutuyla birleşir. Parçanın kütlesi \(S_0 \approx h_0\) (komşular çok küçük) ve bu kütle \(m\) kutuya eşit dağılır: \(Q_0 \approx h_0/m\).</li>
+    <li>Sıfır kutusunun KL terimi: \(p_0 \ln(p_0/q_0) \approx \pi\ln m\) (kırpma küçükse \(\sum P \approx \sum Q\)). Komşu kutular \(q_j \approx \pi/m \gg p_j\) alır; onların terimleri negatiftir ama \(p_j\) küçük olduğu için büyüklükleri küçüktür.</li>
+    <li>\(m = 1\)'den \(m = 2\)'ye geçişte KL yaklaşık \(\pi\ln2\) sıçrar. \(\pi = 0{,}5\) için bu \(0{,}35\)'tir. Kırpma terimleri ise genelde \(10^{-2}\)'nin altındadır. En küçük KL bu yüzden hep \(i < 2n_q\) bölgesinde kalır: \(T < 2n_q w = (2n_q/B)\,a_{max}\).</li>
+    <li>Sayıyla: \(B = 2048\), 8 bit işaretsiz \(n_q = 256\): \(T < a_{max}/4\). 6 bitte \(n_q = 64\): \(T < a_{max}/16\). Eşik, aktivasyonların gövdesini bile kırpar. Kodun 6. bölümü bunu ölçer: ham KL, \(i = 511\)'de durur.</li>
+  </ol>
+  <p><strong>Düzeltme.</strong> Tam sıfırlar her ızgarada hatasız gösterilir: asimetrik ızgarada \(z\) tamsayıdır ve gerçel 0 tam bir düzeye düşer (Ders 0006; Krishnamoorthi 2018, §2.1). Yani sıfırların nicemleme hatası \(T\)'den bağımsız olarak sıfırdır; eşik seçimini etkilememelidir. Basit bir yol: KL'den önce \(h_0 \leftarrow h_1\) yap. Sıfır kutusu, komşusunun yoğunluğunu taşıyan sıradan bir kutuya döner; tepe kalkar. Kodda bu sürümün adı <code>kl0</code>'dır. Bu düzeltme kaynak notundaki makalelerde yazılı değildir; bu dersin ölçümüyle gerekçelendirilir (kod 6-7. bölüm).</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: KL algoritması</span>Her aday \(i\) için: \(P\) = ilk \(i\) kutu + dış kütle son kutuda; \(Q\) = \(n_q\) parçaya birleştir, sıfır olmayan kutulara eşit aç; \(D_i = \sum p\ln(p/q)\). \(T = w\,\arg\min_i D_i\).</div>
+
+  <h3>7. BatchNorm katlama: türetme</h3>
+  <p>Bir evrişim ve hemen ardından BatchNorm düşün. Çıkış kanalı \(c\) için evrişim: \(y_c = W_c * x + b_c\). Burada \(W_c\), \(c\). çıkış kanalının çekirdeğidir; \(*\) evrişimdir; \(b_c\) sapmadır (yoksa \(b_c = 0\)). BatchNorm çıkarımda (Aşama 3, Ders 0016; Nagel ve ark. 2021, denklem (9)):</p>
+  \[ z_c = \gamma_c \frac{y_c - \mu_c}{\sigma_c} + \beta_c, \qquad \sigma_c = \sqrt{\mathrm{var}_c + \epsilon} \]
+  <p>Varsayımlar: (i) model eval kipinde; \(\mu_c\) ve \(\mathrm{var}_c\) hareketli ortalamalardır, sabittir. (ii) BN evrişimden hemen sonra gelir; arada doğrusal olmayan işlem yoktur. (iii) BN kanal başınadır ve kanalları evrişimin çıkış kanallarıyla aynıdır.</p>
+  <ol class="adim">
+    <li><strong>Yerine koy.</strong> \(z_c = \gamma_c \dfrac{W_c * x + b_c - \mu_c}{\sigma_c} + \beta_c\).</li>
+    <li><strong>Kesri ayır.</strong> Bölme toplama üzerine dağılır: \(z_c = \dfrac{\gamma_c}{\sigma_c}(W_c * x) + \dfrac{\gamma_c (b_c - \mu_c)}{\sigma_c} + \beta_c\).</li>
+    <li><strong>Sabiti çekirdeğe al.</strong> Evrişim ağırlığa göre doğrusaldır: her \(a\) sayısı için \(a\,(W_c * x) = (a W_c) * x\). Çünkü \((W_c * x)(u) = \sum_{k} W_c(k)\,x(u - k)\) ve \(a\) toplamın içine girer. \(a = \gamma_c/\sigma_c\) al.</li>
+    <li><strong>Okunuş.</strong> \(z_c = W'_c * x + b'_c\) ve</li>
+  </ol>
+  \[ W'_c = \frac{\gamma_c\, W_c}{\sigma_c}, \qquad b'_c = \beta_c + \frac{\gamma_c\,(b_c - \mu_c)}{\sigma_c} \]
+  <p>Eşitlik her \(x\) için tam olarak geçerlidir; yaklaşıklık yoktur. \(\blacksquare\) Sapmasız evrişimde (\(b_c = 0\), ResNet'te böyledir) \(b'_c = \beta_c - \gamma_c\mu_c/\sigma_c\) olur: Krishnamoorthi (2018) denklem (20)-(21) ve Nagel ve ark. (2021) denklem (11)-(12) tam bu biçimdir. Wu ve ark. (2020, Ek C, denklem (14)-(16)) aynı türetmeyi tam bağlı katman için yapar.</p>
+  <p><strong>Nicemlemeye etkisi.</strong> Katlama, kanal \(c\)'nin ağırlığını \(\gamma_c/\sigma_c\) ile ölçekler. Bu çarpan kanaldan kanala çok değişebilir. Katlanmış ağırlıkta kanalların \(\max|W'_c|\) değerleri birbirinden on, yüz kat farklı olabilir. Tek bir tensör ölçeği en büyük kanala göre seçilir; küçük kanallar birkaç düzeye sıkışır (Örnek 2). Wu ve ark. (2020, Tablo 3) EfficientNet-b0'da tensör başına ağırlık nicemlemesinin BN katlandıktan sonra doğruluğu %76,68'den %12,93'e düşürdüğünü, kanal başına nicemlemenin ise %76,72'de tuttuğunu raporlar. Krishnamoorthi (2018, §3.1.3) aynı nedeni gözlem olarak yazar: katman başına ağırlık nicemlemesindeki büyük kayıp esas olarak BatchNorm'dan gelir. Sıra önemlidir: önce katla, sonra katlanmış ağırlığı nicemle. Çıkarımda çalışacak ağırlık katlanmış ağırlıktır.</p>
+
+  <h3>8. Katman füzyonu: Conv+BN+ReLU</h3>
+  <p>Katlamadan sonra Conv+BN tek bir evrişimdir. Füzyon (fusion) bir adım daha gider: Conv, sapma ve ReLU tek çekirdekte çalışır; ara sonuç belleğe yazılmaz. Nagel ve ark. (2021, §2.3.2) üç sonuç çıkarır:</p>
+  <ol class="adim">
+    <li><strong>Bellek trafiği.</strong> Kaynaşmamış hatta Conv çıktısı belleğe yazılır, BN okur ve yazar, ReLU okur ve yazar. Kaynaşmış hatta tek yazma kalır.</li>
+    <li><strong>Nicemleme noktası.</strong> Yeniden nicemleme (requantization) ReLU'dan sonra yapılır. Conv'un INT32 biriktiricisi ReLU'dan geçer, sonra INT8'e iner. Arada nicemleyici yoktur. Benzetim de aynısını yapmalıdır; yoksa sahada olmayan bir hata benzetimde görülür (Krishnamoorthi 2018, §3.2, "Operation Transformations": toplama ile ReLU arasına sahte nicemleme konmaz).</li>
+    <li><strong>Aralık.</strong> ReLU sonrası değerler \(\ge 0\)'dır; aralık \([0, x_{max}]\). ReLU öncesi aralık \([x_{min}, x_{max}]\), \(x_{min} < 0\). ReLU öncesi nicemlemede adım \(s = (x_{max} - x_{min})/255\) olur; ReLU sonrası \(s = x_{max}/255\). Oran \((x_{max} - x_{min})/x_{max}\). Negatif yarı için harcanan düzeyler ReLU'dan sonra hep 0'a gider; boşa harcanır. Kod 5. bölüm bunu gerçek bir katmanda ölçer.</li>
+  </ol>
+  <p>ResNet'te artık toplama ReLU'dan önce gelir: Conv+BN, toplama, ReLU. Toplama da kaynaştırılabilir (Conv+BN+Add+ReLU). Bu derste nicemleyici bir sonraki evrişimin girdisinde, yani ReLU'dan sonra durur. Bu, kaynaşmış Conv+Add+ReLU çekirdeğinin çıktısını nicemlemekle aynı noktadır.</p>
+
+  <h3>9. Krishnamoorthi (2018) önerileri</h3>
+  <ol class="adim">
+    <li><strong>Ağırlık: kanal başına.</strong> Her çıkış kanalına ayrı ölçek (§2.6). Gerekçe Bölüm 7'deki BN etkisidir. Kanal başına ölçek iç çarpımın dışına çıkar; tamsayı çekirdeği karmaşıklaştırmaz. Aktivasyonda kanal başına ölçek iç çarpımı bozar; bu yüzden aktivasyon tensör (katman) başınadır (§2.6; Nagel ve ark. 2021, §2.4.2).</li>
+    <li><strong>Simetrik ya da asimetrik ağırlık.</strong> Krishnamoorthi'nin tablolarında (Tablo 2-3) asimetrik kanal başına ağırlık kayan noktaya en yakın sonucu verir. Sonuç bölümü ise başlangıç olarak simetrik kanal başına ağırlığı önerir. Nedeni maliyettir: asimetrik ağırlıkta veriye bağlı bir çapraz terim çıkar (Krishnamoorthi 2018, denklem (4)-(6); Nagel ve ark. 2021, denklem (13)). Nagel ve ark. (2021, §2.4.1) ve Wu ve ark. (2020, §6) aynı sonuca varır: ağırlık simetrik, aktivasyon asimetrik.</li>
+    <li><strong>Aktivasyon: asimetrik, tensör başına.</strong> ReLU sonrası aktivasyon tek yönlüdür; asimetrik (sıfır noktalı, işaretsiz) ızgara bütün düzeyleri kullanır. Gerçel sıfır tam gösterilir; dolgu ve ReLU hata üretmez (§2.1).</li>
+    <li><strong>Kalibrasyon miktarı.</strong> "Genelde yaklaşık 100 mini-batch, aktivasyon aralıklarının yakınsaması için yeterlidir" (§3.1.2). Nagel ve ark. (2021, §3.5, dipnot 4): 500-1000 etiketsiz görüntü. Wu ve ark. (2020, Ek A.1): görüntü ağlarında 1024 kalibrasyon örneği.</li>
+    <li><strong>Hangi katman hassas?</strong> Küçük, az parametreli ağlar (MobileNet) büyük ağlardan (ResNet, Inception) daha hassastır (§3.1.3, gözlem 3). Kayıp çoğunlukla ağırlık nicemlemesinden gelir (gözlem 5). Aktivasyon aralığını kısıtlamamak (ReLU6 yerine ReLU) biraz daha iyi doğruluk verir (mimari önerileri bölümü). Katman başına bit genişliği seçimi önerilir (hızlandırıcı önerileri bölümü, madde 4). Hangi katmanın hassas olduğu ağa göre değişir; bunu ölçmenin yolu Bölüm 10'daki duyarlılık analizidir.</li>
+  </ol>
+
+  <h3>10. Katman başına duyarlılık ve kısmi nicemleme</h3>
+  <p><strong>Tanım.</strong> Model \(M\) katmanlı olsun. Katman \(l\)'nin duyarlılığı (sensitivity), yalnız o katman nicemlenince (ağırlığı ve girdisi) model doğruluğundaki düşüştür (Wu ve ark. 2020, §5.1): \(\Delta_l = \mathrm{acc}_{FP32} - \mathrm{acc}(\text{yalnız } l \text{ nicemli})\). Doğruluk 10 000 görüntüde yaklaşık \(\pm0{,}28\) puan standart hatalıdır; 8 bitte tek katmanın etkisi bu gürültünün altında kalabilir. Bu yüzden ikinci bir ölçü kullanıyoruz: logitlerin sinyal-nicemleme gürültüsü oranı (SQNR, kaynak notundaki tanım):</p>
+  \[ \mathrm{SQNR}_l = 10\log_{10}\frac{\|z\|^2}{\|z - \hat z_l\|^2}\ \text{dB} \]
+  <p>Burada \(z\) FP32 logitleri, \(\hat z_l\) yalnız \(l\) nicemliyken logitlerdir; toplam bütün test görüntüleri ve sınıflar üzerindedir. SQNR sürekli bir ölçüdür; doğruluktan çok daha az gürültülüdür.</p>
+  <p><strong>Kısmi nicemleme (partial quantization).</strong> Katmanları duyarlılığa göre sırala. En hassas \(k\) katmanı yüksek duyarlıkta bırak (bu derste FP16), gerisini nicemle. \(k\)'yı doğruluk hedefi tutana kadar artır (Wu ve ark. 2020, §5.1, Şekil 3 ve Tablo 6; Nagel ve ark. 2021, §3.7, Şekil 9).</p>
+  <p><strong>Varsayım ve sınır.</strong> Tek tek analiz katmanlar arasındaki etkileşimi yok sayar. Bir katmanın hatası sonraki katmanın hatasıyla toplanabilir ya da birbirini götürebilir. Wu ve ark. (2020) bu yüzden yöntemi "izlenebilir (tractable) bir yaklaşım" diye sunar; \(2^M\) alt kümeyi denemek yerine \(M\) deneme yapar. Sıralama tam doğru olmayabilir; kısmi nicemlemenin sonucu her \(k\) için yeniden ölçülmelidir.</p>
+
+  <h3>11. Kalibrasyon kümesi: boyut ve temsil gücü</h3>
+  <p><strong>Boyut.</strong> Min-max eşiği kümenin en büyük değeridir. En büyük değer küme büyüdükçe yalnız artabilir: \(n\) bağımsız örneğin maksimumu \(n\) ile artan bir rasgele değişkendir. Bu yüzden min-max küme büyüdükçe kötüleşebilir. Yüzdelik ve KL ise dağılımın gövdesine bakar; küme büyüdükçe kararlılaşır.</p>
+  <p><strong>Ardışık kareler ve etkin örnek sayısı.</strong> Bir videodan ardışık \(n\) kare alırsan kareler neredeyse aynıdır. Bir istatistiğin (örneğin bir kanalın ortalama aktivasyonu) kareler boyunca birinci derece özbağlanımlı (AR(1)) olduğunu varsay: ardışık iki karenin korelasyonu \(\rho\), \(k\) kare arayla \(\rho^k\). Ortalamanın varyansı:</p>
+  <ol class="adim">
+    <li>\(\mathrm{Var}(\bar x) = \frac{1}{n^2}\sum_{i}\sum_{j}\mathrm{Cov}(x_i, x_j) = \frac{\sigma^2}{n^2}\sum_i\sum_j \rho^{|i-j|}\).</li>
+    <li>Farkı \(k = |i - j|\) olan çift sayısı: \(k = 0\) için \(n\), \(k \ge 1\) için \(2(n-k)\). Yani \(\mathrm{Var}(\bar x) = \frac{\sigma^2}{n}\left[1 + 2\sum_{k=1}^{n-1}\left(1 - \frac{k}{n}\right)\rho^k\right]\).</li>
+    <li>\(n\) büyükken \(k/n\) terimi küçülür ve geometrik seri \(\sum_{k \ge 1}\rho^k = \rho/(1-\rho)\) kalır: \(\mathrm{Var}(\bar x) \approx \frac{\sigma^2}{n}\cdot\frac{1+\rho}{1-\rho}\).</li>
+    <li>Bağımsız \(n_{etkin}\) örneğin varyansı \(\sigma^2/n_{etkin}\)'dir. Eşitle: \(n_{etkin} = n\,\dfrac{1-\rho}{1+\rho}\).</li>
+  </ol>
+  <p>\(\rho = 0{,}9\) ise \(n_{etkin} = n/19\): 256 ardışık kare yaklaşık 13 bağımsız görüntü kadar bilgi taşır. Ders: videodan kalibrasyon kümesi seçerken (a) kareleri zamanda seyrek ve eşit aralıkla al; (b) her sahneden, her kameradan, her koşuldan (gündüz, gece, yağmur, kalabalık) kare al; (c) sahne değişimlerini bir fark ölçüsüyle bul ve her sahneden birkaç kare seç; (d) sahada görülmeyecek bozuk kareleri (yanlış ön işleme, siyah kare) çıkar. Tek sınıftan ya da tek sahneden alınan küme dağılımın bir köşesini görür; sahadaki aralık bunun dışına taşar.</p>
+
+  <h3>12. PyTorch PT2E akışı</h3>
+  <p>PT2E (PyTorch 2 Export quantization) akışı dört adımdır:</p>
+  <ol class="adim">
+    <li><strong>Dışa aktar.</strong> <code>torch.export.export(model, ornek_girdi).module()</code> modeli ATen işlemlerinden oluşan bir hesap grafına (GraphModule) çevirir. Python denetim akışı izlenir ve düzleşir.</li>
+    <li><strong><code>prepare_pt2e(graf, nicemleyici)</code>.</strong> Nicemleyici (quantizer) arka uca özgüdür (örneğin <code>X86InductorQuantizer</code>). Grafta hangi düğümün hangi kuralla nicemleneceğini işaretler (annotation). <code>prepare_pt2e</code> bu işaretlere gözlemci düğümleri ekler. Eval modelde Conv+BN çiftleri bu adımda katlanır.</li>
+    <li><strong>Kalibrasyon.</strong> Hazırlanmış grafı kalibrasyon verisiyle çalıştır. Gözlemciler (<code>HistogramObserver</code>, <code>MinMaxObserver</code>, ağırlıkta <code>PerChannelMinMaxObserver</code>) istatistik toplar.</li>
+    <li><strong><code>convert_pt2e(graf)</code>.</strong> Her gözlemci bir nicemle-geri nicemle (quantize-dequantize, Q/DQ) düğüm çiftine dönüşür. Sonuç "başvuru gösterimi"dir (reference representation): hesap hâlâ FP32'de yapılır ama her tensör Q/DQ'dan geçer. Arka uç derleyici (Inductor, TensorRT) DQ→Conv→Q örüntüsünü tanır ve tek bir INT8 çekirdeğe indirir.</li>
+  </ol>
+  <p>Dinamik nicemlemede aktivasyon gözlemcisi yerine <code>PlaceholderObserver</code> konur; <code>convert_pt2e</code> çalışma anında ölçek hesaplayan <code>choose_qparams</code> düğümleri ekler. <code>X86InductorQuantizer</code>'ın dinamik ayarı yalnız tam bağlı (linear) katmanları işaretler; evrişim dinamik nicemlenmez (kod 10. bölüm).</p>
+  <div class="kutu uyari"><span class="etiket">Sürüm notu</span>Müfredat <code>torch.ao.quantization</code> PT2E akışını anar. Bu makinedeki PyTorch 2.15.0'da <code>torch.ao.quantization.quantize_pt2e</code> modülü yok; aynı işlevler <code>torchao.quantization.pt2e.quantize_pt2e</code> içinde (kurulu torchao 0.18.0). İşlev adları ve akış aynıdır; yalnız içe aktarma yolu değişti. Kod bunu çalışma anında yazdırır.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: tek aykırı değer ve 3 bitlik ızgara (Şekil 2)</h3>
+  <p>Sekiz aktivasyon: \(x = (0{,}2;\ 0{,}6;\ 0{,}9;\ 1{,}4;\ 2{,}0;\ 2{,}6;\ 3{,}1;\ 14{,}0)\). İlk yedisi iç değer, sonuncusu aykırı değer. Izgara işaretsiz 3 bit: \(q \in \{0, \dots, 7\}\), \(L = 7\), \(z = 0\), \(s = T/7\).</p>
+  <ol class="adim">
+    <li><strong>Min-max, \(T = 14\).</strong> \(s = 14/7 = 2\). \(x/s = (0{,}1;\ 0{,}3;\ 0{,}45;\ 0{,}7;\ 1{,}0;\ 1{,}3;\ 1{,}55;\ 7)\). Yuvarla: \(q = (0, 0, 0, 1, 1, 1, 2, 7)\). Geri nicemle: \(\hat x = (0, 0, 0, 2, 2, 2, 4, 14)\).</li>
+    <li>Hatalar \(x - \hat x\): \(0{,}2;\ 0{,}6;\ 0{,}9;\ -0{,}6;\ 0;\ 0{,}6;\ -0{,}9;\ 0\). Kareler: \(0{,}04 + 0{,}36 + 0{,}81 + 0{,}36 + 0 + 0{,}36 + 0{,}81 = 2{,}74\) (iç değerler); aykırı değerin hatası 0. İç değer ortalaması \(2{,}74/7 = 0{,}3914\). İç değerler yalnız 3 düzey kullanır: \(\{0, 1, 2\}\).</li>
+    <li><strong>Kırpılmış, \(T = 3{,}5\).</strong> \(s = 0{,}5\). \(x/s = (0{,}4;\ 1{,}2;\ 1{,}8;\ 2{,}8;\ 4;\ 5{,}2;\ 6{,}2;\ 28)\). \(q = (0, 1, 2, 3, 4, 5, 6, 7)\); son değer \(28 \to 7\)'ye kırpılır. \(\hat x = (0;\ 0{,}5;\ 1{,}0;\ 1{,}5;\ 2{,}0;\ 2{,}5;\ 3{,}0;\ 3{,}5)\).</li>
+    <li>Hatalar: \(0{,}2;\ 0{,}1;\ -0{,}1;\ -0{,}1;\ 0;\ 0{,}1;\ 0{,}1\) ve aykırı değer için \(14 - 3{,}5 = 10{,}5\). İç değer kareleri toplamı \(0{,}04 + 5\cdot0{,}01 + 0 = 0{,}09\); ortalama \(0{,}09/7 = 0{,}01286\). Aykırı değerin karesi \(110{,}25\).</li>
+    <li><strong>Karşılaştır.</strong> İç değer hatası \(0{,}3914/0{,}01286 = 30{,}4\) kat küçüldü. Kuramsal oran \((s_1/s_2)^2 = (2/0{,}5)^2 = 16\)'dır (\(s^2/12\): \(0{,}3333\) ve \(0{,}02083\)). Gerçek oran daha büyük, çünkü 8 noktada hata düzgün dağılmaz; \(s^2/12\) çok sayıda değer için geçerli bir ortalamadır. Bütün sekiz değerin ortalama hatası ise ters yönde: min-max \(2{,}74/8 = 0{,}3425\), kırpılmış \((0{,}09 + 110{,}25)/8 = 13{,}79\).</li>
+    <li><strong>Ders.</strong> Hangisinin iyi olduğu aykırı değerin sıklığına bağlıdır. Sekizde bir sıklıkla görülen bir değer aykırı değildir; MSE onu korur. Gerçek aktivasyonda aykırı değer milyonda birkaçtır; onu korumak bütün değerlerin çözünürlüğünü feda eder. Yüzdelik ve KL bu sıklığı hesaba katar.</li>
+  </ol>
+
+  <h3>Örnek 2: BN katlama ve kanal başına ölçek</h3>
+  <p>İki çıkış kanallı, iki girdili bir "evrişim" (\(1\times1\) çekirdek): her iki kanalda \(W_c = (0{,}3;\ -1{,}0)\). Sapma \(b = (0{,}2;\ 0)\). BN: \(\gamma = (2;\ 0{,}06)\), \(\beta = (0{,}1;\ 0)\), \(\mu = (0{,}4;\ 0)\), \(\mathrm{var} + \epsilon = 0{,}25\), yani \(\sigma = 0{,}5\) her kanalda.</p>
+  <ol class="adim">
+    <li><strong>Kanal 1 çarpanı.</strong> \(\gamma_1/\sigma_1 = 2/0{,}5 = 4\). \(W'_1 = 4\cdot(0{,}3;\ -1{,}0) = (1{,}2;\ -4{,}0)\).</li>
+    <li><strong>Kanal 1 sapması.</strong> \(b'_1 = \beta_1 + \gamma_1(b_1 - \mu_1)/\sigma_1 = 0{,}1 + 2\cdot(0{,}2 - 0{,}4)/0{,}5 = 0{,}1 - 0{,}8 = -0{,}7\).</li>
+    <li><strong>Kanal 2.</strong> \(\gamma_2/\sigma_2 = 0{,}06/0{,}5 = 0{,}12\). \(W'_2 = (0{,}036;\ -0{,}12)\). \(b'_2 = 0 + 0{,}06\cdot(0 - 0)/0{,}5 = 0\).</li>
+    <li><strong>Denetim, \(x = (1;\ 0{,}5)\).</strong> Kanal 1, katlanmamış: \(y_1 = 0{,}3 - 0{,}5 + 0{,}2 = 0\); BN: \(2\cdot(0 - 0{,}4)/0{,}5 + 0{,}1 = -1{,}6 + 0{,}1 = -1{,}5\). Katlanmış: \(1{,}2 - 2{,}0 - 0{,}7 = -1{,}5\). Eşit. Kanal 2: \(y_2 = 0{,}3 - 0{,}5 = -0{,}2\); BN: \(0{,}06\cdot(-0{,}2)/0{,}5 = -0{,}024\). Katlanmış: \(0{,}036 - 0{,}06 = -0{,}024\). Eşit.</li>
+    <li><strong>Tensör başına INT8 (simetrik).</strong> \(\max|W'| = 4\); \(s = 4/127 = 0{,}0314961\). Kanal 2: \(0{,}036/s = 1{,}143 \to 1\) ve \(-0{,}12/s = -3{,}81 \to -4\). \(\hat W'_2 = (0{,}0314961;\ -0{,}1259843)\). Göreli hata \(-12{,}5\%\) ve \(+5{,}0\%\). Kanal 2 yalnız \(\pm4\) düzeyi kullanır: fiilen 3 bit.</li>
+    <li><strong>Kanal başına INT8.</strong> \(s_2 = 0{,}12/127 = 0{,}000944882\). \(0{,}036/s_2 = 38{,}1 \to 38\); \(-0{,}12/s_2 = -127\). \(\hat W'_2 = (0{,}0359055;\ -0{,}12)\). Göreli hata \(-0{,}26\%\) ve \(0\). Hata yaklaşık 50 kat küçüldü.</li>
+  </ol>
+
+  <h3>Örnek 3: KL algoritması, 8 kutu ve 2 düzey (Şekil 3)</h3>
+  <p>Histogram \(h = (8, 6, 4, 2, 1, 0, 0, 1)\), kutu genişliği \(w = 1\), toplam 22. Hedef düzey \(n_q = 2\). Aday \(i = 2, \dots, 8\).</p>
+  <ol class="adim">
+    <li><strong>\(i = 2\).</strong> \(P = (8;\ 6 + 4 + 2 + 1 + 0 + 0 + 1) = (8;\ 14)\). \(m = \lfloor 2/2 \rfloor = 1\): her parça tek kutu; \(S = (8;\ 6)\); \(Q = (8;\ 6)\). \(p = (8/22;\ 14/22) = (0{,}3636;\ 0{,}6364)\), \(q = (8/14;\ 6/14) = (0{,}5714;\ 0{,}4286)\). \(D = 0{,}3636\ln(0{,}3636/0{,}5714) + 0{,}6364\ln(0{,}6364/0{,}4286) = 0{,}3636\cdot(-0{,}4520) + 0{,}6364\cdot0{,}3953 = -0{,}1644 + 0{,}2516 = 0{,}0872\). Kırpılan kütle (14'ün 8'i) \(P\)'nin son kutusunu şişirdi.</li>
+    <li><strong>\(i = 4\).</strong> \(P = (8, 6, 4, 2 + 2) = (8, 6, 4, 4)\); dış kütle \(1 + 0 + 0 + 1 = 2\). \(m = 2\): parçalar \(\{0, 1\}\) ve \(\{2, 3\}\). \(S = (8 + 6;\ 4 + 2) = (14;\ 6)\). Bütün \(P_j > 0\): \(Q = (7, 7, 3, 3)\). \(p = P/22 = (0{,}3636;\ 0{,}2727;\ 0{,}1818;\ 0{,}1818)\), \(q = Q/20 = (0{,}35;\ 0{,}35;\ 0{,}15;\ 0{,}15)\).</li>
+    <li>Terimler: \(0{,}3636\ln(1{,}0390) = 0{,}3636\cdot0{,}03822 = 0{,}01390\); \(0{,}2727\ln(0{,}7792) = 0{,}2727\cdot(-0{,}2495) = -0{,}06804\); \(0{,}1818\ln(1{,}2121) = 0{,}1818\cdot0{,}1924 = 0{,}03498\), iki kez. Toplam \(0{,}01390 - 0{,}06804 + 0{,}06996 = 0{,}01582\).</li>
+    <li><strong>\(i = 8\) (min-max).</strong> Dış kütle yok: \(P = h\). \(m = 4\): parçalar \(\{0..3\}\) ve \(\{4..7\}\). \(S = (20;\ 2)\). Parça 1'de sıfır olmayan kutu: 4 ve 7 (iki kutu); \(Q = (5, 5, 5, 5, 1, 0, 0, 1)\). \(p = q\)'nun paydası 22. \(D = \frac{1}{22}[8\ln\frac{8}{5} + 6\ln\frac{6}{5} + 4\ln\frac{4}{5} + 2\ln\frac{2}{5} + 1\ln1 + 1\ln1] = \frac{1}{22}[3{,}7600 + 1{,}0939 - 0{,}8926 - 1{,}8326] = 2{,}1288/22 = 0{,}0968\). Parça 0 dört farklı kutuyu tek düzeyde birleştirdi; biçim kayboldu.</li>
+    <li><strong>Bütün adaylar</strong> (kod 1d satırları): \(D_2 = 0{,}0872\), \(D_3 = 0{,}0200\), \(D_4 = 0{,}0158\), \(D_5 = 0{,}0300\), \(D_6 = D_7 = 0{,}0474\), \(D_8 = 0{,}0968\). En küçüğü \(i^* = 4\): \(T = 4w = 4\). Kırpma 22 değerin 2'sini sınıra taşır; karşılığında iki düzey \([0, 4]\)'ü paylaşır.</li>
+  </ol>
+
+  <h3>Örnek 4: ReLU sonrası aralıkta asimetrik ve simetrik adım</h3>
+  <p>ReLU çıktısı \([0, 6]\) aralığında. Asimetrik (uint8, \(z = 0\)): \(s = 6/255 = 0{,}02353\). Simetrik (int8, \([-127, 127]\)): \(s = 6/127 = 0{,}04724\). Adım oranı \(255/127 = 2{,}008\); hata varyansı (\(s^2/12\)) oranı \(2{,}008^2 = 4{,}03\). Simetrik ızgaranın 127 negatif düzeyi hiç kullanılmaz. Aynı hesap ReLU'dan önce nicemlemeye de uyar: aralık \([-6, 6]\) ise asimetrik ızgara bile \(s = 12/255\) verir; ReLU'dan sonra \(6/255\). Füzyonun nicemlemeye etkisi budur (Bölüm 8).</p>
+
+  <h3>Örnek 5: video karelerinin etkin sayısı</h3>
+  <p>256 ardışık kare, ardışık korelasyon \(\rho = 0{,}9\). \(n_{etkin} = 256\cdot(1 - 0{,}9)/(1 + 0{,}9) = 256\cdot0{,}1/1{,}9 = 13{,}5\). Kareleri 16'da bir alırsan aradaki korelasyon \(\rho^{16} = 0{,}9^{16} = 0{,}185\) olur; 256 seyrek kare için \(n_{etkin} = 256\cdot0{,}815/1{,}185 = 176\). Aynı kare sayısı, 13 kat fazla bilgi. Bu hesap yalnız bir sahnedeki zamansal bağımlılığı ölçer. Farklı sahneler (kamera, gece-gündüz) arasındaki çeşitlilik ancak o sahnelerden kare alınarak gelir.</p>
+  <p>Kodun 1. bölümü Örnek 1-4'ü doğrular: 1a satırları Örnek 1'in \(q\), \(\hat x\) ve hata değerlerini; 1b ve 1c Örnek 2'yi; 1d Örnek 3'ün bütün adaylarını; 1e Örnek 4'ün oranını (4,032) basar.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: PTQ benzetimi, kalibrasyon ve PT2E</h2>
+  <p>Dosya: <code>asama-8/kod/0007_ptq_kalibrasyon.py</code>. Çalıştırma (GPU kuralı: tek GPU süreci ve bellek kapısı):</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe asama-8\kod\0007_ptq_kalibrasyon.py --egit</code></pre>
+  <p><code>--egit</code> modeli sıfırdan eğitir ve ağırlığı <code>asama-8/.denetim/0007_resnet18_cifar10.pt</code> dosyasına yazar. Bayraksız çalıştırma bu dosyayı yükler. Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, torchao 0.18.0, NumPy, Matplotlib; GPU RTX 5070 Ti. TF32 kapalıdır: FP32 başvuru gerçekten FP32'dir, nicemleme hatası TF32 hatasıyla karışmaz. Tohum sabittir (eğitim 0, kalibrasyon seçimi 1, boyut deneyi 100-102, video 7).</p>
+  <p><strong>Fonksiyonlar, satır satır.</strong></p>
+  <ul>
+    <li><code>nicemle_asim(x, lo, hi, bit)</code>: Ders 0006'nın asimetrik nicemleyicisi. \(L = 2^b - 1\); \(s = (hi - lo)/L\); \(z = \mathrm{clip}(\mathrm{round}(-lo/s), 0, L)\); \(q = \mathrm{clip}(\mathrm{round}(x/s) + z, 0, L)\); dönüş \(s(q - z)\) ve \(q\). Elle örneklerde kullanılır.</li>
+    <li><code>kl_aday(hist, i, nq)</code>: Bölüm 6'nın 3-7. adımı. <code>P = hist[:i]</code> kopyası; <code>P[i-1] += hist[i:].sum()</code> dış kütle. <code>nz = P &gt; 0</code>. <code>m = i // nq</code>; <code>parca = min(j // m, nq - 1)</code> her kutunun parça indisidir (kalan kutular son parçaya). <code>np.bincount(parca, weights=hist[:i])</code> parça toplamı \(S_k\); aynı çağrı <code>weights=nz</code> ile sıfır olmayan kutu sayısı \(n_k\). <code>Q = where(nz, S[parca]/n[parca], 0)</code>. \(p_j &gt; 0\), \(q_j = 0\) olan bir kutu varsa <code>inf</code> döner. Yoksa normalleştirir ve \(\sum p\ln(p/q)\)'yu döndürür.</li>
+    <li><code>yukle</code>, <code>norm</code>: CIFAR-10'un Python sürümünü (<code>asama-5/veri/cifar-10-batches-py</code>) okur; <code>uint8</code> görüntüleri GPU'da tutar. <code>norm</code> \([0, 1]\)'e böler, CIFAR ortalamasını çıkarır, standart sapmaya böler.</li>
+    <li><code>resnet18_cifar</code>: <code>torchvision.models.resnet18(num_classes=10)</code>; ilk evrişim \(3\times3\), adım 1; <code>maxpool = Identity</code>. 20 evrişim, 20 BN, 1 tam bağlı katman.</li>
+    <li><code>artir</code>, <code>egit</code>: 4 piksel dolgulu rastgele kırpma ve yatay çevirme (GPU'da). SGD (Nesterov, momentum 0,9, ağırlık sönümü \(5\cdot10^{-4}\) yalnız 2+ boyutlu parametrelerde), OneCycle öğrenme oranı (tepe 0,1), batch 256, 15 epoch, bfloat16 autocast.</li>
+    <li><code>cikti_al</code>, <code>dogruluk</code>, <code>sqnr</code>: test kümesinde 1000'lik batch'lerle logit; top-1 doğruluk; logit SQNR (Bölüm 10).</li>
+    <li><code>bn_katla(conv, bn)</code>: Bölüm 7'nin formülü. <code>sigma = sqrt(running_var + eps)</code>; <code>k = gamma / sigma</code>; <code>W' = W * k.view(-1,1,1,1)</code> (her çıkış kanalı kendi çarpanıyla); <code>b' = beta + k * (b - mu)</code>. <code>modeli_katla</code> bunu ResNet'in 20 Conv+BN çiftine uygular ve BN'yi <code>Identity</code> yapar.</li>
+    <li><code>fq_agirlik(W, bit, kanal_basina)</code>: simetrik ağırlık, \(q \in [-(2^{b-1}-1),\ 2^{b-1}-1]\). Kanal başına: <code>amax(dim=1,2,3)</code>; tensör başına: tek <code>max</code>. Dönüş \(\mathrm{clamp}(\mathrm{round}(W/s))\cdot s\).</li>
+    <li><code>fq_aktivasyon(x, p)</code>: afin Q/DQ: <code>(clamp(round(x/s) + z, qmin, qmax) - z) * s</code>.</li>
+    <li><code>Benzetim</code>: katlanmış modeldeki her <code>Conv2d</code> ve <code>Linear</code>'a bir ileri-öncesi kanca (forward pre-hook) takar. Kip <code>"minmax"</code>: girdinin \(\max|x|\), min ve max'ını biriktirir. Kip <code>"hist"</code>: \([0, a_{max}]\) aralığında 2048 kutulu \(|x|\) histogramını <code>torch.histc</code> ile toplar (bu yüzden kalibrasyon iki geçiştir: önce aralık, sonra histogram). Kip <code>"nicemle"</code>: girdiyi <code>fq_aktivasyon</code>'dan geçirir; katman <code>fp16</code> kümesindeyse girdiyi <code>half()</code>'a çevirip geri alır; <code>"dinamik"</code> ise her görüntünün kendi min-max'ından ölçek hesaplar. <code>agirlik(bit, kanal_basina, katmanlar)</code> ağırlıkları özgün kopyadan yeniden nicemler; böylece hata birikmez.</li>
+    <li><code>esik(d, yontem, bit, simetrik)</code>: Bölüm 5. <code>nq</code>: \([0, T]\)'ye düşen düzey sayısı (işaretsiz asimetrikte \(2^b\), aksi hâlde \(2^{b-1}\)). Yüzdelik: <code>cumsum</code> ve <code>searchsorted</code>; \(T = (k+1)w\). KL: <code>kl_aday</code> ile bütün adaylar; <code>kl0</code> önce \(h_0 \leftarrow h_1\) yapar. MSE: 2048 aday × 2048 kutu matrisinde \(\sum_j h_j (c_j - Q_T(c_j))^2\); en küçüğü.</li>
+    <li><code>akt_param(d, T, bit, simetrik)</code>: eşikten nicemleyici. Asimetrik: \(lo = \min(\max(x_{min}, -T), 0)\), \(hi = \min(x_{max}, T)\); \(s = (hi - lo)/L\), \(z = \mathrm{round}(-lo/s)\). Simetrik: \(s = T/(2^{b-1}-1)\), \(z = 0\).</li>
+    <li><code>pt2e_calistir(ayar, ad)</code>: <code>torch.export.export(...).module()</code>, <code>prepare_pt2e</code>, 512 görüntüyle kalibrasyon, <code>convert_pt2e</code>, CPU'da ilk 2000 test görüntüsüyle doğruluk, grafta Q/DQ düğüm sayımı. <code>blok_ileri</code> BasicBlock'un hesabını aynen yapar ama iki ayrı ReLU modülü kullanır (Hata 6).</li>
+  </ul>
+  <p><strong>Bölümler ve doğrulamalar.</strong></p>
+  <ol>
+    <li>Elle örnekler: Örnek 1-4'ün her ara sonucu; BN katlamada iki yolun farkı (eşik \(10^{-12}\)).</li>
+    <li>Veri ve model: eğitim ya da yükleme; FP32 doğruluğu ve standart hatası \(\sqrt{a(100-a)/10^4}\).</li>
+    <li>BN katlama: <code>bn_katla</code> ile <code>torch.nn.utils.fusion.fuse_conv_bn_eval</code> farkı (eşik \(10^{-6}\)); bütün modelde logit farkı (eşik \(10^{-3}\)); katlamadan önce ve sonra kanal absmax oranı.</li>
+    <li>Benzetim denetimi: <code>fq_agirlik</code> ve <code>fq_aktivasyon</code>'un <code>torch.fake_quantize_per_channel_affine</code> ve <code>torch.fake_quantize_per_tensor_affine</code> ile farkı (eşik: \(s\)'nin %1'i). Yalnız ağırlık: W8 ve W4, tensör ve kanal başına.</li>
+    <li>Füzyon: <code>layer2.0.conv1</code>'in (katlanmış) çıktısını ReLU'dan önce ve sonra nicemleyip ReLU sonrası SQNR.</li>
+    <li>Kalibrasyon: 512 eğitim görüntüsü; örnek katmanda eşikler, sıfır kutusu payı; 7 yöntem × asimetrik/simetrik × A8/A6/A4 doğruluk ve SQNR tablosu; W8A8 kaybı (eşik 1 puan). Şekil 4.</li>
+    <li>Aykırı değer: kalibrasyon kümesine ön işlemesi bozuk (<code>/255</code> unutulmuş) tek kare eklenir.</li>
+    <li>Kalibrasyon kümesi: boyut 8-2048 (3 tohum); tek sınıf; video benzetimi: 64 sahne × 64 kare (kare \(t\)'de görüntü \((\lfloor t/16\rfloor, \lfloor t/8\rfloor)\) piksel kayar ve parlaklığı \(0{,}9 + 0{,}2\sin(2\pi t/64)\) ile çarpılır); ardışık 256 kare (4 sahne) ve 16'da bir alınan 256 kare (64 sahne).</li>
+    <li>Duyarlılık: 21 katmanın her biri tek başına W8A8 ve W4A4; W4A4 logit SQNR'a göre sıralama; kısmi nicemleme \(k = 0..7\). Şekil 5.</li>
+    <li>PT2E: statik (<code>HistogramObserver</code>), statik (<code>MinMaxObserver</code>), dinamik; aynı 2000 görüntüde bizim benzetimimizle karşılaştırma.</li>
+  </ol>
+<pre><code>"""Ders 0007 — Eğitim sonrası nicemleme (PTQ) ve kalibrasyon.
+
+Bölümler:
+  1. Elle örnekler: aykırı değer ve ölçek, BN katlama, kanal başına ölçek, KL algoritması
+  2. Veri ve model: CIFAR-10, ResNet-18 (CIFAR gövdesi), kısa eğitim
+  3. BatchNorm katlama: kendi fonksiyonumuz, torch karşılığı, bütün modelde çıktı farkı
+  4. Nicemleme benzetimi (Q/DQ): torch.fake_quantize_* ile denetim; yalnız ağırlık nicemleme
+  5. Füzyon: aktivasyonu ReLU'dan önce ya da sonra nicemlemek
+  6. Kalibrasyon: min-max, yüzdelik, KL (entropi), MSE; simetrik/asimetrik; statik/dinamik
+  7. Aykırı değerli kalibrasyon kümesi
+  8. Kalibrasyon kümesi: boyut, temsil gücü, video karelerinden seçim
+  9. Katman başına duyarlılık ve kısmi nicemleme (hassas katman FP16'da)
+ 10. PT2E akışı: torch.export + prepare_pt2e + convert_pt2e (torchao.quantization.pt2e)
+
+Çalıştırma (GPU kuralı):
+  python araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe asama-8/kod/0007_ptq_kalibrasyon.py
+"""
+import copy
+import os
+import pickle
+import sys
+import time
+import types
+import warnings
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchvision
+
+warnings.filterwarnings("ignore")
+KOK = Path(__file__).resolve().parents[2]                       # ml-yol-haritasi
+CIKTI = Path(__file__).resolve().parent / "cikti"
+VERI = KOK / "asama-5" / "veri" / "cifar-10-batches-py"
+AGIRLIK = KOK / "asama-8" / ".denetim" / "0007_resnet18_cifar10.pt"
+CIHAZ = "cuda"
+torch.backends.cudnn.allow_tf32 = False                          # FP32 başvuru gerçekten FP32 olsun
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.manual_seed(0)
+np.set_printoptions(precision=5, suppress=True, linewidth=110)
+
+
+def gecti(kosul):
+    return "GEÇTİ" if kosul else "KALDI"
+
+
+# =============================================================== 1. elle örnekler
+print("=== 1. Elle örnekler ===")
+
+
+def nicemle_asim(x, lo, hi, bit):
+    """Asimetrik (afin) nicemle + geri nicemle. Ders 0006: s=(hi-lo)/(2^b-1), z=round(-lo/s)."""
+    L = 2 ** bit - 1
+    s = (hi - lo) / L
+    z = np.clip(np.round(-lo / s), 0, L)
+    q = np.clip(np.round(x / s) + z, 0, L)
+    return s * (q - z), q
+
+
+# 1a. Aykırı değer ölçeği büyütür (3 bit, işaretsiz, z = 0)
+x = np.array([0.2, 0.6, 0.9, 1.4, 2.0, 2.6, 3.1, 14.0])
+for T in (14.0, 7.0, 3.5):
+    xh, q = nicemle_asim(x, 0.0, T, 3)
+    e2 = (x - xh) ** 2
+    print(f"1a T={T:4.1f} s={T / 7:.4f} q={q.astype(int).tolist()} x^={xh.round(4).tolist()}")
+    print(f"     iç değer hata^2 toplamı={e2[:7].sum():.4f} ort={e2[:7].mean():.6f} "
+          f"aykırı hata^2={e2[7]:.4f} tüm ort={e2.mean():.4f} iç değerin kullandığı düzey={len(set(q[:7]))}")
+print(f"1a s^2/12: T=14 -&gt; {(2.0 ** 2) / 12:.4f}, T=3.5 -&gt; {(0.5 ** 2) / 12:.6f}")
+
+# 1b. BN katlama: iki çıkış kanallı tek nokta "evrişim"
+W = np.array([[0.3, -1.0], [0.3, -1.0]])
+b = np.array([0.2, 0.0])
+gam, bet, mu, var = np.array([2.0, 0.06]), np.array([0.1, 0.0]), np.array([0.4, 0.0]), np.array([0.25, 0.25])
+sig = np.sqrt(var)                                              # örnekte eps = 0 alınır
+Wk = gam[:, None] * W / sig[:, None]
+bk = bet + gam * (b - mu) / sig
+xg = np.array([1.0, 0.5])
+y_bn = gam * ((W @ xg + b) - mu) / sig + bet
+y_k = Wk @ xg + bk
+print(f"1b W'={Wk.tolist()} b'={bk.tolist()} BN çıktısı={y_bn.tolist()} katlanmış={y_k.tolist()} "
+      f"fark={np.abs(y_bn - y_k).max():.1e} {gecti(np.abs(y_bn - y_k).max() &lt; 1e-12)}")
+
+# 1c. Tensör başına ve kanal başına simetrik INT8 ölçek
+s_t = np.abs(Wk).max() / 127
+for ad, s in (("tensör başına", np.full(2, s_t)), ("kanal başına", np.abs(Wk).max(1) / 127)):
+    q = np.clip(np.round(Wk / s[:, None]), -127, 127)
+    wh = q * s[:, None]
+    print(f"1c {ad:13s} s={s.round(7).tolist()} kanal-2 q={q[1].astype(int).tolist()} "
+          f"x^={wh[1].round(7).tolist()} göreli hata={((wh[1] - Wk[1]) / Wk[1]).round(4).tolist()}")
+
+
+# 1d. KL (entropi) kalibrasyonu: 8 kutu, 2 nicem düzeyi
+def kl_aday(hist, i, nq):
+    """i kutuluk aday eşik için D_KL(P || Q). Q, ilk i kutunun nq parçaya birleştirilip geri açılmasıdır."""
+    P = hist[:i].astype(float).copy()
+    P[i - 1] += hist[i:].sum()                                  # eşik dışı kütle son kutuya
+    nz = P &gt; 0
+    m = i // nq
+    parca = np.minimum(np.arange(i) // m, nq - 1)               # kalan kutular son parçaya
+    toplam = np.bincount(parca, weights=hist[:i], minlength=nq)
+    say = np.bincount(parca, weights=nz, minlength=nq)
+    Q = np.where(nz, toplam[parca] / np.maximum(say[parca], 1), 0.0)
+    if np.any(nz &amp; (Q == 0)):
+        return np.inf, P, Q
+    p, q = P / P.sum(), Q / Q.sum()
+    return float(np.sum(p[nz] * np.log(p[nz] / q[nz]))), P, Q
+
+
+h8 = np.array([8, 6, 4, 2, 1, 0, 0, 1])
+for i in range(2, 9):
+    k, P, Q = kl_aday(h8, i, 2)
+    print(f"1d i={i} P={P.astype(int).tolist()} Q={Q.round(4).tolist()} KL={k:.5f}")
+print(f"1d en iyi i = {min(range(2, 9), key=lambda i: kl_aday(h8, i, 2)[0])} -&gt; eşik = 4 kutu genişliği")
+
+# 1e. ReLU çıktısı [0, 6]: asimetrik (uint8) ve simetrik (int8) adım
+print(f"1e asimetrik s=6/255={6 / 255:.5f}  simetrik s=6/127={6 / 127:.5f}  "
+      f"varyans oranı={(6 / 127) ** 2 / (6 / 255) ** 2:.3f}")
+
+
+# =============================================================== 2. veri ve model
+print("\n=== 2. Veri ve model ===")
+print(f"torch {torch.__version__}, torchvision {torchvision.__version__}, GPU {torch.cuda.get_device_name()}")
+
+
+def yukle(dosyalar):
+    X, Y = [], []
+    for d in dosyalar:
+        with open(VERI / d, "rb") as f:
+            s = pickle.load(f, encoding="bytes")
+        X.append(s[b"data"].reshape(-1, 3, 32, 32))
+        Y += s[b"labels"]
+    return torch.tensor(np.concatenate(X)), torch.tensor(Y)
+
+
+Xtr8, Ytr = yukle([f"data_batch_{i}" for i in range(1, 6)])
+Xte8, Yte = yukle(["test_batch"])
+Xtr8, Ytr, Xte8, Yte = Xtr8.to(CIHAZ), Ytr.to(CIHAZ), Xte8.to(CIHAZ), Yte.to(CIHAZ)
+ORT = torch.tensor([0.4914, 0.4822, 0.4465], device=CIHAZ).view(1, 3, 1, 1)
+SS = torch.tensor([0.2470, 0.2435, 0.2616], device=CIHAZ).view(1, 3, 1, 1)
+
+
+def norm(x8):
+    return (x8.float() / 255 - ORT) / SS
+
+
+Xte = norm(Xte8)
+print(f"eğitim {tuple(Xtr8.shape)}  test {tuple(Xte.shape)}")
+
+
+def resnet18_cifar():
+    m = torchvision.models.resnet18(num_classes=10)
+    m.conv1 = nn.Conv2d(3, 64, 3, 1, 1, bias=False)            # 32x32 için 3x3, adım 1
+    m.maxpool = nn.Identity()
+    return m
+
+
+def artir(x, gen):
+    """4 piksel dolgu + rastgele 32x32 kırpma + yatay çevirme (GPU'da)."""
+    B = x.shape[0]
+    xp = F.pad(x, (4, 4, 4, 4))
+    i = torch.randint(0, 9, (B,), device=CIHAZ, generator=gen)
+    j = torch.randint(0, 9, (B,), device=CIHAZ, generator=gen)
+    ar = torch.arange(32, device=CIHAZ)
+    sat = (i[:, None] + ar)[:, None, :, None]
+    sut = (j[:, None] + ar)[:, None, None, :]
+    x = xp[torch.arange(B, device=CIHAZ)[:, None, None, None],
+           torch.arange(3, device=CIHAZ)[None, :, None, None], sat, sut]
+    cevir = torch.rand(B, device=CIHAZ, generator=gen) &lt; 0.5
+    return torch.where(cevir[:, None, None, None], x.flip(3), x)
+
+
+@torch.no_grad()
+def cikti_al(model, X=None, bs=1000):
+    X = Xte if X is None else X
+    model.eval()
+    return torch.cat([model(X[k:k + bs]) for k in range(0, len(X), bs)])
+
+
+def dogruluk(logit, Y=None):
+    Y = Yte if Y is None else Y
+    return 100.0 * (logit.argmax(1) == Y).float().mean().item()
+
+
+def egit(epoch=15, bs=256, lr=0.1):
+    torch.manual_seed(0)
+    gen = torch.Generator(device=CIHAZ).manual_seed(0)
+    model = resnet18_cifar().to(CIHAZ).to(memory_format=torch.channels_last)
+    karar = [p for p in model.parameters() if p.ndim &gt;= 2]
+    diger = [p for p in model.parameters() if p.ndim &lt; 2]
+    opt = torch.optim.SGD([{"params": karar, "weight_decay": 5e-4},
+                           {"params": diger, "weight_decay": 0.0}], lr=lr, momentum=0.9, nesterov=True)
+    adim = len(Xtr8) // bs
+    toplam = epoch * adim
+    cizelge = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=toplam, pct_start=0.15)
+    bas = time.time()
+    for ep in range(epoch):
+        model.train()
+        sira = torch.randperm(len(Xtr8), device=CIHAZ, generator=gen)
+        tk = 0.0
+        for k in range(adim):
+            idx = sira[k * bs:(k + 1) * bs]
+            xb = artir(norm(Xtr8[idx]), gen).contiguous(memory_format=torch.channels_last)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                kayip = F.cross_entropy(model(xb), Ytr[idx])
+            opt.zero_grad(set_to_none=True)
+            kayip.backward()
+            opt.step()
+            cizelge.step()
+            tk += kayip.item()
+        if ep % 5 == 4 or ep == epoch - 1:
+            print(f"  epoch {ep + 1:2d} kayıp={tk / adim:.4f} test doğruluğu={dogruluk(cikti_al(model)):.2f}% "
+                  f"süre={time.time() - bas:.0f} s")
+    return model.to(memory_format=torch.contiguous_format)
+
+
+if AGIRLIK.exists() and "--egit" not in sys.argv:
+    model = resnet18_cifar().to(CIHAZ)
+    model.load_state_dict(torch.load(AGIRLIK, map_location=CIHAZ))
+    print(f"ağırlık yüklendi: {AGIRLIK.name}")
+else:
+    model = egit()
+    AGIRLIK.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), AGIRLIK)
+model.eval()
+Z32 = cikti_al(model)
+ACC32 = dogruluk(Z32)
+print(f"FP32 test doğruluğu: {ACC32:.2f}%  (10 000 görüntü; standart hata ~{np.sqrt(ACC32 * (100 - ACC32) / 1e4):.2f} puan)")
+
+
+def sqnr(z, z0=None):
+    z0 = Z32 if z0 is None else z0
+    return 10 * torch.log10((z0 ** 2).sum() / ((z0 - z) ** 2).sum()).item()
+
+
+# =============================================================== 3. BN katlama
+print("\n=== 3. BatchNorm katlama ===")
+
+
+def bn_katla(conv, bn):
+    """W' = gamma W / sigma, b' = beta + gamma (b - mu) / sigma; sigma = sqrt(var + eps)."""
+    sigma = torch.sqrt(bn.running_var + bn.eps)
+    k = bn.weight / sigma                                       # kanal başına çarpan gamma/sigma
+    yeni = copy.deepcopy(conv)
+    yeni.weight = nn.Parameter(conv.weight.detach() * k.view(-1, 1, 1, 1))
+    b0 = conv.bias.detach() if conv.bias is not None else torch.zeros_like(bn.running_mean)
+    yeni.bias = nn.Parameter(bn.bias.detach() + k * (b0 - bn.running_mean))
+    return yeni
+
+
+def modeli_katla(m):
+    m = copy.deepcopy(m).eval()
+    m.conv1, m.bn1 = bn_katla(m.conv1, m.bn1), nn.Identity()
+    for kat in (m.layer1, m.layer2, m.layer3, m.layer4):
+        for blok in kat:
+            blok.conv1, blok.bn1 = bn_katla(blok.conv1, blok.bn1), nn.Identity()
+            blok.conv2, blok.bn2 = bn_katla(blok.conv2, blok.bn2), nn.Identity()
+            if blok.downsample is not None:
+                blok.downsample = nn.Sequential(bn_katla(blok.downsample[0], blok.downsample[1]))
+    return m
+
+
+from torch.nn.utils.fusion import fuse_conv_bn_eval  # noqa: E402
+
+c_bizim = bn_katla(model.layer2[0].conv1, model.layer2[0].bn1)
+c_torch = fuse_conv_bn_eval(copy.deepcopy(model.layer2[0].conv1), copy.deepcopy(model.layer2[0].bn1))
+fw = (c_bizim.weight - c_torch.weight).abs().max().item()
+fb = (c_bizim.bias - c_torch.bias).abs().max().item()
+print(f"layer2.0.conv1: bizim ve fuse_conv_bn_eval farkı W {fw:.1e}, b {fb:.1e} (eşik 1e-6) {gecti(max(fw, fb) &lt; 1e-6)}")
+katli = modeli_katla(model)
+Zk = cikti_al(katli)
+fark = (Zk - Z32).abs().max().item()
+n_bn = sum(isinstance(t, nn.BatchNorm2d) for t in model.modules())
+print(f"katlanmış model: BN sayısı {n_bn} -&gt; {sum(isinstance(t, nn.BatchNorm2d) for t in katli.modules())}, "
+      f"logit en büyük farkı {fark:.2e} (eşik 1e-3) {gecti(fark &lt; 1e-3)}, doğruluk {dogruluk(Zk):.2f}%")
+oran = []
+for ad, t in katli.named_modules():
+    if isinstance(t, nn.Conv2d):
+        a = t.weight.detach().abs().amax((1, 2, 3))
+        oran.append((ad, (a.max() / a.min()).item()))
+oran.sort(key=lambda r: -r[1])
+print("katlanmış ağırlıkta kanal absmax oranı (en büyük / en küçük), en yüksek 3: "
+      + ", ".join(f"{a} {o:.1f}" for a, o in oran[:3]))
+a_once = model.layer1[0].conv1.weight.detach().abs().amax((1, 2, 3))
+a_sonra = katli.layer1[0].conv1.weight.detach().abs().amax((1, 2, 3))
+print(f"layer1.0.conv1 kanal absmax oranı: katlamadan önce {(a_once.max() / a_once.min()).item():.1f}, "
+      f"sonra {(a_sonra.max() / a_sonra.min()).item():.1f}")
+
+
+# =============================================================== 4. benzetim ve yalnız ağırlık
+print("\n=== 4. Nicemleme benzetimi ve yalnız ağırlık nicemleme ===")
+
+
+def fq_agirlik(W, bit, kanal_basina):
+    """Simetrik ağırlık: q in [-(2^(b-1)-1), 2^(b-1)-1], s = max|W| / qmax (kanal başına ya da tek)."""
+    qmax = 2 ** (bit - 1) - 1
+    if kanal_basina:
+        s = W.abs().amax(dim=tuple(range(1, W.ndim)), keepdim=True) / qmax
+    else:
+        s = W.abs().max() / qmax
+    return torch.clamp(torch.round(W / s), -qmax, qmax) * s, s
+
+
+def fq_aktivasyon(x, p):
+    """Afin nicemle-geri nicemle: x^ = s (clamp(round(x/s) + z, qmin, qmax) - z)."""
+    return (torch.clamp(torch.round(x / p["s"]) + p["z"], p["qmin"], p["qmax"]) - p["z"]) * p["s"]
+
+
+# torch karşılıklarıyla denetim
+Wt = katli.layer3[1].conv2.weight.detach()
+Wb, s_k = fq_agirlik(Wt, 8, True)
+Wr = torch.fake_quantize_per_channel_affine(Wt, s_k.flatten(), torch.zeros(Wt.shape[0], dtype=torch.int32,
+                                            device=CIHAZ), 0, -127, 127)
+xa = torch.relu(torch.randn(4096, device=CIHAZ)) * 3
+pa = {"s": 6.0 / 255, "z": 0.0, "qmin": 0, "qmax": 255}
+xr = torch.fake_quantize_per_tensor_affine(xa, 6.0 / 255, 0, 0, 255)
+d1 = (Wb - Wr).abs().max().item()
+d2 = (fq_aktivasyon(xa, pa) - xr).abs().max().item()
+print(f"fq_agirlik - fake_quantize_per_channel_affine en büyük fark {d1:.1e}; "
+      f"fq_aktivasyon - fake_quantize_per_tensor_affine {d2:.1e} (eşik: s'nin %1'i) "
+      f"{gecti(d1 &lt; 0.01 * s_k.min().item() and d2 &lt; 0.01 * 6 / 255)}")
+
+
+class Benzetim:
+    """Katlanmış modelde Conv/Linear girdilerine Q/DQ koyar (Wu ve ark. 2020 §4: hesap katmanının girdileri)."""
+
+    def __init__(self, m):
+        self.m = m
+        self.kat = [(a, t) for a, t in m.named_modules() if isinstance(t, (nn.Conv2d, nn.Linear))]
+        self.ad = [a for a, _ in self.kat]
+        self.W0 = {a: t.weight.detach().clone() for a, t in self.kat}
+        self.kip, self.aq, self.fp16, self.ist = "kapali", {}, set(), {}
+        for a, t in self.kat:
+            t.register_forward_pre_hook(self._kanca(a))
+
+    def _kanca(self, a):
+        def f(_, args):
+            x = args[0]
+            if self.kip == "minmax":
+                d = self.ist.setdefault(a, {"amax": 0.0, "min": 0.0, "max": 0.0})
+                d["amax"] = max(d["amax"], x.abs().max().item())
+                d["min"], d["max"] = min(d["min"], x.min().item()), max(d["max"], x.max().item())
+            elif self.kip == "hist":
+                d = self.ist[a]
+                h = torch.histc(x.abs().float(), bins=2048, min=0.0, max=d["amax"]).double().cpu().numpy()
+                d["hist"] = d.get("hist", 0) + h
+            elif self.kip == "nicemle":
+                if a in self.fp16:
+                    return (x.half().float(),)
+                p = self.aq.get(a)
+                if p is None:
+                    return None
+                if p == "dinamik":                              # görüntü başına çalışma anında min-max
+                    lo = torch.clamp(x.amin(dim=tuple(range(1, x.ndim)), keepdim=True), max=0)
+                    hi = torch.clamp(x.amax(dim=tuple(range(1, x.ndim)), keepdim=True), min=1e-8)
+                    s = (hi - lo) / 255
+                    return (fq_aktivasyon(x, {"s": s, "z": torch.round(-lo / s), "qmin": 0, "qmax": 255}),)
+                return (fq_aktivasyon(x, p),)
+            return None
+        return f
+
+    def agirlik(self, bit=None, kanal_basina=True, katmanlar=None):
+        for a, t in self.kat:
+            W0 = self.W0[a]
+            if a in self.fp16:
+                t.weight.data = W0.half().float()
+            elif bit is None or (katmanlar is not None and a not in katmanlar):
+                t.weight.data = W0.clone()
+            else:
+                t.weight.data = fq_agirlik(W0, bit, kanal_basina)[0]
+
+    @torch.no_grad()
+    def kalibre(self, Xc, bs=256):
+        self.ist = {}
+        for kip in ("minmax", "hist"):
+            self.kip = kip
+            for k in range(0, len(Xc), bs):
+                self.m(Xc[k:k + bs])
+        self.kip = "kapali"
+
+    def calistir(self, X=None):
+        self.kip = "nicemle"
+        z = cikti_al(self.m, X)
+        self.kip = "kapali"
+        return z
+
+
+def esik(d, yontem, bit, simetrik=False):
+    """|x| histogramından kırpma eşiği T. nq: [0, T] aralığına düşen nicem düzeyi sayısı."""
+    h, amax = d["hist"], d["amax"]
+    w = amax / len(h)
+    isaretli = d["min"] &lt; 0
+    nq = 2 ** (bit - 1) if (isaretli or simetrik) else 2 ** bit
+    if yontem == "minmax":
+        return amax
+    if yontem.startswith("p"):                                  # yüzdelik, örn. p99.99
+        cdf = np.cumsum(h) / h.sum()
+        k = int(np.searchsorted(cdf, float(yontem[1:]) / 100))
+        return (k + 1) * w
+    if yontem in ("kl", "kl0"):
+        if yontem == "kl0":                                     # sıfır tepesi düzeltmesi: h_0 := h_1
+            h = h.copy()
+            h[0] = h[1]
+        kl = [kl_aday(h, i, nq)[0] for i in range(nq, len(h) + 1)]
+        return (nq + int(np.argmin(kl))) * w
+    if yontem == "mse":                                         # kutu merkezleriyle beklenen kare hata
+        c = (np.arange(len(h)) + 0.5) * w
+        T = np.arange(1, len(h) + 1)[:, None] * w
+        s = T / (nq - 1)
+        hata = ((c[None, :] - np.clip(np.round(c[None, :] / s), 0, nq - 1) * s) ** 2 * h[None, :]).sum(1)
+        return float(T[int(np.argmin(hata)), 0])
+    raise ValueError(yontem)
+
+
+def akt_param(d, T, bit, simetrik=False):
+    if simetrik:
+        qm = 2 ** (bit - 1) - 1
+        return {"s": T / qm, "z": 0.0, "qmin": -qm, "qmax": qm}
+    lo, hi = max(d["min"], -T), min(d["max"], T)
+    lo = min(lo, 0.0)                                           # gerçel 0 aralıkta kalsın
+    L = 2 ** bit - 1
+    s = max(hi - lo, 1e-8) / L
+    z = float(np.clip(np.round(-lo / s), 0, L))
+    return {"s": s, "z": z, "qmin": 0, "qmax": L}
+
+
+def aktivasyon_kur(B, yontem, bit, simetrik=False, katmanlar=None):
+    B.aq = {}
+    for a in B.ad:
+        if katmanlar is not None and a not in katmanlar:
+            continue
+        if yontem == "dinamik":
+            B.aq[a] = "dinamik"
+            continue
+        d = B.ist[a]
+        B.aq[a] = akt_param(d, esik(d, yontem, bit, simetrik), bit, simetrik)
+
+
+B = Benzetim(copy.deepcopy(katli))
+print(f"nicemlenen katman sayısı: {len(B.ad)} (evrişim + fc); ilk: {B.ad[0]}, son: {B.ad[-1]}")
+print(f"{'yalnız ağırlık':24s} {'doğruluk':&gt;9s} {'logit SQNR (dB)':&gt;16s}")
+for bit in (8, 4):
+    for kb in (False, True):
+        B.agirlik(bit, kb)
+        z = B.calistir()
+        print(f"W{bit} {'kanal başına' if kb else 'tensör başına':20s} {dogruluk(z):8.2f}% {sqnr(z):15.2f}")
+B.agirlik(None)
+
+# =============================================================== 5. füzyon ve ReLU
+print("\n=== 5. Füzyon: nicemleyiciyi ReLU'dan önce mi sonra mı koymalı? ===")
+with torch.no_grad():
+    yakala = {}
+    # clone(): torchvision bloğundaki ReLU yerinde (inplace) çalışır ve tensörü değiştirir
+    hk = katli.layer2[0].conv1.register_forward_hook(lambda m, i, o: yakala.__setitem__("o", o.clone()))
+    katli(Xte[:256])
+    hk.remove()
+on = yakala["o"]                                                # Conv+BN (katlı) çıktısı, ReLU öncesi
+sonra = torch.relu(on)
+for ad, t, lo in (("ReLU öncesi (işaretli)", on, on.min().item()), ("ReLU sonrası (füzyon)", sonra, 0.0)):
+    hi = t.max().item()
+    s = (hi - lo) / 255
+    p = {"s": s, "z": round(-lo / s), "qmin": 0, "qmax": 255}
+    xh = torch.relu(fq_aktivasyon(t, p))                         # her iki durumda da sonuç ReLU'dan geçer
+    print(f"{ad:24s} aralık [{lo:7.3f}, {hi:6.3f}] s={s:.5f}  ReLU sonrası SQNR={10 * torch.log10((sonra ** 2).sum() / ((sonra - xh) ** 2).sum()).item():6.2f} dB")
+
+# =============================================================== 6. kalibrasyon yöntemleri
+print("\n=== 6. Kalibrasyon yöntemleri (512 eğitim görüntüsü) ===")
+g = torch.Generator(device="cpu").manual_seed(1)
+kal_idx = torch.randperm(len(Xtr8), generator=g)[:512].to(CIHAZ)
+Xkal = norm(Xtr8[kal_idx])
+t0 = time.time()
+B.kalibre(Xkal)
+print(f"histogram toplama: {time.time() - t0:.2f} s; 2048 kutu, |x| üzerinde")
+YONT = ["minmax", "p99.9", "p99.99", "p99.999", "kl", "kl0", "mse"]
+ornek = "layer3.0.conv2"
+d = B.ist[ornek]
+for bit in (8,):
+    t0 = time.time()
+    es = {y: esik(d, y, bit) for y in YONT}
+    print(f"{ornek} girdisi: amax={d['amax']:.3f}, eşikler: " + ", ".join(f"{y}={v:.3f}" for y, v in es.items())
+          + f"  (süre {time.time() - t0:.2f} s)")
+    for y in ("kl", "kl0"):
+        print(f"  {y}: ölçek oranı min-max / {y} = {es['minmax'] / es[y]:.2f}; eşik kutusu i = "
+              f"{int(round(es[y] / (d['amax'] / 2048)))}; eşiğin dışında kalan değer oranı = "
+              f"{d['hist'][int(round(es[y] / (d['amax'] / 2048))):].sum() / d['hist'].sum() * 100:.4f}%")
+    print(f"  sıfır kutusundaki kütle h_0/toplam = {d['hist'][0] / d['hist'].sum():.4f}; "
+          f"h_1/toplam = {d['hist'][1] / d['hist'].sum():.5f}")
+    sifir = [B.ist[a]["hist"][0] / B.ist[a]["hist"].sum() for a in B.ad]
+    print(f"  21 katmanda sıfır kutusu payı: en az {min(sifir):.3f} ({B.ad[int(np.argmin(sifir))]}), "
+          f"en çok {max(sifir):.3f} ({B.ad[int(np.argmax(sifir))]})")
+
+SONUC = {}
+print(f"{'aktivasyon':22s} " + " ".join(f"{'W8A' + str(b):&gt;16s}" for b in (8, 6, 4)))
+B.agirlik(8, True)
+for sim in (False, True):
+    for y in YONT + (["dinamik"] if not sim else []):
+        satir = []
+        for bit in (8, 6, 4):
+            if y == "dinamik" and bit != 8:
+                satir.append(f"{'-':&gt;16s}")
+                continue
+            aktivasyon_kur(B, y, bit, sim)
+            z = B.calistir()
+            SONUC[(y, sim, bit)] = (dogruluk(z), sqnr(z))
+            satir.append(f"{dogruluk(z):6.2f}% {sqnr(z):6.2f}dB")
+        print(f"{y + (' sim' if sim else ' asim'):22s} " + " ".join(satir))
+for y in ("minmax", "kl", "kl0", "mse"):
+    a8 = SONUC[(y, False, 8)][0]
+    print(f"W8A8 {y:6s} asimetrik doğruluk kaybı {ACC32 - a8:5.2f} puan (eşik 1 puan) {gecti(ACC32 - a8 &lt; 1)}")
+
+# Şekil 1: histogram ve eşikler; KL ve MSE eğrisi
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.2))
+h = d["hist"]
+w = d["amax"] / len(h)
+ax[0].bar(np.arange(len(h)) * w, h, width=w, color="#4c72b0", lw=0)
+ax[0].set_yscale("log")
+renk = {"minmax": "k", "p99.99": "#dd8452", "kl": "#c44e52", "kl0": "#8172b3", "mse": "#55a868"}
+for y, r in renk.items():
+    ax[0].axvline(es[y], color=r, ls="--", lw=1.4, label=f"{y}: {es[y]:.2f}")
+ax[0].set_xlabel("|x| (layer3.0.conv2 girdisi)")
+ax[0].set_ylabel("sayım (log)")
+ax[0].legend()
+ax[0].set_title("Aktivasyon histogramı ve eşikler (A8)")
+nq = 256
+kl = np.array([kl_aday(h, i, nq)[0] for i in range(nq, len(h) + 1)])
+h0 = h.copy()
+h0[0] = h0[1]
+kl0 = np.array([kl_aday(h0, i, nq)[0] for i in range(nq, len(h) + 1)])
+Tx = np.arange(nq, len(h) + 1) * w
+c = (np.arange(len(h)) + 0.5) * w
+ms = []
+for T in Tx:
+    s = T / (nq - 1)
+    ms.append(((c - np.clip(np.round(c / s), 0, nq - 1) * s) ** 2 * h).sum() / h.sum())
+ax[1].plot(Tx, kl, color="#c44e52", label="KL (ham)")
+ax[1].plot(Tx, kl0, color="#8172b3", label="KL (h0 := h1)")
+ax[1].legend(loc="upper center")
+ax[1].set_xlabel("aday eşik T")
+ax[1].set_ylabel("KL", color="#c44e52")
+ax2 = ax[1].twinx()
+ax2.plot(Tx, ms, color="#55a868", label="MSE")
+ax2.set_ylabel("ortalama kare hata", color="#55a868")
+ax2.set_yscale("log")
+ax[1].axvline(es["kl"], color="#c44e52", ls="--", lw=1)
+ax[1].axvline(es["kl0"], color="#8172b3", ls="--", lw=1)
+ax[1].axvline(es["mse"], color="#55a868", ls=":", lw=1)
+ax[1].set_title("Aday eşiğe göre KL ve MSE")
+fig.tight_layout()
+fig.savefig(CIKTI / "0007_histogram_esikler.png", dpi=130)
+plt.close(fig)
+
+# =============================================================== 7. aykırı değerli kalibrasyon
+print("\n=== 7. Kalibrasyon kümesinde tek bozuk kare ===")
+bozuk = (Xtr8[kal_idx[:1]].float() - ORT) / SS                  # /255 unutulmuş ön işleme
+Xkal_b = torch.cat([Xkal, bozuk])
+print(f"bozuk karenin girdi aralığı [{bozuk.min().item():.1f}, {bozuk.max().item():.1f}], "
+      f"normal kalibrasyon [{Xkal.min().item():.2f}, {Xkal.max().item():.2f}]")
+B2 = Benzetim(copy.deepcopy(katli))
+B2.kalibre(Xkal_b)
+B2.agirlik(8, True)
+print(f"{'yöntem':10s} {'temiz A8':&gt;9s} {'bozuk A8':&gt;9s} {'temiz A6':&gt;9s} {'bozuk A6':&gt;9s}  {ornek} eşik temiz -&gt; bozuk")
+for y in ("minmax", "p99.99", "p99.999", "kl", "kl0", "mse"):
+    sat = []
+    for bit in (8, 6):
+        aktivasyon_kur(B2, y, bit)
+        sat.append((SONUC[(y, False, bit)][0], dogruluk(B2.calistir())))
+    print(f"{y:10s} {sat[0][0]:8.2f}% {sat[0][1]:8.2f}% {sat[1][0]:8.2f}% {sat[1][1]:8.2f}%  "
+          f"{esik(B.ist[ornek], y, 8):.3f} -&gt; {esik(B2.ist[ornek], y, 8):.3f}")
+del B2
+
+# =============================================================== 8. kalibrasyon kümesi
+print("\n=== 8. Kalibrasyon kümesi: boyut, temsil gücü, video kareleri ===")
+
+
+def kume_dene(Xc, yontemler=("minmax", "p99.99", "kl0"), bitler=(8, 4)):
+    Bk = Benzetim(copy.deepcopy(katli))
+    Bk.kalibre(Xc)
+    Bk.agirlik(8, True)
+    r = {}
+    for y in yontemler:
+        for bit in bitler:
+            aktivasyon_kur(Bk, y, bit)
+            r[(y, bit)] = dogruluk(Bk.calistir())
+    return r
+
+
+boyut_sonuc = {}
+print(f"{'boyut':&gt;6s} " + " ".join(f"{y + ' A' + str(b):&gt;14s}" for y in ("minmax", "p99.99", "kl0") for b in (8, 4))
+      + "   (3 tohum: ortalama ± std)")
+for n in (8, 32, 128, 512, 2048):
+    tum = []
+    for tohum in range(3):
+        gg = torch.Generator(device="cpu").manual_seed(100 + tohum)
+        ix = torch.randperm(len(Xtr8), generator=gg)[:n].to(CIHAZ)
+        tum.append(kume_dene(norm(Xtr8[ix])))
+    anah = [(y, b) for y in ("minmax", "p99.99", "kl0") for b in (8, 4)]
+    boyut_sonuc[n] = {k: (np.mean([t[k] for t in tum]), np.std([t[k] for t in tum])) for k in anah}
+    print(f"{n:6d} " + " ".join(f"{boyut_sonuc[n][k][0]:7.2f}±{boyut_sonuc[n][k][1]:4.2f}" for k in anah))
+
+# temsil gücü: tek sınıf ve video benzetimi
+sinif0 = torch.nonzero(Ytr == 0).flatten()[:256]               # yalnız "uçak"
+gv = torch.Generator(device=CIHAZ).manual_seed(7)
+taban = torch.randperm(len(Xtr8), device=CIHAZ, generator=gv)[:64]   # 64 sahne (klip)
+kareler = []
+for t in range(64):                                             # klip başına 64 kare: kayma + parlaklık
+    xs = torch.roll(Xtr8[taban].float(), shifts=(t // 16, t // 8), dims=(2, 3))
+    kareler.append((xs * (0.9 + 0.2 * np.sin(2 * np.pi * t / 64))).clamp(0, 255))
+video = torch.stack(kareler, 1).reshape(-1, 3, 32, 32)          # sıra: klip 0 kare 0..63, klip 1 ...
+vnorm = lambda v: (v / 255 - ORT) / SS                          # noqa: E731
+secim = {
+    "rastgele 256 (eğitim)": norm(Xtr8[kal_idx[:256]]),
+    "tek sınıf 256 (uçak)": norm(Xtr8[sinif0]),
+    "video ardışık 256 kare": vnorm(video[:256]),
+    "video adımlı 256 kare": vnorm(video[::16]),
+}
+print(f"{'kalibrasyon kümesi':26s} {'sahne':&gt;5s} " + " ".join(f"{y + ' A' + str(b):&gt;11s}" for y in ("minmax", "kl0") for b in (8, 4)))
+for ad, Xc in secim.items():
+    sahne = {"rastgele 256 (eğitim)": 256, "tek sınıf 256 (uçak)": 256,
+             "video ardışık 256 kare": 4, "video adımlı 256 kare": 64}[ad]
+    r = kume_dene(Xc, ("minmax", "kl0"))
+    print(f"{ad:26s} {sahne:5d} " + " ".join(f"{r[(y, b)]:10.2f}%" for y in ("minmax", "kl0") for b in (8, 4)))
+
+# =============================================================== 9. duyarlılık
+print("\n=== 9. Katman başına duyarlılık (yalnız o katman nicemli, kl0, asimetrik) ===")
+duy = []
+for a in B.ad:
+    B.fp16 = set()
+    sat = [a]
+    for bit in (8, 4):
+        B.agirlik(bit, True, katmanlar={a})
+        aktivasyon_kur(B, "kl0", bit, katmanlar={a})
+        z = B.calistir()
+        sat += [dogruluk(z), sqnr(z)]
+    duy.append(sat)
+print(f"{'katman':24s} {'W8A8 doğr.':&gt;10s} {'SQNR':&gt;7s} {'W4A4 doğr.':&gt;10s} {'SQNR':&gt;7s}")
+for a, d8, s8, d4, s4 in duy:
+    print(f"{a:24s} {d8:9.2f}% {s8:7.2f} {d4:9.2f}% {s4:7.2f}")
+sira = sorted(duy, key=lambda r: r[4])                          # W4A4 SQNR'ı en düşük = en hassas
+print("en hassas 5 katman (W4A4 logit SQNR'a göre): " + ", ".join(r[0] for r in sira[:5]))
+
+print("\nKısmi nicemleme: bütün model W4A4 (kanal başına ağırlık, kl0), en hassas k katman FP16")
+kismi = []
+for k in range(0, 8):
+    B.fp16 = {r[0] for r in sira[:k]}
+    B.agirlik(4, True)
+    aktivasyon_kur(B, "kl0", 4)
+    z = B.calistir()
+    kismi.append((k, dogruluk(z), sqnr(z)))
+    print(f"  k={k} FP16 katman: {', '.join(r[0] for r in sira[:k]) or '-':60s} doğruluk {dogruluk(z):6.2f}%  SQNR {sqnr(z):6.2f} dB")
+B.fp16 = set()
+
+fig, ax = plt.subplots(1, 2, figsize=(13, 4.4), gridspec_kw={"width_ratios": [2.2, 1]})
+xs = np.arange(len(duy))
+ax[0].bar(xs - 0.2, [r[2] for r in duy], 0.4, label="W8A8", color="#4c72b0")
+ax[0].bar(xs + 0.2, [r[4] for r in duy], 0.4, label="W4A4", color="#c44e52")
+ax[0].set_xticks(xs, [r[0].replace("layer", "L").replace(".downsample.0", ".ds") for r in duy], rotation=70, fontsize=8)
+ax[0].set_ylabel("logit SQNR (dB), yalnız bu katman nicemli")
+ax[0].legend()
+ax[0].set_title("Katman başına duyarlılık (düşük SQNR = hassas)")
+ax[1].plot([k for k, _, _ in kismi], [a for _, a, _ in kismi], "o-", color="#c44e52", label="W4A4 + k katman FP16")
+ax[1].axhline(ACC32, color="k", ls="--", lw=1, label=f"FP32 {ACC32:.2f}%")
+ax[1].set_xlabel("FP16'da bırakılan en hassas katman sayısı k")
+ax[1].set_ylabel("test doğruluğu (%)")
+ax[1].legend()
+ax[1].set_title("Kısmi nicemleme")
+fig.tight_layout()
+fig.savefig(CIKTI / "0007_duyarlilik.png", dpi=130)
+plt.close(fig)
+
+# =============================================================== 10. PT2E
+print("\n=== 10. PT2E akışı (torch.export + torchao.quantization.pt2e) ===")
+import logging  # noqa: E402
+logging.disable(logging.WARNING)                                # torchao içe aktarımındaki uyarı satırlarını sustur
+import torchao  # noqa: E402
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e  # noqa: E402
+from torchao.quantization.pt2e.quantizer.x86_inductor_quantizer import (  # noqa: E402
+    X86InductorQuantizer, get_default_x86_inductor_quantization_config)
+from torchao.quantization.pt2e import MinMaxObserver  # noqa: E402
+from torchao.quantization.pt2e.quantizer import QuantizationSpec  # noqa: E402
+
+print(f"torchao {torchao.__version__}; torch.ao.quantization.quantize_pt2e var mı: "
+      f"{hasattr(torch.ao.quantization, 'quantize_pt2e')}")
+n_pt = 2000                                                     # CPU'da değerlendirme: ilk 2000 test görüntüsü
+Xte_c, Yte_c = Xte[:n_pt].cpu(), Yte[:n_pt].cpu()
+
+
+def blok_ileri(self, x):
+    """BasicBlock.forward ile aynı hesap; tek ReLU modülü yerine iki ayrı modül."""
+    o = self.relu1(self.bn1(self.conv1(x)))
+    o = self.bn2(self.conv2(o))
+    k = x if self.downsample is None else self.downsample(x)
+    return self.relu2(o + k)
+
+
+m_cpu = copy.deepcopy(model).cpu().eval()
+for kat in (m_cpu.layer1, m_cpu.layer2, m_cpu.layer3, m_cpu.layer4):
+    for blok in kat:                                            # X86 nicemleyicisi Conv+Add+ReLU örüntüsünü
+        blok.relu1, blok.relu2 = nn.ReLU(), nn.ReLU()           # modül kaynağına göre arar; paylaşılan ReLU
+        blok.forward = types.MethodType(blok_ileri, blok)       # iki çıkışlı bölüm verir ve hata atar
+with torch.no_grad():
+    Z32_c = m_cpu(Xte_c)
+
+
+def pt2e_calistir(ayar, ad):
+    t0 = time.time()
+    ep = torch.export.export(copy.deepcopy(m_cpu), (Xte_c[:4],),                  # yığın boyutu dinamik
+                             dynamic_shapes=({0: torch.export.Dim("b", min=2, max=4096)},)).module()
+    nq = X86InductorQuantizer().set_global(ayar)
+    hazir = prepare_pt2e(ep, nq)                                # gözlemciler eklenir, BN katlanır
+    with torch.no_grad():
+        for k in range(0, 512, 128):
+            hazir(Xkal[k:k + 128].cpu())                        # kalibrasyon: 512 görüntü
+    son = convert_pt2e(hazir)                                    # gözlemci -&gt; quantize/dequantize düğümü
+    with torch.no_grad():
+        z = torch.cat([son(Xte_c[k:k + 500]) for k in range(0, n_pt, 500)])
+    say = {}
+    for n in son.graph.nodes:
+        if n.op == "call_function":
+            k = str(n.target).split(".")[-2] if "." in str(n.target) else str(n.target)
+            if any(t in k for t in ("quantize", "conv", "linear", "batch_norm", "choose_qparams")):
+                say[k] = say.get(k, 0) + 1
+    print(f"{ad:30s} doğruluk {dogruluk(z, Yte_c):6.2f}% (FP32 {dogruluk(Z32_c, Yte_c):.2f}%), "
+          f"logit SQNR {sqnr(z, Z32_c):6.2f} dB, süre {time.time() - t0:5.1f} s")
+    print(f"{'':30s} düğümler: {dict(sorted(say.items()))}")
+    return son
+
+
+pt2e_calistir(get_default_x86_inductor_quantization_config(), "statik (HistogramObserver)")
+var = get_default_x86_inductor_quantization_config()
+mm = QuantizationSpec(dtype=torch.uint8, quant_min=0, quant_max=255, qscheme=torch.per_tensor_affine,
+                      is_dynamic=False, observer_or_fake_quant_ctr=MinMaxObserver.with_args(eps=2 ** -12))
+var_mm = type(var)(mm, mm, var.weight, var.bias, var.is_qat)
+pt2e_calistir(var_mm, "statik (MinMaxObserver)")
+pt2e_calistir(get_default_x86_inductor_quantization_config(is_dynamic=True), "dinamik (PlaceholderObserver)")
+# Bizim benzetimimizin aynı 2000 görüntüdeki karşılığı
+B.agirlik(8, True)
+for y in ("minmax", "mse", "kl0"):
+    aktivasyon_kur(B, y, 8)
+    zb = B.calistir(Xte[:n_pt])
+    print(f"{'bizim benzetim W8A8 ' + y:30s} doğruluk {dogruluk(zb, Yte[:n_pt]):6.2f}%, "
+          f"logit SQNR {sqnr(zb, Z32[:n_pt]):6.2f} dB")
+print(f"\ntepe GPU belleği: {torch.cuda.max_memory_allocated() / 2 ** 20:.0f} MiB")</code></pre>
+  <p>Eğitim çalıştırmasının (<code>--egit</code>) eğitim satırları:</p>
+<pre class="cikti">  epoch  5 kayıp=0.5322 test doğruluğu=77.26% süre=26 s
+  epoch 10 kayıp=0.3000 test doğruluğu=87.34% süre=49 s
+  epoch 15 kayıp=0.1149 test doğruluğu=91.11% süre=72 s
+FP32 test doğruluğu: 91.11%  (10 000 görüntü; standart hata ~0.28 puan)</pre>
+  <p>Ağırlık dosyasını yükleyen son çalıştırmanın tam çıktısı:</p>
+<pre class="cikti">=== 1. Elle örnekler ===
+1a T=14.0 s=2.0000 q=[0, 0, 0, 1, 1, 1, 2, 7] x^=[0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 4.0, 14.0]
+     iç değer hata^2 toplamı=2.7400 ort=0.391429 aykırı hata^2=0.0000 tüm ort=0.3425 iç değerin kullandığı düzey=3
+1a T= 7.0 s=1.0000 q=[0, 1, 1, 1, 2, 3, 3, 7] x^=[0.0, 1.0, 1.0, 1.0, 2.0, 3.0, 3.0, 7.0]
+     iç değer hata^2 toplamı=0.5400 ort=0.077143 aykırı hata^2=49.0000 tüm ort=6.1925 iç değerin kullandığı düzey=4
+1a T= 3.5 s=0.5000 q=[0, 1, 2, 3, 4, 5, 6, 7] x^=[0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+     iç değer hata^2 toplamı=0.0900 ort=0.012857 aykırı hata^2=110.2500 tüm ort=13.7925 iç değerin kullandığı düzey=7
+1a s^2/12: T=14 -&gt; 0.3333, T=3.5 -&gt; 0.020833
+1b W'=[[1.2, -4.0], [0.036, -0.12]] b'=[-0.7000000000000001, 0.0] BN çıktısı=[-1.5, -0.024] katlanmış=[-1.5, -0.024] fark=0.0e+00 GEÇTİ
+1c tensör başına s=[0.0314961, 0.0314961] kanal-2 q=[1, -4] x^=[0.0314961, -0.1259843] göreli hata=[-0.1251, 0.0499]
+1c kanal başına  s=[0.0314961, 0.0009449] kanal-2 q=[38, -127] x^=[0.0359055, -0.12] göreli hata=[-0.0026, -0.0]
+1d i=2 P=[8, 14] Q=[8.0, 6.0] KL=0.08720
+1d i=3 P=[8, 6, 8] Q=[8.0, 5.0, 5.0] KL=0.01996
+1d i=4 P=[8, 6, 4, 4] Q=[7.0, 7.0, 3.0, 3.0] KL=0.01582
+1d i=5 P=[8, 6, 4, 2, 2] Q=[7.0, 7.0, 2.3333, 2.3333, 2.3333] KL=0.02997
+1d i=6 P=[8, 6, 4, 2, 1, 1] Q=[6.0, 6.0, 6.0, 1.0, 1.0, 1.0] KL=0.04738
+1d i=7 P=[8, 6, 4, 2, 1, 0, 1] Q=[6.0, 6.0, 6.0, 1.0, 1.0, 0.0, 1.0] KL=0.04738
+1d i=8 P=[8, 6, 4, 2, 1, 0, 0, 1] Q=[5.0, 5.0, 5.0, 5.0, 1.0, 0.0, 0.0, 1.0] KL=0.09676
+1d en iyi i = 4 -&gt; eşik = 4 kutu genişliği
+1e asimetrik s=6/255=0.02353  simetrik s=6/127=0.04724  varyans oranı=4.032
+
+=== 2. Veri ve model ===
+torch 2.15.0+cu132, torchvision 0.29.2+cu132, GPU NVIDIA GeForce RTX 5070 Ti
+eğitim (50000, 3, 32, 32)  test (10000, 3, 32, 32)
+ağırlık yüklendi: 0007_resnet18_cifar10.pt
+FP32 test doğruluğu: 91.11%  (10 000 görüntü; standart hata ~0.28 puan)
+
+=== 3. BatchNorm katlama ===
+layer2.0.conv1: bizim ve fuse_conv_bn_eval farkı W 7.5e-09, b 2.4e-07 (eşik 1e-6) GEÇTİ
+katlanmış model: BN sayısı 20 -&gt; 0, logit en büyük farkı 4.77e-05 (eşik 1e-3) GEÇTİ, doğruluk 91.11%
+katlanmış ağırlıkta kanal absmax oranı (en büyük / en küçük), en yüksek 3: conv1 13.1, layer1.0.conv1 3.2, layer3.0.downsample.0 2.9
+layer1.0.conv1 kanal absmax oranı: katlamadan önce 1.9, sonra 3.2
+
+=== 4. Nicemleme benzetimi ve yalnız ağırlık nicemleme ===
+fq_agirlik - fake_quantize_per_channel_affine en büyük fark 0.0e+00; fq_aktivasyon - fake_quantize_per_tensor_affine 0.0e+00 (eşik: s'nin %1'i) GEÇTİ
+nicemlenen katman sayısı: 21 (evrişim + fc); ilk: conv1, son: fc
+yalnız ağırlık            doğruluk  logit SQNR (dB)
+W8 tensör başına           91.05%           38.88
+W8 kanal başına            91.09%           44.74
+W4 tensör başına           89.10%           13.97
+W4 kanal başına            90.60%           19.27
+
+=== 5. Füzyon: nicemleyiciyi ReLU'dan önce mi sonra mı koymalı? ===
+ReLU öncesi (işaretli)   aralık [ -9.197,  9.753] s=0.07432  ReLU sonrası SQNR= 33.20 dB
+ReLU sonrası (füzyon)    aralık [  0.000,  9.753] s=0.03825  ReLU sonrası SQNR= 38.97 dB
+
+=== 6. Kalibrasyon yöntemleri (512 eğitim görüntüsü) ===
+histogram toplama: 0.21 s; 2048 kutu, |x| üzerinde
+layer3.0.conv2 girdisi: amax=8.374, eşikler: minmax=8.374, p99.9=3.741, p99.99=4.923, p99.999=6.051, kl=2.089, kl0=7.262, mse=6.256  (süre 0.22 s)
+  kl: ölçek oranı min-max / kl = 4.01; eşik kutusu i = 511; eşiğin dışında kalan değer oranı = 2.3346%
+  kl0: ölçek oranı min-max / kl0 = 1.15; eşik kutusu i = 1776; eşiğin dışında kalan değer oranı = 0.0001%
+  sıfır kutusundaki kütle h_0/toplam = 0.5262; h_1/toplam = 0.00172
+  21 katmanda sıfır kutusu payı: en az 0.002 (conv1), en çok 0.557 (layer4.1.conv1)
+aktivasyon                         W8A8             W8A6             W8A4
+minmax asim             91.07%  40.40dB  91.05%  28.71dB  88.66%  14.38dB
+p99.9 asim              90.98%  22.49dB  91.03%  21.79dB  89.45%  15.03dB
+p99.99 asim             91.09%  33.24dB  91.11%  28.58dB  89.44%  15.83dB
+p99.999 asim            91.11%  39.84dB  91.13%  29.65dB  89.34%  15.51dB
+kl asim                 87.68%   9.35dB  41.51%   1.63dB  10.73%  -0.19dB
+kl0 asim                91.13%  40.68dB  91.09%  29.71dB  89.70%  15.94dB
+mse asim                91.07%  40.03dB  91.12%  28.56dB  89.45%  15.06dB
+dinamik asim            91.07%  41.69dB                -                -
+minmax sim              91.05%  37.00dB  91.16%  24.68dB  83.83%   9.63dB
+p99.9 sim               90.99%  22.46dB  90.92%  21.55dB  88.11%  13.39dB
+p99.99 sim              91.09%  32.85dB  91.06%  26.90dB  87.93%  12.79dB
+p99.999 sim             91.16%  37.93dB  90.91%  26.82dB  86.87%  11.60dB
+kl sim                  35.83%   1.10dB  29.04%   1.01dB  10.00%  -0.17dB
+kl0 sim                 91.11%  38.11dB  91.01%  27.22dB  88.22%  13.60dB
+mse sim                 91.08%  36.58dB  91.04%  24.82dB  88.19%  11.82dB
+W8A8 minmax asimetrik doğruluk kaybı  0.04 puan (eşik 1 puan) GEÇTİ
+W8A8 kl     asimetrik doğruluk kaybı  3.43 puan (eşik 1 puan) KALDI
+W8A8 kl0    asimetrik doğruluk kaybı -0.02 puan (eşik 1 puan) GEÇTİ
+W8A8 mse    asimetrik doğruluk kaybı  0.04 puan (eşik 1 puan) GEÇTİ
+
+=== 7. Kalibrasyon kümesinde tek bozuk kare ===
+bozuk karenin girdi aralığı [6.2, 1045.2], normal kalibrasyon [-1.99, 2.13]
+yöntem      temiz A8  bozuk A8  temiz A6  bozuk A6  layer3.0.conv2 eşik temiz -&gt; bozuk
+minmax        91.07%    10.71%    91.05%    10.00%  8.374 -&gt; 491.010
+p99.99        91.09%    13.54%    91.11%    10.00%  4.923 -&gt; 165.189
+p99.999       91.11%    12.68%    91.13%    10.00%  6.051 -&gt; 330.617
+kl            87.68%    76.40%    41.51%    75.31%  2.089 -&gt; 122.513
+kl0           91.13%    76.40%    91.09%    75.31%  7.262 -&gt; 122.513
+mse           91.07%    11.62%    91.12%    10.00%  6.256 -&gt; 358.668
+
+=== 8. Kalibrasyon kümesi: boyut, temsil gücü, video kareleri ===
+ boyut      minmax A8      minmax A4      p99.99 A8      p99.99 A4         kl0 A8         kl0 A4   (3 tohum: ortalama ± std)
+     8   91.12±0.02   89.22±0.06   91.07±0.02   89.60±0.06   91.07±0.07   89.67±0.07
+    32   91.13±0.01   88.88±0.17   91.09±0.02   89.34±0.36   91.12±0.02   89.59±0.07
+   128   91.11±0.02   88.84±0.25   91.10±0.02   89.51±0.15   91.13±0.03   89.48±0.10
+   512   91.12±0.03   88.28±0.22   91.08±0.01   89.48±0.01   91.12±0.01   89.49±0.08
+  2048   91.12±0.02   87.95±0.02   91.08±0.02   89.43±0.04   91.13±0.03   89.55±0.15
+kalibrasyon kümesi         sahne   minmax A8   minmax A4      kl0 A8      kl0 A4
+rastgele 256 (eğitim)        256      91.17%      88.88%      91.15%      89.49%
+tek sınıf 256 (uçak)         256      91.16%      88.98%      91.16%      89.62%
+video ardışık 256 kare         4      91.16%      88.67%      91.05%      89.38%
+video adımlı 256 kare         64      91.12%      88.22%      91.16%      89.63%
+
+=== 9. Katman başına duyarlılık (yalnız o katman nicemli, kl0, asimetrik) ===
+katman                   W8A8 doğr.    SQNR W4A4 doğr.    SQNR
+conv1                        91.09%   44.30     89.85%   16.52
+layer1.0.conv1               91.08%   54.84     91.09%   30.22
+layer1.0.conv2               91.12%   54.26     91.13%   31.93
+layer1.1.conv1               91.12%   53.16     91.09%   30.22
+layer1.1.conv2               91.09%   56.33     91.10%   31.68
+layer2.0.conv1               91.12%   55.95     91.18%   33.41
+layer2.0.conv2               91.10%   55.35     91.09%   30.79
+layer2.0.downsample.0        91.11%   54.56     91.14%   29.13
+layer2.1.conv1               91.09%   56.63     91.22%   30.40
+layer2.1.conv2               91.13%   57.65     91.19%   32.36
+layer3.0.conv1               91.09%   58.49     91.09%   35.57
+layer3.0.conv2               91.10%   56.54     91.24%   33.39
+layer3.0.downsample.0        91.10%   55.31     91.14%   32.85
+layer3.1.conv1               91.09%   58.10     91.19%   32.10
+layer3.1.conv2               91.08%   58.56     91.13%   35.13
+layer4.0.conv1               91.11%   60.52     91.00%   37.04
+layer4.0.conv2               91.08%   59.36     91.12%   34.72
+layer4.0.downsample.0        91.12%   56.94     91.05%   33.00
+layer4.1.conv1               91.11%   53.86     91.14%   34.74
+layer4.1.conv2               91.10%   61.21     91.07%   38.56
+fc                           91.12%   53.52     91.11%   26.58
+en hassas 5 katman (W4A4 logit SQNR'a göre): conv1, fc, layer2.0.downsample.0, layer1.1.conv1, layer1.0.conv1
+
+Kısmi nicemleme: bütün model W4A4 (kanal başına ağırlık, kl0), en hassas k katman FP16
+  k=0 FP16 katman: -                                                            doğruluk  88.98%  SQNR  14.26 dB
+  k=1 FP16 katman: conv1                                                        doğruluk  90.42%  SQNR  19.20 dB
+  k=2 FP16 katman: conv1, fc                                                    doğruluk  90.57%  SQNR  20.31 dB
+  k=3 FP16 katman: conv1, fc, layer2.0.downsample.0                             doğruluk  90.39%  SQNR  20.14 dB
+  k=4 FP16 katman: conv1, fc, layer2.0.downsample.0, layer1.1.conv1             doğruluk  90.52%  SQNR  20.74 dB
+  k=5 FP16 katman: conv1, fc, layer2.0.downsample.0, layer1.1.conv1, layer1.0.conv1 doğruluk  90.41%  SQNR  20.77 dB
+  k=6 FP16 katman: conv1, fc, layer2.0.downsample.0, layer1.1.conv1, layer1.0.conv1, layer2.1.conv1 doğruluk  90.55%  SQNR  21.33 dB
+  k=7 FP16 katman: conv1, fc, layer2.0.downsample.0, layer1.1.conv1, layer1.0.conv1, layer2.1.conv1, layer2.0.conv2 doğruluk  90.70%  SQNR  21.51 dB
+
+=== 10. PT2E akışı (torch.export + torchao.quantization.pt2e) ===
+torchao 0.18.0; torch.ao.quantization.quantize_pt2e var mı: False
+statik (HistogramObserver)     doğruluk  91.45% (FP32 91.45%), logit SQNR  37.46 dB, süre  12.5 s
+                               düğümler: {'conv2d': 20, 'dequantize_per_channel': 21, 'dequantize_per_tensor': 31, 'linear': 1, 'quantize_per_tensor': 23}
+statik (MinMaxObserver)        doğruluk  91.35% (FP32 91.45%), logit SQNR  38.82 dB, süre  10.7 s
+                               düğümler: {'conv2d': 20, 'dequantize_per_channel': 21, 'dequantize_per_tensor': 31, 'linear': 1, 'quantize_per_tensor': 23}
+dinamik (PlaceholderObserver)  doğruluk  91.35% (FP32 91.45%), logit SQNR  39.81 dB, süre  10.1 s
+                               düğümler: {'choose_qparams': 23, 'conv2d': 20, 'dequantize_per_channel': 21, 'dequantize_per_tensor': 23, 'linear': 1, 'quantize_per_tensor': 23}
+bizim benzetim W8A8 minmax     doğruluk  91.30%, logit SQNR  40.51 dB
+bizim benzetim W8A8 mse        doğruluk  91.30%, logit SQNR  40.06 dB
+bizim benzetim W8A8 kl0        doğruluk  91.30%, logit SQNR  40.80 dB
+
+tepe GPU belleği: 3622 MiB</pre>
+  <h3>Çıktıyı oku</h3>
+  <p>Aşağıdaki her sayı yukarıdaki çıktıdan gelir. FP32 başvuru: %91,11 (standart hata 0,28 puan). Yöntemler arasındaki 0,1-0,3 puanlık farklar gürültüdür (Hata 7); bu yüzden logit SQNR'a da bak.</p>
+  <ul>
+    <li><strong>BN katlama (3. bölüm).</strong> 20 BN sıfıra iner; bütün modelde en büyük logit farkı \(4{,}77\times10^{-5}\) (eşik \(10^{-3}\)); torch'un <code>fuse_conv_bn_eval</code>'ından fark: \(W\) için \(7{,}5\times10^{-9}\), \(b\) için \(2{,}4\times10^{-7}\). Katlama <code>layer1.0.conv1</code>'de kanal absmax oranını 1,9'dan 3,2'ye çıkarır; <code>conv1</code>'de katlamadan sonra oran 13,1.</li>
+    <li><strong>Yalnız ağırlık (4. bölüm).</strong> W8: tensör başına %91,05 / 38,88 dB, kanal başına %91,09 / 44,74 dB. W4: tensör başına %89,10 / 13,97 dB, kanal başına %90,60 / 19,27 dB. Kanal başına ölçek 8 bitte 5,9 dB, 4 bitte 5,3 dB kazandırır; 4 bitte doğruluğa da yansır (1,5 puan).</li>
+    <li><strong>Füzyon (5. bölüm).</strong> <code>layer2.0.conv1</code> çıktısını ReLU'dan önce nicemlemek \(s = 0{,}07432\) verir ve ReLU sonrası SQNR 33,20 dB'dir; ReLU'dan sonra \(s = 0{,}03825\) ve 38,97 dB. Adım yaklaşık yarıya, SQNR 5,77 dB (\(10\log_{10}1{,}94^2 = 5{,}77\)) artar; Örnek 4'ün öngördüğü yön.</li>
+    <li><strong>Kalibrasyon (6. bölüm).</strong> 8 bitte yöntemlerin çoğu %91,0-91,1 verir; ham KL %87,68 ile düşer. A6'da ham KL %41,51, A4'te %10,73. Sebep: <code>layer3.0.conv2</code> girdisinin sıfır kutusu payı 0,5262, \(h_1\) payı 0,00172; ham KL eşiği 2,089'a (\(a_{max}/4\); 511. kutu) çeker ve değerlerin %2,3346'sını kırpar. <code>kl0</code> (\(h_0 \leftarrow h_1\)) eşiği 7,262'ye taşır (kırpılan %0,0001) ve %91,13 / %91,09 / %89,70 verir. 21 katmanda sıfır kutusu payı 0,002 (<code>conv1</code>, girdi görüntü) ile 0,557 (<code>layer4.1.conv1</code>) arasında. A4'te sıralama: <code>kl0</code> %89,70, MSE %89,45, p99,99 %89,44, min-max %88,66. Simetrik A4 min-max %83,83: ReLU sonrası simetrik ızgaranın yarısı boş (Örnek 4). Dinamik (görüntü başına min-max) W8A8: %91,07 ve 41,69 dB; en iyi statik SQNR'dan (40,68 dB, <code>kl0</code>) yüksek, ama çalışma anında her görüntüde aralık hesabı gerekir.</li>
+    <li><strong>Bozuk kare (7. bölüm).</strong> 513. kareyle girdi aralığı \([6{,}2;\ 1045{,}2]\) olur. Min-max %10,71, p99,99 %13,54, p99,999 %12,68, MSE %11,62: hepsi şans düzeyi. KL ve <code>kl0</code> %76,40 (eşik 122,513): kırpma büyük hatayı sınırlar ama yetmez. Temiz kümede 8,374 olan min-max eşiği 491,010'a çıkar.</li>
+    <li><strong>Küme boyutu ve temsil (8. bölüm).</strong> A8'de 8 görüntü bile yeter (%91,07-91,13). A4'te min-max boyutla kötüleşir (8 görüntüde %89,22, 2048'de %87,95): daha çok görüntü daha büyük bir en büyük değer getirir. p99,99 ve <code>kl0</code> boyuttan etkilenmez (%89,3-89,7). Tek sınıf (uçak) ve video benzetimi kümeleri bu veride farkı gürültü düzeyinde bıraktı: <code>kl0</code> A4 rastgele %89,49, tek sınıf %89,62, ardışık video %89,38, adımlı video %89,63. Sebep: CIFAR-10'un girdi dağılımı sınıflar ve kayma arasında dar; gece-gündüz gibi gerçek sahne değişimi burada yok. Bu ölçüm "kalibrasyon kümesi önemsiz" demez; yalnız bu veride ölçülen farkın standart hata içinde kaldığını söyler.</li>
+    <li><strong>Duyarlılık (9. bölüm).</strong> Tek katman nicemliyken W8A8 doğruluğu 21 katmanın hepsinde %91,08-91,13; yani 8 bitte hassas katman yok. W4A4'te SQNR'ı en düşük katmanlar: <code>conv1</code> 16,52 dB, <code>fc</code> 26,58 dB, <code>layer2.0.downsample.0</code> 29,13 dB. Bütün model W4A4: %88,98 / 14,26 dB. En hassas katman (<code>conv1</code>) FP16'da kalınca %90,42 / 19,20 dB; \(k = 2\) (<code>fc</code> da) %90,57 / 20,31 dB. Sonraki katmanlar kazancı doyurur: \(k = 7\) %90,70. FP32'ye (%91,11) bu yolla da varılmaz; W4A4'ün kalan farkı yaygın ve küçük hatalardan gelir. Tek katmanın doğruluk farkı gürültü içinde olduğundan sıralama SQNR ile yapıldı.</li>
+    <li><strong>PT2E (10. bölüm).</strong> İlk 2000 test görüntüsünde (CPU) FP32 %91,45. Statik <code>HistogramObserver</code> %91,45 / 37,46 dB; statik <code>MinMaxObserver</code> %91,35 / 38,82 dB; dinamik %91,35 / 39,81 dB. Bizim benzetim aynı 2000 görüntüde %91,30 (min-max, MSE, <code>kl0</code>) ve 40,51 / 40,06 / 40,80 dB. Fark en çok 3 görüntü; gürültü. Grafikte 20 <code>conv2d</code> ve 1 <code>linear</code>; 23 <code>quantize_per_tensor</code> (21 hesap girdisi ve kalan bölüm çıkışları), 21 <code>dequantize_per_channel</code> (ağırlıklar). Dinamik kipte 23 <code>choose_qparams</code> düğümü eklenir: ölçek çalışma anında hesaplanır. Dönüştürme süresi 10-13 s. Tepe GPU belleği 3622 MiB (PT2E kısmı CPU'da).</li>
+  </ul>
+  <p>PT2E'de ikinci bir tuzak: <code>torch.export</code> örnek girdinin yığın boyutunu (4) sabitler; 128'lik kalibrasyon ya da 500'lük değerlendirme yığını <code>AssertionError: Guard failed: x.size()[0] == 4</code> verir. Çözüm: <code>dynamic_shapes</code> ile yığın ekseni <code>Dim("b", min=2, max=4096)</code> (kodda <code>pt2e_calistir</code>).</p>
+<figure>
+<img src="../kod/cikti/0007_histogram_esikler.png" alt="Aktivasyon histogramı ve eşikler; aday eşiğe göre KL ve MSE" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Sol: <code>layer3.0.conv2</code> girdisinin \(|x|\) histogramı (log ölçek) ve eşikler. Sağ: aday eşiğe göre KL (ham ve \(h_0 \leftarrow h_1\)) ve MSE. Ham KL eğrisinin en küçük değeri küçük \(T\)'dedir; düzeltilmiş eğri eşiği sağa taşır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0007_duyarlilik.png" alt="Katman başına duyarlılık ve kısmi nicemleme" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Sol: her katman tek başına nicemliyken logit SQNR (düşük = hassas). Sağ: W4A4 modelde en hassas \(k\) katmanı FP16'da bırakmanın doğruluğu.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Kalibrasyon kümesine farklı ön işlemli veri karıştırmak</span>Belirti: kalibrasyondan sonra doğruluk şans düzeyine (%10) iner; eşikler beklenenden yüzlerce kat büyüktür. Neden: tek bir kare (<code>/255</code> unutulmuş) bütün katmanlarda devasa aktivasyon üretir. Min-max ve MSE doğrudan bu değerlere uyar; yüzdelik de uyar, çünkü tek kare değerlerin %0,2'sidir ve %99,99 eşiği bu karenin içine düşer (kod 7. bölüm: <code>layer3.0.conv2</code> eşiği min-max'ta 8,374'ten 491,010'a çıkar, %99,99'da 4,923'ten 165,189'a çıkar). Düzeltme: kalibrasyon girdisini çıkarımdaki ön işleme fonksiyonunun kendisiyle üret; kalibrasyondan önce girdinin aralığını ve ortalamasını denetle; katman başına eşikleri bir önceki sürümle karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: BN'yi katlamadan nicemlemek ya da katlanmış ağırlığı tensör başına nicemlemek</span>Belirti: benzetimde iyi görünen model çalışma zamanında kötüleşir; ya da W4/W8 tensör başına doğruluk beklenmedik düşer. Neden: çalışma zamanında BN katlanır ve kanal ağırlıkları \(\gamma_c/\sigma_c\) ile yeniden ölçeklenir; nicemlenmesi gereken ağırlık bu ağırlıktır. Katlama, kanallar arası aralık farkını büyütür (kod 3. bölüm: <code>layer1.0.conv1</code>'de kanal absmax oranı katlamadan önce 1,9, sonra 3,2; <code>conv1</code>'de katlamadan sonra 13,1). Düzeltme: önce katla, sonra katlanmış ağırlığı kanal başına nicemle (Wu ve ark. 2020, Tablo 3).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: KL kalibrasyonunu sıfır tepesini düşünmeden kullanmak</span>Belirti: KL ile kalibre edilmiş model min-max'tan çok daha kötüdür; düşük bitte çöker (kod 6. bölüm: ham KL ile W8A8 %87,68, W8A6 %41,51 (kl0: %91,09)). Neden: ReLU çıktısının tam sıfırları ilk kutuda büyük bir tepe yapar; parça genişliği 2'ye çıkınca bu tepe dağılır ve KL sıçrar; algoritma eşiği \(a_{max}/4\)'ün altında tutar (Bölüm 6). Düzeltme: \(h_0 \leftarrow h_1\) (kodda <code>kl0</code>) ya da sıfırları histogramdan çıkar. Her kalibrasyon yönteminin sonucunu min-max ile karşılaştır; Wu ve ark. (2020, §6) da birden çok yöntemi denemeyi önerir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Kalibrasyonu ardışık video karelerinden ya da tek sahneden yapmak</span>Belirti: kalibrasyon kümesinde iyi, sahada kötü sonuç; eşikler sahne değişince yetersiz kalır. Neden: ardışık kareler neredeyse aynıdır; 256 kare birkaç bağımsız görüntü kadar bilgi taşır (Bölüm 11, Örnek 5). Kod 8. bölümde bu veride fark ölçülemedi: <code>kl0</code> A4 doğruluğu ardışık 256 karede %89,38, adımlı 256 karede %89,63; min-max A4 %88,67 ve %88,22. Farklar standart hatanın (0,28 puan) içinde. Sebep: CIFAR-10 girdi dağılımı dar ve benzetilen "video" yalnız kayma ve parlaklık değiştirir. Gerçek video sahne, ışık ve kamera çeşitliliği taşır; riski bu ölçüm yok saymaz, yalnız bu veride görünmediğini söyler. Düzeltme: zamanda seyrek ve eşit aralıklı kare al; her sahneyi, kamerayı, ışık koşulunu kapsa.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Benzetimdeki nicemleme noktasını çalışma zamanından farklı koymak</span>Belirti: benzetim doğruluğu ile motorun doğruluğu tutmaz. Neden: çalışma zamanı Conv+BN+ReLU'yu kaynaştırır ve ReLU'dan sonra nicemler; benzetim ReLU'dan önce Q/DQ koyarsa negatif yarıya düzey harcar (kod 5. bölüm: aynı katmanda adım 0,07432 yerine 0,03825, SQNR 33,20 dB yerine 38,97 dB). Düzeltme: Q/DQ'yu hedef çalışma zamanının füzyon kurallarına göre yerleştir (Nagel ve ark. 2021, §2.3.2). Yan tuzak: torchvision ResNet bloğundaki ReLU yerinde (inplace) çalışır; kanca ile yakalanan tensör <code>clone()</code> edilmezse ReLU sonrası değeri görürsün.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: PT2E'de paylaşılan ReLU modülü</span>Belirti: <code>prepare_pt2e</code>, <code>X86InductorQuantizer</code> ile <code>ValueError: Input partition has more than one output node</code> atar. Neden: torchvision <code>BasicBlock</code> aynı <code>self.relu</code> modülünü iki kez çağırır. Nicemleyici Conv+Add+ReLU örüntüsünü kaynak modüle göre bölümlere ayırır; aynı modülden gelen iki ReLU düğümü tek bölüm olur ve bölümün iki çıkışı olur. Düzeltme: her ReLU için ayrı modül (kodda <code>blok_ileri</code>). İkinci tuzak: PyTorch 2.15'te <code>torch.ao.quantization.quantize_pt2e</code> yoktur; içe aktarma <code>torchao.quantization.pt2e</code>'den yapılır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Gürültü içindeki doğruluk farkını yorumlamak</span>Belirti: "p99,999 min-max'tan 0,04 puan iyi" gibi sonuçlar çıkarılır. Neden: 10 000 görüntüde doğruluğun standart hatası yaklaşık 0,28 puandır; 8 bitte yöntemler arasındaki fark bunun altında kalır. Düzeltme: logit SQNR gibi sürekli bir ölçü kullan; düşük bitte (A4) farkları büyüt; birkaç tohumla tekrarla ve standart sapmayı yaz.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Bir ReLU çıktısının değerlerinin %99,99'u \([0, 2]\) aralığında; en büyük değer 40. Asimetrik 8 bit (\(z = 0\)) min-max ile nicemlenirse \([0, 2]\) aralığındaki değerler yaklaşık kaç düzey kullanır?</p>
+    <button>6</button>
+    <button>13</button>
+    <button>128</button>
+    <button>256</button>
+    <p class="aciklama">Doğru: \(s = 40/255 = 0{,}157\); \([0, 2]\) aralığı \(2/0{,}157 = 2\cdot255/40 = 12{,}75\), yani yaklaşık 13 düzey kaplar (Bölüm 4: \(aL/M\)). 8 bit fiilen 3,7 bite iner. 6, \(L = 127\) (simetrik ızgara) ile bulunurdu; 128 ve 256 aykırı değeri yok sayar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Sapmasız bir evrişim kanalının ardından BN geliyor: \(\gamma = 3\), \(\beta = 1\), \(\mu = 2\), \(\sigma = \sqrt{\mathrm{var} + \epsilon} = 0{,}5\). Katlanmış ağırlık ve sapma nedir?</p>
+    <button>\(W' = 1{,}5\,W\), \(b' = -5\)</button>
+    <button>\(W' = 6\,W\), \(b' = 1\)</button>
+    <button>\(W' = 6\,W\), \(b' = -11\)</button>
+    <button>\(W' = 6\,W\), \(b' = 13\)</button>
+    <p class="aciklama">Doğru: \(W' = \gamma W/\sigma = 6W\); \(b' = \beta + \gamma(b - \mu)/\sigma = 1 + 3\cdot(0 - 2)/0{,}5 = 1 - 12 = -11\). \(b' = 1\) yalnız \(\beta\)'yı alır, \(\mu\)'yü unutur. \(b' = 13\) \(\mu\)'nün işaretini ters alır. \(1{,}5W\), \(\sigma\) ile bölmek yerine çarpmaktır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. KL kalibrasyonunda aday eşiğin dışında kalan histogram kütlesi \(P\)'nin son kutusuna eklenir. Neden?</p>
+    <button>Kırpma, eşiğin üstündeki her değeri eşiğe taşır; nicemleyicinin gördüğü dağılım budur</button>
+    <button>\(P\)'nin toplamını 1 yapmak için</button>
+    <button>KL'nin sonsuz olmasını önlemek için</button>
+    <button>Son kutu en çok değeri içerdiği için</button>
+    <p class="aciklama">Doğru: nicemleyici \(T\)'den büyük her değeri \(T\)'ye kırpar. Başvuru dağılımı \(P\) bu kırpılmış değişkenin dağılımıdır; kırpma ne kadar çoksa son kutuda o kadar büyük bir tepe olur ve \(Q\) bu tepeyi taşımaz. Normalleştirme ayrı bir adımdır. Sonsuzluk \(q_j = 0\), \(p_j > 0\) olunca çıkar ve bu ekleme onu önlemez, hatta doğurabilir (Bölüm 6, adım 7).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Statik ve dinamik nicemleme için hangisi doğrudur?</p>
+    <button>Dinamik nicemleme kalibrasyon kümesi ister</button>
+    <button>Statik nicemlemede ölçek her girdi için yeniden hesaplanır</button>
+    <button>Dinamik nicemleme aktivasyonu kırpar; bu yüzden statik min-max'tan her zaman kötüdür</button>
+    <button>Statik nicemlemede yeniden nicemleme çarpanı önceden bilinir; Conv+ReLU+nicemleme tek çekirdekte kaynaşabilir</button>
+    <p class="aciklama">Doğru: statikte \((s, z)\) sabittir; \(M = s_1 s_2/s_3\) derlemede hesaplanır (Bölüm 3). Dinamik nicemleme kalibrasyon istemez, ölçeği her girdinin kendi min-max'ından çalışma anında hesaplar ve hiç kırpmaz. Bu derste dinamik W8A8 statik min-max'la aynı doğruluğu verdi (91,07%) ve daha yüksek logit SQNR'ı (41,69 dB) verdi.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Bir videonun ardışık karelerinin korelasyonu \(\rho = 0{,}8\). 90 ardışık kare kaç bağımsız kareye denktir (AR(1) varsayımı)?</p>
+    <button>5</button>
+    <button>10</button>
+    <button>18</button>
+    <button>72</button>
+    <p class="aciklama">Doğru: \(n_{etkin} = n(1-\rho)/(1+\rho) = 90\cdot0{,}2/1{,}8 = 10\) (Bölüm 11). 72, \(n(1 - \rho)\) yerine \(n\rho\) almaktır; 18, \(n(1-\rho)\)'dur ve paydadaki \(1 + \rho\)'yu unutur.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>KL algoritmasını elle yürüt.</strong> Histogram \(h = (10, 6, 3, 1, 0, 1, 0, 1)\), \(w = 1\), \(n_q = 2\). \(i = 3\) için \(P\), \(Q\) ve \(D_3\)'ü hesapla. Sonra koddaki <code>kl_aday</code> fonksiyonuyla \(i = 2, \dots, 8\)'i yürüt ve en iyi eşiği bul.
+      <details><summary>Cevap</summary>
+      <p>\(i = 3\): dış kütle \(1 + 0 + 1 + 0 + 1 = 3\); \(P = (10, 6, 3 + 3) = (10, 6, 6)\), toplam 22. \(m = \lfloor 3/2 \rfloor = 1\); parça indisleri \(\min(j, 1)\): \(\{0\}\) ve \(\{1, 2\}\) (kalan kutu son parçaya). \(S = (10;\ 6 + 3) = (10;\ 9)\); \(Q = (10;\ 4{,}5;\ 4{,}5)\), toplam 19. \(p = (0{,}4545;\ 0{,}2727;\ 0{,}2727)\), \(q = (0{,}5263;\ 0{,}2368;\ 0{,}2368)\). \(D_3 = 0{,}4545\ln(0{,}8636) + 2\cdot0{,}2727\ln(1{,}1515) = -0{,}06663 + 0{,}07694 = 0{,}01031\). Bütün adaylar: \(D_2 = 0{,}0596\), \(D_3 = 0{,}0103\), \(D_4 = 0{,}0382\), \(D_5 = 0{,}0620\), \(D_6 = 0{,}1075\), \(D_7 = 0{,}0998\), \(D_8 = 0{,}2220\). En iyi \(i^* = 3\), \(T = 3\). Bu histogramın kuyruğu Örnek 3'tekinden ağır değil ama tepesi daha sivri; iki düzey için daha dar bir aralık seçildi.</p></details></li>
+    <li><strong>Aykırı değer ne zaman aykırıdır?</strong> Örnek 1'deki 3 bitlik ızgarayı kullan. \([0, 3{,}1]\) aralığında düzgün dağılmış \(N\) iç değer ve 14'te tek bir aykırı değer olsun. \(T = 14\) ve \(T = 3{,}5\) için toplam kare hatayı \(N\)'nin fonksiyonu olarak yaz (iç değerlerde \(s^2/12\) yaklaşımını kullan). Hangi \(N\)'den sonra kırpmak daha iyidir? NumPy ile \(N = 100\) ve \(N = 1000\) için doğrula.
+      <details><summary>Cevap</summary>
+      <p>\(T = 14\): \(s = 2\), iç değer başına \(4/12 = 0{,}333\); aykırı değer tam gösterilir (14 ızgarada). Toplam \(E_{14} \approx 0{,}333N\). \(T = 3{,}5\): \(s = 0{,}5\), iç değer başına \(0{,}25/12 = 0{,}0208\); aykırı değer \((14 - 3{,}5)^2 = 110{,}25\). \(E_{3,5} \approx 0{,}0208N + 110{,}25\). Eşitlik: \(N(0{,}333 - 0{,}0208) = 110{,}25 \Rightarrow N \approx 353\). \(N > 353\) iç değer için kırpmak toplam MSE'yi de azaltır. Yani aykırı değerin oranı yaklaşık \(1/354 = \%0{,}28\)'in altına inince MSE ölçütü bile kırpmayı seçer. NumPy denetimi: <code>x = np.r_[rng.uniform(0, 3.1, N), 14.0]</code>; <code>nicemle_asim(x, 0, T, 3)</code> ile iki \(T\) için <code>((x - xh)**2).sum()</code>. Bu makinede üç tohumla (0, 1, 2): \(N = 100\)'de toplam kare hata \(T = 14\) için 32-37, \(T = 3{,}5\) için 112; \(N = 353\)'te 122-126 ve 117-118; \(N = 1000\)'de 346-373 ve 130-131. Yani \(N = 100\)'de min-max, \(N = 1000\)'de kırpma kazanır; kesişim 353'ün biraz altındadır. Fark \(s^2/12\) yaklaşımından gelir: \(s = 2\) adımı \([0, 3{,}1]\) aralığında yalnız bir buçuk adım kaplar ve hata düzgün dağılmaz.</p></details></li>
+    <li><strong>Tam bağlı katman + BatchNorm1d katlama.</strong> \(y = Wx + b\), \(W \in \mathbb{R}^{2\times3}\), ardından BatchNorm1d. \(W = \begin{pmatrix}1 & 0 & -1\\ 2 & 1 & 0\end{pmatrix}\), \(b = (0;\ 1)\), \(\gamma = (1;\ 0{,}5)\), \(\beta = (0;\ 2)\), \(\mu = (1;\ 0)\), \(\mathrm{var} + \epsilon = (4;\ 1)\). Katlanmış \(W'\) ve \(b'\)'yi bul; \(x = (1, 1, 1)\) ile iki yoldan aynı çıktıyı aldığını göster. Sonra koddaki <code>bn_katla</code>'yı <code>nn.Linear</code> ve <code>nn.BatchNorm1d</code> için uyarla (ipucu: <code>view(-1, 1, 1, 1)</code> yerine <code>view(-1, 1)</code>).
+      <details><summary>Cevap</summary>
+      <p>\(\sigma = (2;\ 1)\); çarpan \(\gamma/\sigma = (0{,}5;\ 0{,}5)\). \(W' = \begin{pmatrix}0{,}5 & 0 & -0{,}5\\ 1 & 0{,}5 & 0\end{pmatrix}\). \(b'_1 = 0 + 1\cdot(0 - 1)/2 = -0{,}5\); \(b'_2 = 2 + 0{,}5\cdot(1 - 0)/1 = 2{,}5\). Denetim: \(Wx + b = (0;\ 3 + 1) = (0;\ 4)\); BN: \(1\cdot(0 - 1)/2 + 0 = -0{,}5\) ve \(0{,}5\cdot(4 - 0)/1 + 2 = 4\). Katlanmış: \(W'x + b' = (0 - 0{,}5;\ 1{,}5 + 2{,}5) = (-0{,}5;\ 4)\). Aynı. Bu, Wu ve ark. (2020) Ek C denklem (16)'nın sayısal örneğidir. Kodda çarpanı <code>k.view(-1, 1)</code> ile satırlara uygula; sapma formülü değişmez.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Bir kare bütün INT8 modeli bozdu: kalibrasyonun görünmeyen tuzakları." Üç şekil: (1) Şekil 2 gibi aykırı değerle seyrekleşen ızgara; (2) kod 7. bölümdeki tek bozuk karenin min-max, yüzdelik ve MSE doğruluğunu %10'a indirdiği tablo; (3) 0007_histogram_esikler.png'deki sıfır tepeli KL eğrisi ve düzeltmesi.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1806.08342">Krishnamoorthi (2018), "Quantizing deep convolutional networks for efficient inference: A whitepaper"</a> — §2.1 afin nicemleyici, denklem (1)-(3); §2.2 simetrik nicemleyici, denklem (7)-(11); §2.5 nicemleyici parametrelerinin seçimi (TensorRT'nin KL yöntemi); §2.6 tensör ve kanal başına; §3.1.1 yalnız ağırlık; §3.1.2 ağırlık ve aktivasyon, yaklaşık 100 mini-batch; §3.1.3 deneyler, Tablo 2-3 ve gözlemler; BatchNorm alt bölümü, denklem (20)-(21); mimari önerileri (ReLU, ReLU6); hızlandırıcı önerileri (katman başına bit, kanal başına ağırlık); sonuçlar.</li>
+    <li><a href="https://arxiv.org/abs/2004.09602">Wu ve ark. (2020), "Integer Quantization for Deep Learning Inference: Principles and Empirical Evaluation"</a> — §3.4 kalibrasyon (Max, Entropy, Percentile; Şekil 2); §4 PTQ (nicemlenen işlemler); §4.1 Tablo 3 (BN katlama ile tensör ve kanal başına); §4.2 Tablo 5 (aktivasyon kalibrasyonu); §5.1 kısmi nicemleme ve duyarlılık (Şekil 3, Tablo 6); §6 önerilen akış (Şekil 5); Ek A.1 kalibrasyon örnek sayısı; Ek C BN katlama, denklem (14)-(16).</li>
+    <li><a href="https://arxiv.org/abs/2106.08295">Nagel ve ark. (2021), "A White Paper on Neural Network Quantization"</a> — §2.2 denklem (4)-(7), kırpma ve yuvarlama hatası; §2.3.1 BN katlama, denklem (9)-(12); §2.3.2 aktivasyon füzyonu; §2.4.1 simetrik ve asimetrik, denklem (13); §2.4.2 kanal başına; §3.1 aralık seçimi: min-max (14)-(15), MSE (16), çapraz entropi (17), BN tabanlı (18)-(19), Tablo 1-2; §3.5 standart PTQ akışı (Şekil 8, dipnot 4: 500-1000 görüntü); §3.7 hata ayıklama (Şekil 9).</li>
+    <li><a href="https://arxiv.org/abs/1712.05877">Jacob ve ark. (2018), "Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference"</a> — denklem (1): afin eşleme \(r = S(q - Z)\).</li>
+    <li><a href="https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html">ONNX Runtime belgesi: Quantize ONNX models</a> — statik ve dinamik nicemleme (<code>quantize_static</code>, <code>quantize_dynamic</code>) ve kalibrasyon yöntemleri; Ders 0013'te kullanılır.</li>
+    <li><a href="https://docs.nvidia.com/deeplearning/tensorrt/">TensorRT belgesi</a> — INT8 kalibrasyonu ve entropi kalibratörü; Ders 0015'te ayrıntılı.</li>
+    <li><a href="https://docs.pytorch.org/ao/stable/">torchao belgesi</a> — PT2E nicemleme: <code>prepare_pt2e</code>, <code>convert_pt2e</code>, <code>X86InductorQuantizer</code>. Sürüm bu makinede kurulu paketten okunur: torch 2.15.0, torchao 0.18.0.</li>
+    <li>Ders 0006 (<a href="0006-nicemleme-olcek-sifir-noktasi.html">Nicemleme: ölçek ve sıfır noktası</a>), Aşama 3 Ders 0016 (<a href="../../asama-3/lessons/0016-batchnorm.html">BatchNorm</a>), Aşama 1 Ders 0006 (<a href="../../asama-1/lessons/0006-bilgi-kurami-entropi-kl.html">Entropi ve KL sapması</a>).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 07, şu adımı anlamadım". BN katlama türetmesini ve KL algoritmasının \(i = 4\) adayını kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0006-nicemleme-olcek-sifir-noktasi.html">← Nicemleme: ölçek ve sıfır noktası</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0008-qat-duz-gecis-tahmincisi.html">Nicemlemeye duyarlı eğitim ve düz-geçiş tahmincisi →</a>
+</nav>
+
+</main>
+</body>
+</html>

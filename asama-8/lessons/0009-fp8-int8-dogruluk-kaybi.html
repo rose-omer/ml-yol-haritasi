@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 09 — FP16, FP8 ve INT8: doğruluk kaybı</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0008-qat-duz-gecis-tahmincisi.html">← Nicemlemeye duyarlı eğitim ve düz-geçiş tahmincisi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0010-budama-seyreklik.html">Budama ve seyreklik →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 09 / 31</p>
+  <h1>FP16, FP8 ve INT8: doğruluk kaybı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> FP16, BF16, E4M3 ve E5M2 biçimlerinin bit düzeninden en büyük değeri, en küçük normal değeri, altnormal adımı ve göreli yuvarlama sınırını türetirsin; FP8 yuvarlamasını NumPy ile sıfırdan yazıp PyTorch dönüşümüyle 256 desen ve 10<sup>6</sup> değerde karşılaştırırsın; aynı tensörde INT8 ve FP8'in SQNR'ını kuramla öngörür ve aykırı değerde neden ters döndüğünü sayıyla gösterirsin; E4M3'ün ileri geçişte, E5M2'nin gradyanda kullanılma nedenini açıklarsın; tensör başına ve gecikmeli ölçeklemeyi yazar, gecikmeli ölçeklemenin sıçramada nasıl doyduğunu ölçersin; MXFP4 ve NVFP4'ü elle hesaplarsın; FP16'da softmax öncesi taşmayı yeniden üretir ve çözersin; top-1, kosinüs benzerliği ve SQNR'ı birbirine bağlarsın; katman başına hata birikimini ölçer ve tek katman ölçümlerinden öngörürsün; hangi GPU kuşağının hangi biçimi desteklediğini söylersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 3, Ders 0027): FP16 ve BF16'nın bit düzeni nedir? Hangisinin aralığı geniş, hangisinin duyarlığı yüksektir?</summary>
+  <p>FP16: 1 işaret, 5 üs, 10 mantis biti; üs yanlılığı 15; en büyük değer \(65504\). BF16: 1 işaret, 8 üs, 7 mantis biti; FP32 ile aynı üs aralığı (en büyük yaklaşık \(3{,}4\cdot10^{38}\)). FP16 duyarlıdır (göreli yuvarlama sınırı \(2^{-11}\)), BF16 geniştir (\(2^{-8}\)). Karma duyarlıklı eğitimde (Micikevicius ve diğ., 2017) FP32 ana kopya tutulur, kayıp ölçeklenir; çünkü FP16'da gradyan sıfıra düşer. Bu derste aynı sınırın çıkarımdaki yüzü var: taşma.</p></details>
+  <details><summary>Soru 2 (Ders 0006): Simetrik INT8'de ölçek \(s\) nasıl seçilir ve yuvarlama hatasının varyansı nedir?</summary>
+  <p>\(s = a_{max}/127\), \(q = \mathrm{clip}(\mathrm{round}(x/s), -127, 127)\), \(\hat x = s\,q\). Kırpılmayan değerde hata \([-s/2, s/2]\) aralığında düzgün dağılırsa varyans \(s^2/12\)'dir. Hata mutlak olarak sabittir; değer küçüldükçe göreli hata büyür. Bu derste bu davranışı FP8'in göreli hatasıyla karşılaştıracağız.</p></details>
+  <details><summary>Soru 3 (Ders 0007): SQNR neyi ölçer ve max kalibrasyonu neyi seçer?</summary>
+  <p>\(\mathrm{SQNR} = 10\log_{10}(\|x\|^2/\|x-\hat x\|^2)\) dB'dir. Max kalibrasyonu \(a_{max}\)'ı kalibrasyon verisindeki en büyük mutlak değer yapar: kırpma olmaz, ama tek bir aykırı değer ölçeği büyütür ve kalan değerlerin çözünürlüğünü düşürür.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0006-0008 tamsayı biçimleri işledi. Donanım bugün üç şey daha sunuyor: FP16/BF16 (zaten her yerde), FP8 (Ada, Hopper, Blackwell) ve 4 bitlik blok ölçekli kayan nokta (Blackwell). Hangisini seçeceğin doğruluk kaybına bağlıdır, doğruluk kaybı ise <em>hata dağılımının</em> şekline:</p>
+  <ul>
+    <li><strong>INT8 düzgün ızgaradır.</strong> Mutlak hata en çok \(s/2\)'dir ve değerden bağımsızdır. \(s\) en büyük değerden gelir. Tek bir aykırı değer bütün tensörün hatasını büyütür.</li>
+    <li><strong>FP8 logaritmik ızgaradır.</strong> Göreli hata en çok \(2^{-(p+1)}\)'dir ve değerden bağımsızdır. Büyük değerin mutlak hatası büyüktür, küçüğünki küçüktür. Aykırı değer küçük değerleri bozmaz.</li>
+    <li><strong>FP16 aralık sınırı vardır.</strong> En büyük değer \(65504\). Softmax öncesi büyük bir logit, ya da 2048 elemanlı bir iç çarpım bu sınırı aşabilir. Sonuç \(\infty\) ve ardından NaN'dır. Doğruluk "azalmaz"; model çöker.</li>
+  </ul>
+  <p>Bu ders dört soruya cevap verir: (1) hangi biçimde ne kadar hata var (kuram ve ölçüm); (2) o hata ağın çıktısına nasıl yansır (kosinüs, SQNR, top-1); (3) katmanlarda nasıl birikir; (4) hangi donanım hangi biçimi çalıştırır. Aşama sınırı: LLM'e özgü FP8 eğitimi (Transformer Engine) ve 4 bitli ağırlık yöntemleri (GPTQ, AWQ) Aşama 7'dedir. Bu derste CNN çıkarımı ve biçimlerin kendisi işlenir.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Sayı doğrusunu bir cetvel gibi düşün. INT8 cetveli eşit aralıklı çentiklidir; çentik aralığı en büyük değere göre ayarlanır. FP8 cetveli ise ikili basamak (binade) başına aynı sayıda çentik koyar: \([1, 2)\) aralığında 8 çentik (E4M3), \([2, 4)\) aralığında yine 8, \([4, 8)\) aralığında yine 8. Çentik aralığı her basamakta ikiye katlanır. Küçük değerler ince, büyük değerler kaba ölçülür; göreli hata sabit kalır.</p>
+  <p>Şekil 1 bunu 4 bitte gösterir; 8 bitte çentik sayısı çizilemeyecek kadar çoktur. Her iki ızgara da 0 ve yedi pozitif değer içerir ve en büyük değeri 6'ya oturtur.</p>
+<figure>
+<svg viewBox="0 0 640 230" role="img" aria-label="INT4 düzgün ızgara ve E2M1 logaritmik ızgara">
+<text x="60" y="22">Simetrik INT4 (s = 6/7): 0 ve 7 pozitif seviye</text>
+<path class="eksen" d="M60,70 L600,70"/>
+<path class="s1" d="M60.0,58 L60.0,82"/>
+<text class="kucuk" x="60.0" y="100" text-anchor="middle">0,00</text>
+<path class="s1" d="M137.1,58 L137.1,82"/>
+<text class="kucuk" x="137.1" y="100" text-anchor="middle">0,86</text>
+<path class="s1" d="M214.3,58 L214.3,82"/>
+<text class="kucuk" x="214.3" y="100" text-anchor="middle">1,71</text>
+<path class="s1" d="M291.4,58 L291.4,82"/>
+<text class="kucuk" x="291.4" y="100" text-anchor="middle">2,57</text>
+<path class="s1" d="M368.6,58 L368.6,82"/>
+<text class="kucuk" x="368.6" y="100" text-anchor="middle">3,43</text>
+<path class="s1" d="M445.7,58 L445.7,82"/>
+<text class="kucuk" x="445.7" y="100" text-anchor="middle">4,29</text>
+<path class="s1" d="M522.9,58 L522.9,82"/>
+<text class="kucuk" x="522.9" y="100" text-anchor="middle">5,14</text>
+<path class="s1" d="M600.0,58 L600.0,82"/>
+<text class="kucuk" x="600.0" y="100" text-anchor="middle">6,00</text>
+<text class="kucuk soluk" x="330" y="120" text-anchor="middle">aralık her yerde aynı: 0,86</text>
+<text x="60" y="148">E2M1 (FP4): 0 ve 7 pozitif seviye</text>
+<path class="eksen" d="M60,185 L600,185"/>
+<path class="s2" d="M60.0,173 L60.0,197"/>
+<text class="kucuk" x="60.0" y="215" text-anchor="middle">0</text>
+<path class="s2" d="M105.0,173 L105.0,197"/>
+<text class="kucuk" x="105.0" y="215" text-anchor="middle">0,5</text>
+<path class="s2" d="M150.0,173 L150.0,197"/>
+<text class="kucuk" x="150.0" y="215" text-anchor="middle">1</text>
+<path class="s2" d="M195.0,173 L195.0,197"/>
+<text class="kucuk" x="195.0" y="215" text-anchor="middle">1,5</text>
+<path class="s2" d="M240.0,173 L240.0,197"/>
+<text class="kucuk" x="240.0" y="215" text-anchor="middle">2</text>
+<path class="s2" d="M330.0,173 L330.0,197"/>
+<text class="kucuk" x="330.0" y="215" text-anchor="middle">3</text>
+<path class="s2" d="M420.0,173 L420.0,197"/>
+<text class="kucuk" x="420.0" y="215" text-anchor="middle">4</text>
+<path class="s2" d="M600.0,173 L600.0,197"/>
+<text class="kucuk" x="600.0" y="215" text-anchor="middle">6</text>
+<text class="kucuk soluk" x="330" y="165" text-anchor="middle">aralık: 0,5 → 1 → 2</text>
+</svg>
+<figcaption>Şekil 1. Aynı 4 bit ve aynı en büyük değer (6) için iki ızgara. Üstte simetrik INT4 (\(s = 6/7\)): düzgün aralık. Altta E2M1: \(0, 0{,}5, 1, 1{,}5, 2, 3, 4, 6\). Küçük değerlerde FP ızgarası sıktır, büyük değerlerde seyrektir. Değerler kodun 4. bölümünün E2M1 listesinden gelir.</figcaption>
+</figure>
+  <p>İkinci sezgi bit düzenidir. FP8'in 8 biti iki yerde harcanabilir: üste (aralık) ya da mantise (duyarlık). E4M3 duyarlığı seçer, E5M2 aralığı seçer. İleri geçişte ağırlık ve aktivasyonun değerleri tensör ölçeğiyle zaten sıkıştırılabilir; duyarlık işe yarar. Geri geçişte gradyanlar çok geniş bir aralığa yayılır; makale bunun için E5M2'nin 32 basamaklık aralığını önerir (Micikevicius ve diğ., 2022, §3 ve §3.1).</p>
+<figure>
+<svg viewBox="0 0 640 230" role="img" aria-label="FP16, BF16, E4M3 ve E5M2 bit düzenleri">
+<text x="10" y="37">FP16 (1.5.10)</text>
+<rect class="zemin2" x="130" y="20" width="24" height="26"/><text class="kucuk" x="142.0" y="37" text-anchor="middle">S</text>
+<rect class="zemin1" x="154" y="20" width="24" height="26"/><text class="kucuk" x="166.0" y="37" text-anchor="middle">E</text>
+<rect class="zemin1" x="178" y="20" width="24" height="26"/><text class="kucuk" x="190.0" y="37" text-anchor="middle">E</text>
+<rect class="zemin1" x="202" y="20" width="24" height="26"/><text class="kucuk" x="214.0" y="37" text-anchor="middle">E</text>
+<rect class="zemin1" x="226" y="20" width="24" height="26"/><text class="kucuk" x="238.0" y="37" text-anchor="middle">E</text>
+<rect class="zemin1" x="250" y="20" width="24" height="26"/><text class="kucuk" x="262.0" y="37" text-anchor="middle">E</text>
+<rect class="zemin3" x="274" y="20" width="24" height="26"/><text class="kucuk" x="286.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="298" y="20" width="24" height="26"/><text class="kucuk" x="310.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="322" y="20" width="24" height="26"/><text class="kucuk" x="334.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="346" y="20" width="24" height="26"/><text class="kucuk" x="358.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="370" y="20" width="24" height="26"/><text class="kucuk" x="382.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="394" y="20" width="24" height="26"/><text class="kucuk" x="406.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="418" y="20" width="24" height="26"/><text class="kucuk" x="430.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="442" y="20" width="24" height="26"/><text class="kucuk" x="454.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="466" y="20" width="24" height="26"/><text class="kucuk" x="478.0" y="37" text-anchor="middle">M</text>
+<rect class="zemin3" x="490" y="20" width="24" height="26"/><text class="kucuk" x="502.0" y="37" text-anchor="middle">M</text>
+<text class="kucuk soluk" x="524" y="37"></text>
+<text x="10" y="87">BF16 (1.8.7)</text>
+<rect class="zemin2" x="130" y="70" width="24" height="26"/><text class="kucuk" x="142.0" y="87" text-anchor="middle">S</text>
+<rect class="zemin1" x="154" y="70" width="24" height="26"/><text class="kucuk" x="166.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin1" x="178" y="70" width="24" height="26"/><text class="kucuk" x="190.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin1" x="202" y="70" width="24" height="26"/><text class="kucuk" x="214.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin1" x="226" y="70" width="24" height="26"/><text class="kucuk" x="238.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin1" x="250" y="70" width="24" height="26"/><text class="kucuk" x="262.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin1" x="274" y="70" width="24" height="26"/><text class="kucuk" x="286.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin1" x="298" y="70" width="24" height="26"/><text class="kucuk" x="310.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin1" x="322" y="70" width="24" height="26"/><text class="kucuk" x="334.0" y="87" text-anchor="middle">E</text>
+<rect class="zemin3" x="346" y="70" width="24" height="26"/><text class="kucuk" x="358.0" y="87" text-anchor="middle">M</text>
+<rect class="zemin3" x="370" y="70" width="24" height="26"/><text class="kucuk" x="382.0" y="87" text-anchor="middle">M</text>
+<rect class="zemin3" x="394" y="70" width="24" height="26"/><text class="kucuk" x="406.0" y="87" text-anchor="middle">M</text>
+<rect class="zemin3" x="418" y="70" width="24" height="26"/><text class="kucuk" x="430.0" y="87" text-anchor="middle">M</text>
+<rect class="zemin3" x="442" y="70" width="24" height="26"/><text class="kucuk" x="454.0" y="87" text-anchor="middle">M</text>
+<rect class="zemin3" x="466" y="70" width="24" height="26"/><text class="kucuk" x="478.0" y="87" text-anchor="middle">M</text>
+<rect class="zemin3" x="490" y="70" width="24" height="26"/><text class="kucuk" x="502.0" y="87" text-anchor="middle">M</text>
+<text class="kucuk soluk" x="524" y="87"></text>
+<text x="10" y="137">E5M2 (1.5.2)</text>
+<rect class="zemin2" x="130" y="120" width="24" height="26"/><text class="kucuk" x="142.0" y="137" text-anchor="middle">S</text>
+<rect class="zemin1" x="154" y="120" width="24" height="26"/><text class="kucuk" x="166.0" y="137" text-anchor="middle">E</text>
+<rect class="zemin1" x="178" y="120" width="24" height="26"/><text class="kucuk" x="190.0" y="137" text-anchor="middle">E</text>
+<rect class="zemin1" x="202" y="120" width="24" height="26"/><text class="kucuk" x="214.0" y="137" text-anchor="middle">E</text>
+<rect class="zemin1" x="226" y="120" width="24" height="26"/><text class="kucuk" x="238.0" y="137" text-anchor="middle">E</text>
+<rect class="zemin1" x="250" y="120" width="24" height="26"/><text class="kucuk" x="262.0" y="137" text-anchor="middle">E</text>
+<rect class="zemin3" x="274" y="120" width="24" height="26"/><text class="kucuk" x="286.0" y="137" text-anchor="middle">M</text>
+<rect class="zemin3" x="298" y="120" width="24" height="26"/><text class="kucuk" x="310.0" y="137" text-anchor="middle">M</text>
+<text class="kucuk soluk" x="332" y="137">yanlılık 15, en büyük 57344</text>
+<text x="10" y="187">E4M3 (1.4.3)</text>
+<rect class="zemin2" x="130" y="170" width="24" height="26"/><text class="kucuk" x="142.0" y="187" text-anchor="middle">S</text>
+<rect class="zemin1" x="154" y="170" width="24" height="26"/><text class="kucuk" x="166.0" y="187" text-anchor="middle">E</text>
+<rect class="zemin1" x="178" y="170" width="24" height="26"/><text class="kucuk" x="190.0" y="187" text-anchor="middle">E</text>
+<rect class="zemin1" x="202" y="170" width="24" height="26"/><text class="kucuk" x="214.0" y="187" text-anchor="middle">E</text>
+<rect class="zemin1" x="226" y="170" width="24" height="26"/><text class="kucuk" x="238.0" y="187" text-anchor="middle">E</text>
+<rect class="zemin3" x="250" y="170" width="24" height="26"/><text class="kucuk" x="262.0" y="187" text-anchor="middle">M</text>
+<rect class="zemin3" x="274" y="170" width="24" height="26"/><text class="kucuk" x="286.0" y="187" text-anchor="middle">M</text>
+<rect class="zemin3" x="298" y="170" width="24" height="26"/><text class="kucuk" x="310.0" y="187" text-anchor="middle">M</text>
+<text class="kucuk soluk" x="332" y="187">yanlılık 7, en büyük 448</text>
+</svg>
+<figcaption>Şekil 2. Bit düzenleri. Mavi: üs, yeşil: mantis, turuncu: işaret. E5M2, FP16'nın ilk 8 bitidir (aynı üs, mantisin yalnız ilk 2 biti); bu yüzden FP16 ile E5M2 arası dönüşüm kolaydır (Micikevicius ve diğ., 2022, §3).</figcaption>
+</figure>
+  <p>Üçüncü sezgi: ölçek bir "kaydırma"dır. Tensörü \(s\)'ye böleriz; böylece tensörün en büyük değeri biçimin en büyük değerine oturur. FP8'in aralığı INT8'den çok geniş olduğu için ölçekleme INT8'deki kadar kritik değildir, ama gereklidir: \(\sigma = 10^{-5}\) olan bir tensör E4M3'te tamamen sıfıra düşer (Bölüm 5).</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+
+  <h3>1. İkili kayan nokta: değer formülü ve FP8 sabitlerinin türetilmesi</h3>
+  <p>Bir biçim \((e, p, b)\) üçlüsüyle verilir: \(e\) üs biti, \(p\) mantis biti, \(b\) üs yanlılığı. Bit alanları: işaret \(S\), üs alanı \(E \in \{0, \dots, 2^e - 1\}\), mantis alanı \(M \in \{0, \dots, 2^p - 1\}\). IEEE 754 kuralları (Micikevicius ve diğ., 2022, §3):</p>
+  \[ x = \begin{cases} (-1)^S\, 2^{E-b}\,\bigl(1 + M/2^p\bigr) & E \ne 0 \quad\text{(normal)} \\[2mm] (-1)^S\, 2^{1-b}\,\bigl(M/2^p\bigr) & E = 0 \quad\text{(altnormal)} \end{cases} \]
+  <ol class="adim">
+    <li><strong>Altnormalde üs neden \(1-b\)?</strong> En küçük normal sayı \(E = 1\) için \(2^{1-b}\)'dir. Altnormaller \(E=0\)'da, örtük 1 olmadan, aynı \(2^{1-b}\) üssüyle devam eder. Böylece normal ve altnormal bölge sürekli birleşir: \(M = 2^p\) olsaydı \(2^{1-b}\cdot 1\) çıkardı.</li>
+    <li><strong>E4M3: \(e=4,\ p=3,\ b=7\).</strong> En küçük normal: \(E=1\), \(M=0\): \(2^{1-7} = 2^{-6} = 0{,}015625\). En küçük altnormal: \(E=0\), \(M=1\): \(2^{-6}\cdot 1/8 = 2^{-9} = 0{,}001953\). Altnormal adım \(2^{-9}\)'dur ve \(2^{-6}\)'ya kadar sabittir.</li>
+    <li><strong>E4M3 en büyük değer.</strong> \(E=15\), yani \(2^{15-7} = 2^8\). IEEE'de bu üs \(\infty\) ve NaN için ayrılırdı. E4M3 bunu yapmaz: sonsuz yoktur, NaN yalnız \(S.1111.111_2\) desenidir (§3.1). Bu yüzden \(E=15\), \(M \in \{0, \dots, 6\}\) normal değerdir. En büyüğü \(M=6\): \(2^8\,(1 + 6/8) = 256\cdot 1{,}75 = 448\). Yedi ek büyüklük kazanılır: \(256, 288, 320, 352, 384, 416, 448\) (§3.1). IEEE kuralı olsaydı en büyük değer \(240\) olurdu: \(2^{14-7}\,(1 + 7/8) = 128\cdot 1{,}875 = 240\).</li>
+    <li><strong>E5M2: \(e=5,\ p=2,\ b=15\).</strong> Tam IEEE gibidir: \(E=31\) sonsuz (\(M=0\)) ve NaN (\(M \ne 0\)) içindir. En büyük sonlu değer \(E=30\), \(M=3\): \(2^{15}(1 + 3/4) = 32768\cdot 1{,}75 = 57344\). En küçük normal \(2^{1-15} = 2^{-14}\), en küçük altnormal \(2^{-14}/4 = 2^{-16}\).</li>
+    <li><strong>Dinamik aralık.</strong> En büyük değer bölü en küçük pozitif değer: E4M3 \(448/2^{-9} = 229\,376\) (2 tabanında 17,8 basamak); E5M2 \(57344/2^{-16} = 3{,}76\cdot10^9\) (31,8 basamak). Kod bu sayıları ve bit desenlerinin sayımını verir (Bölüm 2): E4M3'te 2 NaN deseni, sonsuz yok; E5M2'de 6 NaN deseni ve 2 sonsuz.</li>
+    <li><strong>FP16 için aynı hesap.</strong> \(e=5,\ p=10,\ b=15\): en büyük \(2^{15}(2 - 2^{-10}) = 65504\); en küçük normal \(2^{-14} = 6{,}1\cdot10^{-5}\); en küçük altnormal \(2^{-24} = 6\cdot10^{-8}\).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: sabitler</span>E4M3: yanlılık 7, en büyük 448, en küçük normal \(2^{-6}\), en küçük altnormal \(2^{-9}\). E5M2: yanlılık 15, en büyük 57344, en küçük normal \(2^{-14}\), en küçük altnormal \(2^{-16}\). (Micikevicius ve diğ., 2022, Tablo 1.) Kod 256 bit deseninin hepsini çözer ve PyTorch ile karşılaştırır: uyuşmayan 0.</div>
+
+  <h3>2. Yuvarlama hatası: göreli sınır ve altnormal bölgede mutlak sınır</h3>
+  <p>Normal bölgede \(x \in [2^E, 2^{E+1})\) için komşu iki biçim değeri arasındaki adım \(\Delta = 2^{E-p}\)'dir (mantis \(p\) bit). En yakına yuvarlamada mutlak hata en çok \(\Delta/2 = 2^{E-p-1}\). Göreli hata:</p>
+  \[ \frac{|x - \hat x|}{|x|} \le \frac{2^{E-p-1}}{2^E} = 2^{-(p+1)} =: u \]
+  <ol class="adim">
+    <li>E4M3 (\(p=3\)): \(u = 2^{-4} = 0{,}0625\). Çıktıda: 1'in hemen üstü \(1{,}125\) (\(\mathrm{ulp}(1) = 2^{-3}\)).</li>
+    <li>E5M2 (\(p=2\)): \(u = 2^{-3} = 0{,}125\). 1'in hemen üstü \(1{,}25\).</li>
+    <li>FP16 (\(p=10\)): \(u = 2^{-11} = 4{,}9\cdot10^{-4}\). BF16 (\(p=7\)): \(u = 2^{-8} = 3{,}9\cdot10^{-3}\).</li>
+    <li>Altnormal bölgede (\(|x| &lt; 2^{1-b}\)) adım sabittir: \(2^{1-b-p}\). Mutlak hata en çok yarısıdır; göreli hata \(|x|\) küçüldükçe büyür. \(|x| &lt; 2^{-b-p}\) yani adımın yarısından küçük değer sıfıra yuvarlanır: E4M3'te \(x &lt; 2^{-10} = 0{,}000977\) sıfır olur.</li>
+    <li>Eşitlikte (tam orta nokta) "en yakın çifte" kuralı: mantis alanı çift olan seçilir. Kod 125 (E4M3) ve 122 (E5M2) orta noktanın hepsini PyTorch ile karşılaştırır: fark 0.</li>
+  </ol>
+  <p>Karşılaştırma için INT8: mutlak hata en çok \(s/2 = a_{max}/254\). Göreli hata \(a_{max}/(254\,|x|)\); \(|x| = a_{max}/100\) için %39'a ulaşır. FP8'de bu \(|x|\)'te göreli sınır hâlâ \(u = 0{,}0625\)'tir (altnormale düşmedikçe).</p>
+  <div class="kutu uyari"><span class="etiket">Doyma ve taşma</span>Aralığı aşan değer iki şekilde ele alınır. Doyurmalı kipte en büyük değere kırpılır (Micikevicius ve diğ. §2: "values that overflow are saturated"). Doyurmasız kipte taşan değer E4M3'te NaN, E5M2'de \(\infty\) olur (§2). PyTorch'un iki dönüşümü farklıdır; bu makinede ölçüldü: <code>.to(torch.float8_e4m3fn)</code> doyurur (450, 464, 470 ve 1 000 000 değerleri 448 oldu), <code>.to(torch.float8_e5m2)</code> doyurmaz (61440 ve 1 000 000 \(\infty\) oldu; 57344 ve 61439 doydu: 61440 orta nokta olduğu için 57344 ile \(2^{16}\) arasında çifte gider ve \(\infty\)'a yuvarlanır). Ayrıntı için "Sık yapılan hatalar"a bak.</div>
+
+  <h3>3. INT8 ve FP için SQNR kuramı</h3>
+  <p><strong>INT8, Gauss tensör.</strong> Hata düzgün dağılırsa \(\mathbb{E}[e^2] = s^2/12\), \(s = a_{max}/127\). Sinyal gücü \(\sigma^2\). \(c = a_{max}/\sigma\) tanımla:</p>
+  \[ \mathrm{SQNR}_{INT8} = 10\log_{10}\frac{\sigma^2}{s^2/12} = 10\log_{10}\frac{12\cdot 127^2\,\sigma^2}{a_{max}^2} = 10\log_{10}\frac{12\cdot 127^2}{c^2} \]
+  <ol class="adim">
+    <li>\(10^6\) örnekli \(\mathcal N(0,1)\) için kod \(c = 5{,}350\) buldu. \(12\cdot 127^2 = 193\,548\); \(c^2 = 28{,}62\); oran \(6762\); \(10\log_{10} = 38{,}30\) dB. Ölçülen 38,30 dB; fark 0,005 dB.</li>
+    <li>On aykırı değer eklenince (\(\pm 60\)) \(c = 60\): \(193\,548/3600 = 53{,}76\); \(17{,}30\) dB. Ölçülen 17,45 dB. Yalnız on değer SQNR'ı 21 dB düşürdü.</li>
+    <li>Her bit 6,02 dB getirir: \(b\) bit için \(127 \to 2^{b-1}-1\), \(20\log_{10}2 = 6{,}02\) dB/bit.</li>
+  </ol>
+  <p><strong>FP, bölge içinde.</strong> \(x\)'i \(x = m\cdot 2^E\), \(m \in [1, 2)\) yaz. Adım \(\Delta = 2^{E-p}\); hata varyansı \(\Delta^2/12 = 2^{2E-2p}/12\); sinyal gücü \(m^2 2^{2E}\):</p>
+  \[ \mathrm{SQNR}_{FP} = 10\log_{10}\frac{\mathbb{E}[m^2]\,2^{2E}}{2^{2E-2p}/12} = 10\log_{10}\bigl(12\cdot 4^{p}\;\mathbb{E}[m^2]\bigr) \]
+  <p>\(2^{2E}\) sadeleşir: SQNR <em>ölçekten ve aralıktan bağımsızdır</em>, yalnız \(p\)'ye ve \(m\)'in dağılımına bağlıdır. Basamak içinde log-düzgün dağılım (yoğunluk \(1/(m\ln 2)\)) alırsak \(\mathbb{E}[m^2] = \int_1^2 m^2\cdot\frac{1}{m\ln 2}\,dm = \frac{2^2 - 1}{2\ln 2} = \frac{3}{2\ln2} = 2{,}1640\).</p>
+  <ol class="adim">
+    <li>E4M3 (\(p=3\)): \(12\cdot 64\cdot 2{,}1640 = 1662{,}0\); \(10\log_{10} = 32{,}21\) dB. Ölçülen (ölçek 1, log-düzgün veri): 32,19 dB.</li>
+    <li>E5M2 (\(p=2\)): \(12\cdot 16\cdot 2{,}1640 = 415{,}5\); \(26{,}19\) dB. Ölçülen 26,19 dB.</li>
+    <li>E4M3'ten E5M2'ye bir mantis biti kaybı \(10\log_{10}4 = 6{,}02\) dB kaybettirir: \(32{,}21 - 26{,}19 = 6{,}02\).</li>
+  </ol>
+  <p><strong>Başa baş noktası.</strong> INT8, E4M3'ten iyidir ancak \(12\cdot 127^2/c^2 &gt; 1662\) ise: \(c^2 &lt; 193\,548/1662 = 116{,}5\), yani \(c &lt; 10{,}8\). Gauss tensörde \(a_{max}/\sigma\) yaklaşık 5,35 (\(10^6\) örnek); INT8 kazanır (38,3 dB'ye karşı 31,5 dB). Aykırı değerli ya da ağır kuyruklu tensörde \(c &gt; 10{,}8\) olur ve E4M3 kazanır. Bu hesap kuramdır; çıktıda ayrı bir satır olarak yoktur, ama iki uç noktası (38,30 ve 17,45 dB) ölçülmüştür.</p>
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="Dört tensörde INT8, E4M3 ve E5M2 SQNR çubukları">
+<path class="ince" d="M60,250.0 L620,250.0"/><text class="kucuk soluk" x="52" y="254.0" text-anchor="end">0</text>
+<path class="ince" d="M60,205.6 L620,205.6"/><text class="kucuk soluk" x="52" y="209.6" text-anchor="end">10</text>
+<path class="ince" d="M60,161.1 L620,161.1"/><text class="kucuk soluk" x="52" y="165.1" text-anchor="end">20</text>
+<path class="ince" d="M60,116.7 L620,116.7"/><text class="kucuk soluk" x="52" y="120.7" text-anchor="end">30</text>
+<path class="ince" d="M60,72.2 L620,72.2"/><text class="kucuk soluk" x="52" y="76.2" text-anchor="end">40</text>
+<path class="eksen" d="M60,250 L620,250"/>
+<rect class="d1" x="75" y="61.8" width="30" height="188.2"/><text class="kucuk" x="90" y="57.8" text-anchor="middle">42,34</text>
+<rect class="d2" x="109" y="109.0" width="30" height="141.0"/><text class="kucuk" x="124" y="105.0" text-anchor="middle">31,73</text>
+<rect class="d3" x="143" y="135.8" width="30" height="114.2"/><text class="kucuk" x="158" y="131.8" text-anchor="middle">25,69</text>
+<text class="kucuk" x="126" y="272" text-anchor="middle">log-düzgün</text>
+<rect class="d1" x="210" y="79.8" width="30" height="170.2"/><text class="kucuk" x="225" y="75.8" text-anchor="middle">38,3</text>
+<rect class="d2" x="244" y="109.8" width="30" height="140.2"/><text class="kucuk" x="259" y="105.8" text-anchor="middle">31,54</text>
+<rect class="d3" x="278" y="136.4" width="30" height="113.6"/><text class="kucuk" x="293" y="132.4" text-anchor="middle">25,56</text>
+<text class="kucuk" x="261" y="272" text-anchor="middle">Gauss</text>
+<rect class="d1" x="345" y="172.4" width="30" height="77.6"/><text class="kucuk" x="360" y="168.4" text-anchor="middle">17,45</text>
+<rect class="d2" x="379" y="109.2" width="30" height="140.8"/><text class="kucuk" x="394" y="105.2" text-anchor="middle">31,68</text>
+<rect class="d3" x="413" y="135.6" width="30" height="114.4"/><text class="kucuk" x="428" y="131.6" text-anchor="middle">25,73</text>
+<text class="kucuk" x="396" y="272" text-anchor="middle">Gauss + 10 aykırı</text>
+<rect class="d1" x="480" y="109.5" width="30" height="140.5"/><text class="kucuk" x="495" y="105.5" text-anchor="middle">31,61</text>
+<rect class="d2" x="514" y="109.9" width="30" height="140.1"/><text class="kucuk" x="529" y="105.9" text-anchor="middle">31,53</text>
+<rect class="d3" x="548" y="136.6" width="30" height="113.4"/><text class="kucuk" x="563" y="132.6" text-anchor="middle">25,52</text>
+<text class="kucuk" x="531" y="272" text-anchor="middle">ResNet-50 ağırlığı</text>
+<text class="kucuk soluk" x="20" y="150" transform="rotate(-90 20 150)" text-anchor="middle">SQNR (dB)</text>
+<text class="kucuk d1" x="75" y="292">INT8</text><text class="kucuk d2" x="130" y="292">E4M3</text><text class="kucuk d3" x="190" y="292">E5M2</text>
+</svg>
+<figcaption>Şekil 3. Dört tensörde tensör başına ölçekli SQNR (dB): INT8 mavi, E4M3 turuncu, E5M2 yeşil. INT8, \(c\) arttıkça düşer; FP8 çubukları yaklaşık sabittir. Değerler kodun 3. bölümünün tablosundandır.</figcaption>
+</figure>
+  <div class="kutu ozet"><span class="etiket">Sonuç: hangi biçim ne zaman</span>INT8 SQNR'ı \(c = a_{max}/\sigma\)'ya bağlıdır; FP8'in SQNR'ı ise \(p\)'ye bağlıdır ve neredeyse sabittir (E4M3 ≈ 32 dB, E5M2 ≈ 26 dB). \(c &lt; 10{,}8\) iken INT8, \(c &gt; 10{,}8\) iken E4M3 daha iyidir.</div>
+
+  <h3>4. Tensör başına ölçek, kanal başına ölçek ve gecikmeli ölçekleme</h3>
+  <p>Ölçek \(s\), tensörün en büyük mutlak değerini biçimin en büyük değerine oturtur (Micikevicius ve diğ. §2):</p>
+  \[ s = \frac{a_{max}}{f_{max}}, \qquad \hat x = s\cdot \mathrm{FP8}(x/s), \qquad f_{max} = 448\ (\text{E4M3}),\ 57344\ (\text{E5M2}) \]
+  <ol class="adim">
+    <li><strong>Ölçeksiz döküm.</strong> \(s = 1\). Tensör \(\sigma = 10^{-5}\) ise bütün değerler \(2^{-10}\)'dan küçüktür; hepsi sıfır olur. Kodda: ölçeksiz SQNR 0,00 dB, %100 sıfır. Ölçekle 31,54 dB. \(\sigma = 0{,}01\) için ölçeksiz 24,95 dB (%7,8 sıfır), ölçekli 31,57 dB. \(\sigma = 30\) için fark yok (31,51 ve 31,57 dB): tensör zaten biçimin aralığındadır.</li>
+    <li><strong>Güncel ölçek</strong> tensörün şimdiki \(a_{max}\)'ını kullanır: önce tüm tensörü okumak gerekir. Çıkarımda ağırlıkta sorun yoktur (sabit); aktivasyonda \(a_{max}\) kalibrasyondan gelir (statik) ya da her çağrıda hesaplanır (dinamik).</li>
+    <li><strong>Gecikmeli ölçekleme (delayed scaling)</strong> eğitimde kullanılır. Ölçek, son \(W\) adımın \(a_{max}\) geçmişinden hesaplanır: \(s_t = \max(a_{t-W}, \dots, a_{t-1})/f_{max}\). Avantaj: \(a_t\)'yi beklemeden \(x_t\)'yi dönüştürebilirsin; tensörü iki kez okumazsın. Bedel: ani sıçrama olursa \(a_t &gt; \max(\text{geçmiş})\) ve fazlası doyar.</li>
+    <li>Kodun 5. bölümü pencere 16 ve 80 adımla bunu benzetir: \(\sigma\) 1,0'dan 1,79'a yavaş artar, 50. adımda tek adımlık 4,0 sıçrama yapar. Sıçrama dışı ortalama SQNR güncel ölçekte 31,56 dB, gecikmeli ölçekte 31,55 dB: fark yok. Sıçrama adımında ölçeğin \(a_{max}\)'ı 7,53, gerçek \(a_{max}\) 18,10; değerlerin %6,04'ü doyar; SQNR 31,61 dB'den 17,72 dB'ye düşer. Sonraki 16 adımda ölçek 18,10'a kilitli kalır ve gerçek \(a_{max}\)'tan büyüktür; yine de SQNR 31,54 dB'dir: FP8'in SQNR'ı ölçekten bağımsızdır (Bölüm 3), büyük ölçek yalnız aralığı gereksiz genişletir. Pencere dolunca (67. adım) ölçek 8,36'ya iner.</li>
+    <li>Kanal başına ölçek (ağırlıkta çıkış kanalı başına): \(c\)'yi küçültür. ResNet-50 <code>layer3.0.conv2</code> ağırlığında INT8 tensör başına 31,61 dB, kanal başına 37,47 dB; E4M3 ölçekten bağımsız 31,53-31,59 dB. Yani INT8 kanal başına ölçekle E4M3'ü geçer; FP8 ise kanal başına ölçeğe ihtiyaç duymaz.</li>
+  </ol>
+  <p>Gecikmeli ölçekleme Transformer Engine'in yöntemidir; Micikevicius ve diğ. (2022) ölçek seçiminin ayrıntısını kapsam dışı bırakır (§2: "heuristics ... beyond the scope") ve yalnız ilkeyi verir. Bu derste yöntem benzetimle gösterilir; ayrıntı için kaynak notunda birincil kaynak yoktur.</p>
+<figure>
+<img src="../kod/cikti/0009_gecikmeli_olcek.png" alt="Gecikmeli ölçekleme: sıçrama adımında doyma ve SQNR düşüşü" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Gecikmeli ölçekleme (pencere 16). Solda adımın \(a_{max}\)'ı ile ölçeğin kullandığı \(a_{max}\); sağda SQNR. 50. adımdaki sıçramada gecikmeli ölçek doyar (SQNR 17,72 dB); sonraki adımlarda ölçek büyük kalır.</figcaption>
+</figure>
+
+  <h3>5. Blok ölçekli 4 bit: E2M1, MXFP4, NVFP4</h3>
+  <p>4 bitte tek tensör ölçeği yetmez: INT4'te \(15\) seviye vardır. Çare: tensörü küçük bloklara böl, her bloğa kendi ölçeğini ver. Eleman biçimi E2M1 (\(e=2, p=1, b=1\)): pozitif değerler \(0, 0{,}5, 1, 1{,}5, 2, 3, 4, 6\). Çözüm (formül 1): \(E=0\) altnormal: \(2^{0}\cdot M/2 \in \{0; 0{,}5\}\); \(E=1\): \(2^0(1 + M/2) \in \{1; 1{,}5\}\); \(E=2\): \(2^1\{1; 1{,}5\} = \{2; 3\}\); \(E=3\): \(2^2\{1; 1{,}5\} = \{4; 6\}\). En büyük 6.</p>
+  <ul>
+    <li><strong>MXFP4</strong> (OCP Microscaling): blok 32 eleman; blok ölçeği 8 bit, 2'nin kuvveti \(X = 2^{\lfloor\log_2 a_{max}\rfloor - 2}\) (2 = E2M1'in en büyük üssü). Eleman başına \(4 + 8/32 = 4{,}25\) bit.</li>
+    <li><strong>NVFP4</strong> (NVIDIA): blok 16 eleman; blok ölçeği E4M3 (8 bit), ayrıca tensör başına bir FP32 ölçek \(s_t = a_{max}/(6\cdot 448)\). Blok ölçeği \(\mathrm{E4M3}(a_{blok}/6/s_t)\cdot s_t\). Eleman başına \(4 + 8/16 = 4{,}5\) bit (+ tensör başına 32 bit).</li>
+  </ul>
+  <p>Fark: MXFP4 ölçeği yalnız 2'nin kuvvetidir; blok ölçeği en büyük değeri 6'ya tam oturtamaz (tek elemanı 6'nın üstüne taşabilir ve doyar; elle örnekte \(-7{,}4 \to -6\)). NVFP4'ün E4M3 ölçeği 3 mantis bitine sahiptir; en büyük değer 6'ya yakın oturur. Kod, \(2^{20}\) elemanlı Gauss tensörde ve ResNet-50 ağırlığında şunu ölçtü: INT4 tensör başına 13,72 / 6,58 dB; INT4 blok 32: 20,27 / 20,14 dB; MXFP4: 18,79 / 18,60 dB; NVFP4: 20,44 / 20,19 dB; E4M3 tensör başına 31,54 / 31,53 dB. Not: MXFP4'ün INT4 blok 32'nin altında kalması, bu veride, 2'nin kuvveti ölçeğinin kaba oturmasıyla uyumludur (yorum; ayrıca bir deneyle ayrıştırılmadı). Bu iki biçimin birincil kaynakları (OCP MX belirtimi, NVIDIA NVFP4 belgesi) kaynak notunda yoktur; tanımlar kodun uyguladığı biçimdedir.</p>
+
+  <h3>6. FP16 taşması ve softmax</h3>
+  <p>\(\exp(x)\) FP16'da \(x &gt; \ln 65504 = 11{,}09\) için \(\infty\) olur. Softmax'ı elle \(e^{z_i}/\sum e^{z_j}\) yazarsan \(\infty/\infty = \mathrm{NaN}\) çıkar.</p>
+  <ol class="adim">
+    <li><strong>Kayma değişmezliği.</strong> Her \(m\) için \(\mathrm{softmax}(z)_i = \dfrac{e^{z_i - m}}{\sum_j e^{z_j - m}}\). Kanıt: pay ve paydayı \(e^{-m}\) ile çarp; \(e^{-m}\) sadeleşir. \(m = \max_j z_j\) seç: üsler \(\le 0\), her \(e^{z_i - m} \in (0, 1]\); taşma yok.</li>
+    <li>Kodun (a) örneği: \(z = [12, 10, 3]\). FP16'da \(e^{12} = 162\,755 &gt; 65504\): \(\infty\). Çıktı: <code>exp = [inf, 22032.0, 20.08]</code>, \(p = [\mathrm{nan}, 0, 0]\). \(m = 12\) çıkarılınca \([0{,}8804, 0{,}1192, 0{,}000109]\); FP32 başvuru \([0{,}8807, 0{,}1192, 0{,}000109]\). <code>F.softmax</code> FP16'da zaten bu hileyi içerir (\([0{,}8809, \ldots]\)).</li>
+    <li><strong>Asıl tehlike softmax'tan önce.</strong> Son katmanın logit'i \(\sum_{k=1}^{d} h_k w_k\) toplamıdır. \(d = 2048\), \(h_k = 6\), \(w_k = 6\) için \(36\cdot 2048 = 73728 &gt; 65504\). Logit FP16'da \(\infty\) olur; kayma değişmezliği işe yaramaz çünkü \(\infty - \infty = \mathrm{NaN}\). Kodun (b) örneği: logit FP32 \([73728, 72499{,}2, 12288]\); FP16 \([\infty, \infty, 12288]\); softmax \([\mathrm{nan}, \mathrm{nan}, \mathrm{nan}]\).</li>
+    <li><strong>Çözüm 1: son katmanı FP32'de tut.</strong> Çıktı \([1, 0, 0]\), NaN 0. Karma duyarlıkta (autocast) softmax FP32'de çalışır, ama girdisi FP16 logit ise taşma <em>önce</em> olmuştur: kodda autocast logit dtype <code>float16</code>, değer \([\infty, \infty, 12288]\); softmax dtype <code>float32</code> NaN'ı kurtaramaz.</li>
+    <li><strong>Çözüm 2: girdiyi ölçekle.</strong> \(h \to h/\sqrt d\): logit \(73728/\sqrt{2048} = 1629\) (kodda 1629,0; ikinci 1601,0; üçüncü 271,5). Aralık içinde kalır. Logit FP32'ye açılıp \(\sqrt d\) ile geri çarpılır (FP16'da çarpmak yeniden taşırdı); softmax \([1, 0, 0]\) verir.</li>
+  </ol>
+
+  <h3>7. SQNR ile kosinüs benzerliği</h3>
+  <p>Çıktı \(y\), nicemlenmiş çıktı \(\hat y = y + e\). Hata \(e\) sinyale dik varsayılırsa (\(y \cdot e = 0\); rastgele yuvarlama hatası için ortalamada doğru):</p>
+  <ol class="adim">
+    <li>\(\cos\theta = \dfrac{y\cdot\hat y}{\|y\|\,\|\hat y\|} = \dfrac{\|y\|^2}{\|y\|\sqrt{\|y\|^2 + \|e\|^2}} = \dfrac{1}{\sqrt{1 + \|e\|^2/\|y\|^2}}\).</li>
+    <li>\(\mathrm{SNR} = \|y\|^2/\|e\|^2\) (doğrusal, dB değil). O zaman \(\cos\theta = (1 + 1/\mathrm{SNR})^{-1/2}\).</li>
+    <li>\(u = 1/\mathrm{SNR} \ll 1\) için \((1+u)^{-1/2} \approx 1 - u/2\). Sonuç: \(1 - \cos\theta \approx \dfrac{1}{2\,\mathrm{SNR}}\).</li>
+    <li>Sayı: 30 dB \(\to \mathrm{SNR} = 1000\); \(1 - \cos \approx 5\cdot10^{-4}\). Kodda ölçülen 5,006e-04; tam formül 4,996e-04. 20 dB: ölçülen 4,983e-03; 40 dB: 5,022e-05.</li>
+  </ol>
+  <p>Anlam: her 10 dB, \(1-\cos\)'u 10 kat küçültür. Kosinüs 0,9999 ise SQNR yaklaşık 37 dB'dir (\(1-\cos = 10^{-4} \Rightarrow \mathrm{SNR} = 5000 \Rightarrow 37\) dB). Kosinüs tek başına küçük hataları ayırt etmez: \(0{,}9999\) ile \(0{,}99999\) arası 10 dB'dir. SQNR'ı rapora ekle.</p>
+  <p><strong>Tespitte mAP.</strong> Sınıflandırmada top-1 tek bir argmax'a bakar; küçük hata sınıfı çevirmedikçe görünmez. Tespitte (mAP@0,5 ve mAP@0,5:0,95) kutu koordinatı regresyonla, sınıf skoru sigmoid ile gelir; ikisi de çıktı tensörünün hatasına duyarlıdır ve mAP@0,5:0,95 sıkı IoU eşiklerinde kutu kaymasını da cezalandırır. Bu yüzden tespit modelinde top-1 yerine mAP kaybı, yanında çıktı tensörü kosinüsü ve SQNR raporlanır. Bu derste tespit modeli ölçülmedi (yalnız ResNet-50 sınıflandırma); mAP kaybı ölçümü Ders 0019'daki YOLO projesindedir.</p>
+
+  <h3>8. Katman başına hata birikimi</h3>
+  <p>\(L\) katmanlı bir ağda \(l\). katmanın nicemleme hatası çıktıya \(e_l\) olarak yansır. Bağımsız, sıfır ortalamalı ve çarpımsal olmayan (birinci mertebe) hatalar için varyanslar toplanır: \(\|e\|^2 \approx \sum_l \|e_l\|^2\). Her iki tarafı \(\|y\|^2\)'ye bölersek \(1/\mathrm{SNR}_{toplam} \approx \sum_l 1/\mathrm{SNR}_l\):</p>
+  \[ \mathrm{SQNR}_{toplam} \approx -10\log_{10}\sum_{l=1}^{L} 10^{-\mathrm{SQNR}_l/10} \]
+  <p>Tek katmanı nicemleyip geri kalanı FP32 bırakarak her \(\mathrm{SQNR}_l\)'yi ölç; sonra toplam öngörüyü tüm ağın ölçümüyle karşılaştır. ResNet-50'de 54 GEMM katmanı (53 evrişim + 1 tam bağlı) için: INT8 öngörü 29,27 dB, ölçülen 28,33 dB (fark \(-0{,}94\) dB); E4M3 öngörü 22,16 dB, ölçülen 20,99 dB (fark \(-1{,}17\) dB). Öngörü iyimserdir: hatalar tam bağımsız değildir (ardışık katmanlar önceki hatayı büyütür). Öngörünün işe yaradığı yer sıralamadır: en duyarlı katmanı bulur. INT8'de en duyarlı üçü: <code>layer1.0.downsample.0</code> (34,3 dB), <code>layer1.0.conv1</code> (38,6 dB), <code>layer2.0.downsample.0</code> (39,9 dB). E4M3'te ilk evrişim <code>conv1</code> (24,4 dB) en kötüdür.</p>
+<figure>
+<img src="../kod/cikti/0009_katman_birikimi.png" alt="Blok çıkışlarında SQNR: INT8 ve E4M3, derinlik boyunca" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Blok çıkışlarında SQNR (FP32'ye göre). SQNR derinlikle düşer, son bloklarda (yakın softmax) yeniden yükselir; kesikli çizgiler tek katman ölçümlerinden öngörülen logit SQNR'ıdır.</figcaption>
+</figure>
+
+  <h3>9. Hangi donanım hangi biçimi destekler</h3>
+  <table>
+    <tr><th>Kuşak (hesap yeteneği)</th><th>FP16 / BF16</th><th>INT8</th><th>FP8 (E4M3, E5M2)</th><th>FP4 (NVFP4, MXFP4)</th></tr>
+    <tr><td>Ampere (sm_80, sm_86; Jetson Orin sm_87)</td><td>evet</td><td>evet</td><td>hayır</td><td>hayır</td></tr>
+    <tr><td>Ada (sm_89)</td><td>evet</td><td>evet</td><td>evet</td><td>hayır</td></tr>
+    <tr><td>Hopper (sm_90)</td><td>evet</td><td>evet</td><td>evet</td><td>hayır</td></tr>
+    <tr><td>Blackwell (sm_100, sm_120)</td><td>evet</td><td>evet</td><td>evet</td><td>evet</td></tr>
+  </table>
+  <p>Bu makinede yalnız son satır doğrulandı: RTX 5070 Ti, hesap yeteneği sm_120; <code>torch._scaled_mm</code> ile gerçek E4M3 \(\times\) E4M3 matris çarpımı çalıştı (Bölüm 10). Diğer satırlar NVIDIA mimari belgelerinden genel bilgidir; kaynak notunda yoktur ve bu makinede denenmemiştir. Jetson Orin için pratik sonuç: FP8 yok; INT8 ya da FP16 ile çalış. Eski kuşakta FP8 verisi yine saklanabilir; ama matris çarpımı FP16'ya açılarak yapılır ve hız kazancı olmaz.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Örnek 1: E4M3 ve E5M2 yuvarlama, beş değer</h3>
+  <p>Her değer için basamağı bul, adımı yaz, yuvarla.</p>
+  <ol class="adim">
+    <li>\(x = 0{,}3\). \(0{,}3 \in [2^{-2}, 2^{-1}) = [0{,}25; 0{,}5)\), \(E = -2\). E4M3 (\(p=3\)): adım \(2^{-2-3} = 0{,}03125\). \(0{,}3/0{,}03125 = 9{,}6 \to 10\). \(\hat x = 10\cdot 0{,}03125 = 0{,}3125\). E5M2 (\(p=2\)): adım \(2^{-4} = 0{,}0625\); \(0{,}3/0{,}0625 = 4{,}8 \to 5\); \(\hat x = 0{,}3125\). İkisi de 0,3125 (tesadüf: 5/16 iki ızgarada da var).</li>
+    <li>\(x = 300\). \(300 \in [256, 512)\), \(E = 8\). E4M3: adım \(2^{8-3} = 32\); \(300/32 = 9{,}375 \to 9\); \(\hat x = 288\). E5M2: adım \(2^{8-2} = 64\); \(300/64 = 4{,}6875 \to 5\); \(\hat x = 320\). E4M3 en büyük 448'in altında, aralıktadır.</li>
+    <li>\(x = 0{,}004\). E4M3: \(0{,}004 &lt; 2^{-6}\), altnormal bölge, adım \(2^{-9} = 0{,}001953\). \(0{,}004/0{,}001953 = 2{,}048 \to 2\); \(\hat x = 0{,}00390625\). E5M2: \(0{,}004 \in [2^{-8}, 2^{-7})\), normal; adım \(2^{-8-2} = 2^{-10} = 0{,}000977\); \(0{,}004/0{,}000977 = 4{,}096 \to 4\); \(\hat x = 0{,}00390625\).</li>
+    <li>\(x = 5{,}6\). \(E = 2\). E4M3: adım \(2^{-1} = 0{,}5\); \(11{,}2 \to 11\); \(\hat x = 5{,}5\). E5M2: adım 1; \(\hat x = 6\).</li>
+    <li>\(x = 0{,}0001\). E4M3: adımın yarısı \(2^{-10} = 0{,}000977 &gt; 0{,}0001\): sıfır. E5M2: \(0{,}0001 \in [2^{-14}, 2^{-13})\) normal; adım \(2^{-16} = 1{,}526\cdot10^{-5}\); \(0{,}0001/1{,}526\cdot10^{-5} = 6{,}55 \to 7\); \(\hat x = 1{,}0681\cdot10^{-4}\). E5M2'nin aralığı E4M3'ten geniş olduğu için bu değeri korur.</li>
+  </ol>
+  <p>Kod (Bölüm 2) bu beş çifti basar ve hepsi elle sonuçla aynıdır. Aynı bölümdeki ek örnek: \(x = 200\) E4M3'te iki komşuya \(192\) ve \(208\) eşit uzaktır; "en yakın çift" kuralı mantis alanı çift olanı seçer: 192.</p>
+
+  <h3>Örnek 2: aynı vektör, INT8 ve E4M3, aykırı değerle</h3>
+  <p>\(v = [0{,}02;\ -1{,}5;\ 3{,}1;\ 120]\), \(a_{max} = 120\). Sinyal enerjisi \(\|v\|^2 = 0{,}0004 + 2{,}25 + 9{,}61 + 14400 = 14411{,}86\).</p>
+  <p><strong>INT8.</strong></p>
+  <ol class="adim">
+    <li>\(s = 120/127 = 0{,}944882\).</li>
+    <li>\(v/s = [0{,}0212;\ -1{,}5875;\ 3{,}2808;\ 127{,}0]\).</li>
+    <li>Yuvarla: \([0; -2; 3; 127]\). \(\hat x = s\,q = [0;\ -1{,}889764;\ 2{,}834646;\ 120]\).</li>
+    <li>Hata \(v - \hat x = [0{,}02;\ 0{,}389764;\ 0{,}265354;\ 0]\). \(\|e\|^2 = 0{,}0004 + 0{,}151916 + 0{,}070413 = 0{,}222729\).</li>
+    <li>SQNR \(= 10\log_{10}(14411{,}86/0{,}222729) = 10\log_{10}(64705) = 48{,}11\) dB.</li>
+  </ol>
+  <p><strong>E4M3.</strong></p>
+  <ol class="adim">
+    <li>\(s = 120/448 = 0{,}267857\).</li>
+    <li>\(v/s = [0{,}0747;\ -5{,}6;\ 11{,}5733;\ 448]\).</li>
+    <li>FP8: \(0{,}0747 \in [2^{-4}, 2^{-3})\), adım \(2^{-7} = 0{,}0078125\); \(0{,}0747/0{,}0078125 = 9{,}56 \to 10\); \(0{,}078125\). \(-5{,}6 \to -5{,}5\) (adım 0,5). \(11{,}5733 \in [8, 16)\), adım 1: \(12\). \(448 \to 448\). \(\mathrm{FP8}(v/s) = [0{,}078125;\ -5{,}5;\ 12;\ 448]\).</li>
+    <li>\(\hat x = s\cdot\mathrm{FP8}(v/s) = [0{,}020926;\ -1{,}473214;\ 3{,}214286;\ 120]\).</li>
+    <li>Hata \(= [-0{,}000926;\ -0{,}026786;\ -0{,}114286;\ 0]\). \(\|e\|^2 = 8{,}6\cdot10^{-7} + 7{,}175\cdot10^{-4} + 0{,}013061 = 0{,}013779\).</li>
+    <li>SQNR \(= 10\log_{10}(14411{,}86/0{,}013779) = 60{,}19\) dB.</li>
+  </ol>
+  <p>Aykırı değer (120) ölçeği büyüttü. INT8 küçük üç değeri kaba bir ızgaraya zorladı (0,02 sıfıra düştü); E4M3 onları göreli hata sınırında tuttu. SQNR farkı 12 dB. Dikkat: bu 4 elemanlı bir oyuncak örnektir; gerçek tensörde \(c\) ve SQNR yukarıdaki kuramla ilişkilidir.</p>
+
+  <h3>Örnek 3: bir blok MXFP4 ve NVFP4</h3>
+  <p>Blok (8 eleman; gerçek blok 32 ya da 16 olurdu): \(x = [0{,}1;\ -0{,}4;\ 0{,}9;\ 2{,}5;\ -3{,}7;\ 0{,}05;\ 1{,}2;\ -0{,}7]\), \(a_{max} = 3{,}7\), \(\|x\|^2 = 22{,}8525\).</p>
+  <p><strong>MXFP4.</strong></p>
+  <ol class="adim">
+    <li>\(\log_2 3{,}7 = 1{,}89\); taban 1. \(X = 2^{1-2} = 0{,}5\).</li>
+    <li>\(x/X = [0{,}2;\ -0{,}8;\ 1{,}8;\ 5{,}0;\ -7{,}4;\ 0{,}1;\ 2{,}4;\ -1{,}4]\).</li>
+    <li>E2M1 ızgarası \(\{0; 0{,}5; 1; 1{,}5; 2; 3; 4; 6\}\) üzerinde en yakın: \(0{,}2 \to 0\) (orta nokta 0,25); \(0{,}8 \to 1\) (orta nokta 0,75); \(1{,}8 \to 2\) (1,75); \(5{,}0\) tam orta nokta (4 ve 6 arası), çift mantis olan 4 seçilir; \(7{,}4 \to 6\) (doyma); \(0{,}1 \to 0\); \(2{,}4 \to 2\) (orta nokta 2,5); \(1{,}4 \to 1{,}5\) (1,25). Sonuç \([0; -1; 2; 4; -6; 0; 2; -1{,}5]\).</li>
+    <li>\(\hat x = X\cdot\) bu \(= [0;\ -0{,}5;\ 1;\ 2;\ -3;\ 0;\ 1;\ -0{,}75]\).</li>
+    <li>Hata kareleri: \(0{,}01 + 0{,}01 + 0{,}01 + 0{,}25 + 0{,}49 + 0{,}0025 + 0{,}04 + 0{,}0025 = 0{,}815\). SQNR \(= 10\log_{10}(22{,}8525/0{,}815) = 14{,}48\) dB.</li>
+  </ol>
+  <p><strong>NVFP4</strong> (tensör = bu blok, bu yüzden \(s_t = 3{,}7/(6\cdot 448) = 0{,}00137649\)).</p>
+  <ol class="adim">
+    <li>\(a_{blok}/6/s_t = 3{,}7/6/0{,}00137649 = 448\): E4M3'ün tam en büyük değeri. Blok ölçeği \(448\cdot s_t = 0{,}616667\).</li>
+    <li>\(x/s = [0{,}1622;\ -0{,}6486;\ 1{,}4595;\ 4{,}0541;\ -6{,}0;\ 0{,}0811;\ 1{,}9459;\ -1{,}1351]\). En büyük eleman tam 6'ya oturdu; doyma yok.</li>
+    <li>E2M1: \([0;\ -0{,}5;\ 1{,}5;\ 4;\ -6;\ 0;\ 2;\ -1]\). \(\hat x\) bunun \(0{,}616667\) katı: \([0;\ -0{,}3083;\ 0{,}925;\ 2{,}4667;\ -3{,}7;\ 0;\ 1{,}2333;\ -0{,}6167]\).</li>
+    <li>SQNR 28,72 dB. Aynı bloğa MXFP4 14,48 dB verdi: fark ölçeğin 2'nin kuvveti olmasından (0,5 yerine 0,6167 olması gerekirdi) ve doymadan gelir. Tek blokta genelleme yapılmaz; tüm tensörde fark daha küçüktür (18,79 ve 20,44 dB).</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod: FP8 yuvarlama, SQNR, taşma ve ResNet-50 karşılaştırması</h2>
+  <p>Dosya: <code>asama-8/kod/0009_fp8_int8_dogruluk.py</code>. Çalıştırma (GPU kuralı: tek GPU süreci ve bellek kapısı):</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe asama-8\kod\0009_fp8_int8_dogruluk.py</code></pre>
+  <p>Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, NumPy 2.4.6, Matplotlib; GPU RTX 5070 Ti (sm_120). Tohum sabit (0). Toplam süre 421 s; tepe GPU belleği ince ayarda 1995 MiB. ResNet-50 ağırlığı <code>IMAGENET1K_V1</code>'dir (ImageNet doğrulama kümesi bu makinede yok; doğruluk CIFAR-10'da ölçülür, aşağıda). Çıktı <code>asama-8/kod/cikti/0009_cikti.txt</code> dosyasına yazılır.</p>
+  <p><strong>Çekirdek işlev: <code>fp_yuvarla</code>.</strong> \(x = f\cdot 2^{u}\), \(f\in[0{,}5, 1)\) (<code>np.frexp</code>); basamak \(E = u - 1\); altnormalde \(E = 1 - b\) sabit; adım \(2^{E-p}\); <code>np.rint</code> en yakın çifte yuvarlar.</p>
+<pre><code>def fp_yuvarla(x, bicim, doygun=True):
+    """x'i verilen küçük kayan nokta biçimine en yakın-çift kuralıyla yuvarlar.
+
+    Normal sayı: |x| = (1 + m/2^p) 2^E, adım 2^(E-p).
+    Altnormal: üs E_min = 1 - yanlılık'ta sabit kalır, adım 2^(E_min - p).
+    doygun=True: en büyük değeri aşan sonuç en büyük değere kırpılır (FP8 makalesi §2).
+    doygun=False: aşan sonuç sonsuz olur (IEEE taşması).
+    """
+    e_bit, p, yanlilik, enbuyuk = bicim
+    x = np.asarray(x, dtype=np.float64)
+    isaret = np.sign(x)
+    a = np.abs(x)
+    _, us = np.frexp(a)                     # a = f * 2^us, f in [0.5, 1)
+    E = (us - 1).astype(np.float64)         # a in [2^E, 2^(E+1))
+    E = np.maximum(E, 1 - yanlilik)         # altnormal bölgede üs sabit
+    adim = np.exp2(E - p)
+    y = np.rint(a / adim) * adim            # np.rint: en yakına, eşitlikte çifte
+    if doygun:
+        y = np.minimum(y, enbuyuk)
+    else:
+        y = np.where(y &gt; enbuyuk, np.inf, y)
+    return isaret * y</code></pre>
+  <p>Ölçekleme (Bölüm 4 formülü) ve blok ölçekli biçimler:</p>
+<pre><code>def fp8_olcekli(x, bicim, amax):
+    """Tensör başına ölçek s = amax / en_büyük; x^ = s * FP8(x / s)."""
+    s = amax / bicim[3]
+    return fp_yuvarla(x / s, bicim) * s
+</code></pre>
+<pre><code>def mxfp4(x, blok=32):
+    """OCP MX: ortak ölçek X = 2^(floor(log2 amax) - emax_eleman), emax(E2M1) = 2; eleman E2M1."""
+    x = x.reshape(-1, blok)
+    amax = np.abs(x).max(1, keepdims=True)
+    us = np.floor(np.log2(np.where(amax &gt; 0, amax, 1.0))) - 2
+    X = np.exp2(us)
+    return (fp_yuvarla(x / X, E2M1) * X).ravel(), X.ravel()
+
+
+def nvfp4(x, blok=16):
+    """NVFP4: blok ölçeği E4M3 = FP8(amax_blok / 6 / s_t), tensör ölçeği s_t = amax / (6 * 448)."""
+    s_t = np.abs(x).max() / (6.0 * 448.0)
+    x = x.reshape(-1, blok)
+    amax = np.abs(x).max(1, keepdims=True)
+    s_b = fp_yuvarla(amax / 6.0 / s_t, E4M3) * s_t
+    s_b = np.where(s_b &gt; 0, s_b, 1.0)
+    return (fp_yuvarla(x / s_b, E2M1) * s_b).ravel(), s_b.ravel()</code></pre>
+  <p><strong>Fonksiyonlar, satır satır.</strong></p>
+  <ul>
+    <li><code>fp8_coz(bayt, bicim, ad)</code>: bit alanlarını ayırır (<code>s</code>, <code>e</code>, <code>m</code>); E4M3'te \(S.1111.111\) NaN; E5M2'de üs hepsi 1 ise \(m=0\) sonsuz, aksi NaN; <code>e == 0</code> altnormal; aksi normal. Bölüm 1'in formülü.</li>
+    <li><code>int_nicemle(x, bit, amax)</code>: \(s = a_{max}/(2^{b-1}-1)\), <code>clip(rint(x/s))</code>, \(s\,q\). Ders 0006'nın simetrik nicemleyicisi.</li>
+    <li><code>sqnr_db</code>, <code>kosinus</code>: float64 ile SQNR ve kosinüs; hata sıfırsa SQNR \(\infty\).</li>
+    <li>Bölüm 2: 256 deseni çözüp <code>torch.float8_*</code> ile karşılaştırır; \(10^6\) rastgele değeri ve her iki biçimde bütün orta noktaları (125 ve 122 adet) yuvarlar; aralık dışı davranışı yazdırır.</li>
+    <li>Bölüm 3: log-düzgün, Gauss, aykırılı Gauss ve ResNet-50 <code>layer3.0.conv2</code> ağırlığında INT8, E4M3, E5M2 SQNR; kuramla fark eşikleri (0,1 dB; 0,3 dB). Şekil <code>0009_hata_dagilimi.png</code>.</li>
+    <li>Bölüm 4-5: blok ölçekli biçimler; ölçeksiz, ölçekli, gecikmeli ölçekleme.</li>
+    <li>Bölüm 6: FP16 taşma örnekleri, üç çözüm (kayma, FP32 son katman, girdi ölçekleme) ve autocast denetimi.</li>
+    <li>Bölüm 8: <code>ince_ayar</code> ImageNet ağırlıklı ResNet-50'nin <code>fc</code>'sini 10 sınıfa çevirir, CIFAR-10 eğitim kümesinde 2 epoch (görüntüler 32'den 128 piksele büyütülür; SGD, OneCycle) ince ayar yapar. <code>kalibre_et</code>: her GEMM girdisinin \(a_{max}\)'ı (1024 eğitim görüntüsü, max yöntemi). <code>nicemle_kur</code>: benzetimli W8A8 (aktivasyon tensör başına, ağırlık çıkış kanalı başına; hesap FP32). <code>t_fp8</code>: <code>(x/s).to(float8).float()*s</code>.</li>
+    <li>Bölüm 9: blok çıkışlarında SQNR ve tek katman nicemlemeden öngörü. Bölüm 10: <code>torch._scaled_mm</code> gerçek donanım FP8 GEMM'i ile benzetim farkı.</li>
+  </ul>
+  <p><strong>Çıktı</strong> (<code>0009_cikti.txt</code>, birebir). Ortam ve FP8 biçimleri (Bölüm 1-2):</p>
+<pre class="cikti">Python 3.12.10, torch 2.15.0+cu132, torchvision 0.29.2+cu132, numpy 2.4.6
+GPU: NVIDIA GeForce RTX 5070 Ti, hesap yeteneği sm_120
+float8 türleri: torch.float8_e4m3fn, torch.float8_e5m2; float4_e2m1fn_x2 var mı: True</pre>
+<pre class="cikti">E4M3: yanlılık 7, en büyük 448 (formül 448), en küçük normal 0.015625 = 2^-6, en küçük altnormal 0.00195312 = 2^-9
+      NaN deseni sayısı 2, sonsuz 0, sonlu değer 254 (iki sıfır dahil), pozitif farklı değer 126
+      1'in hemen üstü 1.125  (ulp(1) = 2^-3 = 0.125), göreli yuvarlama sınırı u = 2^-4 = 0.0625
+      dinamik aralık en_büyük / en_küçük_altnormal = 229376 (2 tabanında 17.807 ikili basamak)
+  [GEÇTİ] E4M3 256 desen çözümü PyTorch ile aynı (uyuşmayan sayısı): 0 &lt;= 0
+  [GEÇTİ] E4M3 10^6 değerde yuvarlama PyTorch ile farklı olan sayısı: 0 &lt;= 0
+  [GEÇTİ] E4M3 125 orta noktada (eşitlikte çifte) farklı olan sayısı: 0 &lt;= 0
+E5M2: yanlılık 15, en büyük 57344 (formül 57344), en küçük normal 6.10352e-05 = 2^-14, en küçük altnormal 1.52588e-05 = 2^-16
+      NaN deseni sayısı 6, sonsuz 2, sonlu değer 248 (iki sıfır dahil), pozitif farklı değer 123
+      1'in hemen üstü 1.25  (ulp(1) = 2^-2 = 0.25), göreli yuvarlama sınırı u = 2^-3 = 0.125
+      dinamik aralık en_büyük / en_küçük_altnormal = 3.7581e+09 (2 tabanında 31.807 ikili basamak)
+  [GEÇTİ] E5M2 256 desen çözümü PyTorch ile aynı (uyuşmayan sayısı): 0 &lt;= 0
+  [GEÇTİ] E5M2 10^6 değerde yuvarlama PyTorch ile farklı olan sayısı: 0 &lt;= 0
+  [GEÇTİ] E5M2 122 orta noktada (eşitlikte çifte) farklı olan sayısı: 0 &lt;= 0
+Aralık dışı: x = [450.0, 464.0, 470.0, 1000000.0, 57344.0, 61439.0, 61440.0, 1000000.0]
+  torch E4M3 : [448.0, 448.0, 448.0, 448.0]
+  torch E5M2 : [57344.0, 57344.0, inf, inf]
+  bizim E4M3 (doygun): [448.0, 448.0, 448.0, 448.0]
+  bizim E5M2 (IEEE)  : [57344.0, 57344.0, inf, inf]
+Elle örnek değerleri:
+  x=0.3      E4M3 -&gt; 0.3125       E5M2 -&gt; 0.3125      
+  x=300      E4M3 -&gt; 288          E5M2 -&gt; 320         
+  x=0.004    E4M3 -&gt; 0.00390625   E5M2 -&gt; 0.00390625  
+  x=5.6      E4M3 -&gt; 5.5          E5M2 -&gt; 6           
+  x=0.0001   E4M3 -&gt; 0            E5M2 -&gt; 0.000106812 
+  v = [0.02, -1.5, 3.1, 120.0]
+  INT8 s = 120/127 = 0.944882; v/s = [0.0212, -1.5875, 3.2808, 127.0]
+       x^ = [0.0, -1.889764, 2.834646, 120.0], hata = [0.02, 0.389764, 0.265354, 0.0], SQNR = 48.109 dB
+  E4M3 s = 120/448 = 0.267857; v/s = [0.0747, -5.6, 11.5733, 448.0]
+       FP8(v/s) = [0.078125, -5.5, 12.0, 448.0]
+       x^ = [0.020926, -1.473214, 3.214286, 120.0], hata = [-0.000926, -0.026786, -0.114286, 0.0], SQNR = 60.195 dB</pre>
+  <p>INT8 ve FP8 SQNR, blok ölçekli 4 bit (Bölüm 3-4):</p>
+<pre class="cikti">Kuram E4M3: 10 log10(12 * 4^3 * 2.1640) = 32.21 dB
+Kuram E5M2: 10 log10(12 * 4^2 * 2.1640) = 26.19 dB
+Gauss n=1000000: amax/sigma = c = 5.350; INT8 kuramı 10 log10(12*127^2/c^2) = 38.30 dB
+Gauss + 10 aykırı (±60): INT8 kuramı (c=60) = 17.30 dB
+tensör                                INT8 dB  E4M3 dB  E5M2 dB  (tensör başına, amax ölçeği)
+log-düzgün [2^-4, 2^4]                  42.34    31.73    25.69
+Gauss N(0,1)                            38.30    31.54    25.56
+Gauss + 10 aykırı (±60)                 17.45    31.68    25.73
+ResNet-50 layer3.0.conv2 ağırlığı       31.61    31.53    25.52
+aynı ağırlık, kanal başına ölçek        37.47    31.59
+log-düzgün, ölçek 1 (tam ikili basamaklar): E4M3 32.19 dB, E5M2 26.19 dB
+  [GEÇTİ] log-düzgün (ölçek 1) E4M3 SQNR ile kuram farkı (dB): 0.0125474 &lt;= 0.1
+  [GEÇTİ] log-düzgün (ölçek 1) E5M2 SQNR ile kuram farkı (dB): 0.00221713 &lt;= 0.1
+  [GEÇTİ] Gauss'ta INT8 SQNR ile kuram farkı (dB): 0.00471082 &lt;= 0.3
+  [GEÇTİ] aykırı değer INT8'i E4M3'ün altına iter (E4M3 - INT8, dB): 14.2279 &gt;= 5
+Şekil: kod/cikti/0009_hata_dagilimi.png</pre>
+<pre class="cikti">E2M1 pozitif değerler: [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+Elle örnek blok (8 eleman): [0.1, -0.4, 0.9, 2.5, -3.7, 0.05, 1.2, -0.7]
+  MXFP4: X = 0.5; x/X = [0.2, -0.8, 1.8, 5.0, -7.4, 0.1, 2.4, -1.4]
+         E2M1 = [0.0, -1.0, 2.0, 4.0, -6.0, 0.0, 2.0, -1.5]; x^ = [0.0, -0.5, 1.0, 2.0, -3.0, 0.0, 1.0, -0.75]; SQNR 14.48 dB
+  NVFP4: s_t = 0.00137649; amax/6/s_t = 448; blok ölçeği = 0.616667; x/s = [0.1622, -0.6486, 1.4595, 4.0541, -6.0, 0.0811, 1.9459, -1.1351]
+         E2M1 = [0.0, -0.5, 1.5, 4.0, -6.0, 0.0, 2.0, -1.0]; x^ = [0.0, -0.30833333333333335, 0.925, 2.466666666666667, -3.7, 0.0, 1.2333333333333334, -0.6166666666666667]; SQNR 28.72 dB
+tensör                       INT4 tensör INT4 blok32   MXFP4   NVFP4 E4M3 tensör
+Gauss N(0,1), 2^20                 13.72       20.27   18.79   20.44       31.54
+ResNet-50 layer3.0.conv2            6.58       20.14   18.60   20.19       31.53
+Eleman başına bit: MXFP4 4 + 8/32 = 4.25; NVFP4 4 + 8/16 = 4.5 (+ tensör başına 32 bit)</pre>
+  <p>Ölçekleme, FP16 taşması, kosinüs (Bölüm 5-7):</p>
+<pre class="cikti">sigma=0.01   amax=  0.04732: ölçeksiz SQNR   24.95 dB (sıfıra düşen %  7.8, 448'i aşan % 0.0); ölçekli SQNR  31.57 dB
+sigma=1e-05  amax= 4.38e-05: ölçeksiz SQNR    0.00 dB (sıfıra düşen %100.0, 448'i aşan % 0.0); ölçekli SQNR  31.54 dB
+sigma=30     amax=      137: ölçeksiz SQNR   31.51 dB (sıfıra düşen %  0.0, 448'i aşan % 0.0); ölçekli SQNR  31.57 dB
+Gecikmeli ölçekleme (pencere 16, 80 adım):
+  sıçrama dışı ortalama SQNR: güncel 31.56 dB, gecikmeli 31.55 dB
+  sıçrama adımı (t=50): amax 18.10, ölçeğin amax'ı 7.53, doyan değer %6.04, SQNR güncel 31.61 dB, gecikmeli 17.72 dB
+  sıçramadan sonra (t=51..66) ölçek amax'ı 18.10; o adımlarda ortalama SQNR gecikmeli 31.54 dB
+  pencere dolunca (t=67) ölçek amax'ı 8.36, SQNR 31.57 dB
+Şekil: kod/cikti/0009_gecikmeli_olcek.png</pre>
+<pre class="cikti">FP16 en büyük 65504; ln(65504) = 11.0899
+(a) logit [12, 10, 3], elle softmax FP16: exp = [inf, 22032.0, 20.078125] -&gt; p = [nan, 0.0, 0.0]
+    max çıkararak FP16: [0.88037109375, 0.11920166015625, 0.00010865926742553711]
+    F.softmax FP16    : [0.880859375, 0.11920166015625, 0.00010865926742553711]
+    FP32 başvuru      : [0.8807013630867004, 0.11918996274471283, 0.00010868717799894512]
+(b) d=2048, h=6, w0=6: logit FP32 = [73728.0, 72499.1953125, 12288.0]
+    logit FP16 = [inf, inf, 12288.0]  (36*2048 = 73728 &gt; 65504)
+    F.softmax(FP16 logit) = [nan, nan, nan]
+    çözüm 1, son katman FP32: [1.0, 0.0, 0.0]
+    çözüm 2, girdiyi 1/sqrt(d) ile ölçekle (FP16): logit [1629.0, 1601.0, 271.5]; softmax [1.0, 0.0, 0.0]
+    autocast: logit dtype torch.float16, değer [inf, inf, 12288.0]; softmax dtype torch.float32
+  [GEÇTİ] çözüm 1'de NaN sayısı: 0 &lt;= 0</pre>
+<pre class="cikti">SNR 20 dB: ölçülen 1-cos = 4.983e-03; 1/sqrt(1+1/SNR) formülü 4.963e-03; 1/(2 SNR) = 5.000e-03
+SNR 30 dB: ölçülen 1-cos = 5.006e-04; 1/sqrt(1+1/SNR) formülü 4.996e-04; 1/(2 SNR) = 5.000e-04
+SNR 40 dB: ölçülen 1-cos = 5.022e-05; 1/sqrt(1+1/SNR) formülü 5.000e-05; 1/(2 SNR) = 5.000e-05</pre>
+  <p>ResNet-50 karşılaştırması, hata birikimi, donanım FP8 (Bölüm 8-10):</p>
+<pre class="cikti">Yöntem: torchvision resnet50 IMAGENET1K_V1 ağırlıkları; fc 10 sınıfa değiştirildi;
+CIFAR-10 eğitim kümesinde 2 epoch ince ayar (32 -&gt; 128 piksel büyütme, SGD, OneCycle).
+  epoch 1: ortalama eğitim kaybı 0.4407, geçen 167 s
+  epoch 2: ortalama eğitim kaybı 0.1495, geçen 334 s
+Tepe GPU belleği (ince ayar): 1995 MiB
+FP32 top-1: %95.67
+Kalibrasyon: 54 GEMM katmanı, 1024 eğitim görüntüsü, max yöntemi
+FP32 (başvuru)         top-1 % 95.67  Δ  +0.00  FP32 ile uyuşma %100.00  cos ort 1.000000 min 1.000000  SQNR    inf dB  NaN 0
+FP16 (model.half)      top-1 % 95.67  Δ  +0.00  FP32 ile uyuşma % 99.99  cos ort 1.000000 min 0.999990  SQNR  61.66 dB  NaN 0
+BF16 (model.bfloat16)  top-1 % 95.67  Δ  +0.00  FP32 ile uyuşma % 99.84  cos ort 0.999979 min 0.998579  SQNR  43.99 dB  NaN 0
+W8A8 INT8 (benzetim)   top-1 % 95.74  Δ  +0.07  FP32 ile uyuşma % 99.30  cos ort 0.999176 min 0.974103  SQNR  28.06 dB  NaN 0
+W8A8 E4M3 (benzetim)   top-1 % 95.43  Δ  -0.24  FP32 ile uyuşma % 98.62  cos ort 0.995982 min 0.738939  SQNR  21.19 dB  NaN 0
+W8A8 E5M2 (benzetim)   top-1 % 93.44  Δ  -2.23  FP32 ile uyuşma % 95.66  cos ort nan min nan  SQNR    nan dB  NaN 1160
+E4M3 ölçeksiz          top-1 % 95.61  Δ  -0.06  FP32 ile uyuşma % 98.65  cos ort 0.996278 min 0.816902  SQNR  21.54 dB  NaN 0
+  [GEÇTİ] FP16 kosinüs ortalaması: 1 &gt;= 0.9999
+  [GEÇTİ] BF16 kosinüs ortalaması: 0.999979 &gt;= 0.999
+  [GEÇTİ] FP16 top-1 kaybı (puan): 0 &lt;= 0.1
+  [GEÇTİ] E4M3 top-1 kaybı (puan): 0.240004 &lt;= 1
+Tepe GPU belleği (değerlendirme): 1197 MiB</pre>
+<pre class="cikti">int8: blok çıkışı SQNR (dB): 27.8 24.1 19.8 19.5 19.2 18.3 18.2 18.1 18.3 18.3 18.2 17.9 17.6 17.9 19.0 21.2 28.3
+e4m3: blok çıkışı SQNR (dB): 19.9 17.2 14.2 13.5 13.1 12.4 12.2 11.9 12.0 12.0 11.9 11.6 11.3 12.1 13.0 15.4 21.0
+int8: 54 katman tek tek; en duyarlı 3: layer1.0.downsample.0 (34.3 dB), layer1.0.conv1 (38.6 dB), layer2.0.downsample.0 (39.9 dB)
+int8: öngörü -10 log10(Σ 10^(-SQNR_l/10)) = 29.27 dB; ölçülen (hepsi birlikte) = 28.33 dB; fark -0.94 dB
+  [GEÇTİ] int8 öngörü ile ölçüm farkı (dB, mutlak): 0.941151 &lt;= 3
+e4m3: 54 katman tek tek; en duyarlı 3: conv1 (24.4 dB), layer1.0.downsample.0 (29.3 dB), layer1.0.conv1 (36.7 dB)
+e4m3: öngörü -10 log10(Σ 10^(-SQNR_l/10)) = 22.16 dB; ölçülen (hepsi birlikte) = 20.99 dB; fark -1.17 dB
+  [GEÇTİ] e4m3 öngörü ile ölçüm farkı (dB, mutlak): 1.17308 &lt;= 3
+Şekil: kod/cikti/0009_katman_birikimi.png</pre>
+<pre class="cikti">_scaled_mm E4M3 x E4M3 -&gt; FP32, şekil (256, 512)
+  benzetimle en büyük göreli fark: 2.535e-07
+  FP32 gerçek çarpıma göre SQNR: donanım 28.54 dB, benzetim 28.54 dB
+  [GEÇTİ] donanım FP8 GEMM ile benzetim farkı (göreli): 2.53539e-07 &lt;= 0.0001
+
+Toplam süre 421 s; tepe GPU belleği 1197 MiB (son sıfırlamadan beri)</pre>
+  <p><strong>Çıktıyı oku.</strong></p>
+  <ul>
+    <li><strong>FP32 başvuru:</strong> CIFAR-10 test (10 000 görüntü) top-1 %95,67; standart hata \(\sqrt{0{,}9567\cdot0{,}0433/10^4} = 0{,}20\) puan.</li>
+    <li><strong>FP16:</strong> top-1 aynı; FP32 ile tahmin uyuşması %99,99; kosinüs ortalaması 1,000000, en kötü örnek 0,999990; SQNR 61,66 dB. NaN yok.</li>
+    <li><strong>BF16:</strong> top-1 aynı; uyuşma %99,84; en kötü örnek kosinüsü 0,998579; SQNR 43,99 dB. FP16'dan 17,67 dB kötü. Kuram: 3 mantis biti \(\times 6{,}02 = 18{,}06\) dB. Mutlak SQNR değerleri kuramın (74,4 ve 56,3 dB) altındadır; çünkü hata katmanlarda birikir (Bölüm 8).</li>
+    <li><strong>W8A8 INT8:</strong> top-1 %95,74 (\(+0{,}07\), standart hatanın çok altında); uyuşma %99,30; kosinüs ortalaması 0,999176; en kötü örnek 0,974103; SQNR 28,06 dB. INT8'in E4M3'ten iyi çıkması Bölüm 3'ün kuramıyla uyumludur (aktivasyonda ve kanal başına ağırlıkta \(c\) küçükse INT8 kazanır); bu ağda \(c\) ayrıca ölçülmedi.</li>
+    <li><strong>W8A8 E4M3:</strong> top-1 %95,43 (\(-0{,}24\)); uyuşma %98,62; kosinüs ortalaması 0,995982, en kötü örnek 0,738939; SQNR 21,19 dB. INT8'den 6,87 dB kötü. Kosinüs ortalaması 0,996'dır ama bir örnekte 0,74'e iner: ortalama bu kuyruğu gizler.</li>
+    <li><strong>W8A8 E5M2:</strong> top-1 %93,44 (\(-2{,}23\)); çıktıda 1160 NaN değeri var, bu yüzden kosinüs ve SQNR hesaplanamadı (<code>nan</code>). NaN'ın nedeni bu derste ayrıca ayrıştırılmadı. Bildiğimiz şu: PyTorch'un E5M2 dönüşümü doyurmaz (Bölüm 2 çıktısı: 61440 ve üstü \(\infty\) olur), E4M3 dönüşümü doyurur ve E4M3 satırında NaN yoktur; kalibrasyon yalnız 1024 eğitim görüntüsünün \(a_{max}\)'ından gelir; test görüntülerinde bu sınır aşılırsa \(\infty\) oluşur ve ardından NaN'a döner. Bu açıklama olasıdır, doğrulanmadı.</li>
+    <li><strong>E4M3 ölçeksiz</strong> (\(s=1\)): top-1 %95,61, SQNR 21,54 dB; ölçekli (21,19 dB) ile aynı düzeyde. Bu ağda aktivasyonlar zaten E4M3 aralığındadır; Bölüm 5'in küçük \(\sigma\) tehlikesi burada görünmez. Bu, ölçeksiz kullanımın genel olarak güvenli olduğu anlamına gelmez.</li>
+    <li><strong>Hata birikimi:</strong> blok çıkışı SQNR'ı INT8'de 27,8 dB'den 17,6 dB'ye kadar iner, sonra son bloklarda 28,3 dB'ye çıkar (Şekil 5). Öngörü ile ölçüm farkı INT8'de \(-0{,}94\) dB, E4M3'te \(-1{,}17\) dB.</li>
+    <li><strong>Donanım FP8:</strong> <code>_scaled_mm</code> ile benzetim farkı \(2{,}5\cdot10^{-7}\) (göreli; eşik \(10^{-4}\)); FP32 gerçek çarpıma göre SQNR ikisinde de 28,54 dB. Yani bu GPU'da benzetim, donanımın sayısal sonucunu temsil eder.</li>
+  </ul>
+  <p>Hız ölçümü bu derste yoktur: bu kod doğruluğu ölçer; FP8 ve INT8'in gecikmesi TensorRT derslerindedir (Ders 0014 ve sonrası).</p>
+<figure>
+<img src="../kod/cikti/0009_hata_dagilimi.png" alt="INT8 ve FP8 hata dağılımı: mutlak ve göreli hata" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Aynı tensörde INT8 ve FP8 hata dağılımı (kodun 3. bölümü). INT8 mutlak hatası değerden bağımsızdır; FP8 göreli hatası basamak içinde sınırlıdır.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: İki FP8 dönüşümünün aynı taşma davranışı olduğunu sanmak</span>Belirti: nicemlenmiş ağın çıktısında NaN ya da \(\infty\) çıkar. Bu derste W8A8 E5M2'de 1160 NaN değeri ölçüldü; aynı kodda E4M3'te 0. Neden: PyTorch'ta <code>.to(torch.float8_e4m3fn)</code> doyurur (470 → 448), <code>.to(torch.float8_e5m2)</code> doyurmaz (61440 → inf; Bölüm 2 çıktısı). Micikevicius ve diğ. (§2) doyurmayı kural olarak tarif eder; hangi dönüşümün doyurduğunu sürüme bakarak sen denetlersin. Düzeltme: dönüşümden önce <code>x.clamp(-f_max, f_max)</code>; kalibrasyon verisi dışındaki görüntüde \(a_{max}\) aşılabileceği için bunu daima yap. NaN'ı top-1 ile yakalamak zordur (<code>argmax</code> NaN satırında bir sınıf döndürür); çıktıda <code>isnan</code> say.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Ölçek olmadan FP8'e dökmek</span>Belirti: küçük ölçekli tensörde (ağırlık, gradyan) çıktı sıfır ya da çok gürültülüdür. Neden: E4M3'te \(2^{-10}\)'dan küçük değer sıfır olur. \(\sigma = 10^{-5}\) için ölçeksiz SQNR 0,00 dB, %100 sıfır (Bölüm 5). Düzeltme: \(s = a_{max}/f_{max}\) kullan. Büyük tensörde de (\(a_{max} &gt; 448\)) taşma vardır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: INT8'i tek ölçekle aykırı değerli tensöre uygulamak</span>Belirti: INT8 doğruluğu çöker, FP8 hâlâ iyidir. Neden: SQNR \(10\log_{10}(12\cdot 127^2/c^2)\); \(c\) = \(a_{max}/\sigma\). On aykırı değer (\(\pm 60\)) SQNR'ı 38,30 dB'den 17,45 dB'ye indirdi; E4M3 31,68 dB'de kaldı. Düzeltme: kanal başına ölçek (ağırlık: 31,61 → 37,47 dB), kırpma eşiği seçimi (Ders 0007) ya da FP8.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Logit'i FP16'da hesaplayıp softmax'ı FP32'ye "kurtarmak"</span>Belirti: <code>autocast</code> altında model bazen NaN verir; softmax FP32'dir, yine de NaN. Neden: taşma softmax'tan önce, FP16 matris çarpımının çıktısında olur (\(36\cdot 2048 = 73728 &gt; 65504\)). Softmax'ta max çıkarmak sonsuzu kurtarmaz (\(\infty - \infty\)). Düzeltme: son katmanı FP32'de çalıştır ya da girdiyi \(1/\sqrt d\) ile ölçekle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Yalnız ortalama kosinüse bakmak</span>Belirti: ortalama kosinüs 0,996, "iyi" denir; bazı görüntüler yanlış sınıflanır. Neden: E4M3 satırında ortalama 0,995982, en kötü örnek 0,738939. Ortalama kuyruğu gizler. Düzeltme: ortalamanın yanında en küçük kosinüs, SQNR ve FP32 ile tahmin uyuşma oranını raporla; top-1 farkını standart hatayla karşılaştır (10 000 örnekte \(\approx 0{,}2\) puan).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: BF16'yı "kayıpsız FP16" saymak</span>Belirti: BF16 çıkarımında kosinüs ortalaması 0,99998 kalır, ama en kötü örnek 0,9999'un altına düşer (0,998579). Neden: BF16'nın 7 mantis biti var; FP16'dan 3 bit az; SQNR yaklaşık 18 dB düşer (ölçüm: 61,66 dB'ye karşı 43,99 dB). Aralık geniştir, duyarlık değil. Düzeltme: çıkarımda aralık sorunu yoksa FP16 daha duyarlıdır; BF16'yı taşma riski olduğunda seç.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Gauss benzeri bir tensörde \(a_{max}/\sigma = 12\). Tensör başına simetrik INT8 ile E4M3 (ölçekli) karşılaştırılırsa hangisi daha yüksek SQNR verir?</p>
+    <button>INT8: yaklaşık 34,8 dB, E4M3: 32,2 dB</button>
+    <button>E4M3: yaklaşık 32,2 dB, INT8: yaklaşık 31,3 dB</button>
+    <button>İkisi de aynı, çünkü ikisi de 8 bit</button>
+    <button>INT8: 38,3 dB, çünkü Gauss'ta \(c\) hep 5,35'tir</button>
+    <p class="aciklama">Doğru: INT8 için \(10\log_{10}(12\cdot127^2/144) = 10\log_{10}(1344) = 31{,}28\) dB. E4M3 için \(12\cdot 4^3\cdot 2{,}164 = 1662\) yani 32,21 dB (ölçekten bağımsız). Başa baş \(c \approx 10{,}8\); \(c = 12\) bunun üstündedir. 34,8 dB, \(c = 8\) içindir; 38,3 dB ise \(c = 5{,}35\) içindir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. E4M3'te \(x = 200\) nereye yuvarlanır?</p>
+    <button>200, çünkü tam temsil edilir</button>
+    <button>208, çünkü eşitlikte yukarı yuvarlanır</button>
+    <button>192, çünkü \(E = 7\) için adım 16'dır ve 200 tam orta noktadır; çift mantis (\(M = 4\)) seçilir</button>
+    <button>196, çünkü adım 8'dir</button>
+    <p class="aciklama">Doğru: \(200 \in [128, 256)\), \(E = 7\), adım \(2^{7-3} = 16\). Komşular 192 (\(M = 4\)) ve 208 (\(M = 5\)); 200 tam ortadadır. En yakın-çift kuralı çift mantisi seçer: 192. Adım 8 olsaydı 3 mantis biti yetmezdi: \([128, 256)\) aralığında yalnız 8 ızgara noktası vardır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Bir katmanın çıktı SQNR'ı 40 dB ölçüldü. Hata sinyale diktir. \(1 - \cos\) yaklaşık kaçtır?</p>
+    <button>\(10^{-2}\)</button>
+    <button>\(10^{-4}\)</button>
+    <button>\(2\cdot10^{-4}\)</button>
+    <button>\(5\cdot10^{-5}\)</button>
+    <p class="aciklama">Doğru: 40 dB için SNR \(= 10^4\). \(1-\cos \approx 1/(2\,\mathrm{SNR}) = 1/(2\cdot10^4) = 5\cdot10^{-5}\). Kodun ölçümü: 5,022e-05. \(10^{-4}\) yarım dB'yle karıştırılan değerdir; 2 çarpanı Taylor açılımından gelir (\((1+u)^{-1/2} \approx 1 - u/2\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Gecikmeli ölçeklemede (pencere 16) aktivasyon \(a_{max}\)'ı bir adımda 2,4 kat artıyor. Bu adımda ne olur ve sonrasında ne olur?</p>
+    <button>Fazla değerler biçimin en büyük değerine doyar; sonraki adımlarda ölçek yeni \(a_{max}\)'a uyar ve pencere dolana kadar geniş kalır</button>
+    <button>NaN çıkar, çünkü E4M3'te doyma yoktur</button>
+    <button>Hiçbir şey olmaz, çünkü FP8'in aralığı geniştir</button>
+    <button>Ölçek aynı adımda güncellenir, doyma olmaz</button>
+    <p class="aciklama">Doğru: ölçek yalnız önceki adımların \(a_{max}\)'ından hesaplanır; sıçramadaki değerlerin bir kısmı \(f_{max}\)'ı aşıp doyar (kodda %6,04, SQNR 31,61'den 17,72 dB'ye). Sonraki adımlarda ölçek sıçramanın \(a_{max}\)'ını içerir; 16 adım sonra pencereden çıkar. NaN, doyurmasız dönüşümde olurdu; gecikmeli ölçeklemenin tanımı doyurmalıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Blok boyutu 16, blok ölçeği 8 bit, eleman 4 bit. Tensör başına ölçeği yok sayarak eleman başına kaç bit gerekir? MXFP4 (blok 32, 8 bit ölçek) için aynı hesap?</p>
+    <button>4,5 ve 4,5</button>
+    <button>4,5 ve 4,25</button>
+    <button>4,25 ve 4,5</button>
+    <button>8,5 ve 4,25</button>
+    <p class="aciklama">Doğru: \(4 + 8/16 = 4{,}5\) (NVFP4 düzeni) ve \(4 + 8/32 = 4{,}25\) (MXFP4). Blok küçüldükçe ölçeğin bedeli eleman başına artar, ama ölçek bloğa daha iyi uyar (NVFP4 20,44 dB, MXFP4 18,79 dB).</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Altnormal bölge.</strong> \(x = 0{,}003\) ve \(x = 0{,}0009\) değerlerini E4M3 ve E5M2'de elle yuvarla. Sonra <code>fp_yuvarla</code> ile doğrula.
+      <details><summary>Cevap</summary>
+      <p>E4M3: \(0{,}003 &lt; 2^{-6}\), altnormal, adım \(2^{-9} = 0{,}001953\); \(0{,}003/0{,}001953 = 1{,}536 \to 2\); \(\hat x = 0{,}00390625\). \(0{,}0009 &lt; 2^{-10} = 0{,}000977\): sıfır. E5M2: \(0{,}003 \in [2^{-9}, 2^{-8})\), adım \(2^{-11} = 0{,}000488\); \(6{,}144 \to 6\); \(\hat x = 0{,}0029297\). \(0{,}0009 \in [2^{-11}, 2^{-10})\), adım \(2^{-13} = 0{,}000122\); \(7{,}373 \to 7\); \(\hat x = 0{,}00085449\). Kod aynı dört sayıyı verir. Ders: E5M2 küçük değeri korur (aralık), E4M3 ise 0'a atar.</p></details></li>
+    <li><strong>Gecikmeli ölçekleme, elle.</strong> Pencere 4; geçmiş \(a_{max}\) değerleri \([2; 3; 2; 2]\); yeni adımda tensörün \(a_{max}\)'ı 6. E4M3 ve \(f_{max} = 448\). Ölçek ve 6 değerinin sonucu nedir? Güncel ölçekle fark ne olur?
+      <details><summary>Cevap</summary>
+      <p>Gecikmeli: \(s = 3/448 = 0{,}006696\) (geçmişin en büyüğü 3). \(6/s = 896 &gt; 448\): doyar, \(448\); \(\hat x = 448\cdot s = 3\). Hata \(6 - 3 = 3\) (%50). Güncel ölçek: \(s = 6/448\), \(6/s = 448\), \(\hat x = 6\); hata 0. Gecikmeli ölçeklemenin bedeli budur: ani artışta doyma. Tensörün çoğu değeri \(a_{max}\)'a yakın olmadığı için SQNR kaybı daha küçüktür (kodda sıçrama adımında %6 doyma, 31,61 dB'den 17,72 dB).</p></details></li>
+    <li><strong>Katman birikimi.</strong> Dört katmanın tek tek SQNR'ı 30, 30, 27 ve 24 dB. Bağımsız hata varsayımıyla ağın toplam SQNR'ı kaçtır? Hangi katmanı 6 dB iyileştirmek en çok kazandırır?
+      <details><summary>Cevap</summary>
+      <p>Ters SNR'lar: \(10^{-3} + 10^{-3} + 10^{-2{,}7} + 10^{-2{,}4} = 0{,}001 + 0{,}001 + 0{,}001995 + 0{,}003981 = 0{,}007976\). Toplam \(= -10\log_{10}(0{,}007976) = 20{,}98\) dB. 24 dB'lik katman ters SNR'a en çok katkı yapar (\(0{,}003981\), toplamın yarısı). 6 dB iyileşirse \(0{,}000996\) olur; toplam \(0{,}004991\) yani \(23{,}02\) dB (kazanç 2,04 dB). 30 dB'lik bir katmanı 6 dB iyileştirmek yalnız \(0{,}00075\) kazandırır. Ders: en zayıf halkayı iyileştir; kodda bu, en duyarlı katmanları tek tek ölçmenin amacıdır.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "INT8 mi FP8 mi? Cevap tensörünün aykırı değerinde saklı". Üç şekil: (1) Şekil 1 gibi iki ızgara; (2) Şekil 3: biçime göre SQNR çubukları; (3) <code>0009_katman_birikimi.png</code>.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2209.05433">Micikevicius ve diğ. (2022), FP8 Formats for Deep Learning</a> — §2: ölçekleme, doyma ve doyurmasız kip, dönüşüm kuralları; §3, Tablo 1: E4M3 ve E5M2 bit düzeni, yanlılık, en büyük, en küçük normal ve altnormal değerler; §3.1: özel değerler (E4M3'te tek NaN, sonsuz yok); §3.2: üs yanlılığı ve tensör başına ölçek; §4.3: tensör başına ölçek ihtiyacı (LLM, FP8 çıkarım).</li>
+    <li><a href="https://arxiv.org/abs/1712.05877">Jacob ve diğ. (2017), Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference</a> — Denklem (1): afin nicemleme, INT8 başvurusu (Ders 0006'dan).</li>
+  </ul>
+  <p class="kucuk soluk">Kaynak notunda olmayanlar bu dersin metninde böyle işaretlenmiştir: Micikevicius ve diğ. 2017 (karma duyarlıklı eğitim, Ders 0027 kapsamı), OCP MX belirtimi, NVIDIA NVFP4 belgesi, gecikmeli ölçekleme ve donanım destek tablosu.</p>
+</section>
+
+<nav class="alt">
+  <a href="0008-qat-duz-gecis-tahmincisi.html">← Nicemlemeye duyarlı eğitim ve düz-geçiş tahmincisi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0010-budama-seyreklik.html">Budama ve seyreklik →</a>
+</nav>
+
+</main>
+</body>
+</html>

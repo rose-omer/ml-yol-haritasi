@@ -1,0 +1,640 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 10 — Budama ve seyreklik</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0009-fp8-int8-dogruluk-kaybi.html">← FP16, FP8 ve INT8: doğruluk kaybı</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0011-bilgi-damitma-verimli-mimari.html">Bilgi damıtma ve verimli öğrenci mimarisi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 2 · Ders 10 / 31</p>
+  <h1>Budama ve seyreklik</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir ağırlık matrisinde büyüklük ölçütünün neden en küçük çıktı hatasını verdiğini türetirsin; yapısız, 2:4 ve kanal budamasını elle uygular, korunan enerjiyi hesaplarsın; Han ve diğ.'nin eğit-buda-yeniden eğit döngüsünü ve kademeli seyreklik çizelgesini yazarsın; <code>torch.nn.utils.prune</code>'un maske ve kanca düzenini açıklar, küresel ile katman başına budamayı karşılaştırırsın; ResNet-18'de kanal budamasını bağımlılık grupları dahil sıfırdan yazar, maskeli ve fiziksel silinmiş ağın eşdeğer olduğunu doğrularsın; duyarlılık taramasıyla katman başına oran seçersin; Deep Compression'ın üç aşamasını (budama, k-means paylaşımı, Huffman) elle ve kodla yapıp sıkıştırma oranını hesaplarsın; yeniden sarma (rewinding) ile \(\theta_0\)'a sıfırlamayı karşılaştırırsın; 2:4 seyrekliğin depolama ve hız kazancını Amdahl yasasıyla sınırlarsın; seyrek modelin hızını gerçek ölçümle (yoğun, CSR, TensorRT) sınarsın ve yapısız seyrekliğin neden hız kazandırmadığını sayıyla gösterirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 3, Ders 0023): Lottery ticket deneyinde (Frankle ve Carbin) hangi dört adım var ve hangi kontrol deneyi ilk ilklendirmenin önemini gösterir?</summary>
+  <p>(1) \(\theta_0\) rastgele ilklendirilir; (2) ağ \(j\) adım eğitilip \(\theta_j\) elde edilir; (3) en küçük büyüklüklü \(p\%\) ağırlık budanır, maske \(m\) çıkar; (4) kalanlar \(\theta_0\) değerlerine sıfırlanır: \(f(x; m\odot\theta_0)\). Kontrol: aynı maske, yeni rastgele ilklendirme. Makalede yeniden ilklendirilen biletler çok daha kötü öğrenir. Bu derste aynı deneyi ResNet-18'de çalıştırıp "sıfırlama hedefi nereye olmalı" sorusunu ölçeceğiz.</p></details>
+  <details><summary>Soru 2 (Aşama 3, Ders 0021): BatchNorm'dan sonra bir evrişim filtresinin ölçeği çıktıyı neden değiştirmez?</summary>
+  <p>BatchNorm \(z\)'yi ortalama \(\mu\) ve standart sapma \(\sigma\) ile normalleştirir: \(\gamma (z-\mu)/\sigma + \beta\). \(z\) yerine \(c z\) gelirse (\(c>0\)) \(\mu\) ve \(\sigma\) da \(c\) kat büyür; oran değişmez. Bu dersin sonucu: filtrenin L1 normu, ardından BN gelen filtrenin işlevsel önemi hakkında zayıf bir sinyaldir.</p></details>
+  <details><summary>Soru 3 (Ders 0001 ve 0009): Bir matris çarpımında sıfır ağırlıkları saklamak ya da atlamak ne zaman süreyi kısaltır?</summary>
+  <p>Yoğun bir GEMM çekirdeği sıfır ile çarpmayı da yapar; süre FLOP ve bayt sayısına bağlıdır, sıfırlara değil (roofline: \(P = \min(P_{tepe}, I\cdot B)\)). Sıfırların işe yaraması için ya çekirdeğin onları atlaması (seyrek çekirdek, seyrek tensör çekirdeği) ya da dizilimin küçülmesi (daha küçük yoğun matris) gerekir. Bu dersin ana sonucu bu cümledir; sayısı ölçümle verilecek.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Eğitilmiş bir CNN'de ağırlıkların büyük bölümü sonuca çok az katkı verir. Bunları silmek modeli küçültür; ama "küçültmek" üç ayrı şeydir ve birbirine dönüşmez:</p>
+  <ul>
+    <li><strong>Parametre sayısı (depolama).</strong> Sıfır ağırlıkları saklamamak depolamayı düşürür. Seyrek biçim (CSR, 2:4 üstverisi) indis bedeli getirir.</li>
+    <li><strong>FLOP (işlem sayısı).</strong> Yalnız çekirdek sıfırları atlarsa ya da tensör küçülürse düşer.</li>
+    <li><strong>Gecikme (süre).</strong> Donanımın bellek hiyerarşisine ve çekirdek verimine bağlıdır. FLOP'un düşmesi süreyi aynı oranda düşürmeyebilir; Bölüm 5 ölçümü bunu gösterir.</li>
+  </ul>
+  <p>Üç tür budama bu üçlüyü farklı etkiler:</p>
+  <ul>
+    <li><strong>Yapısız (unstructured):</strong> tek tek ağırlıklar. En yüksek doğruluk, en yüksek seyreklik (%90 ve üstü). Yoğun GPU çekirdeğinde hız kazancı yok.</li>
+    <li><strong>Yapısal (structured):</strong> kanal, filtre ya da blok. Tensör fiziksel olarak küçülür, her çekirdek hızlanır. Aynı doğruluk için daha az seyreklik.</li>
+    <li><strong>Yarı yapısal (2:4):</strong> her 4 ardışık ağırlıktan 2'si sıfır. Ampere'den beri tensör çekirdeği bu deseni 2 kat hızlı çarpabilir. Seyreklik sabit %50.</li>
+  </ul>
+  <p>Karar sorusu mühendis için şudur: hedef bellek mi, FLOP mı, gecikme mi, ve hedef donanım hangi deseni hızlandırıyor? Bu ders her cevabı ölçümle verir. Aşama sınırı: öğrenci ağı eğitimi (damıtma) Ders 0011'de; LLM'ler için tek atış yöntemleri Aşama 7'dedir.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Büyüklük ölçütü.</strong> Çıktıya \(w x\) katkı verir. Küçük \(|w|\) küçük katkıdır; silmek çıktıyı az bozar. Kalan bozulmayı ağın geri kalanı telafi edebilir: bu yüzden budamadan sonra yeniden eğitim (ince ayar) gelir.</p>
+  <p><strong>Bağımlılık.</strong> Bir kanalı silmek yalnız o kanalı üreten evrişimi değil, onu tüketen her katmanı da etkiler. ResNet'te iş daha zordur: artık akış (residual stream) toplama ile birleştiği için bir kanal indisi birden çok katmanda aynı anda yaşar. Aşağıdaki şekil ResNet-18'in bir aşamasını gösterir.</p>
+  <figure>
+  <svg viewBox="0 0 640 250" role="img" aria-label="ResNet-18 artık akışında bağımlılık grubu: üreticiler ve tüketiciler">
+    <text x="14" y="20">Bir aşamanın artık akışı: aynı kanal indisi hepsinde ortak</text>
+    <rect class="zemin2" x="20" y="60" width="100" height="42"/><text class="kucuk" x="70" y="78" text-anchor="middle">akışa giren</text><text class="kucuk" x="70" y="93" text-anchor="middle">gövde / downsample</text>
+    <rect class="zemin1" x="170" y="40" width="110" height="34"/><text class="kucuk" x="225" y="61" text-anchor="middle">blok 0: conv1, bn1</text>
+    <rect class="zemin3" x="170" y="86" width="110" height="34"/><text class="kucuk" x="225" y="107" text-anchor="middle">blok 0: conv2, bn2</text>
+    <rect class="zemin1" x="330" y="40" width="110" height="34"/><text class="kucuk" x="385" y="61" text-anchor="middle">blok 1: conv1, bn1</text>
+    <rect class="zemin3" x="330" y="86" width="110" height="34"/><text class="kucuk" x="385" y="107" text-anchor="middle">blok 1: conv2, bn2</text>
+    <rect class="zemin2" x="500" y="60" width="120" height="42"/><text class="kucuk" x="560" y="78" text-anchor="middle">sonraki aşama</text><text class="kucuk" x="560" y="93" text-anchor="middle">conv1, downsample, fc</text>
+    <path class="eksen" d="M120,81 L170,57"/><path class="eksen" d="M280,57 L280,86"/><path class="eksen" d="M280,103 L330,57"/><path class="eksen" d="M440,57 L440,86"/><path class="eksen" d="M440,103 L500,81"/>
+    <path class="s2" d="M20,150 L620,150"/><text class="kucuk" x="20" y="143">artık akış (toplama için tek ortak kanal kümesi)</text>
+    <rect class="zemin2" x="20" y="165" width="14" height="14"/><text class="kucuk" x="40" y="177">akışa yazan ya da akıştan okuyan uç (gövde, downsample, sonraki aşama)</text>
+    <rect class="zemin3" x="20" y="190" width="14" height="14"/><text class="kucuk" x="40" y="202">blok içi üretici, aynı akışa yazar (conv2, bn2)</text>
+    <rect class="zemin1" x="20" y="215" width="14" height="14"/><text class="kucuk" x="40" y="227">iç grup: yalnız blok içi (conv1 çıkışı, conv2 girişi)</text>
+    <text class="kucuk soluk" x="330" y="190">İç grup küçüktür: üretici 1, tüketici 1.</text>
+    <text class="kucuk soluk" x="330" y="205">Akış grubu büyüktür: bir kanalı silmek</text>
+    <text class="kucuk soluk" x="330" y="220">3-4 katmanı birden keser.</text>
+  </svg>
+  <figcaption>Şekil 1. Bağımlılık grupları. Turuncu ve yeşil kutuların hepsi aynı kanal kümesini paylaşır; bir kanalı silmek için hepsinde (ve tüketicilerin girişinde) aynı indis silinmelidir. Mavi kutu yalnız blok içidir ve bağımsız budanır. Kodda 12 grup vardır: 8 iç, 4 akış.</figcaption>
+  </figure>
+  <p><strong>Neden yapısız budama hızlanmaz.</strong> %90 seyrek bir matris 4096 × 4096 yoğun çekirdekte yine \(2\cdot4096^3\) FLOP yapar. Seyrek çekirdek ise indis çözme ve düzensiz bellek erişimi yüzünden, düşük seyrekte yoğun GEMM'den çok yavaştır (Bölüm 7 ölçümü). Yarı yapısal 2:4 bu ikisinin arasındadır: desen sabit olduğu için donanım indisi ucuz çözer.</p>
+  <figure>
+  <svg viewBox="0 0 640 230" role="img" aria-label="Yapısız, 2:4 ve kanal budaması maskeleri">
+    <text x="14" y="18">Aynı 2 × 8 ağırlık matrisinde üç maske (dolu: tutulan, boş: silinen)</text>
+    <text class="kucuk" x="14" y="44">Yapısız (%50): gelişigüzel</text>
+    <rect class="zemin1" x="14" y="52" width="26" height="26"/><rect class="ince" x="40" y="52" width="26" height="26"/><rect class="zemin1" x="66" y="52" width="26" height="26"/><rect class="ince" x="92" y="52" width="26" height="26"/>
+    <rect class="ince" x="118" y="52" width="26" height="26"/><rect class="zemin1" x="144" y="52" width="26" height="26"/><rect class="zemin1" x="170" y="52" width="26" height="26"/><rect class="ince" x="196" y="52" width="26" height="26"/>
+    <rect class="ince" x="14" y="78" width="26" height="26"/><rect class="zemin1" x="40" y="78" width="26" height="26"/><rect class="ince" x="66" y="78" width="26" height="26"/><rect class="zemin1" x="92" y="78" width="26" height="26"/>
+    <rect class="zemin1" x="118" y="78" width="26" height="26"/><rect class="ince" x="144" y="78" width="26" height="26"/><rect class="ince" x="170" y="78" width="26" height="26"/><rect class="zemin1" x="196" y="78" width="26" height="26"/>
+    <text class="kucuk" x="246" y="44">2:4 (%50): her 4'lüde 2</text>
+    <rect class="zemin3" x="246" y="52" width="26" height="26"/><rect class="zemin3" x="272" y="52" width="26" height="26"/><rect class="ince" x="298" y="52" width="26" height="26"/><rect class="ince" x="324" y="52" width="26" height="26"/>
+    <rect class="zemin3" x="350" y="52" width="26" height="26"/><rect class="ince" x="376" y="52" width="26" height="26"/><rect class="ince" x="402" y="52" width="26" height="26"/><rect class="zemin3" x="428" y="52" width="26" height="26"/>
+    <rect class="ince" x="246" y="78" width="26" height="26"/><rect class="zemin3" x="272" y="78" width="26" height="26"/><rect class="zemin3" x="298" y="78" width="26" height="26"/><rect class="ince" x="324" y="78" width="26" height="26"/>
+    <rect class="ince" x="350" y="78" width="26" height="26"/><rect class="zemin3" x="376" y="78" width="26" height="26"/><rect class="zemin3" x="402" y="78" width="26" height="26"/><rect class="ince" x="428" y="78" width="26" height="26"/>
+    <text class="kucuk" x="480" y="44">Kanal (satır) budaması</text>
+    <rect class="zemin2" x="480" y="52" width="130" height="26"/><rect class="ince" x="480" y="78" width="130" height="26" style="stroke-dasharray:4 3"/>
+    <text class="kucuk" x="545" y="69" text-anchor="middle">tut</text><text class="kucuk soluk" x="545" y="95" text-anchor="middle">sil (satır yok olur)</text>
+    <text class="kucuk" x="14" y="140">Yapısız: tensör şekli aynı kalır; çekirdek seyreklikten habersizdir; indis bedeli büyük (CSR).</text>
+    <text class="kucuk" x="14" y="160">2:4: her grupta 2 değer + 2 × 2 bit üstveri; tensör çekirdeği deseni bilir.</text>
+    <text class="kucuk" x="14" y="180">Kanal: tensör küçülür; hız her çekirdekte, her donanımda; ama komşu katmanlar da küçülür (Şekil 1).</text>
+    <text class="kucuk soluk" x="14" y="210">Doğruluk sırası (aynı seyreklikte): yapısız ≥ 2:4 ≥ kanal. Hız sırası (yoğun donanımda): kanal &gt; 2:4 &gt; yapısız.</text>
+  </svg>
+  <figcaption>Şekil 2. Üç budama deseni. Yapısız maske ağırlık başına karar verir; 2:4 maske yerel bir kısıt koyar; kanal maskesi bütün bir satırı (filtreyi) siler. Kısıt arttıkça aynı seyreklikte doğruluk düşer, uygulanabilir hız kazancı artar.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik</h2>
+  <p>Gösterim: \(W\) bir katmanın ağırlığı, \(M\in\{0,1\}\) aynı şekilde maske, \(\odot\) eleman çarpımı, \(s = 1 - \|M\|_0/n\) seyreklik (\(n\) ağırlık sayısı). Kaynaklar: Han ve diğ. (2015), arXiv 1506.02626 ("Learning both Weights and Connections", bundan sonra Han-A); Han ve diğ. (2015), arXiv 1510.00149 ("Deep Compression", Han-B); Frankle ve Carbin (2018), arXiv 1803.03635; Mishra ve diğ. (2021), arXiv 2104.08378.</p>
+
+  <h3>1. Büyüklük ölçütü neden doğru</h3>
+  <ol class="adim">
+    <li><strong>Doğrusal katman.</strong> \(y = Wx\), budanmış \(\hat y = (W\odot M)x\). Hata \(e = y - \hat y = A x\), \(A = W\odot(1-M)\).</li>
+    <li><strong>Beklenen kare hata.</strong> \(\mathbb E\|e\|^2 = \mathbb E[x^\top A^\top A x] = \mathrm{tr}(A^\top A\,\mathbb E[xx^\top])\). Girdi \(x\sim\mathcal N(0, I)\) ise \(\mathbb E[xx^\top] = I\) ve sonuç \(\|A\|_F^2 = \sum_{ij} w_{ij}^2 (1-m_{ij})^2 = \sum_{(i,j)\ \text{silinen}} w_{ij}^2\). Genel kovaryans \(\Sigma_x\) için \(\mathrm{tr}(A\Sigma_x A^\top)\); girdiler korelasyonluysa büyüklük ölçütü yalnız bir yaklaşıktır.</li>
+    <li><strong>En iyi maske.</strong> Silinecek \(k\) ağırlığı seçerken toplam \(\sum w^2\)'yi en küçük yapmak için en küçük \(|w|\) değerleri seçilir. Büyüklük ölçütü bu kısıtta (girdi beyaz ise) <em>en iyi</em> maskedir. Han-A (§3) bu ölçütü kullanır ve "eşiğin altındaki bağlantıları sil" der; eşik katman ağırlıklarının standart sapmasının bir katsayı (kalite parametresi) katıdır (Han-A §4).</li>
+    <li><strong>2:4 kısıtı.</strong> Her 4'lüde 2 değer tutulur: grup başına kayıp, en küçük iki karenin toplamıdır. 2:4 maskeler, aynı seyreklikteki yapısız maskeler kümesinin alt kümesidir; hata hiçbir zaman daha küçük olamaz (örnek: Ö1).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: büyüklük budaması</span>Beyaz girdide \(\mathbb E\|e\|^2 = \|W\odot(1-M)\|_F^2\). Silinen enerji en küçükken hata en küçüktür. Kod, Ö1'de bu formülü \(200\,000\) rastgele girdiyle doğrular (ölçülen ve formül farkı \(<\%1\)).</div>
+
+  <h3>2. Eğit-buda-yeniden eğit (Han-A)</h3>
+  <ol class="adim">
+    <li><strong>Üç adım</strong> (Han-A §3): (1) normal eğitimle bağlantıları öğren; (2) eşiğin altındakileri sil; (3) kalan seyrek ağı yeniden eğit. "Bu adım kritiktir: budanmış ağ yeniden eğitilmeden kullanılırsa doğruluk belirgin düşer."</li>
+    <li><strong>Ağırlıkları koru.</strong> Yeniden eğitimde hayatta kalan ağırlıklar eğitilmiş değerlerinden devam eder; yeniden ilklendirilmez (Han-A §3.3: CNN'lerde birlikte uyum sağlamış öznitelikler kırılgandır).</li>
+    <li><strong>Düzenlileştirme.</strong> L1, budama öncesi doğruluğu iyileştirir ama yeniden eğitim sonrası L2'den kötüdür; makale L2'yi seçer (§3.1).</li>
+    <li><strong>Dropout ayarı.</strong> Kapasite düştüğü için dropout oranı küçülür: \(D_r = D_o\sqrt{C_{ir}/C_{io}}\) (Han-A Denklem (2); \(C_i\) katmandaki bağlantı sayısı, \(C_i = N_iN_{i-1}\) Denklem (1)). Bu derste dropout yoktur; denklem yalnız bağlam içindir.</li>
+    <li><strong>Yinelemeli.</strong> Bir buda + yeniden eğit bir turdur; tek atışta agresif budamaya göre AlexNet'te 5\(\times\)'ten 9\(\times\)'e çıkar (Han-A §3.4). Ölü nöronlar (giriş ya da çıkış bağlantısı sıfır olan) yeniden eğitimde kendiliğinden sıfırlanır, silinebilir (§3.5).</li>
+  </ol>
+
+  <h3>3. Kademeli seyreklik çizelgesi</h3>
+  <ol class="adim">
+    <li><strong>Küp çizelgesi.</strong> Başlangıç seyrekliği \(s_i\), hedef \(s_f\), \(n\) budama adımı, aralık \(\Delta t\), başlangıç \(t_0\):
+      \[ s_t = s_f + (s_i - s_f)\left(1 - \frac{t - t_0}{n\,\Delta t}\right)^3,\quad t\in\{t_0, t_0+\Delta t, \dots, t_0+n\Delta t\}. \]
+      (Zhu ve Gupta 2017; kaynak notunda yok, çizelge biçimi bu dersin kendi seçimidir.) Başta hızlı budar, sonda yavaşlar: ağ henüz fazlalıkken çok ağırlık siler, sonda az ve titiz davranır.</li>
+    <li><strong>Sabit oranlı yinelemeli budama.</strong> Her tur kalanın \(p\) kesrini budarsa \(n\) turdan sonra kalan \((1-p)^n = 1 - s_f\). Çözüm: \(p = 1 - (1 - s_f)^{1/n}\). Lottery ticket makalesi aynısını söyler: "her tur, önceki turdan sağ kalanların \(p^{1/n}\%\)'ini budar" (Frankle ve Carbin, §2'deki algoritma; \(p\) toplam budama yüzdesidir).</li>
+    <li><strong>Karşılaştırma.</strong> Küp çizelgede tur başına budanan kesir \((s_t - s_{t-1})/(1 - s_{t-1})\) azalır; sabit oranda sabittir. Ö5'te ikisi sayıyla.</li>
+  </ol>
+
+  <h3>4. Kanal budaması: bağımlılık ve eşdeğerlik</h3>
+  <ol class="adim">
+    <li><strong>Sayımlar.</strong> Evrişim: parametre \(C_{out}C_{in}k^2\); FLOP \(2HWC_{out}C_{in}k^2\) (çarpma + toplama). BN: kanal başına \(\gamma, \beta\) (iki parametre) ve iki istatistik. Bir blokta conv1 çıkışı \(C \to C'\) kanalına inerse conv1 ve conv2'nin FLOP'u aynı oranda düşer (\(C'/C\)): Ö4.</li>
+    <li><strong>Bağımlılık grubu.</strong> Bir grup, aynı kanal indis kümesini paylaşan üretici ve tüketicilerdir. Üretici: çıkış kanalı silinen evrişim ve onun BN'si. Tüketici: giriş kanalı silinen evrişim ya da doğrusal katman. ResNet-18'de iç grup (blok içi) ve akış grubu (artık toplama) vardır (Şekil 1). Artık toplama \(\mathrm{ReLU}(F(x) + x)\) için \(F(x)\) ve \(x\)'in aynı kanal kümesinde olması gerekir; bu yüzden akışa yazan bütün üreticiler birlikte budanır.</li>
+    <li><strong>BN sızıntısı.</strong> Bir filtre sıfırlansa bile BN çıktısı sıfır değildir. Eğitim sonrası (eval) BN: \(\mathrm{BN}(z) = \gamma\,\dfrac{z-\mu}{\sqrt{\sigma^2+\epsilon}} + \beta\). \(z\equiv 0\) için \(\mathrm{BN}(0) = \beta - \gamma\mu/\sqrt{\sigma^2+\epsilon} =: c\) sabittir. ReLU'dan sonra \(\max(c,0)\) bir sonraki katmana sabit bir kanal olarak girer. Kanalı fiziksel silmek bu sabiti de siler: işlev değişir. <strong>Eşdeğerlik koşulu:</strong> maskeli referansta filtre, \(\gamma\) ve \(\beta\) birlikte sıfırlanmalıdır; o zaman çıktı kesin sıfırdır ve fiziksel silme ile maskeli ağ aynı işlevi hesaplar.</li>
+    <li><strong>Ölçütler.</strong> Filtre L1: \(\|F_i\|_1 = \sum |F_{i,\cdot}|\). BN \(\gamma\): \(|\gamma_i|\) (Liu ve diğ. 2017; filtre L1 için Li ve diğ. 2017: ikisi de kaynak notunda yok). Önemli bir uyarı: \(\mathrm{BN}\) ölçeği normalleştirdiği için \(F_i\)'nin ölçeği çıktıyı değiştirmez (Soru 2); \(\|F_i\|_1\) işlevsel önem değil, eğitimin ölçek tesadüfünü ölçer. \(|\gamma_i|\) çıktı ölçeğini taşır ama \(\beta\)'yı görmez. İkisi de ince ayarsız çökebilir; ölçüt farkı ince ayardan sonra görülür (Bölüm 5 ölçümü).</li>
+    <li><strong>Duyarlılık taraması.</strong> Her grup \(g\) için oran \(r\in\{0{,}25; 0{,}5; 0{,}75\}\) ile yalnız o grubu buda, doğrulama doğruluğu \(a_g(r)\)'yi ölç. Kaybı \(\delta\)'yı aşmayan en büyük oranı seç: \(r_g = \max\{r : a_{temel} - a_g(r) \le \delta\}\). Tek biçim oranla aynı parametre bütçesinde karşılaştırılır.</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: kanal budaması</span>Yapısal budama = bağımlılık grubu + aynı indislerin silinmesi + BN dahil. Maskeli referans \(\gamma, \beta\) da sıfır olmalıdır. Katmanlar eşit duyarlı değildir; tek biçim oran hem doğruluğu hem gecikmeyi kötüleştirebilir (Bölüm 5).</div>
+
+  <h3>5. Küresel ve katman başına budama</h3>
+  <ol class="adim">
+    <li><strong>Küresel eşik.</strong> Bütün ağırlıklar tek sıralamaya girer; \(\tau\), en küçük \(s\) kesrinin sınırıdır. Katman \(l\)'nin seyrekliği \(s_l = P_l(|w| \le \tau)\) olur; ağırlık ölçeği küçük katmanın seyrekliği yüksek çıkar.</li>
+    <li><strong>Neden katman ölçeği farklı.</strong> Kaiming ilklendirmede \(\sigma_l = \sqrt{2/(k^2 C_{in})}\). ResNet-18'de conv1: \(k^2 C_{in} = 49\cdot3 = 147\); layer4'te \(9\cdot 512 = 4608\). Oran \(\sqrt{4608/147} = 5{,}6\): geniş katmanda ağırlıklar küçüktür, küresel eşiğin altında kalır.</li>
+    <li><strong>Katman başına oran</strong> her katmanı aynı \(s\) ile budar. Küçük katmanları (conv1, fc) gereksiz zorlar; %90'da yıkıcıdır (Bölüm 3).</li>
+  </ol>
+
+  <h3>6. Deep Compression (Han-B)</h3>
+  <ol class="adim">
+    <li><strong>Üç aşama</strong> (Han-B Şekil 1): budama (9\(\times\)-13\(\times\)), eğitilmiş nicemleme ve ağırlık paylaşımı, Huffman kodlama. AlexNet 240 MB'tan 6,9 MB'a (35\(\times\)), VGG-16 49\(\times\) (Özet).</li>
+    <li><strong>Seyrek biçim: göreli indis.</strong> Sıfır olmayan değerler ve bir önceki sıfır olmayanla konum farkı saklanır. Fark \(b\) bite sığmıyorsa (\(>2^b\)) araya dolgu sıfırı konur (Han-B Şekil 2). Konumlar \([1, 4, 15]\) ve \(b=3\): farklar \(2, 3, 11\); \(11 > 8\) olduğundan bir dolgu girer (Ö8). CSR ise \(2a + n + 1\) sayı saklar (\(a\) sıfır olmayan, \(n\) satır).</li>
+    <li><strong>Ağırlık paylaşımı.</strong> Bir katmanın sıfır olmayan ağırlıklarını \(k\) kümeye böl, her kümeyi merkezi ile temsil et: \(\min_{C}\sum_{i=1}^{k}\sum_{w\in c_i}|w - C_i|^2\). Bir boyutlu k-means; merkezler \([\min w, \max w]\) arasında doğrusal ilklendirilir (Han-B §3.2, Şekil 4: doğrusal ilklendirme en iyi sonucu verir, çünkü büyük ağırlıkları temsil eden merkezi korur).</li>
+    <li><strong>Merkez gradyanı</strong> (Han-B Denklem (3)): \(\dfrac{\partial L}{\partial C_k} = \sum_{i,j}\dfrac{\partial L}{\partial W_{ij}}\,\mathbb 1(I_{ij} = k)\). Küme içi ağırlık gradyanları toplanır, öğrenme oranıyla çarpılıp merkezden çıkarılır (Şekil 3). Toplam, küme ortalamasının küme boyutu katıdır; büyük kümede öğrenme oranı buna göre küçültülmelidir (Bölüm 8).</li>
+    <li><strong>Sıkıştırma oranı</strong> (Han-B Denklem (1)): \(n\) bağlantı, bağlantı başına \(b\) bit, \(k\) paylaşılan değer: \(r = \dfrac{nb}{n\log_2 k + kb}\). Şekil 3: \(n = 16, b = 32, k = 4\): \(r = 512/(32+128) = 3{,}2\).</li>
+    <li><strong>Huffman.</strong> Simge olasılıkları \(p_i\) ise beklenen kod uzunluğu \(L\) için \(H \le L < H+1\), \(H = -\sum p_i\log_2 p_i\); Huffman kodu en iyi önek kodudur. Dengesiz dağılımda (Han-B §4: paylaşılan ağırlıkların ve indis farklarının dağılımı eğridir) %20-30 depolama kazanılır.</li>
+  </ol>
+
+  <h3>7. Lottery ticket ve yeniden sarma</h3>
+  <ol class="adim">
+    <li><strong>Algoritma</strong> (Frankle ve Carbin, §1-2): (1) \(\theta_0\) ilklendir; (2) \(j\) adım eğit, \(\theta_j\); (3) \(p\%\) en küçük büyüklüğü buda, \(m\); (4) kalanları \(\theta_0\)'a sıfırla: \(f(x;\,m\odot\theta_0)\). Bu bir <em>kazanan bilet</em>dir (winning ticket) eğer kendi başına eğitildiğinde özgün ağla eşleşiyorsa. Yeniden rastgele ilklendirme bunu bozar (yapı tek başına açıklamaz).</li>
+    <li><strong>Derin ağda sorun.</strong> Makale, derin ağlarda ve yüksek öğrenme oranında bu stratejinin ısınma (warmup) gerektirdiğini bildirir. Bu gözlem pratik varyanta götürür: sıfırlama hedefi \(\theta_0\) yerine eğitimin erken bir adımındaki \(\theta_k\) olur (<strong>yeniden sarma</strong>, rewinding; Frankle ve diğ. 2019-2020; kaynak notunda yok, bu derste yalnız deneysel olarak sınanır).</li>
+    <li><strong>Bu derste ne var.</strong> İlk ağırlıklar ImageNet ile önceden eğitilmiştir; yalnız son katman yenidir. Bu, özgün (sıfırdan) lottery ticket kurulumu <em>değildir</em>; yeniden sarma düzeneğinin aktarım öğrenmesi karşılığıdır. Sonuçlar bu sınırla okunur.</li>
+  </ol>
+
+  <h3>8. 2:4 seyreklik: depolama ve hız sınırı</h3>
+  <ol class="adim">
+    <li><strong>Depolama</strong> (Mishra ve diğ. §3): her 4'lüde 2 sıfır olmayan değer ve her değer için 2 bitlik konum üstverisi. FP16: yoğun \(4\cdot16 = 64\) bit, 2:4 \(2\cdot16 + 2\cdot2 = 36\) bit; tasarruf \(1 - 36/64 = 0{,}4375\). INT8: \(4\cdot8 = 32\), \(2\cdot8 + 4 = 20\); tasarruf \(0{,}375\). Üstveri payı \(4/(2b)\): FP16 \(\%12{,}5\), INT8 \(\%25\) (makale: "12,5% ve 25%").</li>
+    <li><strong>Hız sınırı.</strong> Sparse Tensor Core, 2:4 matrisin matematik çıktısını en çok 2 kat yapar. Modelin tamamında kazanç, katmanların GEMM payı \(f\) ve katman hızlanması \(s\) ile Amdahl yasasıyla sınırlıdır: \(S = 1/\big((1-f) + f/s\big)\). \(f = 0{,}8\), \(s=2\): \(S = 1/(0{,}2+0{,}4) = 1{,}667\).</li>
+    <li><strong>Koşullar.</strong> Makale yalnız GEMM benzeri katmanları budar ve iç boyutu 16'nın (FP16) ya da 32'nin (INT8) katı olmayan katmanları atlar (§ "Layers to Prune"). Eğitim akışı: yoğun eğit, 2:4 buda, <em>aynı eğitim hiperparametreleriyle</em> yeniden eğit.</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: hangi seyreklik hangi kazanç</span>Depolama: seyrek biçim (CSR, 2:4, Deep Compression) indis bedeliyle. FLOP: yalnız çekirdek atlarsa ya da tensör küçülürse. Gecikme: ölçülür; yoğun çekirdekte yapısız seyreklik kazandırmaz, 2:4 tavanı Amdahl'la sınırlıdır, kanal budaması bellek hizalamasına bağlıdır.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Aşağıdaki dokuz örneğin her ara sayısı kodun 1. bölümünde yeniden hesaplanır (aşağıdaki "Çıktı" bloğu).</p>
+
+  <p><strong>Örnek 1: yapısız ve 2:4 maske, korunan enerji.</strong> \(W = \begin{pmatrix}0{,}8 & -0{,}7 & 0{,}6 & -0{,}5\\ 0{,}3 & -0{,}02 & 0{,}1 & -0{,}04\end{pmatrix}\). Hedef seyreklik \(\%50\): 8 ağırlıktan 4'ü silinir.</p>
+  <ol class="adim">
+    <li>Kareler: \(0{,}64;\ 0{,}49;\ 0{,}36;\ 0{,}25;\ 0{,}09;\ 0{,}0004;\ 0{,}01;\ 0{,}0016\). Toplam \(0{,}64+0{,}49+0{,}36+0{,}25 = 1{,}74\) (üst satır) ve \(0{,}09+0{,}0004+0{,}01+0{,}0016 = 0{,}102\) (alt satır): \(\|W\|_F^2 = 1{,}842\).</li>
+    <li>Yapısız: büyüklüğü en küçük 4 değer silinir. 4. en küçük \(|w| = 0{,}3\) (eşik); \(>0{,}3\) olanlar kalır: üst satırın dördü. Korunan \(1{,}74/1{,}842 = 0{,}9446\). Silinen enerji \(0{,}102\).</li>
+    <li>2:4 (satır başına 4'lük): üst satırda en büyük ikisi \(0{,}8; 0{,}7\); alt satırda \(0{,}3; 0{,}1\). Korunan \(0{,}64+0{,}49+0{,}09+0{,}01 = 1{,}23\), oran \(0{,}6678\). Silinen \(0{,}36+0{,}25+0{,}0004+0{,}0016 = 0{,}612\).</li>
+    <li>Yorum: aynı seyreklikte 2:4'ün hatası 6 kat büyük (\(0{,}612/0{,}102\)). Neden: ağırlıklar bir satırda toplanmış; 2:4 üst satırdan 0,6 ve 0,5'i silmek zorunda. Gerçek ağlarda büyüklükler daha dengeli dağılır; Bölüm 6'da ince ayarsız 2:4 doğruluğu yapısızdan düşüktür, ince ayarla kapanır.</li>
+    <li>Formül kontrolü: \(\mathbb E\|e\|^2 = \|W\odot(1-M)\|_F^2\): yapısızda \(0{,}102\), 2:4'te \(0{,}612\). \(200\,000\) rastgele girdiyle ölçülen \(0{,}1022\) ve \(0{,}6087\).</li>
+  </ol>
+
+  <p><strong>Örnek 2: filtre L1 ve \(\gamma\) ölçütü.</strong> Üç \(2\times2\) filtre: \(F_0 = [[0{,}5, -0{,}2],[0{,}1, 0{,}3]]\), \(F_1 = [[0{,}05, 0{,}1],[-0{,}05, 0]]\), \(F_2 = [[-0{,}4, 0{,}6],[0{,}2, -0{,}1]]\). \(\|F_0\|_1 = 1{,}1\); \(\|F_1\|_1 = 0{,}2\); \(\|F_2\|_1 = 1{,}3\). L1'e göre en az önemli: filtre 1. \(|\gamma| = [0{,}9; 0{,}6; 0{,}02]\): \(\gamma\) ölçütü kanal 2'yi seçer. İki ölçüt farklı kanalı işaret edebilir: filtre 2'nin L1'i büyük ama \(\gamma\)'sı 0,02; BN çıktıyı neredeyse sıfıra çarpıyor. Filtre 1'in L1'i küçük ama \(\gamma = 0{,}6\): BN küçük bir filtreyi büyüterek telafi ediyor. İkisi de tam doğru değildir.</p>
+
+  <p><strong>Örnek 3: BN sızıntısı.</strong> Filtre sıfır; BN: \(\gamma = 0{,}6\), \(\beta = 0{,}4\), \(\mu = 0{,}1\), \(\sigma^2 = 0{,}25\), \(\epsilon = 0\). \(c = 0{,}6\cdot(0 - 0{,}1)/\sqrt{0{,}25} + 0{,}4 = 0{,}6\cdot(-0{,}2) + 0{,}4 = 0{,}28\). ReLU sonrası \(0{,}28\). Yani sıfır filtre sıfır kanal değildir; kanalı yalnız filtreyi sıfırlayarak "silmek" ile fiziksel silmek farklı işlevlerdir.</p>
+
+  <p><strong>Örnek 4: ResNet-18 <code>layer1</code> bloğunda iç kanalların yarısı.</strong> \(C = 64\), \(C' = 32\), \(k = 3\). conv1: \(32\cdot64\cdot9 = 18432\); bn1: \(\gamma, \beta\) için \(2\cdot32 = 64\); conv2: \(64\cdot32\cdot9 = 18432\). Silinen toplam \(36928\). FLOP (girdi 224, \(H = W = 56\)): bir evrişim \(2\cdot56\cdot56\cdot64\cdot64\cdot9 = 231{,}2\) M; iki evrişim \(462{,}4\) M. Sonra: conv1 \(2\cdot3136\cdot64\cdot32\cdot9 = 115{,}6\) M, conv2 aynı: \(231{,}2\) M. Tam yarı.</p>
+
+  <p><strong>Örnek 5: kademeli çizelge.</strong> \(s_i = 0\), \(s_f = 0{,}9\), \(n = 4\), \(t_0 = 0\), \(\Delta t = 1\). \(s_t = 0{,}9 - 0{,}9(1 - t/4)^3\). \(t=1\): \((0{,}75)^3 = 0{,}421875\), \(s = 0{,}9 - 0{,}3797 = 0{,}5203\). \(t=2\): \(0{,}5^3 = 0{,}125\), \(s = 0{,}7875\). \(t=3\): \(0{,}25^3 = 0{,}015625\), \(s = 0{,}8859\). \(t=4\): \(0{,}9\). Kalanın budanan kesri: \(0{,}5203;\ (0{,}7875-0{,}5203)/(1-0{,}5203) = 0{,}557;\ (0{,}8859-0{,}7875)/(1-0{,}7875) = 0{,}4632;\ (0{,}9-0{,}8859)/(1-0{,}8859) = 0{,}1233\). Sabit oranda \(p = 1 - 0{,}1^{1/4} = 1 - 0{,}5623 = 0{,}4377\). Küp çizelge ilk turda \(0{,}52\), son turda \(0{,}12\) budar; sabit oran hep \(0{,}44\).</p>
+
+  <p><strong>Örnek 6: Deep Compression Şekil 3.</strong> \(4\times4\) ağırlık
+  \(W=\begin{pmatrix}2{,}09&-0{,}98&1{,}48&0{,}09\\0{,}05&-0{,}14&-1{,}08&2{,}12\\-0{,}91&1{,}92&0&-1{,}03\\1{,}87&0&1{,}53&1{,}49\end{pmatrix}\), \(k=4\) küme, doğrusal ilklendirme \([\min, \max] = [-1{,}08; 2{,}12]\) aralığında. K-means yakınsayınca merkezler \([-1{,}0; 0{,}0; 1{,}5; 2{,}0]\) (makalede 2,00; 1,50; 0,00; -1,00). İndis matrisi: \([[3,0,2,1],[1,1,0,3],[0,3,1,0],[3,1,2,2]]\). Gradyan matrisi \(G\) (makale Şekil 3) aynı indislere göre gruplanıp toplanır: merkez gradyanı \([-0{,}03;\ 0{,}04;\ 0{,}02;\ 0{,}04]\) (ör. merkez 0'a bağlı dört konumun gradyanı \(-0{,}01;\ -0{,}02;\ -0{,}01;\ +0{,}01\); toplam \(-0{,}03\); merkez \(-1{,}0 - (-0{,}03) = -0{,}97\)); autograd aynı sonucu verir. \(\eta = 1\) ile güncel merkezler \([-0{,}97;\ -0{,}04;\ 1{,}48;\ 1{,}96]\) (Han-B Şekil 3 ile aynı). Sıkıştırma oranı: \(n=16\), \(b=32\), \(k=4\), \(\log_2 4 = 2\): \(512/(16\cdot2 + 4\cdot32) = 512/160 = 3{,}2\).</p>
+
+  <p><strong>Örnek 7: Huffman.</strong> Simge sayımı \(A{:}8, B{:}4, C{:}2, D{:}2\) (16 simge). En az iki ağırlığı birleştir: \(C+D = 4\); \(B + (CD) = 8\); \(A + (BCD) = 16\). Uzunluklar \(A{:}1, B{:}2, C{:}3, D{:}3\). Toplam bit \(8\cdot1 + 4\cdot2 + 2\cdot3 + 2\cdot3 = 28\) (sabit 2 bitle 32). Ortalama \(1{,}75\) bit = entropi \(0{,}5 + 0{,}5 + 0{,}375\cdot2 = 1{,}75\): olasılıklar \(2^{-i}\) olduğunda Huffman entropiye tam ulaşır. Han-B Şekil 3'ün indisleri (sayım \(4, 5, 3, 4\)) neredeyse düzgündür: dört uzunluk da 2, toplam 32 bit, kazanç yok. Huffman ancak dağılım eğri olduğunda kazandırır.</p>
+
+  <p><strong>Örnek 8: göreli indis.</strong> Sıfır olmayan konumlar \([1, 4, 15]\), \(b = 3\) (en büyük fark \(2^3 = 8\)). Önceki konum \(-1\): fark \(1-(-1) = 2\), \(4-1 = 3\), \(15-4 = 11\). \(11 > 8\): bir dolgu sıfırı (fark 8, değer yok), kalan \(3\). Akış: \((2,\text{değer}), (3,\text{değer}), (8,\text{dolgu}), (3,\text{değer})\). CSR karşılaştırması: 3 sıfır olmayan, 1 satır: \(2\cdot3 + 1 + 1 = 8\) sayı.</p>
+
+  <p><strong>Örnek 9: 2:4 depolama ve Amdahl.</strong> FP16: yoğun \(64\) bit, 2:4 \(36\) bit, tasarruf \(0{,}4375\), üstveri payı \(4/32 = 0{,}125\). INT8: \(32\) ve \(20\) bit, tasarruf \(0{,}375\), üstveri \(0{,}25\). Amdahl: \(f = 0{,}8\), \(s = 2\): \(1/(0{,}2 + 0{,}4) = 1{,}667\); \(s=\infty\) olsa bile \(1/0{,}2 = 5\). Katmanın 2 kat hızlanması modeli 2 kat hızlandırmaz.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: budama, kanal budaması, 2:4 ve Deep Compression</h2>
+  <p>Dosya: <code>asama-8/kod/0010_budama_seyreklik.py</code>. Çalıştırma (GPU kuralı: tek GPU süreci ve bellek kapısı):</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe asama-8\kod\0010_budama_seyreklik.py</code></pre>
+  <p>Ortam: Python 3.12, PyTorch 2.15.0+cu132, torchvision 0.29.2, TensorRT 11.5 (Python API), Matplotlib; GPU RTX 5070 Ti (sm_120), canlı bir uygulamayla paylaşılır (gecikme ölçümleri bu yüzden gürültülüdür). Tohum sabittir (0). Veri: CIFAR-10 (50 000 eğitim görüntüsünün 45 000'i eğitim, 5 000'i doğrulama; 10 000 test), görüntüler 64 piksele büyütülür. Model: ImageNet ağırlıklı (<code>IMAGENET1K_V1</code>) ResNet-18, <code>fc</code> katmanı 10 sınıfa çevrilmiş. "Temel model" bu ağın 5 epoch ince ayarıdır. Toplam süre 4-9 dakika (GPU paylaşımına göre; son çalıştırma 4 dk 26 sn); tepe GPU belleği 2534 MiB. <code>--bolum 5</code> gibi bir bayrakla bölümler tek tek çalışır. Kararlar:</p>
+  <ul>
+    <li>Doğruluk farkı yorumu: 10 000 test örneğinde standart hata \(\sqrt{0{,}9\cdot0{,}1/10^4} = 0{,}003\). Bundan küçük farklar (örneğin 0,9140 ve 0,9173) tek tohumla ayırt edilemez.</li>
+    <li>Bütün conv ve <code>fc</code> ağırlıkları budanabilir (BN, yanlılık hariç): 11 172 032 ağırlık.</li>
+    <li>Kanal budamasında ölçüt, hiçbir kesme yapılmadan özgün modelden hesaplanır (<code>kanal_secim</code>). Önceki bir denemede önem, kesme sırasında hesaplanıyordu; bir grubu kesmek, onu tüketen evrişimin L1 normunu da küçülttüğü için maskeli ve fiziksel ağlar farklı kanalları seçiyordu ve eşdeğerlik testi bu yüzden başarısız oluyordu.</li>
+  </ul>
+
+  <p><strong>Çekirdek işlev 1: 2:4 maskesi ve kademeli çizelge.</strong> Her ardışık 4 ağırlıkta mutlak değeri en küçük iki elemanı sil; çizelge Bölüm 3'teki küp biçimidir.</p>
+<pre><code>def iki_dort_maske(w):
+    &quot;&quot;&quot;Son eksende ardışık 4&#x27;lük gruplarda en büyük 2 mutlak değeri tut.&quot;&quot;&quot;
+    g = w.reshape(-1, 4)
+    sil = g.abs().argsort(dim=1)[:, :2]                       # en küçük iki
+    m = torch.ones_like(g, dtype=torch.bool)
+    m.scatter_(1, sil, False)
+    return m.reshape(w.shape)</code></pre>
+<pre><code>def kubik(t, t0, n, dt, s_i, s_f):
+    &quot;&quot;&quot;Kademeli seyreklik: s_t = s_f + (s_i - s_f)(1 - (t - t0)/(n dt))^3.&quot;&quot;&quot;
+    tau = min(max((t - t0) / (n * dt), 0.0), 1.0)
+    return s_f + (s_i - s_f) * (1 - tau) ** 3</code></pre>
+
+  <p><strong>Çekirdek işlev 2: Deep Compression bileşenleri.</strong> Bir boyutlu k-means (doğrusal ilklendirme), Huffman uzunlukları ve göreli indis (dolgu sıfırı).</p>
+<pre><code>def kmeans_1b(w, k, iterasyon=30):
+    &quot;&quot;&quot;1 boyutlu k-means, doğrusal ilklendirme (Deep Compression §3.2).&quot;&quot;&quot;
+    c = torch.linspace(w.min().item(), w.max().item(), k, device=w.device, dtype=w.dtype)
+    for _ in range(iterasyon):
+        idx = (w[:, None] - c[None, :]).abs().argmin(1)
+        top = torch.zeros(k, device=w.device, dtype=w.dtype).index_add_(0, idx, w)
+        say = torch.zeros(k, device=w.device, dtype=w.dtype).index_add_(0, idx, torch.ones_like(w))
+        c = torch.where(say &gt; 0, top / say.clamp(min=1), c)     # boş küme merkezini koru
+    idx = (w[:, None] - c[None, :]).abs().argmin(1)
+    return c, idx</code></pre>
+<pre><code>def huffman_uzunluk(sayim):
+    &quot;&quot;&quot;Huffman kod uzunlukları. sayim: {simge: adet}. Dönüş: {simge: bit}.&quot;&quot;&quot;
+    if len(sayim) == 1:
+        return {s: 1 for s in sayim}
+    yigin = [(n, i, [s]) for i, (s, n) in enumerate(sorted(sayim.items()))]
+    heapq.heapify(yigin)
+    uzunluk = {s: 0 for s in sayim}
+    sira = len(yigin)
+    while len(yigin) &gt; 1:
+        n1, _, s1 = heapq.heappop(yigin)      # en az iki ağırlığı birleştir
+        n2, _, s2 = heapq.heappop(yigin)
+        for s in s1 + s2:
+            uzunluk[s] += 1                     # birleşen her yaprak bir düzey derinleşir
+        heapq.heappush(yigin, (n1 + n2, sira, s1 + s2))
+        sira += 1
+    return uzunluk</code></pre>
+<pre><code>def goreli_indis(konumlar, bit):
+    &quot;&quot;&quot;Deep Compression göreli indis: fark &gt; 2^bit ise dolgu sıfırı ekle.&quot;&quot;&quot;
+    ust = 2 ** bit
+    akis, onceki = [], -1
+    for p in konumlar:
+        d = p - onceki
+        while d &gt; ust:                 # sığmıyor: ust kadar ilerle, dolgu sıfırı yaz
+            akis.append((ust, &quot;dolgu&quot;))
+            d -= ust
+        akis.append((d, &quot;deger&quot;))
+        onceki = p
+    return akis</code></pre>
+
+  <p><strong>Çekirdek işlev 3: küresel büyüklük budaması.</strong> <code>kthvalue</code> ile eşik; <code>prune.global_unstructured</code> ile maske karşılaştırması Bölüm 3'tedir.</p>
+<pre><code>def kuresel_maske(model, s):
+    &quot;&quot;&quot;Küresel büyüklük budaması: bütün budanabilir ağırlıkların en küçük s kesrini sil.&quot;&quot;&quot;
+    ps = budanabilir(model)
+    tum = torch.cat([p.detach().abs().flatten() for _, p in ps])
+    k = int(round(s * tum.numel()))
+    if k == 0:
+        return {ad: torch.ones_like(p) for ad, p in ps}
+    esik = tum.kthvalue(k).values
+    return {ad: (p.detach().abs() &gt; esik).to(p.dtype) for ad, p in ps}</code></pre>
+
+  <p><strong>Çekirdek işlev 4: kanal budaması.</strong> <code>gruplar</code> ResNet-18'in 12 bağımlılık grubunu kurar (8 iç, 4 akış). <code>kanal_secim</code> önemi özgün modelden hesaplar; <code>grup_kes</code> üreticilerin çıkış kanalını (BN dahil) ve tüketicilerin giriş kanalını fiziksel siler; <code>grup_maskele</code> eşdeğerlik testi için silinecek kanalın filtresini, \(\gamma\)'yı ve \(\beta\)'yı sıfırlar.</p>
+<pre><code>def gruplar(m):
+    &quot;&quot;&quot;ResNet-18 (BasicBlock) bağımlılık grupları.
+    Her grup: uretici = [(conv, bn)] (çıkış kanalı silinir), tuketici = [conv | linear] (giriş kanalı silinir).&quot;&quot;&quot;
+    G = []
+    asamalar = [m.layer1, m.layer2, m.layer3, m.layer4]
+    for si, asama in enumerate(asamalar):
+        for bi, blok in enumerate(asama):
+            G.append(dict(ad=f&quot;layer{si + 1}.{bi}.ic&quot;, tur=&quot;ic&quot;,
+                          uretici=[(blok.conv1, blok.bn1)], tuketici=[blok.conv2]))
+    for si, asama in enumerate(asamalar):
+        if si == 0:
+            uretici = [(m.conv1, m.bn1)]                     # gövde akışı = layer1 akışı (kısayol özdeş)
+            tuketici = [asama[0].conv1]
+        else:
+            uretici = [(asama[0].downsample[0], asama[0].downsample[1])]
+            tuketici = []
+        uretici += [(b.conv2, b.bn2) for b in asama]
+        tuketici += [asama[1].conv1]
+        if si &lt; 3:
+            tuketici += [asamalar[si + 1][0].conv1, asamalar[si + 1][0].downsample[0]]
+        else:
+            tuketici += [m.fc]
+        G.append(dict(ad=f&quot;layer{si + 1}.akis&quot;, tur=&quot;akis&quot;, uretici=uretici, tuketici=tuketici))
+    return G</code></pre>
+<pre><code>def kanal_secim(m, oranlar, olcut=&quot;l1&quot;, tohum=0):
+    &quot;&quot;&quot;Her grup için tutulacak kanallar. Önem, HİÇBİR kesme yapılmadan, özgün modelden hesaplanır:
+    kesme sırası seçimi değiştirmesin (bir grubu kesmek, onu tüketen evrişimin L1&#x27;ini küçültür).&quot;&quot;&quot;
+    gen = torch.Generator().manual_seed(tohum)
+    return {g[&quot;ad&quot;]: tutulacak(g, oranlar[g[&quot;ad&quot;]], olcut, gen)
+            for g in gruplar(m) if oranlar.get(g[&quot;ad&quot;], 0.0) &gt; 0}</code></pre>
+<pre><code>def grup_kes(grup, tut):
+    &quot;&quot;&quot;Kanalları fiziksel olarak sil (yerinde).&quot;&quot;&quot;
+    for conv, bn in grup[&quot;uretici&quot;]:
+        conv.weight = nn.Parameter(conv.weight.data[tut].clone())
+        conv.out_channels = len(tut)
+        bn.weight = nn.Parameter(bn.weight.data[tut].clone())
+        bn.bias = nn.Parameter(bn.bias.data[tut].clone())
+        bn.running_mean = bn.running_mean[tut].clone()
+        bn.running_var = bn.running_var[tut].clone()
+        bn.num_features = len(tut)
+    for t in grup[&quot;tuketici&quot;]:
+        t.weight = nn.Parameter(t.weight.data[:, tut].clone())
+        if isinstance(t, nn.Conv2d):
+            t.in_channels = len(tut)
+        else:
+            t.in_features = len(tut)</code></pre>
+<pre><code>def grup_maskele(grup, tut, beta_da=True):
+    &quot;&quot;&quot;Fiziksel silme yerine sıfırlama: filtre (ve istenirse BN gamma, beta) sıfır.&quot;&quot;&quot;
+    C = grup[&quot;uretici&quot;][0][0].out_channels
+    sil = torch.ones(C, dtype=torch.bool, device=CIHAZ)
+    sil[tut] = False
+    with torch.no_grad():
+        for conv, bn in grup[&quot;uretici&quot;]:
+            conv.weight[sil] = 0
+            if beta_da:
+                bn.weight[sil] = 0
+                bn.bias[sil] = 0</code></pre>
+
+  <p><strong>Çıktı</strong> (<code>0010_cikti.txt</code>, birebir; süreler her çalıştırmada değişir). Bölüm 1: elle örnekler. Her satır Elle örnek bölümündeki bir sayıdır.</p>
+<pre class="cikti">1. ELLE ÖRNEKLER
+Ö1 eşik=0.30  yapısız maske=[[1, 1, 1, 1], [0, 0, 0, 0]]
+   2:4 maske=[[1, 1, 0, 0], [1, 0, 1, 0]]
+   korunan enerji: toplam=1.8420 yapısız=1.7400 (0.9446)  2:4=1.2300 (0.6678)
+   yapısız: ölçülen E||e||^2=0.1022  formül ||W(1-M)||_F^2=0.1020
+   2:4: ölçülen E||e||^2=0.6087  formül ||W(1-M)||_F^2=0.6120
+Ö2 filtre L1=[1.1, 0.2, 1.3]  en küçük: filtre 1  |gamma|=[0.9, 0.6, 0.02]  en küçük: kanal 2
+Ö3 sıfır filtrenin BN çıktısı = 0.28, ReLU sonrası = 0.28
+Ö4 silinen parametre: conv1 18432 + bn1 64 + conv2 18432 = 36928
+   FLOP conv1+conv2 (224 girdi, 56x56): önce 462.4 M, sonra 231.2 M
+Ö5 s_t = [0.0, 0.5203, 0.7875, 0.8859, 0.9]  kalanın budanan kesri = [0.5203, 0.557, 0.4632, 0.1233]  sabit oran p = 0.4377
+Ö6 merkezler: [-1.0, 0.0, 1.5, 2.0]  indis: [[3, 0, 2, 1], [1, 1, 0, 3], [0, 3, 1, 0], [3, 1, 2, 2]]
+   merkez gradyanı elle: [-0.03, 0.04, 0.02, 0.04]  autograd: [-0.03, 0.04, 0.02, 0.04]  lr=1 sonrası: [-0.97, -0.04, 1.48, 1.96]
+   sıkıştırma oranı r = nb/(n log2 k + kb) = 512/(32+128) = 3.20
+Ö7 Huffman uzunlukları={&#x27;A&#x27;: 1, &#x27;B&#x27;: 2, &#x27;C&#x27;: 3, &#x27;D&#x27;: 3}  toplam bit=28 (sabit 2 bit: 32)  ortalama=1.750  entropi=1.750
+   Şekil 3 indisleri: sayım={0: 4, 1: 5, 2: 3, 3: 4} uzunluk={0: 2, 1: 2, 2: 2, 3: 2} toplam=32 bit
+Ö8 konumlar [1, 4, 15], 3 bit: [(2, &#x27;deger&#x27;), (3, &#x27;deger&#x27;), (8, &#x27;dolgu&#x27;), (3, &#x27;deger&#x27;)]
+   CSR sayı adedi 2a+n+1 = 8
+Ö9 FP16: 4 değer yoğun 64 bit, 2:4 36 bit, tasarruf 0.4375, üstveri payı 0.125
+Ö9 INT8: 4 değer yoğun 32 bit, 2:4 20 bit, tasarruf 0.3750, üstveri payı 0.250
+   Amdahl: f=0.8, s=2.0 -&gt; toplam hızlanma 1.667
+[bölüm 1: 0.0 s]</pre>
+
+  <p><strong>Bölüm 2: veri ve temel model.</strong> θ0 = ImageNet ağırlıkları + rastgele <code>fc</code>: rastgele tahmin düzeyi (0,1167). Beş epoch ince ayardan sonra test doğruluğu 0,9142.</p>
+<pre class="cikti">2. VERİ VE TEMEL MODEL
+eğitim (45000, 3, 32, 32), doğrulama (5000, 3, 32, 32), test (10000, 3, 32, 32); çözünürlük 64
+θ0 (ince ayarsız) test doğruluğu: 0.1167
+  epoch 1: doğrulama 0.7982
+  epoch 2: doğrulama 0.8516
+  epoch 3: doğrulama 0.8834
+  epoch 4: doğrulama 0.9144
+  epoch 5: doğrulama 0.9212
+temel ince ayar 5 epoch: 11.8 s
+temel model test doğruluğu: 0.9142  parametre: 11181642
+[bölüm 2: 13.0 s]</pre>
+
+  <p><strong>Bölüm 3: <code>torch.nn.utils.prune</code>.</strong> Okunacak beş şey:</p>
+  <ul>
+    <li><code>prune.l1_unstructured</code> parametreyi <code>weight_orig</code>'e taşır, <code>weight_mask</code> tamponunu ekler ve bir ileri-öncesi kancası (<code>L1Unstructured</code>) koyar; <code>weight</code> her ileri geçişte <code>weight_orig * weight_mask</code> olarak yeniden hesaplanır (satır 6-8). <code>prune.remove</code> maskeyi kalıcılaştırır ve kancayı kaldırır.</li>
+    <li><code>channels_last</code> bellek düzeninde <code>prune</code> hata verir (ağırlığı <code>.view(-1)</code> ile düzleştirir). Betik bu bölümde modeli <code>contiguous_format</code>'a çevirir.</li>
+    <li>Kendi <code>kuresel_maske</code>'miz <code>prune.global_unstructured</code> ile aynı maskeyi üretir; yalnız \(s = 0{,}9\)'da 11 milyon elemanın <em>birinde</em> fark var (eşik değerinde eşitlik: <code>kthvalue</code> eşitleri atar, <code>topk</code> birini seçer). Bu bir hata değil, bağların çözümüdür.</li>
+    <li>Küresel budama ince ayarsız doğruluğu çok daha iyi korur (%70'te 0,8959 ve 0,6988; %90'da 0,3928 ve 0,1005). Küresel eşik katman başına seyrekliği kendisi seçer: <code>conv1</code> %42, <code>layer4.1.conv2</code> %98 (Matematik 5).</li>
+    <li>%90 budanmış modelin <code>state_dict</code> boyutu yoğunla aynıdır (44 765 128 bayt) ve gecikme aynıdır: sıfırlar yoğun tensörde yer tutar ve yoğun çekirdekte işlenir.</li>
+  </ul>
+<pre class="cikti">3. torch.nn.utils.prune
+channels_last ağırlıkta prune hatası: view size is not compatible with input tensor&#x27;s size and str
+temel test doğruluğu 0.9142
+parametreler: [&#x27;weight_orig&#x27;]  tamponlar: [&#x27;weight_mask&#x27;]
+ileri-öncesi kancalar: [&#x27;L1Unstructured&#x27;]
+weight == weight_orig * weight_mask: True; seyreklik 0.5000
+remove sonrası parametreler: [&#x27;weight&#x27;]  tamponlar: []
+s=0.30: küresel maske = kendi maskemiz: True (farklı eleman 0); ince ayarsız doğruluk küresel 0.9153, katman başına 0.9132
+s=0.50: küresel maske = kendi maskemiz: True (farklı eleman 0); ince ayarsız doğruluk küresel 0.9137, katman başına 0.9009
+s=0.70: küresel maske = kendi maskemiz: True (farklı eleman 0); ince ayarsız doğruluk küresel 0.8959, katman başına 0.6988
+s=0.80: küresel maske = kendi maskemiz: True (farklı eleman 0); ince ayarsız doğruluk küresel 0.8151, katman başına 0.3614
+s=0.90: küresel maske = kendi maskemiz: False (farklı eleman 1); ince ayarsız doğruluk küresel 0.3928, katman başına 0.1005
+s=0.95: küresel maske = kendi maskemiz: True (farklı eleman 0); ince ayarsız doğruluk küresel 0.2494, katman başına 0.1000
+küresel %90&#x27;da katman başına seyreklik (seçme):
+   conv1                        9408 ağırlık, seyreklik 0.4249
+   layer1.0.conv1              36864 ağırlık, seyreklik 0.6368
+   layer2.0.downsample.0        8192 ağırlık, seyreklik 0.4904
+   layer3.0.conv1             294912 ağırlık, seyreklik 0.7631
+   layer4.1.conv2            2359296 ağırlık, seyreklik 0.9776
+   fc                           5120 ağırlık, seyreklik 0.5195
+state_dict bayt: yoğun 44765128, %90 budanmış 44765128; seyreklik 0.9000
+gecikme B=32, 224, FP16: yoğun 2.599 ms, %90 sıfırlı 2.606 ms
+[bölüm 3: 5.1 s]</pre>
+
+  <p><strong>Bölüm 4: eğit-buda-yeniden eğit.</strong> Küresel %90 maske temel modelden alınır; altı yeniden eğitim düzeni aynı maskeyle:</p>
+  <ul>
+    <li><strong>Tek atış, ince ayarsız:</strong> 0,3929.</li>
+    <li><strong>Tek atış + ince ayar, \(\mathrm{lr}/10\) (4 epoch):</strong> 0,9063. Aynı bütçe, özgün öğrenme oranıyla: 0,9140 (temel 0,9142). Yeniden eğitimde küçük öğrenme oranı fazla temkinlidir: budama büyük bir sarsıntıdır ve ağın yeniden öğrenmesi için yeterince büyük adım gerekir.</li>
+    <li><strong>Kademeli küp çizelge</strong> (aynı 4 epoch içinde 0'dan 0,9'a, maske her 50 adımda): 0,9015. Bu denemede tek atıştan iyi değil: bütçe kısa (4 epoch) ve fark, tek tohumla ayırt edilemez (standart hata 0,003). Kademeli budamanın avantajı daha uzun bütçede ve daha yüksek seyrekliklerde beklenir (Han-A §3.4: AlexNet'te 5\(\times\)'ten 9\(\times\)'e); bu ölçüm onu doğrulamaz.</li>
+    <li><strong>Yeniden sarma</strong> (ağırlıklar epoch 1 noktasına, çizelge oradan devam): 0,9140. <strong>θ0'a sıfırlama</strong> (5 epoch, tam çizelge): 0,9173. Üçü (özgün lr ile tek atış, yeniden sarma, θ0) 0,914-0,917 aralığındadır ve tek tohumla ayırt edilemez. Sonuç: aktarım öğrenmesinde, maske temel modelden gelirken, hangisinin "kazanan bilet" olduğunu bu deney ayıramaz.</li>
+    <li><strong>Rastgele ilklendirme</strong> (aynı maske, ImageNet ağırlığı yok, 5 epoch): 0,7804. Dikkat: bu denetim iki etkiyi karıştırır: önceden eğitimin değeri ve maskenin ilklendirmeyle uyumu. Lottery ticket'in ayırt edici iddiası (maske + <em>özgün</em> ilklendirme) bu deneyde yalnız "θ0'a sıfırlama 0,9173 &gt; rastgele 0,7804" olarak okunur; farkın büyük bölümü ImageNet ön eğitiminden gelir. Sıfırdan eğitilen bir ağda aynı denetim (Frankle ve Carbin) bu derste yapılmadı.</li>
+  </ul>
+<pre class="cikti">4. EĞİT-BUDA-YENİDEN EĞİT, KADEMELİ, YENİDEN SARMA
+   kademeli sonunda seyreklik 0.8999
+temel (yoğun) test doğruluğu 0.9142; hedef seyreklik 0.9
+   tek atış, ince ayarsız               0.3929
+   tek atış + ince ayar (lr/10)         0.9063
+   kademeli kübik (lr/10)               0.9015
+   yeniden sarma epoch 1 (özgün lr)     0.9140
+   θ0&#x27;a sıfırlama (5 epoch)             0.9173
+   rastgele ilklendirme (5 epoch)       0.7804
+   tek atış + ince ayar (özgün lr)      0.9140
+[bölüm 4: 58.9 s]</pre>
+
+  <p><strong>Bölüm 5: sıfırdan kanal budaması.</strong> Sırayla: (1) 12 bağımlılık grubu (iç gruplar: üretici 1, tüketici 1; akış grupları: üretici 3, tüketici 2-4). (2) Eşdeğerlik testi: fiziksel olarak silinmiş ağ, filtre + \(\gamma\) + \(\beta\) sıfırlanmış maskeli ağla aynı çıktıyı verir; yalnız filtresi sıfırlanmış maskeli ağla verirse fark büyüktür (BN sızıntısı). (3) Duyarlılık taraması: her grup tek başına 0,25, 0,5 ve 0,75 oranında budanır. (4) Ölçüt karşılaştırması. (5) \(\delta = 0{,}1\) ile oran seçimi ve aynı parametre bütçesinde tek biçim oran. (6) 4 epoch ince ayar ve tablo.</p>
+  <figure>
+  <img src="../kod/cikti/0010_duyarlilik.png" alt="Kanal budaması duyarlılık taraması: iç gruplar ve akış grupları" style="max-width:100%;height:auto">
+  <figcaption>Şekil 3. Duyarlılık taraması (ince ayarsız doğrulama doğruluğu). Solda iç gruplar: <code>layer4</code> neredeyse dayanıklı, <code>layer2.0</code> en duyarlı. Sağda akış grupları: <code>layer1.akis</code> %50'de 0,2540'a çöker. Akış gruplarının bütün üreticileri tek bir kanal kümesini paylaştığı için bir kanalı silmek üç katmanı birden etkiler.</figcaption>
+  </figure>
+<pre class="cikti">5. KANAL BUDAMASI (SIFIRDAN)
+   layer1.0.ic    kanal  64  üretici 1  tüketici 1
+   layer1.1.ic    kanal  64  üretici 1  tüketici 1
+   layer2.0.ic    kanal 128  üretici 1  tüketici 1
+   layer2.1.ic    kanal 128  üretici 1  tüketici 1
+   layer3.0.ic    kanal 256  üretici 1  tüketici 1
+   layer3.1.ic    kanal 256  üretici 1  tüketici 1
+   layer4.0.ic    kanal 512  üretici 1  tüketici 1
+   layer4.1.ic    kanal 512  üretici 1  tüketici 1
+   layer1.akis    kanal  64  üretici 3  tüketici 4
+   layer2.akis    kanal 128  üretici 3  tüketici 3
+   layer3.akis    kanal 256  üretici 3  tüketici 3
+   layer4.akis    kanal 512  üretici 3  tüketici 2
+eşdeğerlik: |fiziksel - maskeli(gamma,beta=0)| en büyük = 7.15e-07 (eşik 1e-3) -&gt; GEÇTİ
+           |fiziksel - yalnız filtre sıfır| en büyük = 2.87e+00  (beta sızıntısı)
+duyarlılık taraması (doğrulama, ince ayarsız, L1); temel 0.9212
+   layer1.0.ic    r=0.25: 0.9196  r=0.50: 0.8866  r=0.75: 0.7184
+   layer1.1.ic    r=0.25: 0.9182  r=0.50: 0.9016  r=0.75: 0.7980
+   layer2.0.ic    r=0.25: 0.8826  r=0.50: 0.7904  r=0.75: 0.5778
+   layer2.1.ic    r=0.25: 0.9156  r=0.50: 0.8848  r=0.75: 0.7746
+   layer3.0.ic    r=0.25: 0.9088  r=0.50: 0.8698  r=0.75: 0.7388
+   layer3.1.ic    r=0.25: 0.9176  r=0.50: 0.9116  r=0.75: 0.8870
+   layer4.0.ic    r=0.25: 0.9232  r=0.50: 0.9150  r=0.75: 0.9012
+   layer4.1.ic    r=0.25: 0.9180  r=0.50: 0.9058  r=0.75: 0.8428
+   layer1.akis    r=0.25: 0.7216  r=0.50: 0.2540  r=0.75: 0.1412
+   layer2.akis    r=0.25: 0.7894  r=0.50: 0.5332  r=0.75: 0.4332
+   layer3.akis    r=0.25: 0.8740  r=0.50: 0.8260  r=0.75: 0.4148
+   layer4.akis    r=0.25: 0.9146  r=0.50: 0.8818  r=0.75: 0.7648
+   ölçüt l1      : iç gruplar %50, ince ayarsız doğrulama 0.2390
+   ölçüt gamma   : iç gruplar %50, ince ayarsız doğrulama 0.1650
+   ölçüt rastgele: iç gruplar %50, ince ayarsız doğrulama 0.1844
+seçilen oranlar (delta=0.1): {&#x27;layer1.0.ic&#x27;: 0.5, &#x27;layer1.1.ic&#x27;: 0.5, &#x27;layer2.0.ic&#x27;: 0.25, &#x27;layer2.1.ic&#x27;: 0.5, &#x27;layer3.0.ic&#x27;: 0.5, &#x27;layer3.1.ic&#x27;: 0.75, &#x27;layer4.0.ic&#x27;: 0.75, &#x27;layer4.1.ic&#x27;: 0.75, &#x27;layer1.akis&#x27;: 0.0, &#x27;layer2.akis&#x27;: 0.0, &#x27;layer3.akis&#x27;: 0.5, &#x27;layer4.akis&#x27;: 0.5}
+tek biçim oran (aynı parametre bütçesi): 0.59
+kanal, duyarlılık seçimi: ince ayarsız 0.1929 -&gt; ince ayarlı 0.8995
+kanal, tek biçim: ince ayarsız 0.1000 -&gt; ince ayarlı 0.8460
+
+model                            test doğr.  parametre sıfır olmayan   GFLOP  B=1 ms  B=32 ms
+   [temel (yoğun)] çıkış kanalı 8&#x27;in katı olmayan evrişim sayısı: 0 / 20
+temel (yoğun)                        0.9142   11181642      11181642   3.627   1.560    2.616
+   [yapısız %90 (yoğun çekirdek)] çıkış kanalı 8&#x27;in katı olmayan evrişim sayısı: 0 / 20
+yapısız %90 (yoğun çekirdek)         0.9063   11181642       1126812   3.627   2.052    2.623
+   [kanal, duyarlılık seçimi] çıkış kanalı 8&#x27;in katı olmayan evrişim sayısı: 0 / 20
+kanal, duyarlılık seçimi             0.8995    1935754       1935754   1.487   1.598    2.082
+   [kanal, tek biçim] çıkış kanalı 8&#x27;in katı olmayan evrişim sayısı: 20 / 20
+kanal, tek biçim                     0.8460    1884201       1884201   0.661   2.677    2.071
+[bölüm 5: 37.7 s]</pre>
+  <p>Tablonun okunuşu:</p>
+  <ul>
+    <li><strong>Parametre ve FLOP.</strong> Duyarlılığa göre seçim: parametre 11,18 M \(\to\) 1,94 M (5,8 kat), FLOP 3,627 \(\to\) 1,487 G (2,4 kat), ince ayarlı doğruluk 0,8995 (temel 0,9142). Tek biçim oran 0,59 (aynı parametre bütçesi): FLOP 0,661 G, ama doğruluk 0,8460. Aynı parametre sayısında, katman duyarlılığına bakmak doğruluğu yaklaşık 5 puan iyileştirir.</li>
+    <li><strong>Gecikme.</strong> Yapısız %90 modelin B=32 gecikmesi yoğunla aynıdır (2,623 ve 2,616 ms). Duyarlılık seçimiyle budanan model 2,082 ms: FLOP 2,4 kat azaldı, gecikme yalnız 1,26 kat. Tek biçim oranlı model FLOP'ta 5,5 kat azalır (0,661 G) ama gecikmesi 2,071 ms'dir: duyarlılık seçimiyle aynı. Yani FLOP'taki 2,3 katlık ek fark gecikmede hiç görünmedi. Nedeni bu ölçümle ayrılmadı; eager PyTorch'ta BN ve ReLU gibi bellek bağlı işlemlerin ve çekirdek başlatma bedelinin evrişim FLOP'u kadar düşmemesi olası bir açıklamadır. Başka bir uyarı: önceki iki çalıştırmada (GPU canlı bir uygulamayla paylaşımlıyken) tek biçim modelin B=32 gecikmesi 4,5 ms çıkmıştı, yani yoğundan yavaş; bu çalıştırmada görülmedi. Bu modelin 20 evrişiminin hepsinde çıkış kanalı 8'in katı değil (satır başındaki sayım: 20 / 20; duyarlılık seçiminde 0 / 20) ve Mishra ve diğ. iç boyutu 16'nın katı olmayan katmanları budamaz; ama hizalamanın gecikmeyi bozup bozmadığını tek değişkenli bir deneyle ayırmadım.</li>
+    <li><strong>B=1 satırı yorumlanmaz:</strong> aynı mimarideki iki satır (temel ve yapısız %90) 1,560 ve 2,052 ms çıkar; paylaşılan GPU'da B=1 gürültüsü %30'a varır.</li>
+    <li><strong>Ölçüt karşılaştırması</strong> (iç gruplar %50, ince ayarsız): L1 0,2390, \(\gamma\) 0,1650, rastgele 0,1844. Üçü de çöker ve birbirinden anlamlı ayrılmaz. Ölçüt farkı ancak ince ayardan sonra sınanabilir; bu derste yapılmadı. BN'li ağlarda filtre L1 normu ve \(\gamma\) işlevsel önemi zayıf temsil eder (Matematik 4).</li>
+  </ul>
+
+  <p><strong>Bölüm 6: 2:4 yarı yapısal seyreklik.</strong> Kapsam %99,92: yalnız <code>conv1</code> (iç boyut \(3\cdot49 = 147\), 16'nın katı değil) kapsam dışı; <code>fc</code> (iç boyut 512) kapsamda. İnce ayarsız 2:4 doğruluğu 0,7988; aynı seyreklikte küresel yapısız 0,9141. Yani aynı sayıda ağırlığı silmek, 2:4 kısıtıyla çok daha pahalıdır (Elle örnek 1'in gerçek ağdaki karşılığı). 4 epoch maskeli ince ayar (\(\mathrm{lr}/10\)) 0,9148'e getirir, yoğun modelin düzeyine. TensorRT ile aynı 2:4 ağırlık iki motora derlenir: <code>SPARSE_WEIGHTS</code> bayrağı olmadan (yoğun) ve ile (seyrek). ResNet-18, B=32, FP16'da seyrek motor yoğundan %8-13 hızlıdır (üç çalıştırmada 1,079; 1,106; 1,134; bu çalıştırma 1,134); Amdahl'ın öngördüğü gibi 2 değil. <code>torch.sparse.to_sparse_semi_structured</code> bu makinede çalışmadı (<code>cuSPARSELt not supported on your machine</code>); bu yüzden PyTorch tarafında 2:4 çekirdeği ölçülmedi. İki TensorRT motorunun çıktıları (rastgele gürültü girdisi) en çok 0,5 farklıdır (logit ölçeği 3); sınıf uyuşması 0,969. Bu farkın kaynağını (FP16 çekirdek seçimi mi, seyrek çekirdeğin sayısal davranışı mı) ayrıca incelemedim; bu ölçüm hız içindir, doğruluk için değil.</p>
+<pre class="cikti">6. 2:4 YARI YAPISAL SEYREKLİK
+2:4 maskeli ağırlık kapsamı 0.9992; desen denetimi: True; seyreklik 0.4996
+ince ayarsız: temel 0.9142, 2:4 0.7988, aynı seyreklikte küresel yapısız 0.9141
+2:4 + ince ayar (4 epoch, lr/10): 0.9148; desen korundu: True
+TensorRT B=32 224 FP16, yoğun  motor: 1.065 ms
+TensorRT B=32 224 FP16, seyrek motor: 0.940 ms
+   logit ölçeği: en büyük |y| yoğun 3.03, sınıf (argmax) uyuşması 0.969
+TensorRT seyrek/yoğun hızlanma 1.134; çıktı farkı en büyük 5.017e-01
+torch to_sparse_semi_structured: RuntimeError(&#x27;cuSPARSELt not supported on your machine.&#x27;)
+[bölüm 6: 56.5 s]</pre>
+
+  <p><strong>Bölüm 7: seyrek çarpımın gerçek hızı.</strong> \(4096\times4096\) matris çarpımı. Dört sütun: yoğun FP32 (4,87 ms, 28,3 TFLOP/s), yoğun FP16 (1,42 ms, 97,2 TFLOP/s), "sıfırlı yoğun FP16" (aynı matris, ağırlıkların %s'i sıfır), CSR FP32 (<code>torch.sparse_csr</code>, cuSPARSE).</p>
+  <figure>
+  <img src="../kod/cikti/0010_seyrek_hiz.png" alt="Seyreklik ve hızlanma: CSR ve sıfırlı yoğun FP16" style="max-width:100%;height:auto">
+  <figcaption>Şekil 4. Seyreklik arttıkça hızlanma (yoğun FP32'ye göre; turuncu: yoğun FP16, sıfırlı ya da değil). Sıfırlı yoğun çarpım seyreklikten bağımsız sabittir. CSR \(\%99\) seyreklikte yoğun FP32 ile başa baş, \(\%99{,}9\)'da 7,7 kat hızlıdır; \(\%90\)'da 10 kat yavaştır.</figcaption>
+  </figure>
+<pre class="cikti">7. SEYREK ÇARPIMIN GERÇEK HIZI
+yoğun 4096^3: FP32 4.865 ms (28.3 TFLOP/s), FP16 1.415 ms (97.2 TFLOP/s)
+s=0.500: sıfırlı yoğun FP16   1.400 ms | CSR FP32  244.708 ms (yoğun FP32&#x27;ye oran   0.02) | CSR hata 2.9e-04
+s=0.750: sıfırlı yoğun FP16   1.388 ms | CSR FP32  123.046 ms (yoğun FP32&#x27;ye oran   0.04) | CSR hata 1.7e-04
+s=0.900: sıfırlı yoğun FP16   1.403 ms | CSR FP32   49.047 ms (yoğun FP32&#x27;ye oran   0.10) | CSR hata 6.1e-05
+s=0.950: sıfırlı yoğun FP16   1.391 ms | CSR FP32   24.185 ms (yoğun FP32&#x27;ye oran   0.20) | CSR hata 3.4e-05
+s=0.990: sıfırlı yoğun FP16   1.390 ms | CSR FP32    5.032 ms (yoğun FP32&#x27;ye oran   0.97) | CSR hata 8.6e-06
+s=0.999: sıfırlı yoğun FP16   1.391 ms | CSR FP32    0.629 ms (yoğun FP32&#x27;ye oran   7.73) | CSR hata 2.9e-06
+TensorRT 4x Linear(4096), batch 4096, FP16, yoğun : 3.125 ms (175.9 TFLOP/s yoğun eşdeğeri)
+TensorRT 4x Linear(4096), batch 4096, FP16, seyrek: 2.988 ms (184.0 TFLOP/s yoğun eşdeğeri)
+   seyrek/yoğun hızlanma 1.046
+[bölüm 7: 29.8 s]</pre>
+  <p>Okuma: (1) sıfırları yoğun çekirdeğe vermek süreyi değiştirmez (1,39-1,40 ms her seyreklikte). (2) CSR süresi \((1-s)\) ile doğrusal düşer: \(s=0{,}5\)'te 245 ms, \(s=0{,}9\)'da 49 ms; yoğun FP32'yi ancak \(s\approx0{,}99\)'da yakalar. Tensör çekirdekli FP16 GEMM'e göre başa baş seyreklik \(\approx 0{,}997\)'dir. (3) TensorRT'nin seyrek ağırlık motoru, 4 katman \(4096\times4096\) doğrusal modelde yalnız %1-5 hızlıdır (1,012 ve 1,046): Sparse Tensor Core'un 2 kat tavanı gerçek modelde Amdahl yasasıyla ve çekirdek seçimiyle ezilir.</p>
+
+  <p><strong>Bölüm 8: Deep Compression.</strong> %90 budanmış model (0,9063) üzerinde: her katmanın sıfır olmayan ağırlıkları \(k\) merkezde paylaştırılır. 8 bit (256 merkez): 0,9053; 5 bit: 0,8962; 4 bit: 0,8879; 3 bit: 0,8408; 2 bit: 0,2480. Han-B'nin AlexNet'te bulduğu gibi (conv için 8, fc için 5 bit kayıpsız), burada da 5-8 bit kayıpsıza yakındır ve 2 bite inince çöker. 4 bit için merkez ince ayarı (Denklem 3; 2 epoch, yalnız merkezler öğrenilir, gradyan küme boyutuna bölünür) 0,8878'i 0,8992'ye çıkarır. Depolama hesabı katman başına en iyi göreli indis bitini seçer (2-8 bit; dolgu sıfırları dahil), kod kitabı 32 bit/merkez sayılır:</p>
+  <figure>
+  <img src="../kod/cikti/0010_agirlik_dagilimi.png" alt="Budama ve k-means paylaşımı: ağırlık dağılımı ve 16 merkez" style="max-width:100%;height:auto">
+  <figcaption>Şekil 5. <code>layer3.1.conv1</code>: solda yoğun ağırlıklar (çan eğrisi); sağda %90 budama ve ince ayardan sonra kalan ağırlıklar (sıfır çevresi boş: küçükler silindi) ve 16 k-means merkezi (dikey çizgiler). Doğrusal ilklendirme merkezleri \([\min, \max]\) aralığına yayar; yoğunluğun olduğu yerde merkezler daha seyrektir.</figcaption>
+  </figure>
+<pre class="cikti">8. DEEP COMPRESSION: BUDAMA + PAYLAŞIM + HUFFMAN
+budanmış model (%90.0 seyrek) test doğruluğu 0.9063; budanabilir ağırlık 11172032
+   paylaşım 8 bit (256 merkez), merkez ince ayarı yok: test 0.9053
+   paylaşım 5 bit (32 merkez), merkez ince ayarı yok: test 0.8962
+   paylaşım 4 bit (16 merkez), merkez ince ayarı yok: test 0.8879
+   paylaşım 3 bit (8 merkez), merkez ince ayarı yok: test 0.8408
+   paylaşım 2 bit (4 merkez), merkez ince ayarı yok: test 0.2480
+4 bit: merkez ince ayarı öncesi 0.8878, sonrası (2 epoch) 0.8992
+dolgu sıfırı toplam 86950
+   P (CSR, FP32 değer + göreli indis)      5.519 MB  sıkıştırma   8.10x
+   P+Q (4 bit indis + kod kitabı)          1.306 MB  sıkıştırma  34.21x
+   P+Q+H (Huffman)                         0.985 MB  sıkıştırma  45.36x
+   yoğun FP32 budanabilir ağırlıklar        44.688 MB
+[bölüm 8: 19.3 s]</pre>
+  <p>Okuma: seyrek biçimin kendisi (P: FP32 değer + göreli indis) 8,1 kat; 4 bit paylaşım eklenince (P+Q) 34,2 kat; Huffman (P+Q+H) 45,4 kat sıkıştırma. Han-B'nin AlexNet için bildirdiği 35\(\times\) bu mertebededir (ağlar ve kurulumlar farklıdır; karşılaştırma yalnız büyüklük mertebesi içindir). Huffman'ın ek kazancı 1,306 MB'tan 0,985 MB'a (%25), makalenin bildirdiği %20-30 aralığındadır (Han-B §4). Sıkıştırılan boyut depolamadır: çıkarım yine açılmış (yoğun ya da seyrek) ağırlıkla çalışır; hız kazancı değildir.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: sıfırlanmış filtreyi silinmiş kanal saymak</span>Belirti: kanalı fiziksel silince çıktı değişir (maskeli ve fiziksel ağ arasında en büyük logit farkı 2,87e+00), oysa filtre zaten sıfırdı. Neden: sıfır filtreden sonra BN çıktısı \(\beta - \gamma\mu/\sqrt{\sigma^2+\epsilon}\) sabitidir (Elle örnek 3: 0,28) ve sonraki katman bunu girdi olarak görür. Düzeltme: eşdeğerlik testinde filtreyle birlikte \(\gamma\) ve \(\beta\) sıfırlanır (7,15e-07 fark); ya da kanal, filtre ve BN birlikte silinir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: yapısız %90 seyreklikten hız beklemek</span>Belirti: model %90 sıfır, ama B=32 gecikmesi yoğunla aynı (2,599 ms yoğun, 2,606 ms sıfırlı) ve <code>state_dict</code> bayt sayısı değişmez (44 765 128). Neden: sıfırlar yoğun tensörde durur ve yoğun GEMM onları da çarpar; CSR ise yoğun FP32'den ancak \(s\approx0{,}99\)'da hızlıdır. Düzeltme: hız hedefi varsa yapısal budama ya da 2:4 (ve donanım desteği) seç; yapısız seyreklik depolama hedefi içindir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: bütün katmanlara aynı oranı uygulamak</span>Belirti: aynı parametre bütçesinde tek biçim oranlı kanal budaması 0,8460 doğruluk verir, duyarlılık taramalı seçim 0,8995. Yapısızda katman başına %90: 0,1005 (küresel: 0,3928, ince ayarsız). Neden: katmanlar eşit duyarlı değildir (<code>layer1.akis</code> %25'te 0,7216, <code>layer4.0.ic</code> %75'te 0,9012). Düzeltme: duyarlılık taraması ya da küresel eşik; akış gruplarına ayrı, daha düşük oran ver.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: FLOP'u gecikme saymak</span>Belirti: tek biçim oranlı model FLOP'ta 5,5 kat azalır (3,627 \(\to\) 0,661 G) ama B=32 gecikmesi yoğundan yalnız 1,26 kat hızlıdır (2,616 ve 2,071 ms) ve 2,4 kat az FLOP'lu duyarlılık seçimli modelle aynıdır. Önceki iki çalıştırmada aynı model yoğundan <em>yavaştı</em> (4,5 ms). Neden: gecikme yalnız evrişim FLOP'una bağlı değildir (BN, ReLU, başlatma bedeli, kanal hizası olası paylardır; ayrıştırılmadı); ölçüm paylaşımlı GPU'da kararsızdır. Düzeltme: FLOP'u karar ölçütü yapma; hedef donanımda, hedef batch'te, birkaç tekrarla gecikmeyi ölç ve sapmayı raporla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: ölçütü ince ayarsız doğrulukla seçmek</span>Belirti: iç gruplar %50 budanınca L1 0,2390, \(\gamma\) 0,1650, rastgele 0,1844: sıralama anlamsız. Neden: ince ayarsız doğruluk çöküştür; üç ölçüt de aynı bölgededir ve fark gürültüdür. BN ardından filtre L1'i ölçek tesadüfünü ölçer. Düzeltme: ölçütleri ince ayardan sonra ve birkaç tohumla karşılaştır; ince ayarsız taramayı yalnız katman <em>duyarlılığını</em> sıralamak için kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: 2:4 hızlanmasını model hızlanması sanmak</span>Belirti: "2:4 ile 2 kat hız" beklentisi, ResNet-18 B=32'de TensorRT'de yaklaşık 1,1 kat. Neden: Amdahl (Elle örnek 9): hızlanan GEMM payı \(f\) ve katman hızlanması \(s\) toplam kazancı sınırlar; ayrıca <code>conv1</code> (iç boyut 147) kapsam dışıdır. TensorRT yalnız seyrek çekirdeğin daha hızlı olduğu katmanlarda seyrek çekirdeği seçer. Düzeltme: motoru yoğun ve seyrek olarak derleyip gecikmeyi kendi modelinde ölç; kazanç yoksa 2:4'ü depolama için kullan.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. FP16 ağırlıklı \(4096\times4096\) bir matris 2:4 desenine budanıp seyrek biçimde saklanıyor (değerler + 2 bitlik konum üstverisi). Yoğun boyut 32 MiB. Seyrek boyut ve tasarruf nedir?</p>
+    <button>16 MiB, çünkü ağırlıkların yarısı silinir</button>
+    <button>20 MiB, çünkü üstveri her özgün elemana 2 bit ekler</button>
+    <button>18 MiB; tasarruf \(0{,}4375\)</button>
+    <button>24 MiB, çünkü FP16 değerler 24 bit olur</button>
+    <p class="aciklama">Doğru: tutulan değer sayısı \(2^{24}/2 = 2^{23}\). Değerler: \(2^{23}\cdot2\) B = 16 MiB. Üstveri: tutulan değer başına 2 bit = \(2^{23}\cdot2/8\) B = 2 MiB. Toplam 18 MiB; \(1 - 18/32 = 0{,}4375\) (Mishra ve diğ.: 4 değer için 64 bit yerine 36 bit). Üstveri özgün eleman başına olsaydı 4 MiB ve toplam 20 MiB olurdu; öyle değildir. Üstveri yok sayılırsa 16 MiB çıkar: sıkça yapılan hata.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Bir kanalın filtresi sıfırlandı. Sonrasında BN (eval) var: \(\gamma = 0{,}5\), \(\beta = 0{,}3\), \(\mu = 0{,}2\), \(\sigma^2 = 0{,}16\), \(\epsilon = 0\). ReLU sonrası bu kanalın sabit değeri nedir ve bu neden önemlidir?</p>
+    <button>\(0{,}05\); kanalı yalnız filtreyi sıfırlayarak "silmek" ile fiziksel silmek farklı işlevdir</button>
+    <button>\(0\); sıfır filtre her zaman sıfır çıktı verir</button>
+    <button>\(0{,}3\); BN yalnız \(\beta\)'yı çıktıya taşır</button>
+    <button>\(-0{,}25\); ReLU öncesi değerdir ve negatif olduğu için kanal ölür</button>
+    <p class="aciklama">Doğru: \(c = \gamma(0-\mu)/\sqrt{\sigma^2} + \beta = 0{,}5\cdot(-0{,}2)/0{,}4 + 0{,}3 = -0{,}25 + 0{,}3 = 0{,}05\); pozitif, ReLU geçirir. Bir sonraki katman sabit \(0{,}05\) kanalı görür. Fiziksel silme bu sabiti de kaldırır; eşdeğer olması için maskeli referansta \(\gamma\) ve \(\beta\) da sıfırlanır. \(-0{,}25\) yalnız \(\gamma\) terimidir; \(\beta\) eklenmeyi unutmuştur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Bir katmanda \(n = 10^6\) sıfır olmayan ağırlık var, her biri \(b = 32\) bit. Deep Compression ağırlık paylaşımı \(k = 16\) merkez kullanıyor (indis 4 bit). Yalnız bu aşamanın sıkıştırma oranı yaklaşık kaçtır?</p>
+    <button>2</button>
+    <button>4</button>
+    <button>7,2 (merkez tablosu büyük bedel taşır)</button>
+    <button>\(\approx 8{,}0\) (\(32\cdot10^6 / (4\cdot10^6 + 512) = 7{,}999\))</button>
+    <p class="aciklama">Doğru: \(r = nb/(n\log_2 k + kb) = 32\cdot10^6/(4\cdot10^6 + 16\cdot32) = 32\cdot10^6/4\,000\,512 = 7{,}999\). Merkez tablosu \(512\) bit, \(n\) yanında ihmal edilir: \(r \approx b/\log_2 k = 32/4 = 8\). Seyrek indis bedeli bu oranda yoktur; o ayrı bir kalemdir (Han-B Şekil 11: değer ve indis yarı yarıya).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Bir modelin süresinin \(\%60\)'ı 2:4 seyrekliğe uygun GEMM katmanlarında geçiyor. Bu katmanlar tam 2 kat hızlanırsa uçtan uca hızlanma nedir?</p>
+    <button>2,0 kat</button>
+    <button>1,6 kat (\(1 + 0{,}6\))</button>
+    <button>1,2 kat</button>
+    <button>\(1/(0{,}4 + 0{,}3) \approx 1{,}43\) kat</button>
+    <p class="aciklama">Doğru: Amdahl: \(S = 1/\big((1-f) + f/s\big) = 1/(0{,}4 + 0{,}6/2) = 1/0{,}7 = 1{,}4286\). 1,6, hızlanan payı toplam sanmaktır. 2,0, bütün modelin hızlandığı varsayımıdır. En iyi durumda (\(s\to\infty\)) \(1/0{,}4 = 2{,}5\) kat.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Kademeli budamada hedef seyreklik \(s_f = 0{,}9375\), 4 tur ve her turda kalanın aynı \(p\) kesri budanıyor. \(p\) kaçtır?</p>
+    <button>\(0{,}2344\) (\(0{,}9375/4\))</button>
+    <button>\(0{,}5\): \((1-p)^4 = 0{,}0625\)</button>
+    <button>\(0{,}25\)</button>
+    <button>\(0{,}75\)</button>
+    <p class="aciklama">Doğru: kalan \(1 - s_f = 0{,}0625 = 2^{-4}\). \((1-p)^4 = 2^{-4}\) için \(1-p = 0{,}5\), \(p = 0{,}5\). Turlar: kalan \(0{,}5;\ 0{,}25;\ 0{,}125;\ 0{,}0625\). \(0{,}9375/4\) eşit <em>toplam</em> adımdır, kalan kesre göre değil: ilk turda \(0{,}2344\) buda, ikincide \(0{,}2344\) daha; ama kalan kesre oranı \(0{,}2344/0{,}7656 = 0{,}306\)'dır, sabit değildir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Alıştırmalar</h2>
+  <ol>
+    <li><strong>2:4 ile yapısızı elle karşılaştır.</strong> \(W = \begin{pmatrix}0{,}9 & 0{,}8 & 0{,}7 & 0{,}05\\ 0{,}3 & 0{,}2 & 0{,}1 & 0{,}15\end{pmatrix}\). (a) %50 yapısız maske ve (b) 2:4 maske ile korunan enerji oranını hesapla. Hangisi daha iyi ve fark neden bu kadar?
+      <details><summary>Cevap</summary>
+      <p>Kareler: üst satır \(0{,}81 + 0{,}64 + 0{,}49 + 0{,}0025 = 1{,}9425\); alt satır \(0{,}09 + 0{,}04 + 0{,}01 + 0{,}0225 = 0{,}1625\); toplam \(2{,}105\). (a) Yapısız: mutlak değere göre sıra \(0{,}05; 0{,}1; 0{,}15; 0{,}2; 0{,}3; 0{,}7; 0{,}8; 0{,}9\). En küçük 4 silinir: \(0{,}0025 + 0{,}01 + 0{,}0225 + 0{,}04 = 0{,}075\). Korunan \((2{,}105 - 0{,}075)/2{,}105 = 0{,}9644\). (b) 2:4: üst satırda \(0{,}9; 0{,}8\) kalır, \(0{,}7\) ve \(0{,}05\) silinir (\(0{,}49 + 0{,}0025 = 0{,}4925\)); alt satırda \(0{,}3; 0{,}2\) kalır, \(0{,}1\) ve \(0{,}15\) silinir (\(0{,}01 + 0{,}0225 = 0{,}0325\)). Silinen \(0{,}525\); korunan \(0{,}7506\). Yapısız 7 kat az enerji kaybeder (\(0{,}075\) ve \(0{,}525\)). Neden: üst satırda üç büyük ağırlık var; 2:4 kısıtı birini silmeye zorlar (0,7). Yapısız maske satır dengesine bakmaz. 2:4'ün bedeli bu zorlama; gerçek ağlarda büyük ağırlıklar daha dengeli dağıldığı için ince ayarla kapanır.</p></details></li>
+    <li><strong>Kanal budamasının sayımı.</strong> ResNet-18 <code>layer3.1</code> bloğunda (\(C = 256\), \(14\times14\) harita, \(k = 3\)) iç kanalların yarısı siliniyor (conv1 çıkışı 256'dan 128'e). Silinen parametre sayısını ve iki evrişimin FLOP'unu önce ve sonra hesapla. FLOP yarıya iniyorsa gecikme de yarıya iner mi?
+      <details><summary>Cevap</summary>
+      <p>conv1: \(128\cdot256\cdot9 = 294\,912\) ağırlık silinir; bn1: \(2\cdot128 = 256\); conv2 girişi: \(256\cdot128\cdot9 = 294\,912\). Toplam \(590\,080\). FLOP: bir evrişim \(2\cdot14\cdot14\cdot256\cdot256\cdot9 = 231{,}2\) M (layer1 ile aynı: ResNet'te haritanın alanı 4 kat düşerken kanal çarpımı 4 kat artar). İki evrişim \(462{,}4\) M; sonra conv1 \(2\cdot196\cdot256\cdot128\cdot9 = 115{,}6\) M ve conv2 aynı: \(231{,}2\) M. Yarıya iner. Gecikme yarıya inmeyebilir: çekirdek verimi kanal sayısının 8'in (FP16 tensör çekirdeği için tercihen 16'nın) katı olmasına, küçük tensörlerde başlatma bedeline ve bellek bant genişliğine bağlıdır. Bu derste ölçüm: FLOP'u 2,4 kat azalan modelde B=32 gecikmesi azalmadı; kanal sayıları 8'in katı olmayan modelde arttı (Bölüm 5 tablosu).</p></details></li>
+    <li><strong>Ölçümü oku.</strong> Bölüm 7'deki çıktıya bak. (a) CSR çarpımının yoğun FP32 GEMM ile başa baş olduğu seyrekliği doğrusal modelle tahmin et (CSR süresi \(\propto (1-s)\) varsay). (b) Aynı seyreklikte yoğun FP16 GEMM'in neden hâlâ çok önde olduğunu iki maddeyle açıkla.
+      <details><summary>Cevap</summary>
+      <p>(a) \(s = 0{,}5\)'te CSR 244,7 ms; doğrusal modelle birim yoğunluk (\(1-s = 1\)) için \(244{,}7/0{,}5 = 489{,}4\) ms. Yoğun FP32 4,865 ms'ye eşitlemek için yoğunluk \(4{,}865/489{,}4 = 0{,}00994\), yani \(s \approx 0{,}9901\). Ölçüm doğrular: \(s=0{,}99\)'da CSR 5,032 ms (oran 0,97). Yoğun FP16 1,415 ms ile eşitlemek için yoğunluk \(1{,}415/489{,}4 = 0{,}00289\), \(s \approx 0{,}9971\); \(s=0{,}999\)'da CSR 0,629 ms ve yoğun FP16'dan hızlıdır. (b) İki neden: (1) yoğun FP16 GEMM tensör çekirdeğinde 97,2 TFLOP/s çalışır, yoğun FP32 28,3 TFLOP/s; taban 3,4 kat daha hızlıdır, bu yüzden başa baş noktası daha seyrek bir matrise kayar. (2) CSR çekirdeği her sıfır olmayan değer için indisi okur ve girdi satırlarına düzensiz erişir; veri yeniden kullanımı ve birleştirilmiş erişim yoktur, tensör çekirdeği kullanılmaz. Sıfırlı yoğun FP16 ise seyreklikten bağımsız 1,39-1,40 ms'de kalır: sıfırlar atlanmaz.</p></details></li>
+  </ol>
+  <p><strong>Blog yazısı fikri.</strong> Başlık: "%90 seyrek model neden daha yavaş çalışıyor?". Üç şekil: (1) Şekil 2 gibi üç maske; (2) Bölüm 7 CSR ve yoğun süre grafiği (<code>0010_seyrek_hiz.png</code>); (3) <code>0010_duyarlilik.png</code>. Ana mesaj: sıfır depolamak ile sıfırı atlamak farklıdır.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1506.02626">Han, Pool, Tran, Dally (2015), Learning both Weights and Connections for Efficient Neural Networks</a> — §3: üç adımlı budama, L1 ve L2 düzenlileştirme (§3.1), dropout oranı ayarı (§3.2, Denklem 1-2), yerel budama ve birlikte uyum (§3.3), yinelemeli budama (§3.4), nöron budaması (§3.5); §4: eşik, katman ağırlıklarının standart sapmasının katıdır.</li>
+    <li><a href="https://arxiv.org/abs/1510.00149">Han, Mao, Dally (2015), Deep Compression</a> — §2: göreli indis ve dolgu sıfırı (Şekil 2); §3: ağırlık paylaşımı (Şekil 3), sıkıştırma oranı (Denklem 1), merkez ilklendirme (Şekil 4: doğrusal ilklendirme), ileri-geri geçiş ve merkez gradyanı (Denklem 3); §4: Huffman kodlama; §6.4: değer, indis ve kod kitabı payları.</li>
+    <li><a href="https://arxiv.org/abs/1803.03635">Frankle ve Carbin (2018), The Lottery Ticket Hypothesis</a> — §1: kazanan bilet, \(\theta_0\)'a sıfırlama algoritması (dört adım), tek atış ve yinelemeli budama (\(p^{1/n}\%\)), yeniden rastgele ilklendirmede başarısızlık, derin ağlarda ısınma gereksinimi.</li>
+    <li><a href="https://arxiv.org/abs/2104.08378">Mishra ve diğ. (2021), Accelerating Sparse Deep Neural Networks</a> — §3: 2:4 deseni, sıkıştırılmış biçim ve 2 bit üstveri (depolama yükü %12,5 ve %25), Sparse Tensor Core; §4: üç adımlı iş akışı (yoğun eğit, 2:4 buda, aynı hiperparametrelerle yeniden eğit); budanacak katmanlar (iç boyut 16 ve 32'nin katı).</li>
+  </ul>
+  <p class="kucuk soluk">Kaynak notunda olmayanlar bu dersin metninde böyle işaretlenmiştir: filtre L1 normu ölçütü (Li ve diğ. 2017), BatchNorm \(\gamma\) ölçütü (Liu ve diğ. 2017), küp seyreklik çizelgesi (Zhu ve Gupta 2017), yeniden sarma (Frankle ve diğ.), Amdahl yasası, \(\mathrm{BN}(0)\) türetmesi ve CSR depolama sayımı (genel bilgi). TensorRT'nin seyrek ağırlık bayrağı (<code>SPARSE_WEIGHTS</code>) ve <code>torch.nn.utils.prune</code> davranışı kurulu paketlerin sürümünden okunmuş ve çalıştırılarak sınanmıştır; belge adresleri: https://docs.pytorch.org/docs/stable/nn.utils.prune.html, https://docs.nvidia.com/deeplearning/tensorrt/.</p>
+</section>
+
+<nav class="alt">
+  <a href="0009-fp8-int8-dogruluk-kaybi.html">← FP16, FP8 ve INT8: doğruluk kaybı</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0011-bilgi-damitma-verimli-mimari.html">Bilgi damıtma ve verimli öğrenci mimarisi →</a>
+</nav>
+
+</main>
+</body>
+</html>
