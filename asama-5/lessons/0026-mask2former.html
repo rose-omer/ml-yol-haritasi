@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 26 — Mask2Former: maske sınıflandırma ile bölütleme</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0025-ornek-ve-panoptik-bolutleme.html">← Örnek ve panoptik bölütleme: Mask R-CNN ve PQ</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0027-sam-ailesi.html">SAM, SAM 2 ve SAM 3 →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 7 · Ders 26 / 41</p>
+  <h1>Mask2Former: maske sınıflandırma ile bölütleme</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> piksel başına sınıflandırma ile maske sınıflandırma paradigmasının farkını yazarsın; \(N\) sorgunun sınıf ve maske gömmesini, maskenin sorgu gömmesi ile piksel gömmesinin nokta çarpımı olduğunu gösterirsin; maskeli dikkati (Eş. 2-3) türetip elle ve gerçek modelde doğrularsın; ölçeklerin sırayla kullanılmasını ve maskenin katman katman yakınsamasını ölçersin; maske eşleme maliyetini (sınıf + BCE + Dice) matris çarpımıyla sıfırdan kurar, Macar eşleme ile HF eşleştiricisine karşı sınarsın; nokta örneklemeli kaybın belleğe ve tahmin hatasına etkisini ölçersin; tek çıktıdan anlamsal, örnek ve panoptik kurallarını yazar, önceden eğitilmiş Mask2Former'ın PQ'sunu Ders 0025'in PQ koduyla hesaplar ve Mask R-CNN ile karşılaştırırsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0018, 0019): 3 sorgu ve 2 gerçek nesne var. Macar eşleme hangi sorguları eşler, eşleşmeyen sorguya ne olur?</summary>
+  <p>Maliyet matrisi \(3\times2\). Macar algoritması toplam maliyeti en küçük yapan birebir eşlemeyi seçer: 2 sorgu 2 nesneyle eşleşir, bir sorgu eşleşmez. Eşleşmeyen sorgunun hedefi "nesne yok" sınıfıdır (DETR'in küme kaybı). Birebir eşleme yinelenen tespiti eğitimde cezalandırır; bu yüzden çıkarımda NMS gerekmez (Ders 0019).</p></details>
+  <details><summary>Soru 2 (Ders 0019): çok ölçekli deforme dikkat, tam dikkatten maliyet açısından nerede ayrılır?</summary>
+  <p>Tam dikkat her sorgu için bütün \(HW\) konumu tarar. Deforme dikkatte her sorgu, referans noktası çevresinden yalnız birkaç öğrenilmiş konum örnekler; maliyet sorgu sayısı × örnek sayısı ile orantılıdır, \(HW\) ile değil. Bu derste piksel çözücü bu bloktur (6 katman, 1/8, 1/16, 1/32 ölçeği).</p></details>
+  <details><summary>Soru 3 (Ders 0025): bir sınıfta TP çiftlerinin IoU'ları \(0{,}8\) ve \(0{,}6\), \(\mathrm{FP}=1\), \(\mathrm{FN}=1\). PQ, SQ ve RQ nedir?</summary>
+  <p>\(\mathrm{PQ}=1{,}4/(2+0{,}5+0{,}5)=0{,}4667\); \(\mathrm{SQ}=1{,}4/2=0{,}70\); \(\mathrm{RQ}=2/3=0{,}6667\); çarpım \(0{,}70\cdot0{,}6667=0{,}4667\). Bu derste PQ aynı kodla hesaplanır (<code>pq_istat</code>).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0024'te anlamsal bölütleme, Ders 0025'te örnek ve panoptik bölütleme ayrı mimarilerle çözüldü: FCN ve U-Net her piksele bir sınıf verir; Mask R-CNN kutu önerisi üzerinden maske üretir; panoptik çıktı ikisini sonradan birleştirir. Üç görev, üç ağ, üç kayıp, üç eğitim. Mask2Former (Cheng ve ark., 2112.01527) tek bir mimari, tek bir küme kaybı ve tek bir eğitim düzeniyle üçünü de çözer; çıktı biçimi yalnız çıkarım kuralıyla seçilir.</p>
+  <p>Fikir, DETR'in (Ders 0019) bölütlemeye uygulanmasıdır: ağ \(N\) <em>segment</em> tahmin eder; her segmentin bir sınıf dağılımı ve bir ikili maskesi vardır. Buna <strong>maske sınıflandırma</strong> (mask classification) denir. Segmentin ne olduğu (nesne mi, doku mu) ağın yapısında değil, etikette ve çıkarım kuralında yaşar. Makalenin ortaya koyduğu sorun ise şudur: bu tür "evrensel" mimariler zayıf kalıyordu (örnek bölütlemede özel mimarilerden \(9\) AP'den fazla geride), \(300\) epoch eğitim istiyordu ve bir görüntü bile \(32\) GB belleğe zor sığıyordu. Mask2Former üç değişiklikle bunları çözer:</p>
+  <ul>
+    <li><strong>Maskeli dikkat.</strong> Çapraz dikkat, sorgunun önceki katmanda tahmin ettiği maskenin ön planıyla sınırlanır. Yerel özellik yeter; bağlam öz dikkatle toplanır. Makale Tablo 4a (R50): maskeli dikkat çıkarılınca AP \(43{,}7\to37{,}8\), PQ \(51{,}9\to47{,}1\).</li>
+    <li><strong>Ölçeklerin sırayla kullanımı.</strong> Piksel çözücünün 1/32, 1/16 ve 1/8 özellikleri çözücü katmanlarına sırayla verilir; yüksek çözünürlük küçük nesneye yardım eder, maliyet artmaz.</li>
+    <li><strong>Nokta örneklemeli kayıp.</strong> Maske kaybı tüm piksellerde değil, \(S=12544\) (\(112\times112\)) noktada hesaplanır; makaleye göre eğitim belleği görüntü başına \(18\) GB'tan \(6\) GB'a iner.</li>
+  </ul>
+  <p>Sonuç (makale Ek, Tablo I; COCO val2017, panoptik): Swin-T ile \(50\) epoch'ta PQ \(53{,}2\), \(47\)M parametre, \(232\) GFLOP. Aynı gövdeyle MaskFormer \(300\) epoch'ta \(47{,}7\). Bu ders bu yapıyı parça parça kurar ve önceden eğitilmiş Swin-T modelini (\(47{,}4\)M parametre) COCO val2017'nin ilk \(300\) görüntüsünde Ders 0025'in PQ koduyla ölçer.</p>
+  <p>Her sayı kodla doğrulanır: maskenin nokta çarpımı olması (fark \(0\)), kendi dikkat maskemizin modelinkiyle özdeşliği, kendi eşleme maliyetimizin HF eşleştiricisiyle aynı atamayı vermesi, belirsizlik tabanlı noktaların HF ile aynı olması, kendi panoptik kuralımızın HF işlemcisine karşı sonucu ve maskeli dikkati çıkarımda kapatınca PQ'nun çökmesi.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Piksel başına sınıflandırma</strong> her piksele \(C\) sınıf üzerinde bir dağılım verir: çıktı \(C\times H\times W\). Aynı sınıftan iki insan aynı kanalda birleşir; "kaç insan var" sorusunun cevabı çıktıda yoktur. <strong>Maske sınıflandırma</strong> ise \(N\) segment verir: her biri bir ikili maske ve \(C+1\) sınıf (fazladan "nesne yok") üzerinde bir dağılım. İki insan iki ayrı sorguda yaşar. Anlamsal bölütleme bu çıktıdan sınıf başına toplayarak, örnek bölütleme sorguları tek tek alarak, panoptik bölütleme sorguları piksel başına yarıştırarak elde edilir.</p>
+
+  <figure>
+  <svg viewBox="0 0 720 330" role="img" aria-label="Mask2Former akışı: gövde, piksel çözücü, maskeli dikkatli çözücü, sınıf ve maske çıkışı, maske geri beslemesi">
+  <defs>
+  <marker id="ok26a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+  </defs>
+  <rect class="zemin1" x="8" y="120" width="76" height="52"/><text x="46" y="142" text-anchor="middle">görüntü</text><text class="kucuk" x="46" y="158" text-anchor="middle">H × W</text>
+  <rect class="zemin1" x="108" y="120" width="92" height="52"/><text x="154" y="142" text-anchor="middle">gövde</text><text class="kucuk" x="154" y="158" text-anchor="middle">Swin-T, 1/4…1/32</text>
+  <rect class="zemin2" x="226" y="90" width="124" height="112"/><text x="288" y="114" text-anchor="middle">piksel çözücü</text><text class="kucuk" x="288" y="132" text-anchor="middle">6 × deforme dikkat</text><text class="kucuk" x="288" y="148" text-anchor="middle">1/8, 1/16, 1/32</text><text class="kucuk" x="288" y="170" text-anchor="middle">+ yukarı örnekleme</text><text class="kucuk" x="288" y="186" text-anchor="middle">→ 1/4 gömme</text>
+  <rect class="zemin3" x="388" y="40" width="190" height="124"/><text x="483" y="62" text-anchor="middle">dönüştürücü çözücü (3 × R)</text>
+  <text class="kucuk" x="483" y="84" text-anchor="middle">1. maskeli dikkat (K, V: tek ölçek)</text><text class="kucuk" x="483" y="102" text-anchor="middle">2. öz dikkat (sorgular arası)</text><text class="kucuk" x="483" y="120" text-anchor="middle">3. FFN</text><text class="kucuk" x="483" y="144" text-anchor="middle">N = 100 sorgu, X₀ öğrenilir</text>
+  <rect class="zemin3" x="612" y="30" width="100" height="44"/><text x="662" y="50" text-anchor="middle">sınıf</text><text class="kucuk" x="662" y="66" text-anchor="middle">C + 1 dağılım</text>
+  <rect class="zemin3" x="612" y="100" width="100" height="44"/><text x="662" y="120" text-anchor="middle">maske gömmesi u</text><text class="kucuk" x="662" y="136" text-anchor="middle">MLP, d = 256</text>
+  <rect class="zemin2" x="388" y="230" width="324" height="50"/><text x="550" y="252" text-anchor="middle">maske = σ(uᵢ · E<tspan baseline-shift="sub" font-size="10">p</tspan>), 1/4 çözünürlük</text><text class="kucuk" x="550" y="268" text-anchor="middle">E: piksel gömmesi (d × H/4 × W/4)</text>
+  <path class="cizgi" d="M84,146 L108,146" marker-end="url(#ok26a)"/>
+  <path class="cizgi" d="M200,146 L226,146" marker-end="url(#ok26a)"/>
+  <path class="cizgi" d="M350,120 L388,100" marker-end="url(#ok26a)"/>
+  <path class="cizgi" d="M578,60 L612,52" marker-end="url(#ok26a)"/>
+  <path class="cizgi" d="M578,130 L612,122" marker-end="url(#ok26a)"/>
+  <path class="cizgi" d="M662,144 L662,230" marker-end="url(#ok26a)"/>
+  <path class="cizgi" d="M288,202 L288,255 L388,255" marker-end="url(#ok26a)"/>
+  <path class="s2" stroke-dasharray="6 4" d="M470,230 L470,190 L440,190 L440,164" marker-end="url(#ok26a)"/>
+  <text class="kucuk" x="268" y="300">E hem maske çıkışına hem (yeniden boyutlanıp eşiklenerek) bir sonraki katmanın dikkat maskesine gider.</text>
+  <text class="kucuk soluk" x="478" y="204">M<tspan baseline-shift="sub" font-size="9">l−1</tspan>: önceki maske, 0,5 eşiği</text>
+  <text class="kucuk soluk" x="8" y="318">Düz çizgi: ileri akış. Kesikli çizgi: önceki katmanın maske tahmini, sonraki katmanın maskeli dikkatine girer.</text>
+  </svg>
+  <figcaption>Şekil 1. Mask2Former, MaskFormer'ın üç parçalı meta mimarisini (gövde, piksel çözücü, dönüştürücü çözücü) korur; yeni olan dönüştürücü çözücüdür. Makale Şekil 2. Çözücü her katmanda önce maskeli dikkati uygular, sonra öz dikkati, sonra FFN'yi (sıra, standart çözücünün tersidir). Her katmanın çıkışından bir maske tahmin edilir; bu maske hem kayba (yardımcı kayıp) hem sonraki katmanın dikkat maskesine girer.</figcaption>
+  </figure>
+
+  <p>Maskeli dikkat için sezgi: standart çapraz dikkatte bir sorgu bütün görüntüye bakar. Arka plandaki her anahtara düşen ağırlık küçüktür ama anahtar sayısı çok olduğundan toplam kütle büyür; sorgunun gördüğü özellik ön plan ile arka planın karışımı olur. Maskeli dikkatte sorgu yalnız kendi tahmin ettiği ön plana bakar, arka plana tam sıfır ağırlık verir. Böylece sorgu özelliği "bu nesnenin" özelliği olur ve sonraki maske tahmini ona göre inceltilir. Yani maske ile özellik birbirini katman katman düzeltir.</p>
+
+  <figure>
+  <svg viewBox="0 0 720 270" role="img" aria-label="Tam çapraz dikkat ile maskeli dikkat ağırlıkları, elle örnekteki sorgu 0">
+<text x="178" y="22" text-anchor="middle">tam çapraz dikkat</text><text x="540" y="22" text-anchor="middle">maskeli dikkat (Eş. 2)</text>
+<rect class="zemin2" x="10" y="34" width="56" height="170" opacity="0.35"/>
+<rect class="zemin2" x="66" y="34" width="56" height="170" opacity="0.35"/>
+<rect class="zemin2" x="178" y="34" width="56" height="170" opacity="0.35"/>
+<line class="cizgi" x1="10" y1="204" x2="346" y2="204"/>
+<rect class="zemin1" x="23" y="116.5" width="30" height="87.5"/>
+<text class="kucuk" x="38" y="110.5" text-anchor="middle">0,486</text>
+<text class="kucuk" x="38" y="220" text-anchor="middle">0</text>
+<rect class="zemin1" x="79" y="171.8" width="30" height="32.2"/>
+<text class="kucuk" x="94" y="165.8" text-anchor="middle">0,179</text>
+<text class="kucuk" x="94" y="220" text-anchor="middle">1</text>
+<rect class="zemin3" x="135" y="192.2" width="30" height="11.8"/>
+<text class="kucuk" x="150" y="186.2" text-anchor="middle">0,066</text>
+<text class="kucuk" x="150" y="220" text-anchor="middle">2</text>
+<rect class="zemin1" x="191" y="171.8" width="30" height="32.2"/>
+<text class="kucuk" x="206" y="165.8" text-anchor="middle">0,179</text>
+<text class="kucuk" x="206" y="220" text-anchor="middle">3</text>
+<rect class="zemin3" x="247" y="192.2" width="30" height="11.8"/>
+<text class="kucuk" x="262" y="186.2" text-anchor="middle">0,066</text>
+<text class="kucuk" x="262" y="220" text-anchor="middle">4</text>
+<rect class="zemin3" x="303" y="199.6" width="30" height="4.4"/>
+<text class="kucuk" x="318" y="193.6" text-anchor="middle">0,024</text>
+<text class="kucuk" x="318" y="220" text-anchor="middle">5</text>
+<rect class="zemin2" x="372" y="34" width="56" height="170" opacity="0.35"/>
+<rect class="zemin2" x="428" y="34" width="56" height="170" opacity="0.35"/>
+<rect class="zemin2" x="540" y="34" width="56" height="170" opacity="0.35"/>
+<line class="cizgi" x1="372" y1="204" x2="708" y2="204"/>
+<rect class="zemin1" x="385" y="100.3" width="30" height="103.7"/>
+<text class="kucuk" x="400" y="94.3" text-anchor="middle">0,576</text>
+<text class="kucuk" x="400" y="220" text-anchor="middle">0</text>
+<rect class="zemin1" x="441" y="165.9" width="30" height="38.1"/>
+<text class="kucuk" x="456" y="159.9" text-anchor="middle">0,212</text>
+<text class="kucuk" x="456" y="220" text-anchor="middle">1</text>
+<text class="kucuk" x="512" y="198.0" text-anchor="middle">0</text>
+<text class="kucuk" x="512" y="220" text-anchor="middle">2</text>
+<rect class="zemin1" x="553" y="165.9" width="30" height="38.1"/>
+<text class="kucuk" x="568" y="159.9" text-anchor="middle">0,212</text>
+<text class="kucuk" x="568" y="220" text-anchor="middle">3</text>
+<text class="kucuk" x="624" y="198.0" text-anchor="middle">0</text>
+<text class="kucuk" x="624" y="220" text-anchor="middle">4</text>
+<text class="kucuk" x="680" y="198.0" text-anchor="middle">0</text>
+<text class="kucuk" x="680" y="220" text-anchor="middle">5</text>
+<text class="kucuk" x="178" y="242" text-anchor="middle">ön plana düşen kütle: 0,844</text><text class="kucuk" x="540" y="242" text-anchor="middle">ön plana düşen kütle: 1,000</text>
+<text class="kucuk soluk" x="10" y="262">Anahtar konumları 0…5; açık zemin: ön plan {0, 1, 3}. Sorgu 0, logitler (2, 1, 0, 1, 0, −1), ölçeksiz.</text>
+</svg>
+  <figcaption>Şekil 2. Elle örnek Bölüm "Elle örnek", Örnek 1. Soldaki tam çapraz dikkatte \(0{,}156\) kütle arka plan anahtarlarına gider. Sağda maske arka planı \(-\infty\) yapar; softmax kalan üç anahtar üzerinde yeniden normalleşir (\(0{,}576;\ 0{,}212;\ 0{,}212\)).</figcaption>
+  </figure>
+
+  <p>Üçüncü parça çözünürlüktür. Gövde 1/4 ile 1/32 arasında özellik verir; piksel çözücü bunları işler ve ayrıca 1/4 çözünürlükte bir <em>piksel gömmesi</em> üretir. Maske bu gömmeden çıkar (yüksek çözünürlük, ucuz: tek nokta çarpımı). Çözücünün dikkati ise 1/32, 1/16, 1/8 özelliklerini sırayla kullanır: 1. katman en kaba, 2. orta, 3. en ince ölçeğe bakar; bu 3'lü blok \(R=3\) kez tekrarlanır (toplam \(9\) katman).</p>
+
+  <figure>
+  <svg viewBox="0 0 720 150" role="img" aria-label="Dokuz çözücü katmanında ölçeklerin sırayla kullanımı">
+  <rect class="zemin1" x="10" y="30" width="70" height="46"/><text x="45" y="50" text-anchor="middle">katman 1</text><text class="kucuk" x="45" y="67" text-anchor="middle">1/32</text>
+  <rect class="zemin2" x="88" y="30" width="70" height="46"/><text x="123" y="50" text-anchor="middle">katman 2</text><text class="kucuk" x="123" y="67" text-anchor="middle">1/16</text>
+  <rect class="zemin3" x="166" y="30" width="70" height="46"/><text x="201" y="50" text-anchor="middle">katman 3</text><text class="kucuk" x="201" y="67" text-anchor="middle">1/8</text>
+  <rect class="zemin1" x="244" y="30" width="70" height="46"/><text x="279" y="50" text-anchor="middle">katman 4</text><text class="kucuk" x="279" y="67" text-anchor="middle">1/32</text>
+  <rect class="zemin2" x="322" y="30" width="70" height="46"/><text x="357" y="50" text-anchor="middle">katman 5</text><text class="kucuk" x="357" y="67" text-anchor="middle">1/16</text>
+  <rect class="zemin3" x="400" y="30" width="70" height="46"/><text x="435" y="50" text-anchor="middle">katman 6</text><text class="kucuk" x="435" y="67" text-anchor="middle">1/8</text>
+  <rect class="zemin1" x="478" y="30" width="70" height="46"/><text x="513" y="50" text-anchor="middle">katman 7</text><text class="kucuk" x="513" y="67" text-anchor="middle">1/32</text>
+  <rect class="zemin2" x="556" y="30" width="70" height="46"/><text x="591" y="50" text-anchor="middle">katman 8</text><text class="kucuk" x="591" y="67" text-anchor="middle">1/16</text>
+  <rect class="zemin3" x="634" y="30" width="70" height="46"/><text x="669" y="50" text-anchor="middle">katman 9</text><text class="kucuk" x="669" y="67" text-anchor="middle">1/8</text>
+  <text class="kucuk" x="45" y="100" text-anchor="middle">950 anahtar</text><text class="kucuk" x="123" y="100" text-anchor="middle">3800</text><text class="kucuk" x="201" y="100" text-anchor="middle">15200</text>
+  <text class="kucuk soluk" x="10" y="130">Girdi 800×1216 (dolgulu) için anahtar sayısı \(H_lW_l\). Katman \(l\)'nin maskesi, \(l-1\) çıkışından tahmin edilip bu çözünürlüğe küçültülür.</text>
+  </svg>
+  <figcaption>Şekil 3. Ölçeklerin sırayla kullanımı (makale §3.2.2). \(R=3\) tekrar, \(3R=9\) katman. Yüksek çözünürlük (15200 anahtar) her katmanda değil, her üçüncü katmanda kullanılır; makale Tablo 4d: tek ölçek 1/8 ile \(239\) GFLOP, sırayla kullanım ile \(226\) GFLOP, PQ \(51{,}8\) ve \(51{,}9\).</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Görüntü \(H\times W\); piksel sayısı \(P=HW\) (maske çözünürlüğünde \(P=H_4W_4\), \(H_4=H/4\)). Sınıf sayısı \(C\) (COCO panoptik: \(133\), ilk \(80\) şey, kalan \(53\) doku), sorgu sayısı \(N\) (\(100\)), gerçek segment sayısı \(G\). Gömme boyutu \(d\) (\(256\)). Sorgu \(i\)'nin sınıf dağılımı \(p_i\in\Delta^{C+1}\) (son bileşen "nesne yok"), maske logiti \(z_i\in\mathbb{R}^{P}\), maske olasılığı \(m_i=\sigma(z_i)\). Çözücü katman indisi \(l=1,\dots,9\); \(X_l\in\mathbb{R}^{N\times d}\) sorgu özellikleri. Anahtar-değer matrisleri \(K_l,V_l\in\mathbb{R}^{H_lW_l\times d}\). Sigmoid \(\sigma\), doğal logaritma \(\ln\). Aşama 3 gösterimi geçerlidir; katman sayısı için \(M\) yerine makalenin \(l\) indisi, tekrar sayısı için \(R\) (makalede \(L\)) kullanılır, çünkü bu derste \(L\) kayıptır.</p>
+
+  <h3>1. Maske sınıflandırma: çıktı ve nokta çarpımı</h3>
+  <p>Kaynak: Mask2Former §3.1 (meta mimari); gömme ayrıntısı MaskFormer'dan gelir ve kodla doğrulanır.</p>
+  <ol class="adim">
+    <li><strong>Piksel başına.</strong> Ağ \(f\) her piksele bir dağılım verir: \(y_x=\mathrm{softmax}(f(x)_x)\in\Delta^{C}\). Çıktı \(C\times H\times W\); bir sınıfın iki nesnesi ayrılamaz.</li>
+    <li><strong>Maske sınıflandırma.</strong> Çıktı bir küme: \(\{(p_i,\,m_i)\}_{i=1}^{N}\), \(p_i\in\Delta^{C+1}\), \(m_i\in[0,1]^{P}\). Küme sırasızdır; bu yüzden eğitimde eşleme gerekir (Bölüm 4).</li>
+    <li><strong>Maske, nokta çarpımı.</strong> Çözücünün \(i\). sorgu özelliği bir MLP'den geçer: \(u_i\in\mathbb{R}^{d}\) (maske gömmesi). Piksel çözücü \(E\in\mathbb{R}^{d\times H_4\times W_4}\) piksel gömmesi verir. Maske logiti: \(z_i(x)=\langle u_i,\,E_x\rangle\), yani \(z=U\,E_{\text{düz}}\) bir matris çarpımı (\(N\times d\) ile \(d\times P\)). Maske \(m_i=\sigma(z_i)\). Bu, Mask R-CNN'deki RoI başına küçük evrişimli maske başının yerine geçer: maske çözünürlüğü sorgudan bağımsız (1/4), sorgu başına maliyet \(dP\).</li>
+    <li><strong>Neden iyi.</strong> Piksel gömmesi bütün sorgularla paylaşılır; sorgu sayısı \(N\) arttıkça maliyet \(dP\) kadar artar. Sorgu yalnız "hangi yöne bakılırsa bu nesne" bilgisini taşır (\(d\) sayı).</li>
+  </ol>
+
+  <h3>2. Maskeli dikkat</h3>
+  <p>Kaynak: Mask2Former §3.2.1, Eş. (1)-(3), §3.2.2, §3.2.3 ve Ek C.2.</p>
+  <ol class="adim">
+    <li><strong>Standart çapraz dikkat, Eş. (1).</strong> \(X_l=\mathrm{softmax}(Q_lK_l^\top)V_l+X_{l-1}\); \(Q_l=f_Q(X_{l-1})\in\mathbb{R}^{N\times d}\). Satır \(i\), sorgu \(i\)'nin \(H_lW_l\) anahtar üzerindeki dağılımıdır. (Makale \(1/\sqrt d\) ölçeğini ve kafa bölmesini yazmaz; kod bunları uygular.)</li>
+    <li><strong>Maskeli dikkat, Eş. (2)-(3).</strong> \(X_l=\mathrm{softmax}(\mathcal{M}_{l-1}+Q_lK_l^\top)V_l+X_{l-1}\) ve \(\mathcal{M}_{l-1}(x,y)=0\) (ön planda: \(M_{l-1}(x,y)=1\)), \(-\infty\) (aksi halde). \(M_{l-1}\in\{0,1\}^{N\times H_lW_l}\), önceki katmanın maske tahmininin \(K_l\) çözünürlüğüne küçültülüp \(0{,}5\)'te eşiklenmiş hâlidir. \(M_0\), çözücüye girmeden \(X_0\)'dan tahmin edilir.</li>
+    <li><strong>Ne hesaplar.</strong> Sorgu \(i\) için ön plan kümesi \(F_i=\{j: M(i,j)=1\}\). \(\exp(-\infty)=0\) olduğundan \(w_{ij}=\dfrac{e^{s_{ij}}\,\mathbb{1}[j\in F_i]}{\sum_{k\in F_i}e^{s_{ik}}}\), \(s_{ij}=(Q K^\top)_{ij}\). Yani tam dikkatin ön plana <em>koşullanmış</em> hâli: \(w_{ij}=P_{\text{tam}}(j\mid j\in F_i)\).</li>
+    <li><strong>Tam dikkatin ön plan kütlesi.</strong> \(\rho_i=\sum_{j\in F_i}P_{\text{tam}}(j)=\dfrac{\sum_{F_i}e^{s}}{\sum_{\text{hepsi}}e^{s}}\). Ön plandaki \(n_f\) anahtarın logiti \(s_f\), arka plandaki \(n_b\) anahtarın logiti \(s_b\) ise \(\rho=\dfrac{n_f e^{s_f}}{n_f e^{s_f}+n_b e^{s_b}}\). Ölçtüğümüz ön plan oranı yaklaşık \(0{,}05\) (Bölüm 2 çıktısı: \(n_f:n_b=1:19\)) ve fark \(s_f-s_b=1\) ise \(\rho=e/(e+19)=0{,}125\): sorgunun özelliğinin \(\%87{,}5\)'i arka plandan gelir. Makale bunu COCO val'de ölçer (Ek C.2, Tablo Ib): tam çapraz dikkatte dikkat kütlesinin yaklaşık \(\%20\)'si, maskeli dikkatte yaklaşık \(\%60\)'ı ön plandadır (ön plan: eşleşen gerçek maske; tahmin mükemmel olmadığı için \(\%100\) değil).</li>
+    <li><strong>Gradyan.</strong> Maskelenen anahtarın ağırlığı tam sıfırdır ve logiti ne olursa olsun sıfır kalır: \(\partial w_{ij}/\partial s_{ij}=w_{ij}(1-w_{ij})=0\). Arka plan anahtarlarına gradyan akmaz; eğitim sinyali ön plana yoğunlaşır. \(M_{l-1}\) bir eşik işlemidir (türev \(0\)); uygulamada <code>detach</code> edilir: maske, dikkate yalnız bir kapı olarak girer, "kapıyı öğrenme" sinyali sonraki katmanın kendi maske kaybından gelir (her katmanda yardımcı kayıp, §4.1).</li>
+    <li><strong>Boş ön plan.</strong> \(F_i=\varnothing\) ise satırın bütün girdisi \(-\infty\) olur; softmax \(0/0\) = NaN verir. Resmî uygulama böyle satırın maskesini kaldırır (satır tam çapraz dikkate döner). Ölçülen: katman başına sorguların \(\%21\) ile \(\%55\)'inin ön planı boştur (Bölüm 2 çıktısı), yani bu düzeltme sık çalışır.</li>
+    <li><strong>Çözünürlük.</strong> \(M_{l-1}\), \(z^{(l-1)}\) (1/4 çözünürlük) logitinden elde edilir: çift doğrusal küçültme, sigmoid, \(\ge0{,}5\). Bir sonraki katmanın ölçeği \((l \bmod 3)\)'e göre 1/32, 1/16, 1/8 olduğundan \(M_0\to\) 1/32, \(M_1\to\) 1/16, \(M_2\to\) 1/8, \(M_3\to\) 1/32, ... Kod bu kurulumu \(9\times100\times\) (anahtar sayısı) elemanda modelin kendi maskesiyle karşılaştırır.</li>
+    <li><strong>Maliyet.</strong> Maskeli dikkat toplama maskesidir: dikkat hesabı aynı yoğun matris çarpımıdır; ek maliyet her katmanda maske tahmini (MLP + nokta çarpımı). Makale Tablo 4a: \(213\) GFLOP (maskesiz) → \(226\) GFLOP; PQ \(47{,}1\to51{,}9\).</li>
+    <li><strong>Katman düzeni (§3.2.3).</strong> Standart çözücü: öz dikkat → çapraz dikkat → FFN. Mask2Former: maskeli dikkat → öz dikkat → FFN, çünkü \(X_0\) görüntüden bağımsızdır; ilk öz dikkat bilgi katmaz. \(X_0\) öğrenilebilir ve \(M_0\) ile doğrudan denetlenir (bölge önerisi gibi çalışır). Dropout kaldırılır. Makale Tablo 4b (R50): üçü birden çıkarılırsa PQ \(51{,}9\to50{,}8\), hesap aynı.</li>
+  </ol>
+
+  <h3>3. Eşleme maliyeti ve kayıp</h3>
+  <p>Kaynak: Mask2Former §4.1 "Loss weights" (ağırlıklar), §3.3 (matching için tek nokta kümesi); Macar algoritması Ders 0018, küme kaybı Ders 0019.</p>
+  <ol class="adim">
+    <li><strong>Atama.</strong> Gerçek segmentler \(\{(c_j,g_j)\}_{j=1}^{G}\), \(G\le N\) (\(c_j\) sınıf, \(g_j\in\{0,1\}^P\)). \(\hat\pi=\arg\min_\pi\sum_{j=1}^{G}\mathcal{C}(\pi(j),j)\), \(\pi\) birebir. Maliyet matrisi \(\mathcal{C}\in\mathbb{R}^{N\times G}\).</li>
+    <li><strong>Maliyet.</strong> \(\mathcal{C}(i,j)=\lambda_{cls}\,(-p_i(c_j))+\lambda_{ce}\,L_{ce}(z_i,g_j)+\lambda_{dice}\,L_{dice}(z_i,g_j)\); \(\lambda_{cls}=2{,}0\), \(\lambda_{ce}=\lambda_{dice}=5{,}0\) (makale §4.1; maske kaybı \(L_{mask}=\lambda_{ce}L_{ce}+\lambda_{dice}L_{dice}\)). Sınıf terimi NLL değil \(-p\)'dir (\(1-p\)'nin sabiti atılmıştır; eşlemeyi değiştirmez).</li>
+    <li><strong>İkili çapraz entropi.</strong> \(L_{ce}(z,g)=\dfrac1P\sum_x\big[-g_x\ln\sigma(z_x)-(1-g_x)\ln(1-\sigma(z_x))\big]\). \(\ell^{+}_x=-\ln\sigma(z_x)=\mathrm{softplus}(-z_x)\) ve \(\ell^{-}_x=-\ln(1-\sigma(z_x))=\mathrm{softplus}(z_x)\) tanımlanırsa \(L_{ce}(z,g)=\frac1P\big(\sum_x\ell^{+}_xg_x+\sum_x\ell^{-}_x(1-g_x)\big)\). Tüm çiftler için: \(L_{ce}=\frac1P\big(\ell^{+}G^\top+\ell^{-}(\mathbf 1-G)^\top\big)\), \(\ell^{\pm}\in\mathbb{R}^{N\times P}\), \(G\in\{0,1\}^{G\times P}\). İki matris çarpımı: \(O(NGP)\), çiftler üzerinde döngü yok.</li>
+    <li><strong>Dice.</strong> \(L_{dice}(z,g)=1-\dfrac{2\sum_x\sigma(z_x)g_x+1}{\sum_x\sigma(z_x)+\sum_x g_x+1}\) (HF uygulamasındaki düzgünleştirme sabiti \(1\); Ders 0025'te \(\epsilon\)). Tüm çiftler: \(\sigma(Z)G^\top\) ve satır/sütun toplamları: bir matris çarpımı.</li>
+    <li><strong>Neden iki maske terimi.</strong> BCE piksel başına ortalamadır; küçük nesnede ön plan piksel azdır, BCE'yi arka plan baskılar. Dice oranlıdır: \(|p\cap g|\) ve boyutlara bağlıdır, nesne boyutundan bağımsız davranır. İkisi birlikte hem piksel hem bölge doğruluğunu cezalandırır.</li>
+    <li><strong>Çözüm.</strong> \(\mathcal{C}\) matrisine Macar algoritması (\(O(n^3)\), Ders 0018; <code>scipy.optimize.linear_sum_assignment</code>). Eşleşmeyen \(N-G\) sorgu "nesne yok" olur. Sorguların sırası değişirse atama aynı sorgularla aynı gerçek segmentleri eşler (permütasyon değişmezliği).</li>
+    <li><strong>Toplam kayıp.</strong> Eşleşen çiftlerde \(L_{mask}\); sınıf kaybı bütün \(N\) sorguda: eşleşenler için \(\lambda_{cls}=2{,}0\), "nesne yok" için \(0{,}1\) (makale §4.1). HF uygulaması çapraz entropiyi "nesne yok" ağırlığı \(0{,}1\) ile (ağırlıkların toplamına bölerek) hesaplar ve \(\lambda_{cls}\) ile çarpar; kodumuz bu biçimi kullanır. Aynı kayıp her çözücü katmanında ve \(M_0\) için uygulanır (yardımcı kayıp).</li>
+  </ol>
+
+  <h3>4. Nokta örnekleme</h3>
+  <p>Kaynak: Mask2Former §3.3; PointRend'den uyarlama.</p>
+  <ol class="adim">
+    <li><strong>Bellek sorunu.</strong> Maske kaybı \(N\times P\) tensörü ister, her yardımcı çıktı için ayrı: \(10\) çıktı (\(M_0\) + \(9\) katman). Çözünürlük 1/4 olduğundan \(P\) büyüktür (ör. \(200\times334=66800\)).</li>
+    <li><strong>Eşleme için.</strong> Tek bir \(S\) noktalı küme (\(S=12544\), düzgün rastgele, \([0,1]^2\)'de) bütün tahmin ve gerçek maskeler için paylaşılır; değerler çift doğrusal örneklenir. Paylaşım şarttır: maliyet matrisinin her hücresi aynı noktalardan hesaplanmazsa satırlar karşılaştırılamaz.</li>
+    <li><strong>Kayıp için: önem örneklemesi.</strong> Her tahmin–gerçek çifti için: (a) \(\lceil 3S\rceil\) düzgün aday nokta (aşırı örnekleme \(\times3\)); (b) belirsizlik \(u=-|z|\) (mantıksal karar sınırına yakın nokta daha belirsiz); (c) en belirsiz \(0{,}75\,S\) nokta; (d) \(0{,}25\,S\) düzgün rastgele nokta; hepsi birleşir. Kayıp bu \(S\) noktada hesaplanır.</li>
+    <li><strong>Sapma.</strong> Belirsiz noktalar hatanın yoğun olduğu yerdir; bu kümede ortalama BCE tam piksel ortalamasından büyüktür (üstten sapmalı tahmin). Makale bunu kayıp tasarımı olarak kabul eder: gradyan hataların olduğu yere gider. Bölüm 4 çıktısı sapmayı ve yanlış piksel payını sayar.</li>
+    <li><strong>Kazanç.</strong> Maske logit tensörü \(P/S\) kat küçülür: \(66800/12544=5{,}33\). Makale toplam eğitim belleği için \(\sim3\) kat (\(18\to6\) GB) verir; toplam, gövde ve çözücü etkinleşmelerini de içerir ve onlar küçülmez.</li>
+  </ol>
+
+  <h3>5. Üç görev için çıkarım kuralları</h3>
+  <p>Kaynak: Mask2Former §4.1 "Post-processing": panoptik ve anlamsal için MaskFormer ile aynı kural; örnek için ek güven skoru: sınıf güveni × maske güveni (maskenin ön plan piksellerindeki ortalama olasılık). Bu bölümün kodu resmî uygulamadaki adımları ve HF işlemcisini izler; HF'ye karşı sonuç Bölüm "Kod"da.</p>
+  <ol class="adim">
+    <li><strong>Anlamsal.</strong> Marjinalleştirme: \(s(c,x)=\sum_{i=1}^{N}p_i(c)\,m_i(x)\), \(c=1,\dots,C\) ("nesne yok" atılır); etiket \(\arg\max_c s(c,x)\). Yorum: piksel \(x\) sorgu \(i\)'nin içindeyse (olasılık \(m_i(x)\)) ve sorgu sınıf \(c\) ise (olasılık \(p_i(c)\)). İki ayrı "insan" sorgusu aynı \(c\) kanalında toplanır.</li>
+    <li><strong>Örnek.</strong> Skor \(=p_i(c)\cdot\bar m_i\), \(\bar m_i=\dfrac{\sum_x m_i(x)\mathbb{1}[z_i(x)>0]}{\sum_x\mathbb{1}[z_i(x)>0]}\). \((i,c)\) çiftleri arasından skoru en yüksek \(100\) tane (yalnız şey sınıfları) alınır; maske \(z_i>0\). NMS yoktur (makale Ek: "end-to-end").</li>
+    <li><strong>Panoptik, adım A: eleme.</strong> \(\text{skor}_i=\max_c p_i(c)\), \(\hat c_i=\arg\max_c p_i(c)\). \(\hat c_i\) "nesne yok" ise ya da \(\text{skor}_i\le\tau\) (\(\tau=0{,}8\)) ise sorgu atılır.</li>
+    <li><strong>Adım B: piksel atama.</strong> Kalan sorgular arasında \(k^*(x)=\arg\max_i\text{skor}_i\,m_i(x)\). Skor ağırlığı, güvenli sorguyu güvensiz ama geniş maskeli sorguya tercih ettirir.</li>
+    <li><strong>Adım C: parça geçerliliği.</strong> \(A_i=|\{x:k^*(x)=i\}|\), \(A_i^0=|\{x:m_i(x)\ge0{,}5\}|\). \(A_i=0\) ya da \(A_i^0=0\) ya da \(A_i/A_i^0<\tau_o\) (\(\tau_o=0{,}8\)) ise sorgu atılır. Yinelenen bir sorgu (aynı nesneyi daha düşük skorla tahmin eden) pikselleri kaybettiği için \(A_i\approx0\) olur ve böylece atılır: NMS gerekmez.</li>
+    <li><strong>Adım D: doku birleştirme.</strong> Aynı doku sınıfındaki sorgular tek segmentte birleşir (bir görüntüde bir "gökyüzü"). Şey sınıfı sorguları ayrı kalır.</li>
+    <li><strong>Eşiklerin etkisi.</strong> \(\tau\) yüksekse RQ düşer (FN artar), düşükse yalancı pozitif artar. PQ tek bir çalışma noktası ölçer (Ders 0025). Bölüm 5 çıktısı \(\tau=0{,}5;\ 0{,}8;\ 0{,}9\) için PQ verir.</li>
+  </ol>
+
+  <h3>6. Videoya uzanım (önizleme)</h3>
+  <ol class="adim">
+    <li><strong>Fikir.</strong> Maskeli dikkat anahtarları düzleştirdiği için (\(H_lW_l\) konum tek eksen) zaman ekseni de düzleşebilir: \(T\) kare için anahtar sayısı \(TH_lW_l\) ve maske \(N\times TH_lW_l\) olur. Sorgu artık bir kare değil bir <em>nesne izi</em> temsil eder (aynı sorgu \(T\) karede bir maske verir). Bu dersin kodu aynı işlevin \(T=3\), \(2\times2\) konumlu \(12\) anahtarla çalıştığını gösterir.</li>
+    <li><strong>Sınır.</strong> Mask2Former makalesi görüntü bölütlemeyi kapsar; video sürümü (video nesne bölütleme, VIS) ayrı bir çalışmadır, kaynak notumuzda yoktur ve bu derste sınanmadı. Yalnız bu işlevin zamanı kabul ettiği gösterildi. İzleme ve istemli video bölütleme Ders 0027'de (SAM 2) bellek dikkatiyle başka bir yoldan ele alınır.</li>
+  </ol>
+
+  <h3>7. Hız–doğruluk konumu ve gerçek zamanlı sınır</h3>
+  <ol class="adim">
+    <li><strong>Makale (V100, tek görüntü, kısa kenar 800).</strong> R50: MaskFormer \(17{,}6\) fps, \(181\) GFLOP, PQ \(46{,}5\); Mask2Former \(8{,}6\) fps, \(226\) GFLOP, PQ \(51{,}9\) (Tablo 1). Swin-L: \(4{,}0\) fps, \(868\) GFLOP, PQ \(57{,}8\). Doğruluk kazancı hız bedeliyle gelir: piksel çözücü ve \(10\) maske tahmini.</li>
+    <li><strong>Bu makinede.</strong> RTX 5070 Ti, Swin-T, bileşen başına süre Bölüm 6 çıktısında: piksel çözücü en pahalı bileşendir (deforme dikkatli \(6\) katman, yüksek çözünürlük). Kısa kenarı küçültmek süreyi düşürür ama küçük nesne doğruluğunu da düşürür (makale §4.6: küçük nesnede zayıf).</li>
+    <li><strong>Karar.</strong> Çevrim dışı etiketleme, kalite denetimi, panoptik harita üretimi için uygun. Kare başına \(>\!30\) fps gereken akışta ya da kenar cihazda gerçek zamanlı kullanım sınırı budur: Ders 0020'deki gerçek zamanlı tespitçiler ve Ders 0027'deki SAM ailesi bu boşluğu başka yollarla kapatır. Bu derste ölçülen sayı yalnız bu makineye aittir.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Her sayı kâğıtta bulunur; kod aynı sayıları üretir (Bölüm 2, 3, 4 ve 5 çıktıları).</p>
+
+  <p><strong>Örnek 1: maskeli dikkat.</strong> \(N=2\) sorgu, \(d=2\), \(6\) anahtar (\(2\times3\) ızgara, konum \(0\ldots5\)). \(Q=I_2\) (sorgu 0 \(=(1,0)\), sorgu 1 \(=(0,1)\)); \(K\) satırları \((2,0),(1,1),(0,2),(1,0),(0,1),(-1,1)\); \(V\) satırları \((j,1)\), \(j=0,\dots,5\). Ölçeksiz Eş. (2) (makaledeki yazım). Ön plan: sorgu 0 için \(\{0,1,3\}\), sorgu 1 için \(\{1,2,3\}\).</p>
+  <ol class="adim">
+    <li><strong>Logitler.</strong> \(QK^\top\): sorgu 0 \(=(2,1,0,1,0,-1)\) (\(K\)'nin birinci sütunu), sorgu 1 \(=(0,1,2,0,1,1)\) (ikinci sütunu).</li>
+    <li><strong>Tam çapraz dikkat, sorgu 0.</strong> \(e^{2}=7{,}389\), \(e^{1}=2{,}718\), \(e^{0}=1\), \(e^{1}=2{,}718\), \(e^{0}=1\), \(e^{-1}=0{,}368\); toplam \(15{,}193\). Ağırlıklar \((0{,}4863;\ 0{,}1789;\ 0{,}0658;\ 0{,}1789;\ 0{,}0658;\ 0{,}0242)\). Ön plana (\(0,1,3\)) düşen kütle \(0{,}4863+0{,}1789+0{,}1789=0{,}8442\); arka plana \(0{,}1558\).</li>
+    <li><strong>Maskeli, sorgu 0.</strong> Yalnız \(\{0,1,3\}\) kalır: \(7{,}389+2{,}718+2{,}718=12{,}825\). Ağırlıklar \((0{,}5761;\ 0{,}2119;\ 0;\ 0{,}2119;\ 0;\ 0)\). Çıktı \(=0{,}5761\,(0,1)+0{,}2119\,(1,1)+0{,}2119\,(3,1)=(0{,}2119+0{,}6357;\ 1)=(0{,}8476;\ 1)\) (kod \(0{,}8478\): yuvarlama).</li>
+    <li><strong>Maskeli, sorgu 1.</strong> Logitler \((1,2,0)\) (konum \(1,2,3\)): \(2{,}718+7{,}389+1=11{,}107\); ağırlıklar \((0{,}2447;\ 0{,}6652;\ 0{,}0900)\). Çıktı \(=(0{,}2447\cdot1+0{,}6652\cdot2+0{,}0900\cdot3;\ 1)=(1{,}8451;\ 1)\) (kod \(1{,}8453\)).</li>
+    <li><strong>Sağlama.</strong> \(V\)'nin ikinci sütunu hep \(1\): ağırlık toplamı \(1\) ise çıktının ikinci bileşeni \(1\) olmalı. Her iki sorguda \(1\).</li>
+    <li><strong>\(1/\sqrt d\) ölçeği (gerçek uygulama).</strong> Sorgu 0 logitleri \(\times0{,}7071\): ön planda \((1{,}414;\ 0{,}707;\ 0{,}707)\); \(4{,}113+2{,}028+2{,}028=8{,}169\); ağırlık \((0{,}5035;\ 0{,}2483;\ 0{,}2483)\) (kod aynı).</li>
+    <li><strong>Boş ön plan.</strong> Sorgu 0'ın ön planı \(\varnothing\) olsaydı satır \((-\infty,\dots,-\infty)\); softmax NaN. Kod: düzeltmesiz çıktı <code>nan</code>; düzeltmeli çıktı tam dikkatle aynı (fark \(0\)).</li>
+  </ol>
+
+  <p><strong>Örnek 2: eşleme maliyeti.</strong> \(N=3\) sorgu, \(G=2\) gerçek segment, \(P=4\) nokta, \(C=2\) sınıf (üçüncü bileşen "nesne yok"). Maske logitleri: \(z_0=(3,2,-2,-3)\), \(z_1=(-3,-2,2,3)\), \(z_2=(0,0,0,0)\). Gerçek: \(g_0=(1,1,0,0)\) sınıf 0; \(g_1=(0,0,1,1)\) sınıf 1. Sınıf olasılıkları: \(p_0=(0{,}8;\,0{,}1;\,0{,}1)\), \(p_1=(0{,}1;\,0{,}7;\,0{,}2)\), \(p_2=(0{,}3;\,0{,}3;\,0{,}4)\). Ağırlıklar \(2;\,5;\,5\).</p>
+  <ol class="adim">
+    <li><strong>Sigmoid.</strong> \(\sigma(z_0)=(0{,}9526;\ 0{,}8808;\ 0{,}1192;\ 0{,}0474)\); \(\sigma(z_1)\) tersi; \(\sigma(z_2)=0{,}5\) her yerde.</li>
+    <li><strong>Sınıf maliyeti \(-p_i(c_j)\).</strong> Satır 0: \((-0{,}8;\,-0{,}1)\); satır 1: \((-0{,}1;\,-0{,}7)\); satır 2: \((-0{,}3;\,-0{,}3)\).</li>
+    <li><strong>BCE (0, 0).</strong> Noktalar: \(-\ln\sigma(3)=0{,}0486\), \(-\ln\sigma(2)=0{,}1269\), \(-\ln(1-\sigma(-2))=0{,}1269\), \(-\ln(1-\sigma(-3))=0{,}0486\); ortalama \((0{,}0486+0{,}1269+0{,}1269+0{,}0486)/4=0{,}0878\). (0, 1) çifti: \(g_1\) ters; her nokta \(-\ln\sigma(-3)=3{,}0486\), \(-\ln\sigma(-2)=2{,}1269\), ... ortalama \(2{,}5878\). Satır 2: \(\ln2=0{,}6931\) her nokta.</li>
+    <li><strong>Dice (0, 0).</strong> \(\sum\sigma g=0{,}9526+0{,}8808=1{,}8334\); \(\sum\sigma=0{,}9526+0{,}8808+0{,}1192+0{,}0474=2{,}0\); \(\sum g=2\). \(L_{dice}=1-(2\cdot1{,}8334+1)/(2+2+1)=1-4{,}6668/5=0{,}0666\). (0, 1): \(\sum\sigma g=0{,}1666\): \(1-(0{,}3332+1)/5=0{,}7334\). Satır 2: \(\sum\sigma g=1\): \(1-3/5=0{,}4\).</li>
+    <li><strong>Toplam.</strong> \(\mathcal{C}(0,0)=2(-0{,}8)+5(0{,}0878)+5(0{,}0667)=-1{,}6+0{,}439+0{,}333=-0{,}828\). \(\mathcal{C}(0,1)=2(-0{,}1)+5(2{,}5878)+5(0{,}7333)=16{,}4055\). \(\mathcal{C}(1,1)=2(-0{,}7)+0{,}439+0{,}333=-0{,}628\). \(\mathcal{C}(2,\cdot)=2(-0{,}3)+5(0{,}6931)+5(0{,}4)=4{,}8657\). Matris: \(\begin{pmatrix}-0{,}828&16{,}406\\16{,}406&-0{,}628\\4{,}866&4{,}866\end{pmatrix}\).</li>
+    <li><strong>Macar eşleme.</strong> En küçük toplam: sorgu 0 ↔ gerçek 0, sorgu 1 ↔ gerçek 1; toplam \(-1{,}456\). Sorgu 2 eşleşmez: hedefi "nesne yok". Sorgu sırası karıştırılsa atama aynı sorgularla aynıdır (kod: sıralama \([2,0,1]\) ile aynı sonuç).</li>
+    <li><strong>Kayıp.</strong> Eşleşen çiftlerde BCE \(0{,}0878\), Dice \(0{,}0667\). Sınıf: hedefler \((0,1,\text{yok})\), ağırlıklar \((1,1,0{,}1)\): \(\dfrac{-\ln0{,}8-\ln0{,}7+0{,}1(-\ln0{,}4)}{2{,}1}=\dfrac{0{,}2231+0{,}3567+0{,}0916}{2{,}1}=0{,}3197\). Toplam \(L=2(0{,}3197)+5(0{,}0878)+5(0{,}0667)=1{,}4115\).</li>
+  </ol>
+
+  <p><strong>Örnek 3: çıkarım kuralları.</strong> \(P=6\) piksel (tek satır), sınıflar: kişi (0), çim (1), nesne yok. \(\tau=0{,}8\), \(\tau_o=0{,}8\). Altı sorgunun sınıf olasılıkları ve \(m_i\) (sigmoid):</p>
+<pre>sorgu  p(kişi) p(çim) p(yok)  m_i (piksel 0..5)
+q0     0,90    0,05    0,05    0,9  0,9  0,3  0,1  0,1  0,1
+q1     0,85    0,05    0,10    0,1  0,1  0,1  0,2  0,9  0,9
+q2     0,05    0,82    0,13    0,2  0,2  0,9  0,9  0,3  0,2
+q3     0,81    0,09    0,10    0,85 0,85 0,2  0,1  0,1  0,1   (q0'ın yinelemesi)
+q4     0,04    0,04    0,92    0,5  0,5  0,5  0,5  0,5  0,5
+q5     0,60    0,30    0,10    0,1  0,1  0,1  0,1  0,6  0,6</pre>
+  <ol class="adim">
+    <li><strong>Anlamsal.</strong> \(s(\text{kişi},0)=0{,}90\cdot0{,}9+0{,}85\cdot0{,}1+0{,}05\cdot0{,}2+0{,}81\cdot0{,}85+0{,}04\cdot0{,}5+0{,}60\cdot0{,}1=0{,}81+0{,}085+0{,}01+0{,}6885+0{,}02+0{,}06=1{,}6735\). \(s(\text{çim},0)=0{,}05\cdot0{,}9+0{,}05\cdot0{,}1+0{,}82\cdot0{,}2+0{,}09\cdot0{,}85+0{,}04\cdot0{,}5+0{,}30\cdot0{,}1=0{,}045+0{,}005+0{,}164+0{,}0765+0{,}02+0{,}03=0{,}3405\). Piksel 0 kişi. Etiketler \((0,0,1,1,0,0)\) (kişi, kişi, çim, çim, kişi, kişi). İki kişi tek kanalda: kaç kişi olduğu belli değil.</li>
+    <li><strong>Panoptik A: eleme.</strong> Skorlar \(0{,}90;\ 0{,}85;\ 0{,}82;\ 0{,}81;\ 0{,}92\ (\text{yok});\ 0{,}60\). "Nesne yok" (q4) ve \(0{,}60\le0{,}8\) (q5) atılır. Kalan: q0, q1, q2, q3.</li>
+    <li><strong>B: atama.</strong> \(\text{skor}_i\,m_i\): q0 \((0{,}81;\,0{,}81;\,0{,}27;\,0{,}09;\,0{,}09;\,0{,}09)\); q1 \((0{,}085;\,0{,}085;\,0{,}085;\,0{,}17;\,0{,}765;\,0{,}765)\); q2 \((0{,}164;\,0{,}164;\,0{,}738;\,0{,}738;\,0{,}246;\,0{,}164)\); q3 \((0{,}6885;\,0{,}6885;\,0{,}162;\,0{,}081;\,0{,}081;\,0{,}081)\). Piksel başına en büyük: \((q0,q0,q2,q2,q1,q1)\).</li>
+    <li><strong>C: geçerlilik.</strong> q0: \(A=2\), \(A^0=2\) (piksel 0, 1 \(\ge0{,}5\)): oran \(1\). q1: \(2/2\). q2: \(2/2\). q3: \(A=0\) (q0 onun piksellerini aldı): atılır. Yinelenen sorgu NMS olmadan elenir.</li>
+    <li><strong>D: birleştirme.</strong> Segmentler: 1 \(=\) q0 (kişi), 2 \(=\) q1 (kişi), 3 \(=\) q2 (çim). Harita \((1,1,3,3,2,2)\). Çıktıda iki kişi ayrı segmentte.</li>
+    <li><strong>Örnek kuralı.</strong> \(\bar m\): q0 için \(0{,}9\) (piksel 0, 1 \(>0\)), skor \(0{,}9\cdot0{,}9=0{,}81\); q1 \(0{,}85\cdot0{,}9=0{,}765\); q3 \(0{,}81\cdot0{,}85=0{,}6885\); q5 \(0{,}60\cdot0{,}6=0{,}36\). En iyi dört (yalnız kişi sınıfı): \((0{,}81;\,0{,}765;\,0{,}6885;\,0{,}36)\). Örnek çıktısında q3 yinelemesi kalır: bu yapay örnekte yineleme bilerek konmuştur; eğitilmiş ağda birebir eşleme yinelenen sorguları bastırır ve panoptik kuralın C adımı kalanı temizler.</li>
+  </ol>
+
+  <p><strong>Örnek 4: belirsizlik tabanlı nokta seçimi.</strong> Altı noktada logitler \(z=(-4;\,-0{,}2;\,0{,}1;\,3;\,-1{,}5;\,0{,}3)\). Belirsizlik \(-|z|=(-4;\,-0{,}2;\,-0{,}1;\,-3;\,-1{,}5;\,-0{,}3)\). En belirsiz \(2\) nokta: en büyük \(-|z|\), yani indisler \(2\) (\(-0{,}1\)) ve \(1\) (\(-0{,}2\)). Bunlar karar sınırına en yakın noktalardır. Gerçekte \(S\) noktanın \(0{,}75\)'i bu kuralla, kalanı düzgün rastgele seçilir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0026_mask2former.py</code>. GPU için zorunlu sarmalayıcıyla çalıştır: <code>asama-5/.venv-gpu/Scripts/python.exe araclar/gpu_calistir.py asama-5/.venv-gpu/Scripts/python.exe -X utf8 asama-5/kod/0026_mask2former.py &gt; asama-5/kod/cikti/0026_cikti.txt</code>. Süre yaklaşık iki buçuk dakika (kilit beklemesi hariç); tepe GPU belleği 3{,}35 GB.</p>
+  <p><strong>Bu makinede çalıştırılanlar ve eşdeğerler.</strong> Model <code>facebook/mask2former-swin-tiny-coco-panoptic</code> (HF <code>transformers</code> 5.24.1) bu çalışmada indirildi; yükleme sırasında \(2\) parametre (gövdenin son <code>layernorm</code> ağırlığı ve sapması) "MISSING" uyarısı verdi: Mask2Former gövdenin son katman normunu kullanmaz, her aşamanın çıktısına kendi normunu uygular; çıktıya etkisi yoktur. Ders 0025'in <code>pq_istat</code> ve <code>pq_ozet</code> işlevleri içe aktarıldı (yeniden yazılmadı). GT, Ders 0025'tekiyle aynıdır: COCO val2017 ilk \(300\) görüntüsünün örnek maskeleri (alan azalan boyanır), kalabalık bölge void, kalan tek "arka plan" dokusu. Bu yüzden modelin \(53\) doku sınıfı ve doku segmentleri tek arka plana indirgenir ve PQ yalnız şeyler ile bir doku üzerinden okunur; makalenin \(133\) sınıflı PQ'su ile doğrudan karşılaştırılamaz (aynı kural Mask R-CNN için de uygulandı: Ders 0025). <code>panopticapi</code> bu derste çağrılmadı; PQ çekirdeği Ders 0025'te panopticapi ile \(0\) farkla doğrulanmıştı.</p>
+  <p><strong>Ana işlevler.</strong></p>
+  <ul>
+    <li><code>maskeli_dikkat</code>, <code>dikkat_maskesi</code>: Bölüm 2, adım 2 ve 7; gerçek modelin dikkat maskesiyle özdeş.</li>
+    <li><code>cift_bce</code>, <code>cift_dice</code>, <code>esleme_maliyeti</code>: Bölüm 3; maliyet matrisi iki matris çarpımıyla.</li>
+    <li><code>nokta_ornekle</code>, <code>belirsizlik_noktalari</code>: Bölüm 4.</li>
+    <li><code>anlamsal_kural</code>, <code>panoptik_kural</code>, <code>ornek_kural</code>: Bölüm 5. <code>pan_025</code>: panoptik çıktıyı Ders 0025'in PQ biçimine çevirir.</li>
+  </ul>
+
+  <p><strong>Maskeli dikkat</strong></p>
+<pre><code>def maskeli_dikkat(Q, K, V, ileri, olcek=None, duzelt=True):
+    """Eş. (2)-(3). Q (N,C); K, V (L,C); ileri (N,L) bool: True = anahtar sorguya görünür (ön plan).
+    Dönen: (çıktı (N,C), dikkat ağırlıkları (N,L)). Artık yol (+X) çağıranda eklenir.
+    duzelt: tamamı maskeli satır (ön plan boş) için maske kaldırılır (resmî uygulama)."""
+    C = Q.shape[-1]
+    olcek = C ** -0.5 if olcek is None else olcek
+    if duzelt:
+        ileri = ileri | (~ileri.any(-1, keepdim=True))
+    M = torch.where(ileri, 0.0, float("-inf")).to(Q.dtype)
+    w = torch.softmax(M + olcek * Q @ K.T, dim=-1)
+    return w @ V, w
+
+def dikkat_maskesi(mask_logit, boy):
+    """Önceki katmanın maske logitinden (N,h,w) bir sonraki katmanın anahtar çözünürlüğü için (N,Hl*Wl) ön plan maskesi:
+    boyuta çift doğrusal yeniden örnekle, sigmoid, 0,5 ile eşikle."""
+    m = F.interpolate(mask_logit[None].float(), size=boy, mode="bilinear", align_corners=False)[0]
+    return (m.sigmoid().flatten(1) &gt;= 0.5)</code></pre>
+
+  <p><strong>Maske eşleme maliyeti</strong></p>
+<pre><code>def cift_bce(x, y):
+    """x (N,P) logit, y (M,P) hedef [0,1]. Çıktı (N,M): P noktada ortalama ikili çapraz entropi (matris çarpımıyla)."""
+    P = x.shape[1]
+    poz, neg = F.softplus(-x), F.softplus(x)        # BCE(x,1), BCE(x,0)
+    return (poz @ y.T + neg @ (1 - y).T) / P
+
+def cift_dice(x, y):
+    """x (N,P) logit, y (M,P). Dice maliyeti 1 - (2 sum(p g) + 1) / (sum p + sum g + 1), çıktı (N,M)."""
+    p = x.sigmoid()
+    return 1 - (2 * p @ y.T + 1) / (p.sum(1)[:, None] + y.sum(1)[None, :] + 1)
+
+def esleme_maliyeti(sinif_logit, mask_logit, gt_sinif, gt_mask, nokta_xy, w=(2.0, 5.0, 5.0)):
+    """sinif_logit (N,K+1); mask_logit (N,H,W); gt_sinif (M,) ; gt_mask (M,H,W) [0,1]; nokta_xy (1,K,2).
+    Maliyet = w_cls * (-p[sınıf]) + w_ce * BCE + w_dice * Dice. Aynı K nokta tüm tahmin ve GT maskeleri için (makale §3.3)."""
+    p = sinif_logit.softmax(-1)
+    c_sinif = -p[:, gt_sinif]
+    xp = nokta_ornekle(mask_logit, nokta_xy.expand(mask_logit.shape[0], -1, -1))
+    yp = nokta_ornekle(gt_mask, nokta_xy.expand(gt_mask.shape[0], -1, -1))
+    return w[0] * c_sinif + w[1] * cift_bce(xp, yp) + w[2] * cift_dice(xp, yp)</code></pre>
+
+  <p><strong>Belirsizlik tabanlı noktalar</strong></p>
+<pre><code>def belirsizlik_noktalari(logit, K, oversample=3.0, onem=0.75):
+    """logit (R,H,W). K*oversample rastgele nokta; belirsizlik = -|logit|; en belirsiz onem*K tanesi + (1-onem)*K rastgele."""
+    R = logit.shape[0]
+    n_ust = int(K * oversample)
+    xy = torch.rand(R, n_ust, 2, device=logit.device)
+    belirsiz = -nokta_ornekle(logit, xy).abs()
+    k_onem = int(onem * K)
+    idx = belirsiz.topk(k_onem, dim=1)[1]
+    sec = torch.gather(xy, 1, idx[:, :, None].expand(-1, -1, 2))
+    if K - k_onem &gt; 0:
+        sec = torch.cat([sec, torch.rand(R, K - k_onem, 2, device=logit.device)], 1)
+    return sec</code></pre>
+
+  <p><strong>Çıkarım kuralları</strong></p>
+<pre><code>def anlamsal_kural(sinif_logit, mask_logit):
+    """Anlamsal: s(c,p) = sum_q p_q(c) sigma(m_q(p)); sınıf = argmax_c. Dönen (K,H,W) skor."""
+    return torch.einsum("qc,qhw-&gt;chw", sinif_logit.softmax(-1)[:, :-1], mask_logit.sigmoid())
+
+def panoptik_kural(sinif_logit, mask_logit, nthing=NTHING, esik=0.8, ortusme=0.8):
+    """Panoptik (MaskFormer/Mask2Former sonrası işleme, resmî uygulamadaki gibi).
+    1) skor = max_c p_q(c), etiket = argmax; 'nesne yok' ya da skor &lt;= esik olan sorgular atılır.
+    2) Her piksel, skorla ağırlıklı maskenin en büyük olduğu sorguya verilir: argmax_q s_q sigma(m_q(p)).
+    3) Sorgunun payına düşen alan / özgün alan (sigma &gt;= 0,5) &lt; ortusme ise sorgu atılır.
+    4) Aynı doku sınıfının sorguları tek segmentte birleşir. Dönen: seg (H,W) int32 (0 = boş), liste (id, sınıf, şey?, skor)."""
+    p = sinif_logit.softmax(-1)
+    skor, et = p.max(-1)
+    tut = (et != sinif_logit.shape[-1] - 1) &amp; (skor &gt; esik)
+    H, W = mask_logit.shape[-2:]
+    seg = torch.zeros((H, W), dtype=torch.int32, device=mask_logit.device)
+    bilgi = []
+    if int(tut.sum()) == 0:
+        return seg, bilgi
+    m = mask_logit[tut].sigmoid()
+    s, e = skor[tut], et[tut]
+    atama = (s[:, None, None] * m).argmax(0)
+    sid, doku_bellek = 0, {}
+    for k in range(m.shape[0]):
+        alan = int((atama == k).sum())
+        ozgun = int((m[k] &gt;= 0.5).sum())
+        if alan == 0 or ozgun == 0 or alan / ozgun &lt; ortusme:
+            continue
+        sinif = int(e[k])
+        sey = sinif &lt; nthing
+        if not sey and sinif in doku_bellek:
+            seg[atama == k] = doku_bellek[sinif]
+            continue
+        sid += 1
+        seg[atama == k] = sid
+        bilgi.append((sid, sinif, sey, float(s[k])))
+        if not sey:
+            doku_bellek[sinif] = sid
+    return seg, bilgi
+
+def ornek_kural(sinif_logit, mask_logit, nthing=NTHING, ust=100):
+    """Örnek: skor = p_q(c) * (mask&gt;0 piksellerinde ortalama sigma); (sorgu, sınıf) çiftleri arasından en iyi 'ust' (yalnız şeyler)."""
+    sk = sinif_logit.softmax(-1)[:, :nthing]
+    v, idx = sk.flatten().topk(min(ust, sk.numel()))
+    q, c = idx // nthing, idx % nthing
+    ml = mask_logit[q]
+    ikili = ml &gt; 0
+    mskor = (ml.sigmoid() * ikili).sum((1, 2)) / (ikili.sum((1, 2)) + 1e-6)
+    return v * mskor, c, ikili</code></pre>
+
+  <p><strong>Gerçek çıktı</strong> (<code>asama-5/kod/cikti/0026_cikti.txt</code>, olduğu gibi; uzun parçalar özetlenmeden aynen alınmıştır)</p>
+<pre class="cikti"><code>görüntü 300, açıklama 2168, kalabalık 23
+model sınıfı 133 (ilk 80 şey, 53 doku); ilk 80 ad COCO örnek sınıflarıyla eşleşti: 80/80
+
+=== 1. Model: parametre dağılımı ve maske = sorgu gömmesi · piksel gömmesi ===
+parametre: gövde (Swin-T) 27,522,234; piksel çözücü 5,421,504; dönüştürücü çözücü 14,458,624; sınıf başlığı 34,438; toplam 47,436,800
+toplamın payı: gövde 0.580, piksel çözücü 0.114, dönüştürücü çözücü 0.305
+sorgu sayısı 100, gizli boyut 256, dönüştürücü katmanı 9 (+ ilk tahmin), kafa 8
+görüntü 139: girdi 800x1216 (dolgulu), piksel gömmesi (256, 200, 304), sorgu gömmesi (100, 256)
+maske logiti = einsum(sorgu gömmesi, piksel gömmesi): modelin masks_queries_logits'i ile en büyük fark 0.00e+00
+maske tahmincisi 10 kez çağrıldı (M0 + 9 katman); sonuncu = nihai maske: fark 0.00e+00</code></pre>
+<pre class="cikti"><code>=== 2. Maskeli dikkat: elle örnek, gerçek modelle doğrulama, katman istatistikleri ===
+Q = [[1.0, 0.0], [0.0, 1.0]]  K^T satırları: [[2.0, 1.0, 0.0, 1.0, 0.0, -1.0], [0.0, 1.0, 2.0, 0.0, 1.0, 1.0]]  V ilk sütun = konum 0..5, ikinci sütun = 1
+QK^T (ölçeksiz):
+tensor([[ 2.,  1.,  0.,  1.,  0., -1.],
+        [ 0.,  1.,  2.,  0.,  1.,  1.]])
+tam çapraz dikkat ağırlıkları:
+[[0.4863 0.1789 0.0658 0.1789 0.0658 0.0242]
+ [0.057  0.1549 0.4212 0.057  0.1549 0.1549]]
+tam dikkatin ön plana verdiği ağırlık toplamı: [0.8442, 0.6331]
+maskeli ağırlıklar (Eş. 2, ölçeksiz):
+[[0.5761 0.2119 0.     0.2119 0.     0.    ]
+ [0.     0.2447 0.6652 0.09   0.     0.    ]]
+maskeli çıktı (ağırlık x V):
+[[0.8478 1.    ]
+ [1.8453 1.    ]]
+yalnız ön plan alt kümesinde softmax ile fark: 1.49e-08
+1/sqrt(C) ölçekli (gerçek uygulama) ağırlıklar, sorgu 0: [0.5034999847412109, 0.2483000010251999, 0.0, 0.2483000010251999, 0.0, 0.0]
+boş ön plan, düzeltmesiz çıktı: [nan, nan, nan, nan]  (NaN: tüm satır -inf)
+boş ön plan, düzeltmeli: ağırlıklar tam çapraz dikkate döner, fark 0.00e+00
+video: 3 kare x 2x2 konum = 12 anahtar; aynı işlev çalışır, çıktı (2, 2)</code></pre>
+<pre class="cikti"><code>ölçek düzeyleri (girdi 800x1216): 1/32: 25x38 = 950 anahtar, 1/16: 50x76 = 3800 anahtar, 1/8: 100x152 = 15200 anahtar
+dikkat maskesi kurulumu: 9 katman x 100 sorgu, 5985000 elemanın 5985000 tanesi modelin maskesiyle aynı (1.000000)
+
+katman başına (ilk 24 görüntü, 100 sorgu): M_s sonraki katmanın anahtar çözünürlüğünde
+  s  anahtar düzeyi  ön plan oranı  boş sorgu oranı  IoU(M_s, nihai maske) [güvenli sorgular]
+  0           1/32         0.0349            0.5500  0.5161
+  1           1/16         0.0506            0.2483  0.8501
+  2            1/8         0.0522            0.2183  0.9265
+  3           1/32         0.0517            0.3258  0.9570
+  4           1/16         0.0525            0.2367  0.9593
+  5            1/8         0.0513            0.2162  0.9675
+  6           1/32         0.0504            0.3183  0.9803
+  7           1/16         0.0506            0.2321  0.9812
+  8            1/8         0.0505            0.2112  0.9861
+  9              -              -                 -  1.0000</code></pre>
+<pre class="cikti"><code>=== 3. Maske eşleme maliyeti: elle örnek ve HF eşleştiricisiyle doğrulama ===
+sigma(logit):
+[[0.9526 0.8808 0.1192 0.0474]
+ [0.0474 0.1192 0.8808 0.9526]
+ [0.5    0.5    0.5    0.5   ]]
+sınıf maliyeti -p[sınıf]:
+[[-0.8 -0.1]
+ [-0.1 -0.7]
+ [-0.3 -0.3]]
+BCE maliyeti (4 noktada ortalama):
+[[0.0878 2.5878]
+ [2.5878 0.0878]
+ [0.6931 0.6931]]
+Dice maliyeti:
+[[0.0667 0.7333]
+ [0.7333 0.0667]
+ [0.4    0.4   ]]
+toplam maliyet 2*sınıf + 5*BCE + 5*Dice:
+[[-0.828  16.4055]
+ [16.4055 -0.628 ]
+ [ 4.8657  4.8657]]
+Macar eşleme: sorgu [0, 1] -&gt; gerçek [0, 1]; toplam maliyet -1.4559; eşleşmeyen sorgu: [2]
+döngüyle hesap ile matris biçimi farkı: 1.79e-07
+HF pair_wise_sigmoid_cross_entropy_loss ile fark 1.49e-08; pair_wise_dice_loss ile fark 0.00e+00
+sorguları [2, 0, 1] sırasıyla karıştır: eşleşen sorgular (eski numara) [0, 1] -&gt; gerçek [0, 1]
+eşleşen çiftlerde BCE [0.08775769174098969, 0.08775769174098969], Dice [0.06665152311325073, 0.06665152311325073]; sınıf kaybı (nesne yok ağırlığı 0,1) 0.3197
+toplam kayıp 2*L_cls + 5*L_ce + 5*L_dice = 1.4115
+
+gerçek model çıktısı, 40 görüntü, GT şey maskesi toplam 271:
+  kendi eşleştirmemiz ile HF Mask2FormerHungarianMatcher (aynı tohum, K=12544) aynı atama: 40/40 görüntü
+  K=  196 nokta: tam piksel (66800 civarı) maliyetinin ataması ile aynı çift 201/271 (0.7417)
+  K= 1024 nokta: tam piksel (66800 civarı) maliyetinin ataması ile aynı çift 227/271 (0.8376)
+  K=12544 nokta: tam piksel (66800 civarı) maliyetinin ataması ile aynı çift 258/271 (0.9520)</code></pre>
+<pre class="cikti"><code>=== 4. Nokta örnekleme: bellek ve kayıp tahmini ===
+örnek görüntü: maske çözünürlüğü 200x334 = 66800 piksel; yalnız maske logit tensörleri: tam 254.8 MiB, K=12544 nokta 47.9 MiB (5.33 kat)
+  (makale: nokta kaybı eğitim belleğini görüntü başına 18 GB'tan 6 GB'a indirir, yaklaşık 3 kat; burada yalnız logit tensörü sayılır)
+belirsizlik tabanlı noktalar, HF ile aynı tohum: en büyük koordinat farkı 0.00e+00
+elle örnek: logit [-4.0, -0.20000000298023224, 0.10000000149011612, 3.0, -1.5, 0.30000001192092896], belirsizlik -|z| [-4.0, -0.20000000298023224, -0.10000000149011612, -3.0, -1.5, -0.30000001192092896]; en belirsiz 2 nokta indisi [1, 2]
+nokta_ornekle ile HF sample_point farkı 0.00e+00
+60 görüntüde eşleşen 414 (tahmin, GT) çifti; tam ızgara kaybına göre tahmin hatası (işaretli ortalama ± mutlak ortalama):
+  K      tür          BCE ort. sapma  BCE |hata|  Dice ort. sapma  Dice |hata|  yanlış piksel payı / tam oran
+  12544  rastgele            +0.0005      0.0017          +0.0045       0.0404        1.00
+  12544  belirsizlik         +0.0452      0.0462          +0.0154       0.0288        3.21
+   1024  rastgele            +0.0013      0.0058          -0.0645       0.1111        0.93
+   1024  belirsizlik         +0.0460      0.0469          -0.0240       0.0770        3.17</code></pre>
+<pre class="cikti"><code>=== 5. Çıkarım kuralları: elle örnek, PQ (Ders 0025) ve maske AP'si ===
+sınıf olasılıkları (kişi, çim, nesne yok):
+[[0.9  0.05 0.05]
+ [0.85 0.05 0.1 ]
+ [0.05 0.82 0.13]
+ [0.81 0.09 0.1 ]
+ [0.04 0.04 0.92]
+ [0.6  0.3  0.1 ]]
+anlamsal skor s(c,p) = sum_q p_q(c) sigma(m_q(p)); satır: kişi, çim:
+[[1.6735 1.6735 0.642  0.466  1.331  1.326 ]
+ [0.3405 0.3405 0.826  0.812  0.505  0.423 ]]
+anlamsal sınıf haritası (0 kişi, 1 çim): [0, 0, 1, 1, 0, 0]
+skorla ağırlıklı maske s_q sigma(m_q):
+[[0.81   0.81   0.27   0.09   0.09   0.09  ]
+ [0.085  0.085  0.085  0.17   0.765  0.765 ]
+ [0.164  0.164  0.738  0.738  0.246  0.164 ]
+ [0.6885 0.6885 0.162  0.081  0.081  0.081 ]
+ [0.46   0.46   0.46   0.46   0.46   0.46  ]
+ [0.06   0.06   0.06   0.06   0.36   0.36  ]]
+her piksel için argmax_q: [0, 0, 2, 2, 1, 1]
+panoptik segment haritası: [1, 1, 3, 3, 2, 2] | segmentler (id, sınıf, şey, skor): [(1, 0, True, 0.9), (2, 0, True, 0.85), (3, 1, False, 0.82)]
+örnek kuralı (şey sınıfı yalnız kişi): skor = [0.81, 0.765, 0.6885, 0.36] sorgu (sıra) -&gt; [[1, 1, 0, 0, 0, 0], [0, 0, 0, 0, 1, 1], [1, 1, 0, 0, 0, 0], [0, 0, 0, 0, 1, 1]]
+
+300 görüntü, panoptik + hf + kapalı + örnek kuralı birlikte: 104 sn
+  ben_0.8     hepsi  : PQ 0.5483  SQ 0.7872  RQ 0.6641  (sınıf 78)
+  ben_0.8     şeyler : PQ 0.5450  SQ 0.7856  RQ 0.6613  (sınıf 77)
+  ben_0.8     doku   : PQ 0.7990  SQ 0.9100  RQ 0.8780  (sınıf 1)
+  ben_0.5     hepsi  : PQ 0.5495  SQ 0.7928  RQ 0.6621  (sınıf 79)
+  ben_0.5     şeyler : PQ 0.5461  SQ 0.7914  RQ 0.6590  (sınıf 78)
+  ben_0.5     doku   : PQ 0.8144  SQ 0.9053  RQ 0.8997  (sınıf 1)
+  ben_0.9     hepsi  : PQ 0.4893  SQ 0.7790  RQ 0.5994  (sınıf 78)
+  ben_0.9     şeyler : PQ 0.4855  SQ 0.7774  RQ 0.5960  (sınıf 77)
+  ben_0.9     doku   : PQ 0.7830  SQ 0.9028  RQ 0.8673  (sınıf 1)
+  hf_0.8      hepsi  : PQ 0.5441  SQ 0.7854  RQ 0.6602  (sınıf 78)
+  hf_0.8      şeyler : PQ 0.5408  SQ 0.7838  RQ 0.6574  (sınıf 77)
+  hf_0.8      doku   : PQ 0.7977  SQ 0.9085  RQ 0.8780  (sınıf 1)
+  kapali_0.8  hepsi  : PQ 0.1228  SQ 0.4294  RQ 0.1563  (sınıf 78)
+  kapali_0.8  şeyler : PQ 0.1170  SQ 0.4240  RQ 0.1495  (sınıf 77)
+  kapali_0.8  doku   : PQ 0.5752  SQ 0.8482  RQ 0.6781  (sınıf 1)
+  ben_0.8     şeyler toplamı: TP 1374, FP 503, FN 746; arka plan TP 259, FP 31, FN 41
+  hf_0.8      şeyler toplamı: TP 1357, FP 507, FN 763; arka plan TP 259, FP 31, FN 41
+sınıf haritası uyumu: kendi kuralımız ile HF işlemcisi piksel başına ortalama 0.9929; anlamsal kural ile panoptik (dolu pikseller) 0.8814
+maske AP (pycocotools, 21686 tespit): AP 0.4679  AP50 0.6982  AP75 0.5069  APs 0.2500  APm 0.4792  APl 0.7241</code></pre>
+<pre class="cikti"><code>=== 6. Hız: bileşen başına süre ve Mask R-CNN ile karşılaştırma ===
+Mask2Former Swin-T, GPU, tek görüntü, ilk 30 görüntü, kısa kenar 800 (görüntü okuma hariç): model 92.9 ms; panoptik sonrası işleme 7.4 ms; toplam 100.4 ms (10.0 görüntü/sn)
+  bileşenler (ms): gövde 20.1, piksel çözücü 50.0, dönüştürücü çözücü 21.6; kalan (sınıf ve maske başlıkları) 1.3
+Mask2Former Swin-T, GPU, tek görüntü, ilk 30 görüntü, kısa kenar 512 (görüntü okuma hariç): model 56.0 ms; panoptik sonrası işleme 7.7 ms; toplam 63.7 ms (15.7 görüntü/sn)
+  bileşenler (ms): gövde 13.7, piksel çözücü 24.7, dönüştürücü çözücü 16.7; kalan (sınıf ve maske başlıkları) 0.9
+Mask2Former Swin-T, GPU, tek görüntü, ilk 30 görüntü, kısa kenar 384 (görüntü okuma hariç): model 50.7 ms; panoptik sonrası işleme 6.2 ms; toplam 56.9 ms (17.6 görüntü/sn)
+  bileşenler (ms): gövde 12.8, piksel çözücü 19.9, dönüştürücü çözücü 17.1; kalan (sınıf ve maske başlıkları) 0.9
+  tepe GPU belleği 2.90 GB
+Mask R-CNN R50-FPN (torchvision, kendi yeniden boyutlama ve maske yapıştırması dahil), aynı görüntüler, kısa kenar 800: 101.3 ms (9.9 görüntü/sn); parametre 44,401,393
+
+toplam süre 139 s; tepe GPU belleği 3.35 GB</code></pre>
+
+  <p><strong>Sonuçların okunuşu</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> parametreler: gövde \(27{,}52\)M (\(\%58{,}0\)), piksel çözücü \(5{,}42\)M (\(\%11{,}4\)), dönüştürücü çözücü \(14{,}46\)M (\(\%30{,}5\)), toplam \(47{,}44\)M (makale \(47\)M). \(100\) sorgu, \(d=256\), \(8\) kafa. Maske logiti \(=\) <code>einsum</code>(sorgu gömmesi, piksel gömmesi): modelin <code>masks_queries_logits</code>'inden fark \(0\). Maske tahmincisi \(10\) kez çağrılır (\(M_0\) + \(9\) katman); sonuncusu nihai maskedir.</li>
+    <li><strong>2. bölüm, elle örnek:</strong> tam dikkatin ön plana verdiği kütle \((0{,}8442;\ 0{,}6331)\); maskeli ağırlıklar \((0{,}5761;\ 0{,}2119;\ 0{,}2119)\) ve \((0{,}2447;\ 0{,}6652;\ 0{,}0900)\); çıktı \((0{,}8478;\,1)\) ve \((1{,}8453;\,1)\); ön plan alt kümesinde softmax ile fark \(1{,}5\times10^{-8}\). Boş maskede düzeltmesiz çıktı NaN, düzeltmeli çıktı tam dikkate eşit.</li>
+    <li><strong>2. bölüm, gerçek model:</strong> girdi \(800\times1216\) (dolgulu): anahtar sayıları \(950;\ 3800;\ 15200\). Kendi <code>dikkat_maskesi</code> işlevimiz, \(9\) katman \(\times100\) sorgu \(\times\) anahtar \(=5\,985\,000\) elemanın hepsinde modelin dikkat maskesiyle aynı (\(1{,}000000\)). İlk \(24\) görüntüde \(427\) güvenli sorgu (sınıf skoru \(>0{,}5\), \"nesne yok\" değil; bunlardan \(45\)'inin nihai maskesi boş, ölçüt dışı bırakıldı) için nihai maskeyle IoU: \(M_0\) (öğrenilebilir sorgudan) \(0{,}52\); \(M_1\) \(0{,}85\); \(M_2\) \(0{,}93\); \(M_5\) \(0{,}97\); \(M_8\) \(0{,}99\): maske katman katman yakınsar, en büyük sıçrama ilk iki katmandadır. Ön plan oranı \(\approx0{,}05\) (anahtarların yaklaşık yirmide biri); sorguların \(\%21\)-\(\%55\)'inin ön planı boştur. Bölüm 2 adım 4'teki \(\rho\) hesabı bu orandan çıkar.</li>
+    <li><strong>3. bölüm:</strong> elle örnekle aynı maliyet matrisi: \(\mathcal{C}(0,0)=-0{,}828\), \(\mathcal{C}(1,1)=-0{,}628\), \(\mathcal{C}(2,\cdot)=4{,}866\); atama \(0\to0\), \(1\to1\), sorgu 2 eşleşmez; toplam kayıp \(1{,}4115\). Döngüyle hesap ile matris biçimi farkı \(1{,}8\times10^{-7}\); HF <code>pair_wise_*</code> ile fark \(\le1{,}5\times10^{-8}\). Gerçek model, \(40\) görüntü, \(271\) gerçek maske: HF <code>Mask2FormerHungarianMatcher</code> ile aynı tohumda \(40/40\) görüntüde özdeş atama. Nokta sayısı etkisi: tam piksel ızgarasındaki maliyetin atamasıyla aynı çift oranı \(S=196\) için \(0{,}742\), \(1024\) için \(0{,}838\), \(12544\) için \(0{,}952\).</li>
+    <li><strong>4. bölüm:</strong> maske logit belleği (örnek görüntü \(200\times334\), \(10\) çıkış \(\times100\) sorgu): tam \(254{,}8\) MiB, \(S=12544\) nokta \(47{,}9\) MiB (\(5{,}33\) kat). Belirsizlik noktaları HF ile aynı tohumda koordinat farkı \(0\). Tam ızgara kaybına göre tahmin hatası (\(414\) çift): \(S=12544\) rastgele BCE sapması \(+0{,}0005\), önem örneklemesiyle \(+0{,}0452\) (üstten sapmalı, beklenen); Dice \(|\text{hata}|\) \(0{,}0404\) iken \(0{,}0288\). Seçilen noktalarda yanlış piksel payı tam orandan \(3{,}2\) kat yüksek (rastgelede \(1{,}0\)): gradyan hataya gider.</li>
+    <li><strong>5. bölüm, elle örnek:</strong> anlamsal skor \(1{,}6735\) (kişi) ve \(0{,}3405\) (çim); panoptik harita \((1,1,3,3,2,2)\), segmentler \((1,\text{kişi},0{,}9)\), \((2,\text{kişi},0{,}85)\), \((3,\text{çim},0{,}82)\); q3 yinelemesi elendi. Örnek kuralı skorları \((0{,}81;\ 0{,}765;\ 0{,}6885;\ 0{,}36)\).</li>
+    <li><strong>5. bölüm, COCO (300 görüntü, \(\tau=0{,}8\)):</strong> Mask2Former Swin-T: PQ \(0{,}5483\) (SQ \(0{,}7872\), RQ \(0{,}6641\)); şeyler PQ \(0{,}5450\) (TP \(1374\), FP \(503\), FN \(746\)); arka plan dokusu PQ \(0{,}7990\). Aynı görüntülerde, aynı GT ve aynı PQ koduyla Mask R-CNN (Ders 0025): PQ \(0{,}4643\), şeyler \(0{,}4597\) (TP \(1231\), FP \(679\), FN \(889\)), doku \(0{,}8164\). Yani şeylerde \(+0{,}085\) PQ ve hem FP hem FN daha az; dokuda fark küçük ve ters (\(0{,}7990\) ve \(0{,}8164\)): tek "arka plan" sınıfı dokunun zorluğunu yansıtmaz. Sınıf sayıları \(78\) ve \(79\): bir sınıf yalnız Mask R-CNN'de yalancı pozitif aldı. Eşik: \(\tau=0{,}5\) için \(0{,}5495\), \(0{,}8\) için \(0{,}5483\), \(0{,}9\) için \(0{,}4893\). HF işlemcisi (<code>post_process_panoptic_segmentation</code>, aynı \(\tau\)): PQ \(0{,}5441\); kendi kuralımızla piksel başına sınıf haritası uyumu \(0{,}9929\). Fark, HF'nin maskeyi iki kez yeniden boyutlaması (\(384\times384\) ara boyut) ve alan oranını skorla ağırlıklı maskeden hesaplamasıdır; bu derste yazılan kural resmî uygulamadaki gibi ağırlıksız maske kullanır.</li>
+    <li><strong>5. bölüm, maske AP:</strong> örnek kuralıyla pycocotools maske AP'si \(0{,}4679\) (AP\(_{50}\) \(0{,}6982\), AP\(_{75}\) \(0{,}5069\), AP\(_s\) \(0{,}2500\), AP\(_m\) \(0{,}4792\), AP\(_l\) \(0{,}7241\)); Ders 0025'te Mask R-CNN: AP \(0{,}3994\), AP\(_{75}\) \(0{,}4220\), AP\(_s\) \(0{,}2262\), AP\(_l\) \(0{,}5599\). Not: bu model panoptik veriyle eğitilmiştir (makale Tablo 7: örnek için özel eğitimden biraz düşük), Mask R-CNN örnek verisiyle.</li>
+    <li><strong>5. bölüm, maske kapatma:</strong> <em>aynı ağırlıklarla</em> çıkarımda dikkat maskelerini kaldırınca (tam çapraz dikkat) PQ \(0{,}5483\to0{,}1228\) (SQ \(0{,}4294\), RQ \(0{,}1563\)). Bu makalenin Tablo 4a'sındaki ablasyon değildir (orada model maskesiz <em>eğitilir</em>: PQ \(51{,}9\to47{,}1\)); burada eğitimde öğrenilen dağılımın ihlal edildiğini gösterir: çözücü maskeli özellikler görmeye alışmıştır.</li>
+    <li><strong>5. bölüm, uyum:</strong> anlamsal kuralın sınıf haritası ile panoptik kuralın sınıf haritası, panoptiğin doldurduğu piksellerde \(0{,}881\) uyumlu. Fark, panoptiğin skor eşiği ve geçerlilik adımı ile anlamsalın marjinalleştirmesidir (Şekil 6).</li>
+    <li><strong>6. bölüm:</strong> Mask2Former Swin-T, kısa kenar 800 (görüntü okuma hariç): model \(92{,}9\) ms, panoptik sonrası işleme \(7{,}4\) ms, toplam \(100{,}4\) ms (\(10{,}0\) görüntü/sn). Bileşenler: gövde \(20{,}1\) ms, piksel çözücü \(50{,}0\) ms, dönüştürücü çözücü \(21{,}6\) ms, başlıklar \(1{,}3\) ms; yani model süresinin yarıdan fazlası piksel çözücüdedir (deforme dikkat, yüksek çözünürlük). Kısa kenar 512'de toplam \(63{,}7\) ms (\(15{,}7\) görüntü/sn), 384'te \(56{,}9\) ms (\(17{,}6\) görüntü/sn): girdi alanı \(\approx4{,}3\) kat küçülür, süre yalnız \(1{,}76\) kat düşer; çünkü dönüştürücü çözücü (\(100\) sorgu, \(9\) katman) girdi boyundan az etkilenir. torchvision Mask R-CNN R50-FPN aynı görüntülerde (kendi yeniden boyutlaması ve maske yapıştırması dahil) \(101{,}3\) ms (\(9{,}9\) görüntü/sn). Bu makine paylaşımlıdır: art arda çalıştırmalarda süreler yaklaşık \(\pm\%10\) oynadı; iki modelin farkı bu aralıktadır, "Mask2Former daha hızlı" denmez, "aynı mertebede" denir. Kısa kenar 384'te bile \(30\) görüntü/sn'ye ulaşılmaz; bu gerçek zamanlı kullanım sınırıdır. Tepe GPU belleği \(3{,}35\) GB.</li>
+  </ul>
+
+<figure>
+<img src="../kod/cikti/0026_dikkat_maskesi_katman.png" alt="Bir sorgunun dokuz katmanda maskesi ve katman başına IoU eğrisi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Görüntü 1675, sorgu 35 (sınıf: kedi), \(M_0\)'dan \(M_9\)'a (nihai) sorgunun maskesi; başlıkta nihai maskeyle IoU. \(M_0\) öğrenilebilir sorgu özelliğinden gelir ve dağınık lekelerden ibarettir (IoU \(0{,}07\)); ilk çözücü katmanından sonra kedi büyük ölçüde bulunur (\(0{,}89\)), ikinci katmandan sonra \(0{,}99\). Seçim ölçütü: ilk \(24\) görüntüdeki güvenli şey sorguları arasında \(M_0\)'ı nihaiden belirgin farklı (IoU \(0{,}05\)-\(0{,}6\)) ve nihai maskesi görüntünün \(\%5\)'inden büyük olan, IoU'su en düşük sorgu; yani şekil tipik değil, \"en çok değişen\" örnektir. Sağ alt: aynı \(24\) görüntünün ortalaması; mavi: dikkat maskesinin ön plan oranı (\(0{,}03\)-\(0{,}05\)), turuncu: nihai maskeyle IoU (\(M_0\): \(0{,}52\), \(M_1\): \(0{,}85\), \(M_2\): \(0{,}93\), \(M_9\) nihai olduğundan \(1{,}0\)).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0026_nokta_ornekleme.png" alt="Rastgele ve belirsizlik tabanlı noktalar ve tahmin hataları" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Soldan: bir gerçek maske (gri), tahmin sınırı (kırmızı) ve düzgün rastgele \(1500\) nokta; ortada aynı çift için belirsizlik tabanlı \(500\) nokta (noktalar sınır çevresinde toplanır); sağda \(S=12544\) ve \(S=1024\) için Dice kaybı tahmininin mutlak hatası (gri: rastgele, kırmızı: belirsizlik tabanlı; \(414\) çift).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0026_cikis_kurallari.png" alt="Aynı model çıktısından anlamsal, örnek ve panoptik sonuçlar" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. COCO val2017, görüntü 885. Aynı model çıktısından üç kural (Bölüm 5). Anlamsal: sınıf başına marjinalleştirme; iki oyuncu tek \"insan\" kanalında birleşir. Örnek: \(p_i(c)\bar m_i\ge0{,}5\) olan \(14\) maske (kuralın ürettiği ilk \(100\) arasında). Panoptik (\(\tau=\tau_o=0{,}8\)): \(15\) segment, \(13\)'ü şey; her piksel tek etiket alır, seyirciler ayrı segmentlerdir, zemin ve duvar doku olarak birleşir. Renkler rastgeledir; sınıf eşlemesi çizimde gösterilmez.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0026_hiz.png" alt="Görüntü başına milisaniye ve bileşen dağılımı" style="max-width:100%;height:auto">
+<figcaption>Şekil 7. Sol: görüntü başına milisaniye (görüntü okuma hariç; Mask2Former için model + panoptik sonrası işleme, ilk \(30\) görüntünün ortalaması); Mask R-CNN torchvision uygulamasıdır ve kendi yeniden boyutlaması ile maske yapıştırmasını içerir. Sağ: kısa kenar \(800\)'de Mask2Former bileşenleri. Süreler bu makineye ve bu çalıştırmaya aittir; paylaşımlı makinede çalıştırmalar arası fark büyük olabilir (metne bak).</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Boş ön planlı sorguda NaN</span>Belirti: kayıp ya da çıktı NaN; yalnız bazı görüntülerde. Neden: sorgunun maskesi tamamen boşsa satırın bütün girdisi \(-\infty\), softmax \(0/0\). Katman başına sorguların \(\%21\)-\(\%55\)'i boş ön plan alır (Bölüm 2 çıktısı), yani sık olur. Çözüm: tamamı maskeli satırın maskesini kaldır (<code>maskeli_dikkat(..., duzelt=True)</code>). Elle örnek: düzeltmesiz çıktı <code>nan</code>.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Dikkat maskesini yanlış çözünürlükte kurmak</span>Belirti: maske ile anahtar sayısı uyuşmaz, ya da hata vermez ama maske kayar. Neden: \(M_{l-1}\) önceki katmanın \(1/4\) maskesinden, <em>bu</em> katmanın anahtar çözünürlüğüne (\(1/32,1/16,1/8\) sırasıyla) küçültülmelidir; \(M_0\) \(1/32\)'ye gider, \(M_1\) \(1/16\)'ya. Düzey indisi \(l\bmod3\)'tür. Çözüm: <code>dikkat_maskesi(z, (Hl, Wl))</code> ve modelin maskesiyle özdeşlik testi (\(5\,985\,000\) elemanın hepsi aynı).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Dikkat maskesinden gradyan beklemek</span>Belirti: maske eşiğine "yumuşatma" eklenir, eğitim kararsızlaşır. Neden: \(M_{l-1}\) eşiklenmiş ikili bir kapıdır; türevi sıfırdır. Maskeye gradyan akmaz; maske her katmanın kendi yardımcı maske kaybıyla öğrenilir. Çözüm: dikkat maskesini <code>detach</code> et; her çözücü katmanına ve \(M_0\)'a yardımcı kayıp ekle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Çıkarımda maskeli dikkati kapatmak</span>Belirti: PQ çöker. Ölçülen: \(0{,}5483\to0{,}1228\) (SQ \(0{,}4294\)). Neden: çözücü eğitimde yalnız ön plan özellikleri görmüştür; tam çapraz dikkat girdi dağılımını değiştirir. Maskeli dikkat bir hız hilesi değil, öğrenilen hesabın parçasıdır. Çözüm: eğitimde ve çıkarımda aynı dikkat.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: "Nesne yok" olasılığını anlamsal skora katmak</span>Belirti: anlamsal haritada gürültü, küçük nesneler kayıp. Neden: \(s(c,x)=\sum_ip_i(c)m_i(x)\) toplamında "nesne yok" bileşeni (\(C+1\)'inci) atılır; toplam \(1\)'e normalleşmez ve gerekmez, yalnız \(\arg\max\) önemlidir. "Nesne yok"u saymak boş sorguları "çim" gibi bir sınıfa kaydırır. Çözüm: \(p_i\)'nin ilk \(C\) bileşenini al (kod: <code>softmax(-1)[:, :-1]</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Panoptik eşiğini sabit sanıp PQ'yu eşik değiştirerek karşılaştırmak</span>Belirti: iki sistemin PQ'su kıyaslanamaz. Neden: \(\tau\) çalışma noktasını belirler: \(\tau=0{,}5\) için PQ \(0{,}5495\), \(0{,}8\) için \(0{,}5483\), \(0{,}9\) için \(0{,}4893\) (Bölüm 5). Ayrıca aynı eşikle iki ayrı uygulama (kendi ve HF) \(0{,}5483\) ve \(0{,}5441\) verir: alan oranını hangi maskeden hesapladığın sonucu değiştirir. Çözüm: eşikleri ve uygulamayı raporla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Eşleme maliyetinde her çift için farklı nokta kümesi kullanmak</span>Belirti: eşleme her adımda titrer; kayıp dalgalanır. Neden: maliyet matrisinin hücreleri aynı \(S\) noktadan hesaplanmazsa satır ve sütunlar karşılaştırılamaz; makale matching için tüm tahmin ve gerçek maskelerde <em>aynı</em> \(S\) noktayı kullanır, kayıp için ise çift başına farklı (önem örneklemeli) noktalar. Ölçülen: \(S=196\) noktada tam piksel atamasına uyum yalnız \(\%74\), \(12544\) noktada \(\%95\).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Dolgulu girdinin çıktısını kırpmadan yükseltmek</span>Belirti: maskeler görüntüye göre kaymış, alt ve sağ kenarda artefakt. Neden: girdi \(32\)'nin katına doldurulur (\(800\times1216\)); maske logiti dolgulu ızgaradadır. Geçerli bölge \(\lceil h/4\rceil\times\lceil w/4\rceil\)'dir; önce kırp, sonra orijinal boyuta yükselt. Çözüm: <code>ml[:, :hv, :wv]</code>.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Bir sorgunun ön planı anahtarların \(\%5\)'idir (\(n_f:n_b=1:19\)); ön plan anahtarlarının logiti arka plandakilerden \(1\) fazla. Tam çapraz dikkatin ön plana verdiği kütle \(\rho\) nedir?</p>
+    <button>\(0{,}050\)</button>
+    <button>\(0{,}125\)</button>
+    <button>\(0{,}368\)</button>
+    <button>\(0{,}950\)</button>
+    <p class="aciklama">Doğru: \(\rho=e/(e+19)=2{,}718/21{,}718=0{,}125\). \(0{,}05\) logit farkını yok sayar (\(\rho\) yalnız anahtar oranı olurdu). \(0{,}368=1/e\) yanlış formül. \(0{,}95\) arka plan oranıdır, kütlesi değil. Bölüm 2, adım 4.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. \(P=4\) noktada \(\sigma(z)=(0{,}9;\,0{,}8;\,0{,}2;\,0{,}1)\), gerçek maske \(g=(1,1,0,0)\). Dice maliyeti \(L_{dice}=1-\dfrac{2\sum\sigma g+1}{\sum\sigma+\sum g+1}\) nedir?</p>
+    <button>\(0{,}12\)</button>
+    <button>\(0{,}15\)</button>
+    <button>\(0{,}85\)</button>
+    <button>\(0{,}06\)</button>
+    <p class="aciklama">Doğru: \(\sum\sigma g=1{,}7\); \(\sum\sigma=2{,}0\); \(\sum g=2\). \(1-(3{,}4+1)/(2+2+1)=1-0{,}88=0{,}12\). \(0{,}15\), düzgünleştirme sabiti \(1\)'in unutulmasıdır (\(1-3{,}4/4\)). \(0{,}85\), \(\sum\sigma g/\sum g=1{,}7/2\) oranıdır (duyarlılık), Dice değil. \(0{,}06\) \(0{,}12\)'nin yarısı. Bölüm 3, adım 4.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">3. Eğitilmiş Mask2Former'ın çıkarımda dikkat maskeleri kaldırılırsa (tam çapraz dikkat, ağırlık aynı) ne olur?</p>
+    <button>Hiçbir şey; maske yalnız hız için konmuştur</button>
+    <button>PQ biraz artar; daha çok bağlam görür</button>
+    <button>PQ büyük düşer; model maskeli özellikler görmeye eğitilmiştir</button>
+    <button>Model NaN üretir</button>
+    <p class="aciklama">Doğru: ölçülen PQ \(0{,}5483\to0{,}1228\). İlk seçenek yanlış: maske hesabı azaltmaz, ek maliyet getirir (\(213\to226\) GFLOP). İkincisi yanlış: makale bağlamın öz dikkatle toplandığını söyler. NaN, boş maskeli satırın düzeltmesi olmadığında olur, maske kaldırılınca olmaz. Bölüm 5 ve Hata 4.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Panoptik kural: bir sorgunun \(m_i\ge0{,}5\) olan \(100\) pikseli var; skorla ağırlıklı yarışmada \(30\)'unu başka sorgu aldı. \(\tau_o=0{,}8\). Sorguya ne olur?</p>
+    <button>\(70\) pikselle segment olarak kalır</button>
+    <button>\(100\) pikselin hepsiyle segment olur</button>
+    <button>Doku sorgusu gibi başka segmentle birleşir</button>
+    <button>Atılır (\(70/100=0{,}7<0{,}8\)); pikselleri boş kalır</button>
+    <p class="aciklama">Doğru: oran \(A_i/A_i^0=0{,}7<\tau_o\): sorgu atılır. İlk seçenek eşiği yok sayar. İkincisi örtüşmeyi korur; panoptikte her piksel tek etiket alır. Üçüncü, yalnız aynı doku sınıfındaki sorgular için geçerlidir. Bölüm 5, adım C ve Örnek 3.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">5. Maske çözünürlüğü \(256\times384\), \(N=100\), \(10\) çıkış (\(M_0\) + \(9\) katman), \(S=12544\) nokta. Yalnız maske logit tensörleri için bellek oranı (tam / nokta) nedir? Makalenin \(3\) katı neden bundan küçük?</p>
+    <button>\(7{,}84\); toplam bellek gövde ve çözücü etkinleşmelerini de içerir, onlar küçülmez</button>
+    <button>\(3{,}0\); makale tam olarak bunu ölçer</button>
+    <button>\(0{,}13\); nokta örnekleme belleği artırır</button>
+    <button>\(7{,}84\); makale yanlıştır</button>
+    <p class="aciklama">Doğru: \(98304/12544=7{,}84\) (\(375{,}0\) MiB \(/\) \(47{,}9\) MiB). Makalenin \(3\times\) (\(18\to6\) GB) toplam eğitim belleğidir; logit tensörleri toplamın yalnız bir kısmıdır. Üçüncü seçenek oranı ters yazar. Dördüncüde makale yanlış değil, ölçülen şey farklıdır. Bölüm 4, adım 5.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Maskeli dikkat.</strong> Tek sorgu \(q=(1,0)\); \(3\) anahtar \(k_0=(2,0)\), \(k_1=(0,2)\), \(k_2=(1,0)\); değerler \(v_0=(1,0)\), \(v_1=(0,1)\), \(v_2=(1,1)\). Ön plan \(\{0,2\}\). Ölçeksiz Eş. (2) ile ağırlıkları, çıktıyı ve tam çapraz dikkatin ön plana verdiği kütleyi bul.
+      <details><summary>Cevap</summary>
+      <p>Logitler \(q\cdot k=(2,\,0,\,1)\). Ön plan \(\{0,2\}\): \(e^2=7{,}389\), \(e^1=2{,}718\); toplam \(10{,}107\). Ağırlıklar \((0{,}7311;\ 0;\ 0{,}2689)\). Çıktı \(=0{,}7311\,(1,0)+0{,}2689\,(1,1)=(1{,}0;\ 0{,}2689)\). Tam dikkat: \(7{,}389+1+2{,}718=11{,}107\); ön plan kütlesi \(10{,}107/11{,}107=0{,}9100\), arka plana \(0{,}0900\). (Sağlama: çıktının ilk bileşeni \(v_0,v_2\)'nin ilk bileşenleri \(1\) olduğundan ağırlık toplamı \(=1\).)</p></details></li>
+    <li><strong>Eşleme maliyeti.</strong> \(P=2\) noktada \(z=(0,\,2)\), gerçek \(g=(1,0)\); sınıf olasılığı \(p(c)=0{,}6\). \(\mathcal{C}=2(-p)+5L_{ce}+5L_{dice}\) değerini hesapla.
+      <details><summary>Cevap</summary>
+      <p>\(\sigma(z)=(0{,}5;\ 0{,}8808)\). BCE: \(-\ln0{,}5=0{,}6931\) (\(g=1\)) ve \(-\ln(1-0{,}8808)=2{,}1269\) (\(g=0\)); ortalama \(1{,}4100\). Dice: \(\sum\sigma g=0{,}5\), \(\sum\sigma=1{,}3808\), \(\sum g=1\): \(1-(2\cdot0{,}5+1)/(1{,}3808+1+1)=1-2/3{,}3808=0{,}4084\). \(\mathcal{C}=2(-0{,}6)+5(1{,}4100)+5(0{,}4084)=-1{,}2+7{,}050+2{,}042=7{,}892\). İkinci nokta (yanlış sınıflanmış parlak piksel) BCE'yi \(2{,}13\)'e çıkardı: BCE yanlış tahminlere Dice'tan daha sert davranır.</p></details></li>
+    <li><strong>Bellek.</strong> \(N=100\), \(10\) çıkış, maske çözünürlüğü \(256\times384\), float32. Yalnız logit tensörleri için tam ve \(S=12544\) nokta bellek (MiB) ve oranı hesapla; gerçek eğitim belleğinin neden bu oranda küçülmediğini bir cümleyle açıkla.
+      <details><summary>Cevap</summary>
+      <p>Tam: \(100\cdot10\cdot98304\cdot4\) bayt \(=393\,216\,000\) bayt \(=375{,}0\) MiB. Nokta: \(100\cdot10\cdot12544\cdot4=50\,176\,000\) bayt \(=47{,}9\) MiB. Oran \(98304/12544=7{,}84\). Gerçek eğitim belleği gövde, piksel çözücü ve çözücü etkinleşmelerini, maliyet matrislerini, gradyanları ve eniyileyici durumunu da içerir; bunlar nokta sayısına bağlı değildir. Makale toplamda \(\sim3\times\) (\(18\to6\) GB) bildirir.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2112.01527">Cheng, Misra, Schwing, Kirillov, Girdhar — Masked-attention Mask Transformer for Universal Image Segmentation (Mask2Former), arXiv 2112.01527</a>. §3.1 (maske sınıflandırma meta mimarisi), §3.2.1 (maskeli dikkat, Eş. 1-3), §3.2.2 (yüksek çözünürlüklü özellikler), §3.2.3 (optimizasyon iyileştirmeleri), §3.3 (nokta örnekleme), §4.1 (piksel çözücü, kayıp ağırlıkları, sonrası işleme), Tablo 1 ve 2 (sonuçlar, fps), Tablo 4a-4d (ablasyonlar), §4.6 (sınırlar), Ek Tablo I, Ek C.2 (maskeli dikkat analizi), Ek Tablo VII başlığı (NMS gerekmez).</li>
+    <li>Önceden eğitilmiş ağırlıklar: HF <code>facebook/mask2former-swin-tiny-coco-panoptic</code>.</li>
+    <li>Ders 0018 (Macar algoritması), 0019 (DETR, deforme dikkat), 0024-0025 (bölütleme ve PQ) bu dizinin önceki dersleridir. PQ sayıları COCO val2017'nin ilk \(300\) görüntüsünde, örnek maskelerinden türetilen panoptik gerçekle (tek "arka plan" dokusu) hesaplanmıştır; makalenin \(133\) sınıflı COCO panoptik PQ'su ile doğrudan karşılaştırılamaz. Video uzantısı bu kaynak notunda yoktur; yalnız kavramsal olarak anıldı.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 26, şu adımı anlamadım". Her türetmeyi kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0025-ornek-ve-panoptik-bolutleme.html">← Örnek ve panoptik bölütleme: Mask R-CNN ve PQ</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0027-sam-ailesi.html">SAM, SAM 2 ve SAM 3 →</a>
+</nav>
+
+</main>
+</body>
+</html>

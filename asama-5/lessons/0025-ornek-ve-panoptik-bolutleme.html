@@ -1,0 +1,723 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 25 — Örnek ve panoptik bölütleme: Mask R-CNN ve PQ</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0024-anlamsal-bolutleme.html">← Anlamsal bölütleme: FCN, U-Net, DeepLab</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0026-mask2former.html">Mask2Former: maske sınıflandırma ile bölütleme →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 7 · Ders 25 / 41</p>
+  <h1>Örnek ve panoptik bölütleme: Mask R-CNN ve PQ</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> örnek bölütlemeyi tespit + maske olarak kurarsın; Mask R-CNN'in maske başlığını (RoIAlign üzerinde \(14\times14 \to 28\times28\)), sınıf başına ikili maske kaybını ve bu kaybın sınıflandırmadan neden ayrıldığını türetirsin; RoI maskesini görüntüye yapıştırmayı, maske IoU'sunu ve RLE kodlamasını sıfırdan yazarsın; Ders 0014 değerlendiricisini maske AP'sine genişletirsin; anlamsal ve örnek çıktısını örtüşme çözümüyle panoptik çıktıda birleştirirsin; \(\mathrm{PQ}=\mathrm{SQ}\times\mathrm{RQ}\) ve IoU \(>0{,}5\) eşleşmesinin tekliğini ispatlarsın; şeyler ve dokular için ayrı PQ hesaplarsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0015): kutunun sol kenarı \(x=37{,}3\) piksel, özellik haritasının adımı 16. RoIPool ve RoIAlign bu kenarı özellik haritasında hangi koordinata koyar?</summary>
+  <p>RoIPool önce nicemler: \(\mathrm{round}(37{,}3/16) = \mathrm{round}(2{,}331) = 2\). Geri görüntü koordinatına dönüşü \(2\cdot16 = 32\): kenar \(5{,}3\) piksel kayar. RoIAlign nicemlemez: \(37{,}3/16 = 2{,}331\) olduğu gibi kalır ve çevresindeki dört noktadan çift doğrusal örnekleme yapılır. Sınıflandırma küçük kaymaya dayanıklıdır; piksel doğruluklu maske dayanmaz. Bu derste bunu ölçeceğiz.</p></details>
+  <details><summary>Soru 2 (Ders 0024): piksel başına softmax + çapraz entropi ile piksel başına sigmoid + ikili çapraz entropi arasındaki yapısal fark nedir?</summary>
+  <p>Softmax sınıfları yarıştırır: \(\sum_k p_k = 1\); bir sınıfın logiti artarsa diğerlerinin olasılığı düşer ve gradyan her kanala akar. Sigmoid her kanalı bağımsız bir "bu sınıf var mı" sorusu yapar; kanallar birbirini etkilemez. Bu derste ikincisi maske başlığında kullanılır.</p></details>
+  <details><summary>Soru 3 (Ders 0014): gerçek maske \(g\) 10 piksel, tahmin \(p\) 8 piksel ve tamamen \(g\)'nin içinde. IoU nedir? \(g\) kalabalık (crowd) bölgesi olsaydı pycocotools paydayı nasıl alırdı?</summary>
+  <p>\(|p\cap g| = 8\), \(|p\cup g| = 10\), IoU \(= 0{,}8\). Kalabalık GT'de payda birleşim değil tespitin alanıdır (Ders 0014): \(8/8 = 1{,}0\). Kalabalık bölgeye düşen her tespit yalancı pozitif sayılmasın diye böyledir. Bu derste aynı kural maskelere de uygulanır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Anlamsal bölütleme (Ders 0024) her piksele bir sınıf verir ama aynı sınıftan iki nesneyi ayırmaz: yan yana iki insan tek "insan" lekesidir. Birçok iş nesne başına bilgi ister: kaç insan var, her birinin alanı ne, hangisi hangisinin önünde, robot hangi nesneyi tutacak, hangi hücre hangisi. Bu göreve örnek bölütleme (instance segmentation) denir: her nesne için bir sınıf ve bir piksel maskesi.</p>
+  <p>Örnek bölütleme gökyüzü, yol ve çim gibi biçimsiz bölgeleri hiç ele almaz. Panoptik bölütleme (Kirillov ve ark., 1801.00868) ikisini birleştirir: her piksel tam bir \((\text{sınıf}, \text{örnek no})\) çifti alır. Yeni bir ölçüt gerekir; çünkü AP güven skoru ister (anlamsal çıktıda skor yok) ve mIoU nesne sayısını görmez. Panoptik kalite (PQ) bu boşluğu doldurur.</p>
+  <p>Bu ders üç parça kurar. Üçü de sonraki derslerin altyapısıdır (0026 Mask2Former aynı PQ ile ölçülür; 0027 SAM maske çıktısı verir):</p>
+  <ul>
+    <li><strong>Mask R-CNN.</strong> Faster R-CNN'e (Ders 0015) paralel bir maske dalı eklemek. İki karar belirleyicidir: nicemlemesiz RoIAlign ve sınıf başına bağımsız ikili maske.</li>
+    <li><strong>Maske değerlendirmesi.</strong> Maske IoU'su, RLE ve maske AP'si. Ders 0014'ün değerlendiricisinde yalnız IoU çekirdeği değişir.</li>
+    <li><strong>Panoptik birleştirme ve PQ.</strong> Örtüşen örnek maskelerini örtüşmesiz bir haritaya çevirmek ve sonucu tek sayıyla ölçmek.</li>
+  </ul>
+  <p>Her sayı kodla doğrulanır: RLE'nin pycocotools ile bayt bayt eşitliği, kendi maske AP'miz ile pycocotools farkı, kendi PQ'umuz ile panopticapi farkı, RoIAlign ve nicemleme karşılaştırması.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Mask R-CNN iki aşamalı tespitin ikinci aşamasını genişletir. Kutu önerisi (RoI) başına özellik haritasından küçük bir yama kesilir. Yamadan iki iş çıkar: sınıf ve kutu ince ayarı (vektör çıkışı) ve maske (uzamsal çıkış). Maske uzamsal bir yapıdır; tam bağlı katmanla vektöre sıkıştırmak yapıyı bozar. Bu yüzden maske dalı Ders 0024'teki FCN fikrini RoI başına uygular: evrişim ve yukarı örnekleme.</p>
+
+<figure>
+<svg viewBox="0 0 720 260" role="img" aria-label="Mask R-CNN akışı: RoIAlign, iki dal, maske seçimi, yapıştırma">
+<defs>
+<marker id="ok25a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="zemin1" x="10" y="95" width="92" height="50"/><text x="56" y="116" text-anchor="middle">görüntü</text><text class="kucuk" x="56" y="132" text-anchor="middle">gövde + FPN</text>
+<rect class="zemin1" x="130" y="95" width="82" height="50"/><text x="171" y="116" text-anchor="middle">RPN</text><text class="kucuk" x="171" y="132" text-anchor="middle">öneri kutuları</text>
+<rect class="zemin2" x="240" y="95" width="86" height="50"/><text x="283" y="116" text-anchor="middle">RoIAlign</text><text class="kucuk" x="283" y="132" text-anchor="middle">nicemleme yok</text>
+<rect class="zemin3" x="360" y="30" width="150" height="46"/><text x="435" y="50" text-anchor="middle">7×7 → sınıf, kutu</text><text class="kucuk" x="435" y="66" text-anchor="middle">(Ders 0015 başı)</text>
+<rect class="zemin3" x="360" y="120" width="86" height="46"/><text x="403" y="140" text-anchor="middle">14×14×256</text><text class="kucuk" x="403" y="156" text-anchor="middle">4 × (3×3 ev.)</text>
+<rect class="zemin3" x="466" y="120" width="86" height="46"/><text x="509" y="140" text-anchor="middle">2×2 dönüşlü</text><text class="kucuk" x="509" y="156" text-anchor="middle">28×28×256</text>
+<rect class="zemin3" x="572" y="120" width="86" height="46"/><text x="615" y="140" text-anchor="middle">1×1 → K</text><text class="kucuk" x="615" y="156" text-anchor="middle">K ikili maske</text>
+<rect class="zemin2" x="572" y="196" width="140" height="46"/><text x="642" y="216" text-anchor="middle">sınıf k'nın maskesi</text><text class="kucuk" x="642" y="232" text-anchor="middle">σ → 0,5 eşik → yapıştır</text>
+<path class="cizgi" d="M102,120 L130,120" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M212,120 L240,120" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M326,110 L343,110 L343,53 L360,53" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M326,130 L343,130 L343,143 L360,143" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M446,143 L466,143" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M552,143 L572,143" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M615,166 L615,181 L642,181 L642,196" marker-end="url(#ok25a)"/>
+<path class="s2" stroke-dasharray="6 4" d="M435,76 L435,100 L690,100 L690,181 L670,181" marker-end="url(#ok25a)"/>
+<text class="kucuk soluk" x="445" y="95">sınıf tahmini k'yı seçer</text>
+<text class="kucuk soluk" x="10" y="250">Maske dalı sınıflandırma dalıyla paralel çalışır; ikisi aynı RoIAlign özelliklerini kullanır (maske için 14×14, sınıf için 7×7).</text>
+</svg>
+<figcaption>Şekil 1. Mask R-CNN'in ikinci aşaması. Sınıf ve kutu dalı Ders 0015'teki gibidir. Yeni olan maske dalıdır: \(14\times14\) RoI özelliğinden \(K\) kanallı \(28\times28\) maske üretir; sınıflandırma dalının seçtiği sınıfın kanalı kullanılır (kesikli ok).</figcaption>
+</figure>
+
+  <p>Panoptik çıktıda iki ağ ya da iki baş çalışır: dokular için anlamsal baş, şeyler için örnek başı. Sorun şudur: örnek maskeleri örtüşebilir ve anlamsal başın şey piksellerine verdiği etiketle çelişebilir. Panoptik çıktıda her piksel tek etiket alır (makale §3: örtüşme yok). Birleştirme kuralı örtüşmeyi çözer: önce yüksek skorlu örnek boyanır, sonra kalan boşluk anlamsal etiketle doldurulur.</p>
+
+<figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="Bir boyutlu panoptik örnek: gerçek ve tahmin segmentleri ve eşleşmeler">
+<rect class="zemin3" x="30" y="52" width="660" height="18" opacity="0.45"/><rect class="zemin3" x="30" y="190" width="660" height="18" opacity="0.45"/>
+<text x="20" y="64" text-anchor="end" class="kucuk">GT</text><text x="20" y="203" text-anchor="end" class="kucuk">tahmin</text>
+<rect class="zemin1" x="30" y="52" width="110" height="18"/><text class="kucuk" x="85" y="48" text-anchor="middle">g1 [0,10)</text>
+<rect class="zemin1" x="162" y="52" width="66" height="18"/><text class="kucuk" x="195" y="48" text-anchor="middle">g2 [12,18)</text>
+<rect class="zemin1" x="250" y="52" width="44" height="18"/><text class="kucuk" x="272" y="48" text-anchor="middle">g3 [20,24)</text>
+<rect class="zemin2" x="52" y="190" width="110" height="18"/><text class="kucuk" x="107" y="224" text-anchor="middle">p1 [2,12)</text>
+<rect class="zemin2" x="184" y="190" width="66" height="18"/><text class="kucuk" x="217" y="224" text-anchor="middle">p2 [14,20)</text>
+<rect class="zemin2" x="250" y="190" width="33" height="18"/><text class="kucuk" x="266.5" y="240" text-anchor="middle">p3 [20,23)</text>
+<rect class="zemin2" x="360" y="190" width="55" height="18"/><text class="kucuk" x="387.5" y="224" text-anchor="middle">p4 [30,35)</text>
+<text class="kucuk" x="560" y="48" text-anchor="middle">zemin (doku): kalan pikseller</text><text class="kucuk" x="560" y="224" text-anchor="middle">zemin (doku): kalan pikseller</text>
+<path class="s2" d="M85,70 L107,190"/>
+<path class="s2" d="M272,70 L266.5,190"/>
+<path class="s2" d="M470,70 L470,190"/>
+<path class="cizgi" stroke-dasharray="3 3" d="M195,70 L217,190"/>
+<text class="kucuk" x="225" y="132">IoU = 0,5 → eşleşmez</text>
+<text class="kucuk" x="478" y="132">zemin: IoU 31/45 = 0,689 → eşleşir</text>
+<text class="kucuk soluk" x="30" y="262">1 piksel = 11 birim. Düz çizgi: IoU > 0,5, eşleşir. Kesikli: eşiğe eşit, eşleşmez. p4: GT karşılığı yok (FP).</text>
+</svg>
+<figcaption>Şekil 2. Elle PQ örneğinin görüntüsü (Bölüm 5). Bir boyutlu, 60 piksellik şeritte sınıf A (şey: g1-g3, p1-p4) ve sınıf B (doku "zemin": her yerde kalan pikseller). Eşleşenler düz çizgiyle bağlı. \(g_2\) ile \(p_2\): kesişim 4, birleşim 8, IoU tam \(0{,}5\); eşik kesin büyüklük ister, eşleşme olmaz.</figcaption>
+</figure>
+
+  <p>Sezginin sınaması dört yerde yapılır: (1) nicemleme maskenin sınırını kaydırır, bunu kutu genişliği ve adımdan hesaplarız ve gerçek COCO maskelerinde ölçeriz; (2) sınıf başına sigmoid, diğer sınıf kanallarına sıfır gradyan gönderir, softmax göndermez; (3) pycocotools ve panopticapi ile aynı sayıyı veririz; (4) birleştirme kuralı PQ'yu değiştirir: sıra ve eşik bir ayar değil, ölçüt parçasıdır.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Görüntü \(H\times W\), piksel kümesi \(\Omega\). Maske, \(\Omega\)'nın bir alt kümesi \(M\subseteq\Omega\) ya da ikili harita \(M\in\{0,1\}^{H\times W}\); \(|M|\) piksel sayısı. RoI (ilgi bölgesi) kutusu \(r=(x_0,y_0,x_1,y_1)\), genişlik \(w=x_1-x_0\), yükseklik \(h=y_1-y_0\). Maske başı çözünürlüğü \(m\) (Mask R-CNN: \(m=28\)), sınıf sayısı \(K\), sınıf \(k\) için maske logiti \(a_k(i,j)\), \(i,j\in\{0,\dots,m-1\}\). Sigmoid \(\sigma(a)=1/(1+e^{-a})\). Aşama 3 gösterimi geçerlidir. Panoptik çıktıda piksel \(x\)'in etiketi \((\ell(x), z(x))\): \(\ell\) sınıf, \(z\) örnek numarası; dokularda \(z\) önemsizdir (Panoptic Segmentation §3).</p>
+
+  <h3>1. RLE ve maske IoU'su</h3>
+  <p>Kaynak: COCO biçimi (Ders 0014'ün veri kümesi); algoritma pycocotools'un <code>rle</code> kodunun yeniden yazımıdır. Maske \(H\times W\) boolean bir dizidir; her maske için \(HW\) bayt yazmak yerine aynı değerli koşuları saklarız.</p>
+  <ol class="adim">
+    <li><strong>Akış.</strong> Maskeyi sütun öncelikli (Fortran) düzleştir: önce sütun 0 yukarıdan aşağı, sonra sütun 1, ... Bu COCO geleneğidir; satır öncelikli yazılırsa pycocotools ile uyuşmaz.</li>
+    <li><strong>Koşular.</strong> Akışı aynı değerli koşulara böl. Sayılar dizisi \(c_0, c_1, c_2,\dots\): \(c_0\) başlangıçtaki 0'ların sayısı (akış 1 ile başlıyorsa \(c_0=0\)), \(c_1\) ardından gelen 1'ler, \(c_2\) sonraki 0'lar, ... Toplam \(\sum c_i = HW\).</li>
+    <li><strong>Alan.</strong> Tek indisli sayıların toplamı: \(|M|=\sum_{i\ \text{tek}} c_i\).</li>
+    <li><strong>Kesişim çözmeden.</strong> Her maskenin 1 koşularını \([b,e)\) aralığı olarak yaz. İki sıralı aralık listesini iki işaretçiyle tara: aralıkların kesişimi \(\max(0,\min(e_A,e_B)-\max(b_A,b_B))\); biten aralığın işaretçisini ilerlet. Maliyet \(O(r_A+r_B)\) (\(r\): koşu sayısı); piksel sayısı \(HW\)'ye bağlı değildir.</li>
+    <li><strong>IoU.</strong> \(\mathrm{IoU}(A,B)=|A\cap B|/(|A|+|B|-|A\cap B|)\). Kalabalık (crowd) gerçek maske için pycocotools paydayı tespitin alanı yapar: \(|A\cap B|/|A|\) (Ders 0014).</li>    <li><strong>IoU.</strong> \(\mathrm{IoU}(A,B)=|A\cap B|/(|A|+|B|-|A\cap B|)\). Kalabalık (crowd) gerçek maske için pycocotools paydayı tespitin alanı yapar: \(|A\cap B|/|A|\) (Ders 0014).</li>
+    <li><strong>COCO biçimi.</strong> JSON'da gerçek maske <code>segmentation</code> alanındadır: <code>iscrowd=0</code> nesnede çokgen listesi, <code>iscrowd=1</code> kalabalıkta RLE. Çokgen önce RLE'ye çevrilir (<code>frPyObjects</code>); tespit dosyasında maske RLE olarak yazılır. Sıkıştırılmış RLE bir metindir: \(i>2\) için \(x_i=c_i-c_{i-2}\) alınır, her sayı 5 bitlik gruplara bölünür (4 bit değer, 1 bit "devam"; işaretli), her grup \(+48\) ile ASCII yazılır. Örnek: \(c=[3,3,2,2,5,1]\) için \(x=[3,3,2,-1,3,-1]\); \(3	o\)<code>3</code>, \(2	o\)<code>2</code>, \(-1	o31+48=79	o\)<code>O</code>: <code>332O3O</code> (kod çıktısıyla aynı).</li>
+  </ol>
+
+  <h3>2. Maske kaybı: sınıf başına sigmoid</h3>
+  <p>Kaynak: Mask R-CNN §3 (1703.06870). Her RoI için çok görevli kayıp \(L=L_{cls}+L_{box}+L_{mask}\). Maske dalı \(Km^2\) boyutlu çıktı verir: \(K\) adet \(m\times m\) ikili maske.</p>
+  <ol class="adim">
+    <li><strong>Hedef.</strong> Pozitif RoI (kutu IoU'su \(\ge0{,}5\)) için gerçek sınıf \(k\) ve gerçek maske \(g\). Hedef \(y\in[0,1]^{m\times m}\): \(g\)'nin RoI ile kesişimi, \(m\times m\)'e yeniden örneklenmiş (makale: hedef, RoI ile gerçek maskenin kesişimidir). torchvision bunu <code>roi_align</code> ile yapar ve eşiklemez; \(y\) sürekli değer alabilir.</li>
+    <li><strong>Piksel kaybı.</strong> Yalnız \(k\)-ıncı kanal kullanılır: \(\ell(a,y) = -y\log\sigma(a) - (1-y)\log(1-\sigma(a))\) ve \(L_{mask}=\frac{1}{m^2}\sum_{i,j}\ell(a_k(i,j),\,y_{ij})\). Makale: "ortalama ikili çapraz entropi".</li>
+    <li><strong>Gradyan.</strong> \(\sigma'=\sigma(1-\sigma)\) olduğundan \(\partial\ell/\partial a = -y(1-\sigma) + (1-y)\sigma = \sigma(a)-y\). Yani \(\partial L_{mask}/\partial a_k(i,j) = (\sigma(a_k(i,j))-y_{ij})/m^2\).</li>
+    <li><strong>Diğer kanallar.</strong> \(c\neq k\) için \(a_c\) kayba girmez: \(\partial L_{mask}/\partial a_c = 0\). Sınıflar arasında yarışma yoktur; "bu sınıf olsaydı şekli nasıl olurdu" sorusu her kanalda bağımsız öğrenilir.</li>
+    <li><strong>Softmax ile fark.</strong> Piksel başına softmax \(p_c=e^{a_c}/\sum_{c'}e^{a_{c'}}\) ve çapraz entropi \(-\log p_t\) (\(t\): hedef sınıf) için \(\partial/\partial a_c = p_c - \mathbb{1}[c=t]\). Her kanala gradyan akar: doğru sınıfı yükseltmek diğerlerini bastırır. Makale bu iki seçimi ResNet-50-C4 ile karşılaştırır (Tablo 2b): softmax \(24{,}8\) AP, sigmoid \(30{,}3\) AP (\(+5{,}5\)). Sınıf kararını sınıflandırma dalı verir.</li>
+    <li><strong>Çıkarımda.</strong> Sınıflandırma dalı sınıf \(\hat k\)'yı seçer, \(\sigma(a_{\hat k})\) alınır, \(0{,}5\) ile eşiklenir (Bölüm 3'te kutuya yapıştırılır).</li>
+  </ol>
+
+  <h3>3. RoIAlign, nicemleme hatası ve yapıştırma</h3>
+  <p>Kaynak: Mask R-CNN §3, "RoIAlign" paragrafı ve Şekil 3.</p>
+  <ol class="adim">
+    <li><strong>RoIPool'un nicemlemesi.</strong> Özellik haritasının adımı \(s\) ise sürekli koordinat \(x\), harita koordinatı \([x/s]\)'e yuvarlanır (\([\cdot]\) yuvarlama). Görüntüye dönüşünde \(s[x/s]\), yani hata \(e(x)=s[x/s]-x\in[-s/2,\,s/2]\). Bölmelere ayırma da nicemlenir (ikinci hata).</li>
+    <li><strong>Kayma, IoU'yu nasıl düşürür.</strong> Genişliği \(w\) olan ve kutuyu doldurduğu varsayılan maske, bir boyutta \(\delta\) kayarsa: kesişim \(w-\delta\), birleşim \(w+\delta\), \(\mathrm{IoU}=\dfrac{w-\delta}{w+\delta}\). İki boyutta çarpılır. En kötü durumda \(\delta=s/2\).</li>
+    <li><strong>Sayısal örnek.</strong> Kutu \(x\in[37{,}3;\ 101{,}3]\), \(w=64\), \(s=16\): \([37{,}3/16]=2\), \([101{,}3/16]=6\) (iki kenar da \(5{,}3\) piksel sola kayar, kutu bütün olarak kayar): \(\delta=5{,}3\), \(\mathrm{IoU}=58{,}7/69{,}3=0{,}847\). En kötü durum \(\delta=8\): \(56/72=0{,}778\). Sınıflandırma bu kaymaya dayanır; \(\mathrm{IoU}=0{,}778\) bir maske için ağır kayıptır. Makale Tablo 2c (ResNet-50-C4): RoIPool \(26{,}9\) AP, nicemlenmiş RoI + çift doğrusal (RoIWarp) \(27{,}2\) (maks.) ve \(27{,}1\) (ort.), RoIAlign \(30{,}3\) (ort.): kazanç çift doğrusal örneklemeden değil hizalamadan gelir.</li>
+    <li><strong>RoIAlign.</strong> Hiçbir koordinat nicemlenmez: \(x/s\) olduğu gibi kullanılır. Kutu \(m\times m\) bölmeye eşit bölünür; her bölmede \(2\times2\) düzenli örnekleme noktası alınır; nokta değerleri çevre dört özellik noktasından çift doğrusal örneklenir ve ortalanır (makale: sonuçlar tam nokta sayısına duyarsız, nicemleme olmaması şart). Kodu Ders 0015'te yazdık.</li>
+    <li><strong>Yapıştırma: koordinat.</strong> Maske çıktısı \(p\in[0,1]^{m\times m}\), kutu \(r\). Hücre \(j\)'nin merkezi \(x_0+(j+\tfrac12)\,w/m\)'dedir. Çıkış pikseli \(x\)'in merkezi \(x+\tfrac12\); maske dizisindeki sürekli indisi \(u=\dfrac{x+\tfrac12-x_0}{w}\,m-\tfrac12\). Aynı \(v\) için y ekseninde.</li>
+    <li><strong>Yapıştırma: değer.</strong> \(u_0=\lfloor u\rfloor\), \(f=u-u_0\): \(\hat p(x)=(1-f)\,p[u_0]+f\,p[u_0+1]\); iki boyutta dört terim (çift doğrusal). Dizinin dışı (\(u<0\) ya da \(u>m-1\)) sıfır sayılır: maske bir hücre sıfır dolgulu kabul edilir. Kutu dışındaki piksel 0. Son adım: \(\hat p>0{,}5\).</li>
+    <li><strong>Elle 1B örnek.</strong> \(m=4\), \(p=(0{,}2;\ 0{,}9;\ 0{,}8;\ 0{,}1)\), kutu \(x_0=0\), \(w=8\): \(u=(x+\tfrac12)/2-\tfrac12=x/2-\tfrac14\). Sonuçlar Bölüm "Elle örnek"te.</li>
+  </ol>
+
+  <h3>4. Maske AP'si: Ders 0014'ün değerlendiricisi</h3>
+  <p>Kaynak: COCO değerlendirme protokolü (Ders 0014); Mask R-CNN §4. Maske AP'si kutu AP'siyle aynı algoritmadır; yalnız üç yer değişir.</p>
+  <ol class="adim">
+    <li><strong>IoU çekirdeği.</strong> Kutu IoU'su yerine maske IoU'su (Bölüm 1). Skor sıralaması, açgözlü eşleşme (azalan skorla en iyi eşleşmemiş GT), IoU eşikleri \(0{,}50:0{,}05:0{,}95\), 101 noktalı duyarlılık zarfı aynıdır.</li>
+    <li><strong>Alan.</strong> Küçük/orta/büyük sınıfı (\(32^2\), \(96^2\)) GT için JSON'daki çokgen alanıyla, tespit için maske alanıyla belirlenir (kutu alanıyla değil).</li>
+    <li><strong>Kalabalık.</strong> Kalabalık GT'de payda tespit alanıdır; kalabalık GT yok sayılan sınıfa girer.</li>
+    <li><strong>Neden kutu AP'sinden düşük.</strong> Kutular, maskeden "daha toleranslı" bir şekildir: iki kutunun IoU'su aynı nesne için maskelerin IoU'sundan genelde yüksektir. Aynı tespitler için maske AP'si kutu AP'sinden küçük çıkar. Kodda iki sayı yan yana.</li>
+  </ol>
+
+  <h3>5. Panoptik kalite (PQ) ve eşleşmenin tekliği</h3>
+  <p>Kaynak: Panoptic Segmentation §4 (1801.00868). Panoptik çıktı \(f:\Omega\to\mathcal L\times\mathbb N\) bir haritadır; her piksel tek \((\ell,z)\) çifti alır ya da void'dir. Segment, aynı \((\ell,z)\) çiftli piksellerin kümesidir. Segmentler ayrıktır (§3: örtüşme yoktur; tahmin de bunu sağlamak zorundadır).</p>
+  <ol class="adim">
+    <li><strong>Eşleşme kuralı.</strong> Aynı sınıftan tahmin segmenti \(p\) ve gerçek segment \(g\) yalnız \(\mathrm{IoU}(p,g)>0{,}5\) ise eşleşebilir (kesin büyüktür).</li>
+    <li><strong>Teorem 1 (teklik).</strong> Bir \(g\)'nin \(\mathrm{IoU}>0{,}5\) ile eşleşen en çok bir tahmin segmenti vardır; tersi de doğrudur.</li>
+    <li><strong>İspat (\(g\) sabit, \(p_1\cap p_2=\emptyset\)).</strong> \(|p_i\cup g|\ge|g|\) olduğundan \(\mathrm{IoU}(p_i,g)=\dfrac{|p_i\cap g|}{|p_i\cup g|}\le\dfrac{|p_i\cap g|}{|g|}\), \(i=1,2\).</li>
+    <li><strong>Toplama.</strong> İki eşitsizliği topla: \(\mathrm{IoU}(p_1,g)+\mathrm{IoU}(p_2,g)\le\dfrac{|p_1\cap g|+|p_2\cap g|}{|g|}\). \(p_1\) ve \(p_2\) ayrık olduğundan \(p_1\cap g\) ve \(p_2\cap g\) de ayrıktır ve ikisi \(g\)'nin alt kümesidir: \(|p_1\cap g|+|p_2\cap g|\le|g|\). Sağ taraf \(\le1\).</li>
+    <li><strong>Sonuç.</strong> İkisi birden \(>0{,}5\) olsaydı toplam \(>1\) olurdu. Çelişki. Roller değişince (\(p\) sabit, ayrık \(g_1,g_2\)) aynı ispat tersini verir. \(\square\)</li>
+    <li><strong>Sıkılık.</strong> Eşitlik \(p_1\cup p_2=g\) ve \(p_i\subseteq g\) iken olur: \(|g|=10\), \(|p_1|=|p_2|=5\) için \(\mathrm{IoU}=0{,}5\) ve \(0{,}5\), toplam \(1\). Eşik \(\ge\) olsaydı ikisi birden eşleşirdi; bu yüzden kesin büyüktür.</li>
+    <li><strong>Neden örtüşme gerekli.</strong> Ayrıklık varsayımı olmadan teorem yanlış: \(p_2=p_1=g\) iki tahminin ikisi de \(\mathrm{IoU}=1\) alır. Örnek bölütleme çıktısı (örtüşebilir) bu yüzden eşleşme sorusu için Macar algoritması ister (Ders 0018); panoptik çıktı ister istemez ayrık olduğundan basit eşiğe düşer.</li>
+    <li><strong>Sınıf başına üç küme.</strong> Eşleşme tek olduğundan her sınıf için \(\mathrm{TP}\) (eşleşen çiftler), \(\mathrm{FP}\) (eşleşmeyen tahmin), \(\mathrm{FN}\) (eşleşmeyen gerçek) kümeleri belirlidir.</li>
+    <li><strong>Tanım.</strong> \(\mathrm{PQ}_c=\dfrac{\sum_{(p,g)\in\mathrm{TP}}\mathrm{IoU}(p,g)}{|\mathrm{TP}|+\tfrac12|\mathrm{FP}|+\tfrac12|\mathrm{FN}|}\) (Eş. 1). Pay eşleşen çiftlerin IoU toplamı; paydadaki \(\tfrac12\) eşleşmeyen segmentleri cezalandırır. Her segment alanından bağımsız eşit ağırlıkta.</li>
+    <li><strong>SQ × RQ.</strong> Pay ve paydayı \(|\mathrm{TP}|\) ile çarp ve böl: \(\mathrm{PQ}_c=\underbrace{\dfrac{\sum\mathrm{IoU}}{|\mathrm{TP}|}}_{\mathrm{SQ}}\times\underbrace{\dfrac{|\mathrm{TP}|}{|\mathrm{TP}|+\tfrac12|\mathrm{FP}|+\tfrac12|\mathrm{FN}|}}_{\mathrm{RQ}}\) (Eş. 2). SQ eşleşenlerin ortalama IoU'su; RQ \(F_1\) skorudur: \(F_1=\dfrac{2\,\mathrm{TP}}{2\,\mathrm{TP}+\mathrm{FP}+\mathrm{FN}}\) paydasını ikiye böl, aynı ifade çıkar.</li>
+    <li><strong>Ortalama.</strong> PQ, sınıflar üzerinde ortalanır (sınıf dengesizliğine duyarsız). Dikkat: \(\overline{\mathrm{PQ}}\neq\overline{\mathrm{SQ}}\cdot\overline{\mathrm{RQ}}\); çarpım sınıf başına tutar, ortalama başına tutmaz. Makale de SQ ve RQ'nun bağımsız olmadığını söyler (SQ yalnız eşleşenlerde ölçülür).</li>
+    <li><strong>Şeyler ve dokular.</strong> Aynı formül, sınıf alt kümelerinde ayrı ortalanır: \(\mathrm{PQ}^{Th}\) ve \(\mathrm{PQ}^{St}\). Dokuda sınıf başına tek segment vardır: ya eşleşir (IoU \(>0{,}5\)), ya hem FP hem FN olur, ya da sınıf tahminde hiç yoksa yalnız FN olur. RQ dokuda "bu sınıfı doğru yerde buldun mu" sorusuna ikili cevaptır.</li>
+    <li><strong>Void.</strong> Gerçekte void olan pikseller (belirsiz ya da sınıf dışı) değerlendirilmez: (1) eşleşirken tahmin segmentinden void pikselleri çıkarılır: \(\mathrm{IoU}=\dfrac{|p\cap g|}{|p|+|g|-|p\cap g|-|p\cap \mathrm{void}|}\); (2) eşleşmeyen ve piksellerinin yarıdan fazlası void olan tahmin segmenti FP sayılmaz. Grup etiketi (COCO'da kalabalık, <code>iscrowd</code>) benzer işler: eşleşmede grup bölgesi kullanılmaz; eşleşmeyen ve pikselleri aynı sınıfın grubunda yarıdan fazla düşen tahmin FP sayılmaz (makale §4.2). Bu derste kalabalık bölge void alınır.</li>
+    <li><strong>AP yerine PQ.</strong> AP güven skoru ister; anlamsal ve panoptik çıktıda skor yoktur. PQ skor istemez, sınıfları aynı ölçüyle toplar (makale §4.3).</li>
+  </ol>
+
+  <h3>6. Panoptik birleştirme: örtüşme çözümü</h3>
+  <p>Girdi: örnek tahminleri \((c_i,s_i,M_i)\), \(i=1..n\) (sınıf, skor, maske) ve doku haritası \(S:\Omega\to\{\text{doku sınıfları}\}\cup\{0\}\). Çıktı: örtüşmesiz panoptik harita. Kural makaledeki değil mühendislik seçimidir; makale yalnız çıktının ayrık olmasını şart koşar (§3). Kuralın her parçası PQ'yu değiştirdiği için kodda ölçeriz.</p>
+  <ol class="adim">
+    <li><strong>Skor eşiği.</strong> \(s_i<\tau_s\) olanları at (yanlış pozitif segmentleri azaltır, RQ'yu etkiler).</li>
+    <li><strong>Sıra.</strong> Kalanları skora göre azalan sırala. Yüksek skorlu örnek önce boyanır: örtüşen pikseli o alır.</li>
+    <li><strong>Boyama.</strong> Boyalı küme \(C\leftarrow\emptyset\). Sırayla her \(i\) için \(M_i'=M_i\setminus C\) ve \(\rho_i=|M_i'|/|M_i|\).</li>
+    <li><strong>Kalan eşiği.</strong> \(\rho_i<\tau_\rho\) ise örneği at: büyük kısmı başka bir örneğe aittir (yinelenen tespit). Aksi halde \(M_i'\)'yi \(i\) etiketiyle boya, \(C\leftarrow C\cup M_i'\).</li>
+    <li><strong>Dokular.</strong> \(\Omega\setminus C\) üzerinde \(S\) değerini yaz. Her doku sınıfı tek segment olur (parçalansa da).</li>
+    <li><strong>Sonuç.</strong> Her piksel en çok bir segmente aittir (ayrık), yani Teorem 1 çıktıya uygulanabilir.</li>
+  </ol>
+
+  <h3>7. Videoda örnek maskelerinin izlenmesi (önizleme)</h3>
+  <p>Aynı fikir kareler arasında: \(t\) ve \(t+1\) karelerindeki maskelerin IoU matrisini kur ve eşle. Kare içinde panoptik harita ayrıktır, kareler arasında segmentler hareket ettiği için IoU düşer; sıkı eşik (\(>0{,}5\)) teklik verir ama maskeler örtüşünce teorem artık geçerli değildir. Güvenilir izleme için hareket modeli ve Macar eşleme gerekir (Ders 0028-0029); bellekli maske yayılımı Ders 0027'dedir (SAM 2). Kodun 7. bölümü yalnız IoU eşlemesinin ne kadar yeterli olduğunu ölçer.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Her sayı kâğıtta bulunur; kod aynı sayıları üretir (Bölüm 1, 2, 3 ve 5 çıktıları).</p>
+
+  <p><strong>Örnek 1: RLE ve maske IoU'su.</strong> \(4\times4\) maske \(A\) (1: nesne):</p>
+<pre>0 1 1 0
+0 1 1 0
+0 0 0 0
+1 0 0 1</pre>
+  <ol class="adim">
+    <li><strong>Sütun öncelikli akış.</strong> Sütunlar yukarıdan aşağı okunur: sütun 0 = \((0,0,0,1)\), sütun 1 = \((1,1,0,0)\), sütun 2 = \((1,1,0,0)\), sütun 3 = \((0,0,0,1)\). Akış: \(0,0,0,1,\ 1,1,0,0,\ 1,1,0,0,\ 0,0,0,1\).</li>
+    <li><strong>Koşular.</strong> 3 sıfır, 3 bir (sütun 0'ın sonu + sütun 1'in başı), 2 sıfır, 2 bir, 5 sıfır (sütun 2'nin sonu + sütun 3'ün başı: \(2+3\)), 1 bir. \(A=[3,3,2,2,5,1]\); toplam \(16\). Alan: tek indisliler \(3+2+1=6\).</li>
+    <li><strong>İkinci maske.</strong> \(B=[4,4,8]\): akışta 4 sıfır, sonra 4 bir, sonra 8 sıfır. \(|B|=4\).</li>
+    <li><strong>Bir aralıkları.</strong> \(A\): \([3,6),\ [8,10),\ [15,16)\). \(B\): \([4,8)\).</li>
+    <li><strong>Kesişim.</strong> \([3,6)\cap[4,8)=[4,6)\): 2 piksel. \([8,10)\) ve \([15,16)\) \(B\)'nin sağında kalır. \(|A\cap B|=2\).</li>
+    <li><strong>IoU.</strong> \(2/(6+4-2)=2/8=0{,}25\). \(B\) kalabalık gerçek maske olsaydı (payda tespitin alanı): \(2/6=0{,}3333\).</li>
+  </ol>
+
+  <p><strong>Örnek 2: maske kaybı, \(K=2\), \(m=2\).</strong> Gerçek sınıf \(k=1\). Hedef \(y=(1,0,1,1)\) (satır öncelikli). Sınıf 1 logitleri \(a_1=(1;\,-2;\,0{,}5;\,-0{,}5)\), sınıf 0 logitleri \(a_0=(0{,}5;\,-1;\,2;\,0)\).</p>
+  <ol class="adim">
+    <li><strong>Sigmoid.</strong> \(\sigma(a_1)=(0{,}731059;\ 0{,}119203;\ 0{,}622459;\ 0{,}377541)\).</li>
+    <li><strong>Piksel kayıpları.</strong> \(y=1\): \(-\ln\sigma\); \(y=0\): \(-\ln(1-\sigma)\): \((0{,}313262;\ 0{,}126928;\ 0{,}474077;\ 0{,}974077)\).</li>
+    <li><strong>Ortalama.</strong> \(L_{mask}=(0{,}313262+0{,}126928+0{,}474077+0{,}974077)/4=1{,}888344/4=0{,}472086\).</li>
+    <li><strong>Gradyan, sınıf 1 kanalı.</strong> \((\sigma-y)/m^2\), \(m^2=4\): \((-0{,}067235;\ 0{,}029801;\ -0{,}094385;\ -0{,}155615)\).</li>
+    <li><strong>Gradyan, sınıf 0 kanalı.</strong> Hepsi \(0\): \(a_0\) kayba girmez.</li>
+    <li><strong>Softmax ile aynı mantık.</strong> Piksel başına iki sınıf, hedef sınıf \(1\) (nesne pikseli) ya da \(0\): \(p_1=(0{,}622459;\ 0{,}268941;\ 0{,}182426;\ 0{,}377541)\) (sınıf 0'ın logiti büyük olan 3. pikselde \(p_1\) küçük). Kayıp ortalaması \(0{,}865707\). Sınıf 0 kanalının gradyanı \(p_0-\mathbb 1[t=0]\) bölü 4 \(=(0{,}094385;\ -0{,}067235;\ 0{,}204394;\ 0{,}155615)\): sıfır değil. Sınıf 0'ın logiti, sınıf 1'in kaybını etkiliyor: yarışma.</li>
+  </ol>
+
+  <p><strong>Örnek 3: 1B yapıştırma.</strong> \(m=4\), \(p=(0{,}2;\,0{,}9;\,0{,}8;\,0{,}1)\); kutu \(x_0=0\), \(x_1=8\), \(w=8\). Çıkış pikseli \(x=0..7\). Sıfır dolgulu dizi \((0;\,0{,}2;\,0{,}9;\,0{,}8;\,0{,}1;\,0)\).</p>
+  <ol class="adim">
+    <li><strong>Sürekli indis.</strong> \(u=\dfrac{x+0{,}5}{8}\cdot4-0{,}5=\dfrac{x}{2}-0{,}25\).</li>
+    <li><strong>\(x=0\).</strong> \(u=-0{,}25\): \(p[-1]=0\) (dolgu) ve \(p[0]=0{,}2\) arası, \(f=0{,}75\): \(0{,}25\cdot0+0{,}75\cdot0{,}2=0{,}15\).</li>
+    <li><strong>\(x=1\).</strong> \(u=0{,}25\): \(0{,}75\cdot0{,}2+0{,}25\cdot0{,}9=0{,}375\).</li>
+    <li><strong>\(x=2\).</strong> \(u=0{,}75\): \(0{,}25\cdot0{,}2+0{,}75\cdot0{,}9=0{,}725\).</li>
+    <li><strong>\(x=3\).</strong> \(u=1{,}25\): \(0{,}75\cdot0{,}9+0{,}25\cdot0{,}8=0{,}875\).</li>
+    <li><strong>\(x=4\).</strong> \(u=1{,}75\): \(0{,}25\cdot0{,}9+0{,}75\cdot0{,}8=0{,}825\).</li>
+    <li><strong>\(x=5\).</strong> \(u=2{,}25\): \(0{,}75\cdot0{,}8+0{,}25\cdot0{,}1=0{,}625\).</li>
+    <li><strong>\(x=6\).</strong> \(u=2{,}75\): \(0{,}25\cdot0{,}8+0{,}75\cdot0{,}1=0{,}275\).</li>
+    <li><strong>\(x=7\).</strong> \(u=3{,}25\): \(0{,}75\cdot0{,}1+0{,}25\cdot0=0{,}075\).</li>
+    <li><strong>Eşik \(0{,}5\).</strong> \((0,0,1,1,1,1,0,0)\): 4 hücrelik maske 8 pikselde 4 pikselik bir çubuk olur; sınır alt piksel konumuna göre yumuşar.</li>
+  </ol>
+
+  <p><strong>Örnek 4: nicemleme.</strong> Kutu \(x\in[37{,}3;\ 101{,}3]\), \(w=64\), \(s=16\).</p>
+  <ol class="adim">
+    <li><strong>Yuvarlama.</strong> \(37{,}3/16=2{,}331\to2\); \(101{,}3/16=6{,}331\to6\).</li>
+    <li><strong>Geri dönüşüm.</strong> \(2\cdot16=32\), \(6\cdot16=96\). İki kenar da \(5{,}3\) piksel sola kaymıştır (kutu bütün olarak kayar): \(\delta=5{,}3\). Genişlik \(64\) kalır.</li>
+    <li><strong>IoU üst sınırı (bir boyut).</strong> \((64-5{,}3)/(64+5{,}3)=58{,}7/69{,}3=0{,}847\). En kötü \(\delta=8\): \(56/72=0{,}778\).</li>
+  </ol>
+
+  <p><strong>Örnek 5: PQ, 60 piksellik şerit (Şekil 2).</strong> Sınıf A (şey): GT \(g_1=[0,10)\), \(g_2=[12,18)\), \(g_3=[20,24)\). Tahmin \(p_1=[2,12)\), \(p_2=[14,20)\), \(p_3=[20,23)\), \(p_4=[30,35)\). Sınıf B (doku "zemin"): kalan pikseller. Her piksel bir segmentte; void yok.</p>
+  <ol class="adim">
+    <li><strong>\(g_1\)-\(p_1\).</strong> Kesişim \([2,10)\): 8. Birleşim \(10+10-8=12\). IoU \(=8/12=0{,}6667>0{,}5\): eşleşir.</li>
+    <li><strong>\(g_2\)-\(p_2\).</strong> Kesişim \([14,18)\): 4. Birleşim \(6+6-4=8\). IoU \(=0{,}5\): kesin büyük değil, eşleşmez. \(g_2\) FN, \(p_2\) FP.</li>
+    <li><strong>\(g_3\)-\(p_3\).</strong> Kesişim \([20,23)\): 3. Birleşim 4. IoU \(=0{,}75\): eşleşir.</li>
+    <li><strong>\(p_4\).</strong> Hiçbir A segmentiyle kesişmez: FP.</li>
+    <li><strong>Sınıf A.</strong> \(\mathrm{TP}=2\), \(\mathrm{FP}=2\), \(\mathrm{FN}=1\), IoU toplamı \(0{,}6667+0{,}75=1{,}4167\). \(\mathrm{PQ}=1{,}4167/(2+1+0{,}5)=0{,}4048\). \(\mathrm{SQ}=1{,}4167/2=0{,}7083\), \(\mathrm{RQ}=2/3{,}5=0{,}5714\); \(0{,}7083\cdot0{,}5714=0{,}4048\).</li>
+    <li><strong>Sınıf B (zemin).</strong> GT zemin \(60-20=40\) piksel. Tahmin zemin \(60-24=36\). Zeminler ortak piksel sayısı \(=60-|G\cup P|\), \(G\cup P\): \(|G|=20\), \(|P|=24\), \(|G\cap P|=8+4+3=15\), birleşim \(29\). Ortak zemin \(60-29=31\). Zemin birleşimi \(60-15=45\). IoU \(=31/45=0{,}6889>0{,}5\): eşleşir. PQ\(_B\) = SQ\(_B\) = \(0{,}6889\), RQ\(_B=1\).</li>
+    <li><strong>Sınıf ortalaması.</strong> \(\mathrm{PQ}=(0{,}4048+0{,}6889)/2=0{,}5468\). \(\mathrm{SQ}=(0{,}7083+0{,}6889)/2=0{,}6986\), \(\mathrm{RQ}=(0{,}5714+1)/2=0{,}7857\). Ortalamaların çarpımı \(0{,}6986\cdot0{,}7857=0{,}5489\neq0{,}5468\).</li>
+    <li><strong>Şeyler / dokular.</strong> \(\mathrm{PQ}^{Th}=0{,}4048\) (yalnız A), \(\mathrm{PQ}^{St}=0{,}6889\) (yalnız B).</li>
+  </ol>
+
+  <p><strong>Örnek 6: örtüşme çözümü.</strong> A: skor \(0{,}9\), 100 piksel. B: skor \(0{,}8\), 100 piksel, 70 pikseli A ile ortak. \(\tau_\rho=0{,}5\).</p>
+  <ol class="adim">
+    <li>A önce boyanır: 100 piksel; \(C=A\).</li>
+    <li>B: \(M_B'=M_B\setminus C\) = 30 piksel; \(\rho_B=30/100=0{,}3<0{,}5\): B atılır. B'nin 30 özgün pikseli, doku haritası \(S\)'ye bırakılır.</li>
+    <li>\(\tau_\rho=0{,}2\) olsaydı B 30 piksellik bir segment olarak kalırdı. Büyük olasılıkla IoU \(\le0{,}3\), yani FP: segment sayısı artar, RQ düşer. Sıra artan skor olsaydı B önce boyanır (100 piksel), A'dan 30 piksel kalır ve A atılır: yüksek skorlu tespit kaybolur.</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-5/kod/0025_ornek_panoptik.py</code>. GPU için zorunlu sarmalayıcıyla çalıştır: <code>asama-5/.venv-gpu/Scripts/python.exe araclar/gpu_calistir.py asama-5/.venv-gpu/Scripts/python.exe -X utf8 asama-5/kod/0025_ornek_panoptik.py</code>. Süre yaklaşık iki dakika (kilit beklemesi hariç); tepe GPU belleği \(1{,}84\) GB; tohum sabit. Ders 0014'ün değerlendiricisi (<code>0014_tespit_degerlendirme.py</code>) <code>importlib</code> ile içe aktarılır, yeniden yazılmaz.</p>
+  <p><strong>Bu makinede çalıştırılanlar ve eşdeğerler.</strong> <code>pycocotools</code> kurulu; <code>panopticapi</code> pip'te yoktu, GitHub'dan (cocodataset/panopticapi) aynı ortama kuruldu ve <code>pq_compute_single_core</code> ile çağrıldı. Mask R-CNN ağırlığı <code>maskrcnn_resnet50_fpn</code> <code>COCO_V1</code> (torchvision) indirildi. Resmî COCO panoptik gerçek verisi (<code>panoptic_val2017</code>) bu makinede yok. Bu yüzden iki panoptik ortam kullanıldı: (a) kodda üretilen sentetik sahneler (gökyüzü, çim, yol dokuları; kişi ve araba şeyleri); (b) COCO val2017 ilk 300 görüntü: gerçek panoptik, örnek maskelerinden (alanı büyük olan altta, küçük olan üstte boyanır; kalabalık bölge void) ve tek "arka plan" dokusundan türetilir. İkincisi resmî COCO panoptik değildir; PQ sayıları resmî sayılarla kıyaslanamaz, yalnız kendi PQ'muzu panopticapi ile karşılaştırmak içindir.</p>
+  <p><strong>Ana işlevler.</strong></p>
+  <ul>
+    <li><code>rle_kodla</code>, <code>rle_coz</code>, <code>kesisim_rle</code>, <code>maske_iou_rle</code>: Bölüm 1; RLE üzerinde çözmeden kesişim.</li>
+    <li><code>yapistir</code>: Bölüm 3, adım 5-6; \(28\times28\) maskeyi kutuya sıfır dolgulu çift doğrusal yapıştırır.</li>
+    <li>Maske AP'si: <code>M14.coco_bbox_iou</code> geçici olarak maske IoU'suyla değiştirilir; kutu yerine RLE dizinini taşıyan bir "kutu" vektörü verilir (<code>[dizin, 0, alan, 1]</code>). Ders 0014'ün geri kalan değerlendirme kodu aynen çalışır.</li>
+    <li><code>pq_istat</code>, <code>pq_ozet</code>: Bölüm 5; eşleşme, void kuralı, SQ, RQ, PQ. <code>birlestir</code>: Bölüm 6.</li>
+    <li><code>panopticapi_pq</code>: aynı girdiyi PNG (kimlik RGB'ye kodlanır) ve JSON olarak yazar, panopticapi ile hesaplar.</li>
+    <li><code>sahne</code>, <code>sahne_tahmin</code>: sentetik panoptik gerçek ve bozulmuş tahmin (kaymış sınır, yanlış doku dikdörtgeni, kaçırılan nesne, yanlış sınıf, yinelenen tespit, yalancı pozitif).</li>
+  </ul>
+
+  <p><strong>RLE ve maske IoU'su</strong></p>
+<pre><code>def rle_kodla(m):
+    """İkili maske (H,W) -&gt; COCO RLE sayıları: sütun-öncelikli (Fortran) akış, 0 ile başlayan koşular."""
+    v = np.asarray(m, bool).ravel(order="F")
+    if v.size == 0:
+        return [0]
+    sinir = np.flatnonzero(v[1:] != v[:-1]) + 1
+    kes = np.concatenate([[0], sinir, [v.size]])
+    sayilar = np.diff(kes).tolist()
+    return sayilar if not v[0] else [0] + sayilar
+
+def rle_coz(sayilar, h, w):
+    v = np.zeros(h * w, bool)
+    poz, deger = 0, False
+    for c in sayilar:
+        if deger:
+            v[poz:poz + c] = True
+        poz += c
+        deger = not deger
+    return v.reshape((h, w), order="F")
+
+def birler(sayilar):
+    poz, aralik = 0, []
+    for i, c in enumerate(sayilar):
+        if i % 2 == 1 and c &gt; 0:
+            aralik.append((poz, poz + c))
+        poz += c
+    return aralik
+
+def kesisim_rle(a, b):
+    """İki RLE'nin kesişim alanı: bire-bir koşu aralıklarının iki işaretçili taranması (çözmeden)."""
+    A, B = birler(a), birler(b)
+    i = j = t = 0
+    while i &lt; len(A) and j &lt; len(B):
+        lo, hi = max(A[i][0], B[j][0]), min(A[i][1], B[j][1])
+        if hi &gt; lo:
+            t += hi - lo
+        if A[i][1] &lt; B[j][1]:
+            i += 1
+        else:
+            j += 1
+    return t
+
+def maske_iou_rle(a, b, kalabalik=False):
+    k = kesisim_rle(a, b)
+    aa, ab = alan_rle(a), alan_rle(b)
+    u = aa if kalabalik else aa + ab - k      # pycocotools: kalabalık GT'de payda tespitin alanı
+    return k / u if u &gt; 0 else 0.0</code></pre>
+
+  <p><strong>Yapıştırma</strong></p>
+<pre><code>def yapistir(p, kutu, H, W):
+    """p (m,m) olasılık maskesi, kutu (x0,y0,x1,y1) sürekli. (H,W) olasılık haritası.
+    Çıkış piksel merkezi (x+0.5) kutuya oranlanır: u = (x+0.5-x0)/(x1-x0)*m - 0.5; çift doğrusal; kutu dışı 0.
+    Maske 1 piksel sıfır dolguyla genişletilir (torchvision ile aynı fikir)."""
+    m = p.shape[0]
+    x0, y0, x1, y1 = [float(v) for v in kutu]
+    pp = np.zeros((m + 2, m + 2), np.float64)
+    pp[1:-1, 1:-1] = p
+    cik = np.zeros((H, W), np.float64)
+    xa, xb = max(int(np.floor(x0)), 0), min(int(np.ceil(x1)), W)
+    ya, yb = max(int(np.floor(y0)), 0), min(int(np.ceil(y1)), H)
+    if xb &lt;= xa or yb &lt;= ya:
+        return cik
+    xs = np.arange(xa, xb) + 0.5
+    ys = np.arange(ya, yb) + 0.5
+    ux = (xs - x0) / (x1 - x0) * m - 0.5 + 1       # dolgulu dizide konum
+    uy = (ys - y0) / (y1 - y0) * m - 0.5 + 1
+    icx = (xs &gt;= x0) &amp; (xs &lt;= x1)
+    icy = (ys &gt;= y0) &amp; (ys &lt;= y1)
+    ix0 = np.clip(np.floor(ux).astype(int), 0, m)
+    iy0 = np.clip(np.floor(uy).astype(int), 0, m)
+    fx = np.clip(ux - ix0, 0, 1)
+    fy = np.clip(uy - iy0, 0, 1)
+    v = (pp[np.ix_(iy0, ix0)] * np.outer(1 - fy, 1 - fx) + pp[np.ix_(iy0, ix0 + 1)] * np.outer(1 - fy, fx)
+         + pp[np.ix_(iy0 + 1, ix0)] * np.outer(fy, 1 - fx) + pp[np.ix_(iy0 + 1, ix0 + 1)] * np.outer(fy, fx))
+    v = v * np.outer(icy, icx)
+    cik[ya:yb, xa:xb] = v
+    return cik</code></pre>
+
+  <p><strong>Maske AP'si: Ders 0014 değerlendiricisinin IoU çekirdeğini değiştirmek</strong></p>
+<pre><code>def maske_iou(d, g, kal):
+    cik = np.zeros((len(d), len(g)))
+    di = d[:, 0].astype(int)
+    gi = g[:, 0].astype(int)
+    for p, a in enumerate(di):
+        for q, b in enumerate(gi):
+            k = kesisim_rle(DT_RLE[a], GT_RLE[b])
+            u = DT_ALAN[a] if kal[q] else DT_ALAN[a] + GT_ALAN[b] - k
+            cik[p, q] = k / u if u &gt; 0 else 0.0
+    return cik
+
+orijinal = M14.coco_bbox_iou
+t0 = time.time()
+M14.coco_bbox_iou = maske_iou
+try:
+    ap_m = M14.coco_degerlendir(gt_m, dets_m, img_ids=IMG)["stats"]
+finally:
+    M14.coco_bbox_iou = orijinal</code></pre>
+
+  <p><strong>Panoptik kalite</strong></p>
+<pre><code>def pq_istat(gt, gt_kat, pr, pr_kat, st):
+    """gt, pr: (H,W) segment kimliği haritaları; 0 = boş (GT'de void). gt_kat, pr_kat: {kimlik: sınıf}.
+    st: {sınıf: [iou_toplam, TP, FP, FN]} biriktirilir. Eşleşme: aynı sınıf ve IoU &gt; 0,5.
+    IoU paydası: |p| + |g| - |p ∩ g| - |p ∩ void| (makale §4.2 void kuralı)."""
+    G, P = gt.astype(np.int64), pr.astype(np.int64)
+    nP = int(P.max()) + 1
+    u, c = np.unique(G * nP + P, return_counts=True)
+    ort = {(int(a // nP), int(a % nP)): int(n) for a, n in zip(u, c)}
+    ga, pa = defaultdict(int), defaultdict(int)
+    for (g, p), n in ort.items():
+        ga[g] += n
+        pa[p] += n
+    gm, pm = set(), set()
+    for (g, p), n in ort.items():
+        if g == 0 or p == 0 or gt_kat[g] != pr_kat[p]:
+            continue
+        iou = n / (pa[p] + ga[g] - n - ort.get((0, p), 0))
+        if iou &gt; 0.5:
+            assert g not in gm and p not in pm, "teklik bozuldu"
+            gm.add(g)
+            pm.add(p)
+            s = st.setdefault(gt_kat[g], [0.0, 0, 0, 0])
+            s[0] += iou
+            s[1] += 1
+    for g, k in gt_kat.items():
+        if g not in gm and ga[g] &gt; 0:
+            st.setdefault(k, [0.0, 0, 0, 0])[3] += 1
+    for p, k in pr_kat.items():
+        if p not in pm and pa[p] &gt; 0:
+            if ort.get((0, p), 0) / pa[p] &gt; 0.5:       # çoğu void üstünde: yok say
+                continue
+            st.setdefault(k, [0.0, 0, 0, 0])[2] += 1
+
+def pq_ozet(st, kat_sema, filtre=None):
+    """kat_sema: {sınıf: isthing}. filtre: None (hepsi), 1 (şeyler), 0 (dokular). Döner (PQ, SQ, RQ, n)."""
+    pq = sq = rq = 0.0
+    n = 0
+    for k, th in kat_sema.items():
+        if filtre is not None and th != filtre:
+            continue
+        iou, tp, fp, fn = st.get(k, [0.0, 0, 0, 0])
+        if tp + fp + fn == 0:
+            continue
+        n += 1
+        d = tp + 0.5 * fp + 0.5 * fn
+        pq += iou / d
+        sq += iou / tp if tp else 0.0
+        rq += tp / d
+    return (pq / n, sq / n, rq / n, n) if n else (0.0, 0.0, 0.0, 0)</code></pre>
+
+  <p><strong>Birleştirme (örtüşme çözümü)</strong></p>
+<pre><code>def birlestir(inst, stuff_harita, H, W, skor_esik=0.5, kalan_esik=0.5, sira="skor"):
+    """Panoptik birleştirme. inst: [{'kat','skor','maske'(bool HxW)}]; stuff_harita: (H,W) doku sınıfı (0 = yok).
+    Örnekler skora göre azalan (ya da sira='skor_artan' / 'alan') boyanır; önceden boyanan pikseller korunur;
+    kalan alan / özgün alan &lt; kalan_esik ise örnek atılır. Boşta kalanlara doku sınıfı yazılır."""
+    pan = np.zeros((H, W), np.int32)
+    kat = {}
+    adaylar = [d for d in inst if d["skor"] &gt;= skor_esik]
+    if sira == "skor":
+        adaylar.sort(key=lambda d: -d["skor"])
+    elif sira == "skor_artan":
+        adaylar.sort(key=lambda d: d["skor"])
+    elif sira == "alan":
+        adaylar.sort(key=lambda d: -int(d["maske"].sum()))
+    nid = 1
+    for d in adaylar:
+        ozgun = int(d["maske"].sum())
+        if ozgun == 0:
+            continue
+        yeni = d["maske"] &amp; (pan == 0)
+        if yeni.sum() / ozgun &lt; kalan_esik or yeni.sum() == 0:
+            continue
+        pan[yeni] = nid
+        kat[nid] = d["kat"]
+        nid += 1
+    for s in np.unique(stuff_harita):
+        if s == 0:
+            continue
+        yer = (stuff_harita == s) &amp; (pan == 0)
+        if yer.any():
+            pan[yer] = 500 + int(s)
+            kat[500 + int(s)] = int(s)
+    return pan, kat</code></pre>
+
+  <p><strong>Gerçek çıktı</strong> (<code>asama-5/kod/cikti/0025_cikti.txt</code>, olduğu gibi)</p>
+<pre class="cikti"><code>görüntü 300, açıklama 2168, kalabalık 23
+
+=== 1. RLE: elle örnek, pycocotools ile karşılaştırma, RLE üzerinde maske IoU'su ===
+4x4 maske (satır satır):
+[[0 1 1 0]
+ [0 1 1 0]
+ [0 0 0 0]
+ [1 0 0 1]]
+sütun-öncelikli akış : [0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1]
+RLE sayıları (0 ile başlar): [3, 3, 2, 2, 5, 1]  toplam 16  alan 6
+çözüm == özgün: True
+A birler aralıkları: [(3, 6), (8, 10), (15, 16)]  B sayıları [4, 4, 8]  B birler aralıkları: [(4, 8)]
+kesişim 2, |A|=6, |B|=4, IoU 0.2500; kalabalık B için (payda |A|) 0.3333; pycocotools IoU 0.2500
+pycocotools sıkıştırılmış sayılar: b'332O3O'  bizimki (frPyObjects): b'332O3O'
+300 rastgele maske: sıkıştırılmış RLE bayt bayt aynı ve çözüm doğru: 300/300
+400 gerçek COCO maskesi: döngü doğru 400/400; ortalama koşu sayısı 260.7; ham 274281 piksel/maske, RLE 260.7 tamsayı/maske
+RLE kesişim IoU, 10300 çift (116 kalabalık-GT çifti): pycocotools farkı en çok 0.00e+00
+
+=== 2. Maske kaybı: sınıf başına sigmoid + ikili çapraz entropi ===
+sınıf 1 logit  : [1.0, -2.0, 0.5, -0.5]
+sigmoid        : [0.731059, 0.119203, 0.622459, 0.377541]
+hedef          : [1.0, 0.0, 1.0, 1.0]
+piksel kaybı   : [0.313262, 0.126928, 0.474077, 0.974077]
+L_mask = ortalama = 0.472086  (PyTorch BCE-logits: 0.472086)
+gradyan sınıf 0 kanalı: [0.0, 0.0, 0.0, 0.0]   sınıf 1 kanalı: [-0.067235, 0.029801, -0.094385, -0.155615]
+gradyan = (sigmoid - hedef)/4 : [-0.067235, 0.029801, -0.094385, -0.155615]
+softmax kaybı (piksel başına 2 sınıf, ortalama) 0.865707
+softmax (sınıf yarışması) olasılığı sınıf 0, piksel başına: [0.377541, 0.731059, 0.817574, 0.622459]
+softmax kaybında sınıf 0 kanalı gradyanı (sıfır değil): [0.094385, -0.067235, 0.204394, 0.155615]
+torchvision maskrcnn_loss 0.81058204  kendi (seçili kanal BCE) 0.81058204  fark 0.00e+00
+seçili kanal gradyan toplamı 0.4860, diğer 90 kanalın toplamı 0.0
+hedef değerleri: en küçük 0.000, en büyük 1.000 (torchvision hedefi eşiklemez; roi_align çıktısı sürekli)
+
+=== 3. Yapıştırma ve RoIAlign / nicemleme ===
+1B elle örnek: m=4 satır olasılığı [0.2, 0.9, 0.8, 0.1]  kutu x0=0, x1=8
+  x=0: u=-0.25  i0=-1  f=0.75  -&gt; 0.1500
+  x=1: u=+0.25  i0=+0  f=0.25  -&gt; 0.3750
+  x=2: u=+0.75  i0=+0  f=0.75  -&gt; 0.7250
+  x=3: u=+1.25  i0=+1  f=0.25  -&gt; 0.8750
+  x=4: u=+1.75  i0=+1  f=0.75  -&gt; 0.8250
+  x=5: u=+2.25  i0=+2  f=0.25  -&gt; 0.6250
+  x=6: u=+2.75  i0=+2  f=0.75  -&gt; 0.2750
+  x=7: u=+3.25  i0=+3  f=0.25  -&gt; 0.0750
+eşik 0.5 sonrası: [0, 0, 1, 1, 1, 1, 0, 0]
+kod (2B, satır 3): [0.15, 0.375, 0.725, 0.875, 0.825, 0.625, 0.275, 0.075]
+nicemleme formülü: kayma d için IoU = (w-d)/(w+d); w=64
+  d=5.3: IoU 0.8470
+  d=8.0: IoU 0.7778
+  kutu [37.3, 101.3], adım 16: [37.3/16]=2 -&gt; 32; [101.3/16]=6 -&gt; 96
+adım 16: 600 gerçek maske (kutu en az 16x16), RoI maskesi 28x28, eşik 0.5
+  RoIAlign                       ort IoU 0.7265  küçük(&lt;32²) 0.3327 (n=146)  orta 0.7860 (n=271)  büyük 0.9524 (n=183)
+  Nicemli RoI + çift doğrusal    ort IoU 0.6767  küçük(&lt;32²) 0.3311 (n=146)  orta 0.7068 (n=271)  büyük 0.9078 (n=183)
+  RoIPool (maks)                 ort IoU 0.5170  küçük(&lt;32²) 0.2053 (n=146)  orta 0.4943 (n=271)  büyük 0.7993 (n=183)
+adım 32: 600 gerçek maske (kutu en az 16x16), RoI maskesi 28x28, eşik 0.5
+  RoIAlign                       ort IoU 0.4781  küçük(&lt;32²) 0.0122 (n=146)  orta 0.4459 (n=271)  büyük 0.8973 (n=183)
+  Nicemli RoI + çift doğrusal    ort IoU 0.4416  küçük(&lt;32²) 0.0128 (n=146)  orta 0.4082 (n=271)  büyük 0.8332 (n=183)
+  RoIPool (maks)                 ort IoU 0.3277  küçük(&lt;32²) 0.0179 (n=146)  orta 0.2690 (n=271)  büyük 0.6618 (n=183)
+
+=== 4. torchvision Mask R-CNN: biçimler, çıkarım, maske AP'si ===
+toplam parametre 44,401,393; maske başı (4 evrişim) 2,360,320; maske tahmincisi (dönüşlü evrişim + 1x1) 285,787
+maske RoIAlign: (14, 14) örnekleme 2 ; maske çözünürlüğü: 14x14 -&gt; 28x28; sınıf sayısı 91
+görüntü 632: dönüştürülmüş boyut (800, 1088), öneri 1000, tespit 100
+  maske RoI öznitelikleri (100, 256, 14, 14) -&gt; maske logitleri (100, 91, 28, 28)
+  roi_heads çıktısı d['masks']: (100, 1, 28, 28) (28x28 olasılık; yapıştırma sonra, postprocess'te)
+  kendi yapıştırma ile torchvision paste_masks_in_image: 100 maske, ikili maske IoU ort 0.9116 en düşük 0.7757; piksel olasılığı ort mutlak fark 0.00010
+    kutu geometrik kenarı [0, 32):  69 maske, ort IoU 0.8955
+    kutu geometrik kenarı [32, 96):  24 maske, ort IoU 0.9363
+    kutu geometrik kenarı [96, 1e+09):   7 maske, ort IoU 0.9859
+300 görüntü çıkarım + yapıştırma + RLE: 46.1 s (154 ms/görüntü); tepe GPU belleği 1.84 GB
+toplam tespit 10264 (görüntü başına 34.2); score_thresh 0.05, en çok 100
+ölçüt                        maske kendi maske pycoco | kutu kendi kutu pycoco
+AP @[.50:.95] all  100            0.3994       0.3994 |     0.4380      0.4380
+AP @.50       all  100            0.6352       0.6352 |     0.6574      0.6574
+AP @.75       all  100            0.4220       0.4220 |     0.4821      0.4821
+AP @[.50:.95] small 100           0.2262       0.2262 |     0.2888      0.2888
+AP @[.50:.95] medium 100          0.4098       0.4098 |     0.4661      0.4661
+AP @[.50:.95] large 100           0.5599       0.5599 |     0.5540      0.5540
+AR @[.50:.95] all    1            0.3340       0.3340 |     0.3594      0.3594
+AR @[.50:.95] all   10            0.4947       0.4947 |     0.5403      0.5403
+AR @[.50:.95] all  100            0.5093       0.5093 |     0.5570      0.5570
+AR @[.50:.95] small 100           0.3202       0.3202 |     0.3702      0.3702
+AR @[.50:.95] medium 100          0.5086       0.5086 |     0.5709      0.5709
+AR @[.50:.95] large 100           0.6682       0.6682 |     0.7027      0.7027
+en büyük fark: maske 0.00e+00, kutu 0.00e+00; süre: kendi (RLE, çözmeden) 2.6 s, pycocotools 1.3 s
+
+=== 5. PQ: elle örnek ve teklik teoremi ===
+GT : {1: '[0,10)', 2: '[12,18)', 3: '[20,24)'} + zemin(9) kalan; sınıf {1: 11, 2: 11, 3: 11, 9: 1}
+Tah: {1: '[2,12)', 2: '[14,20)', 3: '[20,23)', 4: '[30,35)'} + zemin(9) kalan; sınıf {1: 11, 2: 11, 3: 11, 4: 11, 9: 1}
+  IoU(g1, p1) = 8/12 = 0.6667
+  IoU(g2, p2) = 4/8 = 0.5000
+  IoU(g3, p3) = 3/4 = 0.7500
+  IoU(g9, p9) = 31/45 = 0.6889
+  sınıf 11: TP=2 FP=2 FN=1 toplamIoU=1.4167  PQ=0.4048 SQ=0.7083 RQ=0.5714
+  sınıf 1: TP=1 FP=0 FN=0 toplamIoU=0.6889  PQ=0.6889 SQ=0.6889 RQ=1.0000
+  ortalama (iki sınıf): PQ=0.5468 SQ=0.6986 RQ=0.7857; şeyler PQ 0.4048, dokular PQ 0.6889
+  ortalama SQ x ortalama RQ = 0.5489  (ortalama PQ = 0.5468: eşit değil)
+  panopticapi: PQ 0.5468 SQ 0.6986 RQ 0.7857
+teklik: 20000 rastgele (g, ayrık p1..p3) denemede IoU&gt;0.5 olan tahmin sayısı 1'i aştı: 0 kez; IoU(p1,g)+IoU(p2,g) en büyük değer 1.0000 (kanıt: &lt;= 1)
+karşı örnek (örtüşen tahmin, p2 = p1 kopyası): g ile IoU&gt;0.5 olan iki tahmin 2550 denemede
+
+=== 6. Panoptik birleştirme ve PQ ===
+sentetik 150 sahne, hepsi   : PQ 0.7053  SQ 0.8085  RQ 0.8563  (sınıf sayısı 5)
+sentetik 150 sahne, şeyler  : PQ 0.4607  SQ 0.7187  RQ 0.6406  (sınıf sayısı 2)
+sentetik 150 sahne, dokular : PQ 0.8684  SQ 0.8684  RQ 1.0000  (sınıf sayısı 3)
+   sınıf  1 gökyüzü : TP  150 FP   0 FN   0  SQ 0.9326  RQ 1.0000  PQ 0.9326
+   sınıf  2 çim     : TP  150 FP   0 FN   0  SQ 0.8115  RQ 1.0000  PQ 0.8115
+   sınıf  3 yol     : TP  150 FP   0 FN   0  SQ 0.8610  RQ 1.0000  PQ 0.8610
+   sınıf 11 kişi    : TP  191 FP  98 FN 123  SQ 0.6812  RQ 0.6335  PQ 0.4315
+   sınıf 12 araba   : TP  183 FP  93 FN 106  SQ 0.7562  RQ 0.6478  PQ 0.4899
+kendi PQ ve panopticapi, 40 sahne:
+   hepsi   : kendi PQ 0.710377 SQ 0.809650 RQ 0.862795 | panopticapi PQ 0.710377 SQ 0.809650 RQ 0.862795 | en büyük fark 0.0e+00
+   şeyler  : kendi PQ 0.477824 SQ 0.726007 RQ 0.656988 | panopticapi PQ 0.477824 SQ 0.726007 RQ 0.656988 | en büyük fark 0.0e+00
+   dokular : kendi PQ 0.865412 SQ 0.865412 RQ 1.000000 | panopticapi PQ 0.865412 SQ 0.865412 RQ 1.000000 | en büyük fark 0.0e+00
+birleştirme kuralı etkisi (sentetik 150 sahne, şeyler PQ / dokular PQ / tüm PQ):
+   skora göre azalan, kalan&gt;=0.5 (varsayılan)   : şeyler 0.4607 (RQ 0.6406)  dokular 0.8684  tümü 0.7053
+   skora göre artan                             : şeyler 0.4593 (RQ 0.6430)  dokular 0.8681  tümü 0.7046
+   alana göre azalan                            : şeyler 0.4608 (RQ 0.6394)  dokular 0.8684  tümü 0.7054
+   kalan eşiği yok (0)                          : şeyler 0.4302 (RQ 0.5985)  dokular 0.8682  tümü 0.6930
+   kalan&gt;=0.8                                   : şeyler 0.4580 (RQ 0.6358)  dokular 0.8679  tümü 0.7039
+   skor eşiği 0.3                               : şeyler 0.4697 (RQ 0.6578)  dokular 0.8708  tümü 0.7104
+   skor eşiği 0.8                               : şeyler 0.1703 (RQ 0.2266)  dokular 0.8446  tümü 0.5749
+COCO 300 görüntü (Mask R-CNN, skor&gt;=0.5), hepsi   : PQ 0.4643  SQ 0.7530  RQ 0.5736  (sınıf 79)
+COCO 300 görüntü (Mask R-CNN, skor&gt;=0.5), şeyler  : PQ 0.4597  SQ 0.7512  RQ 0.5692  (sınıf 78)
+COCO 300 görüntü (Mask R-CNN, skor&gt;=0.5), dokular : PQ 0.8164  SQ 0.8906  RQ 0.9167  (sınıf 1)
+  şeyler toplamı: TP 1231, FP 679, FN 889; arka plan: TP 275, FP 25, FN 25
+kendi PQ ve panopticapi (COCO alt kümesi, aynı girdi):
+   hepsi   : kendi PQ 0.464252 SQ 0.752985 RQ 0.573580 | panopticapi PQ 0.464252 SQ 0.752985 RQ 0.573580 | en büyük fark 0.0e+00
+   şeyler  : kendi PQ 0.459738 SQ 0.751221 RQ 0.569181 | panopticapi PQ 0.459738 SQ 0.751221 RQ 0.569181 | en büyük fark 0.0e+00
+   dokular : kendi PQ 0.816402 SQ 0.890620 RQ 0.916667 | panopticapi PQ 0.816402 SQ 0.890620 RQ 0.916667 | en büyük fark 0.0e+00
+COCO üzerinde birleştirme kuralı etkisi (şeyler PQ / RQ / SQ, tümü PQ):
+   skor&gt;=0.5, azalan skor, kalan&gt;=0.5    : şeyler PQ 0.4597 RQ 0.5692 SQ 0.7512  tümü 0.4643
+   skor&gt;=0.5, artan skor                 : şeyler PQ 0.4140 RQ 0.5229 SQ 0.7533  tümü 0.4190
+   skor&gt;=0.5, kalan eşiği yok            : şeyler PQ 0.4119 RQ 0.5091 SQ 0.7505  tümü 0.4170
+   skor&gt;=0.3                             : şeyler PQ 0.4402 RQ 0.5460 SQ 0.7387  tümü 0.4446
+   skor&gt;=0.7                             : şeyler PQ 0.4748 RQ 0.5851 SQ 0.7637  tümü 0.4793
+örnek maskeleri (skor&gt;=0.5) en az bir piksel örtüşen görüntü: 253/283; birleşim içinde çoklu kapsanan piksel oranı ort 0.1987
+
+=== 7. Videoda maske IoU'suyla kareler arası eşleme (vtest.avi) ===
+kare 40, boyut 768x576; kişi maskesi (skor&gt;=0.7) kare başına ort 4.85
+t+1 karesindeki 191 maskeden 124 tanesi t karesinde IoU&gt;0.5 ile eşleşti (0.649); ort. eşleşen IoU 0.698; birden çok adayı olan 5; yeni görünen 67
+
+toplam süre 116 s; tepe GPU belleği 1.84 GB</code></pre>
+
+  <p><strong>Sonuçların okunması.</strong></p>
+  <ul>
+    <li><strong>1. bölüm:</strong> elle RLE \([3,3,2,2,5,1]\), alan 6; pycocotools sıkıştırılmış dizisi (<code>332O3O</code>) bizimkiyle aynı. 300 rastgele maskede sıkıştırılmış RLE bayt bayt aynı (300/300). 400 gerçek COCO maskesinde kodla-çöz doğru (400/400). Maske başına ortalama koşu sayısı \(260{,}7\) tamsayı; ham maske \(274\,281\) piksel: yaklaşık \(1050\) kat küçük. RLE üzerindeki IoU, 10 300 çiftte (116'sı kalabalık GT) pycocotools ile \(0\) farklı. Elle örnek: kesişim 2, IoU \(0{,}25\); kalabalık payda ile \(0{,}3333\).</li>
+    <li><strong>2. bölüm:</strong> \(L_{mask}=0{,}472086\), PyTorch ile aynı. Sınıf 0 kanalının gradyanı \(0\); sınıf 1'inki \((\sigma-y)/4\). Softmax karşılığında kayıp \(0{,}865707\) ve sınıf 0 gradyanı \((0{,}0944;\ -0{,}0672;\ 0{,}2044;\ 0{,}1556)\): yarışma. <code>maskrcnn_loss</code> ile kendi seçili-kanal BCE'miz \(0\) farklı. 91 sınıfta seçili kanal gradyan toplamı \(0{,}4860\), diğer 90 kanalın toplamı \(0\). Torchvision hedefi eşiklemez (en küçük \(0\), en büyük \(1\) ama aradaki değerler sürekli).</li>
+    <li><strong>3. bölüm:</strong> 1B yapıştırma \((0{,}15;\ 0{,}375;\ 0{,}725;\ 0{,}875;\ 0{,}825;\ 0{,}625;\ 0{,}275;\ 0{,}075)\), elle hesapla aynı; 2B kod aynı satırı verir. Nicemleme formülü \(0{,}847\) ve \(0{,}778\). Gerçek COCO maskeleriyle (600 maske, adım 16): RoIAlign \(0{,}7265\), nicemli RoI + çift doğrusal \(0{,}6767\), RoIPool \(0{,}5170\). Büyük nesnelerde \(0{,}9524\), \(0{,}9078\), \(0{,}7993\); orta \(0{,}7860\), \(0{,}7068\), \(0{,}4943\). Küçük nesnelerde (\(<32^2\)) RoIAlign \(0{,}3327\), nicemli RoI \(0{,}3311\): burada hata nicemlemeden çok adım 16'nın bilgi kaybıdır. Adım 32'de küçük nesneler \(\approx0{,}01\)'e düşer (FPN küçük RoI'leri ince adımlı seviyeden besler, Ders 0015). Makale Tablo 2c ile aynı sıralama: RoIAlign > RoIWarp (nicemli RoI + çift doğrusal) > RoIPool.</li>
+    <li><strong>4. bölüm:</strong> Mask R-CNN R50-FPN toplam \(44\,401\,393\) parametre; maske başı \(2\,360\,320\) (\(4\times(3\cdot3\cdot256\cdot256+256)\)); tahminci \(285\,787\) (\(2\times2\) dönüşlü evrişim \(262\,400\), \(1\times1\) evrişim \(23\,387\)). \(14\times14\times256\) öznitelik \(\to\) \(91\times28\times28\) logit. Kendi yapıştırmamız ile <code>paste_masks_in_image</code> arasında ikili IoU ortalama \(0{,}9116\); kutu büyüdükçe artar: \(0{,}8955\) (küçük), \(0{,}9363\) (orta), \(0{,}9859\) (büyük). Fark torchvision'ın kutuyu tamsayıya yuvarlamasından gelir; kendi sürümümüz sürekli koordinatlıdır. 300 görüntü \(46{,}1\) s (\(154\) ms/görüntü, çıkarım + yapıştırma + RLE), tepe bellek \(1{,}84\) GB.</li>
+    <li><strong>4. bölüm, AP:</strong> maske AP \(0{,}3994\) (kendi) ve \(0{,}3994\) (pycocotools); kutu AP \(0{,}4380\) ve \(0{,}4380\). 12 ölçütün hepsinde fark \(0\). Maske AP kutu APsından düşük (\(0{,}3994<0{,}4380\)), AP\(_{75}\)'te fark daha büyük (\(0{,}4220\) ve \(0{,}4821\)); büyük nesnede ters: \(0{,}5599>0{,}5540\). RLE üzerinde çözmeden IoU \(2{,}6\) s, pycocotools \(1{,}3\) s: bizim kod saf Python'dur. Bu sayılar 300 görüntülük bir alt kümenin sayılarıdır, resmî val2017 sayıları değildir.</li>
+    <li><strong>5. bölüm:</strong> elle örnek: sınıf A PQ \(0{,}4048\), SQ \(0{,}7083\), RQ \(0{,}5714\); sınıf B \(0{,}6889\); ortalama PQ \(0{,}5468\), panopticapi aynı (\(0{,}5468\), SQ \(0{,}6986\), RQ \(0{,}7857\)). Ortalama SQ \(\times\) ortalama RQ \(=0{,}5489\neq0{,}5468\). Teklik: 20 000 rastgele ayrık deneme, \(\mathrm{IoU}>0{,}5\) olan tahmin sayısı hiçbirinde 1'i aşmadı; \(\mathrm{IoU}(p_1,g)+\mathrm{IoU}(p_2,g)\) en çok \(1{,}0000\) (sıkılık). Örtüşen tahmin (\(p_2=p_1\)) 2550 denemede iki tahmini birden eşleştirdi: teorem ayrıklık ister.</li>
+    <li><strong>6. bölüm, sentetik (150 sahne):</strong> PQ \(0{,}7053\) (SQ \(0{,}8085\), RQ \(0{,}8563\)). Şeyler PQ \(0{,}4607\) (SQ \(0{,}7187\), RQ \(0{,}6406\)); dokular PQ \(0{,}8684\) (RQ \(1{,}0\): üç doku sınıfı her sahnede bulundu, kayıp yalnız sınır kaymasından). Kişi: TP 191, FP 98, FN 123. 40 sahnede kendi PQ'muz panopticapi ile \(0\) farklı. Kural etkisi: azalan skor \(0{,}4607\); artan skor \(0{,}4593\); alana göre \(0{,}4608\); kalan eşiği yok \(0{,}4302\) (RQ \(0{,}5985\)). Skor eşiği \(0{,}3\): \(0{,}4697\); \(0{,}8\): \(0{,}1703\).</li>
+    <li><strong>6. bölüm, COCO (300 görüntü):</strong> PQ \(0{,}4643\) (SQ \(0{,}7530\), RQ \(0{,}5736\), 79 sınıf); şeyler \(0{,}4597\) (78 sınıf; TP 1231, FP 679, FN 889); doku (tek "arka plan") \(0{,}8164\), SQ \(0{,}8906\), RQ \(0{,}9167\) (TP 275, FP 25, FN 25). panopticapi ile fark \(0\). Kural etkisi: azalan skor \(0{,}4597\); artan skor \(0{,}4140\); kalan eşiği yok \(0{,}4119\); skor eşiği \(0{,}3\), \(0{,}5\), \(0{,}7\): \(0{,}4402\), \(0{,}4597\), \(0{,}4748\). Skor \(\ge0{,}5\) örnek maskeli 283 görüntünün 253'ünde örtüşen piksel var (birleşimin \(\%19{,}87\)'si).</li>
+    <li><strong>7. bölüm:</strong> vtest.avi'nin ilk 40 karesi, kare başına ortalama \(4{,}85\) kişi maskesi (skor \(\ge0{,}7\)). \(t+1\) karesindeki 191 maskeden 124'ü (\(\%64{,}9\)) \(t\) karesinde IoU \(>0{,}5\) ile eşleşti; ortalama IoU \(0{,}698\); 5 maskenin birden çok adayı var; 67 maske yeni göründü. Gerçek kimlik etiketi olmadığı için eşleşmenin doğruluğu ölçülmedi; yalnız IoU eşiğiyle bulunabilen kesir verilmiştir.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0025_roialign_nicemleme.png" alt="RoIAlign, nicemli RoI ve RoIPool ile elde edilen 28x28 maskeler ve ortalama IoU" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Aynı gerçek COCO maskesinden (soldan ilk panel) adım 16 özellik haritasından üç yöntemle çıkarılan \(28\times28\) maskeler (RoIAlign, nicemli RoI + çift doğrusal, RoIPool). RoIPool'un blok yapısı ve sağ-alt kayması görülür. Sağ: 600 gerçek maskede yapıştırılmış maskenin ortalama IoU'su, adım 16 ve 32. Adım büyüdükçe hepsi düşer; sıralama değişmez.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0025_panoptik_sentetik.png" alt="Sentetik sahne: gerçek panoptik, anlamsal tahmin, örnek tahminleri ve birleştirilmiş panoptik" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Bir sentetik sahne (renkler: mavi gökyüzü, yeşil çim, gri yol; turuncu kişi, lacivert araba). Soldan: gerçek panoptik; anlamsal tahmin (yanlış gri ve mavi dikdörtgenler); örnek tahminleri (örtüşür, kayık, yinelenen ve yalancı olanlar); birleştirilmiş panoptik. Aynı sınıftan örtüşen tahminler aynı renkte görünür, ama her biri ayrı segment kimliği taşır: yüksek skorlu olan önce boyanır, düşük skorlunun kalan kısmı eşiğin altındaysa atılır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0025_maske_rcnn_panoptik.png" alt="COCO görüntüsünde Mask R-CNN örnek maskeleri, birleştirilmiş panoptik ve gerçek panoptik" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. COCO val2017, görüntü 139. Sol: Mask R-CNN örnek maskeleri (skor \(\ge0{,}5\)). Orta: birleştirilmiş panoptik; koyu gri: arka plan dokusu, diğer renkler şey segmentleri. Sağ: örnek maskelerinden türetilen gerçek panoptik (kalabalık bölge olsaydı siyah, void). Her renk bir segmenttir; aynı sınıfın iki örneği ayrı renktedir. Tahmindeki ama gerçekte olmayan segment FP, gerçekteki ama tahminde olmayan segment FN olur.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Kutu AP'sini maske AP'si diye raporlamak</span>Belirti: sayı beklenenden yüksek. Neden: kutu IoU'su aynı tespitte genelde maske IoU'sundan büyüktür. Kodda aynı 300 görüntü ve aynı tespitler: kutu AP \(0{,}4380\), maske AP \(0{,}3994\); küçük nesnelerde \(0{,}2888\) ve \(0{,}2262\). Çözüm: <code>iouType="segm"</code> kullan ve tespitlere <code>segmentation</code> alanını koy; kendi değerlendiricinde IoU çekirdeğini değiştir (Bölüm 4).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: RLE'yi satır öncelikli yazmak</span>Belirti: maske tanınmaz, IoU çok düşük, ya da maske görüntüde devrik görünür. Neden: COCO RLE'si sütun öncelikli (Fortran) akıştır. Elle örnekteki \(4\times4\) maskeyi satır öncelikli kodlarsak \([1,2,2,2,5,1,2,1]\) çıkar; pycocotools bunu çözünce maskenin devriğini verir ve maske ile devriğinin IoU'su \(0{,}2\)'dir. Çözüm: <code>np.asfortranarray</code> ya da <code>ravel(order="F")</code>; karşılaştırma testini bir kez bayt bayt yap (kodda 300/300).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Birleştirmede sırayı ve kalan eşiğini ihmal etmek</span>Belirti: aynı nesne için iki segment, yalancı pozitifler, RQ düşük. Neden: örnek maskeleri örtüşür; kodda skor \(\ge0{,}5\) örnek maskeleri olan 283 görüntünün 253'ünde en az bir piksel birden çok maskeye aittir; birleşim içinde çoklu kapsanan piksel oranı ortalama \(0{,}1987\). Sıra azalan skor, kalan eşiği \(0{,}5\) iken şeyler PQ \(0{,}4597\) (RQ \(0{,}5692\)); artan skor ile \(0{,}4140\); kalan eşiği olmadan \(0{,}4119\) (RQ \(0{,}5091\)). Çözüm: azalan skorla boya ve çok örtüşen yinelenenleri at.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Maske başında nicemleme (RoIPool) kullanmak</span>Belirti: sınırlar kaymış, AP75 düşük. Neden: koordinat yuvarlaması \(s/2\)'ye kadar kayma verir (Bölüm 3, adım 1-3). Kodda COCO gerçek maskeleriyle, adım 16: yapıştırılmış maske IoU'su RoIAlign \(0{,}7265\), nicemli RoI + çift doğrusal \(0{,}6767\), RoIPool \(0{,}5170\). Çözüm: RoIAlign. Not: RoIPool satırında max toplama da vardır; fark yalnız nicemleme değildir, ama makale Tablo 2c ile aynı sıralamayı verir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Ortalama SQ ile ortalama RQ'yu çarpıp PQ saymak</span>Belirti: PQ ile \(\mathrm{SQ}\times\mathrm{RQ}\) uyuşmaz. Neden: \(\mathrm{PQ}_c=\mathrm{SQ}_c\mathrm{RQ}_c\) sınıf başına geçerlidir; ortalama çarpımı korumaz. Elle örnekte ortalama PQ \(0{,}5468\), ortalamaların çarpımı \(0{,}5489\). Çözüm: sınıf başına çarp, sonra ortala.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: PQ'yu farklı skor eşikleriyle karşılaştırmak</span>Belirti: iki modelin PQ'su, kıyaslanabilir değil. Neden: AP'nin aksine PQ tek bir çalışma noktasında ölçülür. Aynı Mask R-CNN çıktısı, birleştirmede skor eşiği \(0{,}3\), \(0{,}5\), \(0{,}7\) iken şeyler PQ \(0{,}4402\), \(0{,}4597\), \(0{,}4748\); eşik tek başına modelin sıralamasını değiştirebilecek büyüklükte. Çözüm: eşiği doğrulama kümesinde seç, her modele ayrı ayrı, ve PQ'yu o eşikle raporla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Yapıştırma sözleşmelerini karıştırmak</span>Belirti: kendi yapıştırman ile <code>paste_masks_in_image</code> sonuçları birkaç piksel kayıyor. Neden: torchvision genişletilmiş kutuyu tamsayıya yuvarlar ve kutuya \(+1\) ekler; küçük kutularda bu göreli olarak büyüktür. Kodda ikili maske IoU'su büyük kutularda \(0{,}99\)'a yakın, küçüklerde \(0{,}90\) civarı. Çözüm: eğitim ve değerlendirmede aynı yapıştırmayı kullan; ölçüt karşılaştırırken kütüphanenin kendi yapıştırmasıyla çalış.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Bir sınıfta TP çiftlerinin IoU'ları \(0{,}8\) ve \(0{,}6\); \(\mathrm{FP}=1\), \(\mathrm{FN}=3\). Sınıfın PQ'su nedir?</p>
+    <button>\(0{,}70\)</button>
+    <button>\(0{,}50\)</button>
+    <button>\(0{,}35\)</button>
+    <button>\(0{,}23\)</button>
+    <p class="aciklama">Doğru: \(\mathrm{PQ}=1{,}4/(2+0{,}5\cdot1+0{,}5\cdot3)=1{,}4/4=0{,}35\). \(0{,}70\) yalnız SQ'dur (\(1{,}4/2\)). \(0{,}50\) yalnız RQ'dur (\(2/4\)). \(0{,}23\), \(1{,}4/6\): FP ve FN'yi tam sayıp \(\tfrac12\) ağırlığını unutmaktır. Bölüm 5, adım 9-10.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Genişliği \(48\) piksel olan bir nesnenin maskesi, adım \(16\) RoIPool nicemlemesiyle en kötü durumda \(8\) piksel kayıyor (bir boyut, kutuyu dolduran maske). IoU üst sınırı nedir?</p>
+    <button>\(0{,}714\)</button>
+    <button>\(0{,}833\)</button>
+    <button>\(0{,}667\)</button>
+    <button>\(0{,}500\)</button>
+    <p class="aciklama">Doğru: \(\mathrm{IoU}=(w-\delta)/(w+\delta)=40/56=0{,}714\). Kayma yalnız kesişimi küçültmez, birleşimi de büyütür. \(0{,}833=40/48\) birleşimin büyümesini unutur. \(0{,}667=32/48\) kayma iki kez sayılmış (\(\delta=16\)) ya da \(w-s\) ile oranlanmıştır. Bölüm 3, adım 2-3.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">3. Mask R-CNN, \(m=28\), pozitif RoI, gerçek sınıf \(k\). Bir pikselde \(a_k=0\) ve hedef \(y=1\). \(\partial L_{mask}/\partial a_k\) bu piksel için nedir?</p>
+    <button>\(-0{,}5\)</button>
+    <button>\(-6{,}4\times10^{-4}\)</button>
+    <button>\(-0{,}018\)</button>
+    <button>\(0\)</button>
+    <p class="aciklama">Doğru: \(\partial\ell/\partial a=\sigma(0)-1=-0{,}5\); ortalama \(1/m^2=1/784\) ile bölünür: \(-0{,}5/784=-6{,}4\times10^{-4}\). \(-0{,}5\) ortalamayı unutur. \(-0{,}018\), \(-0{,}5/28\): \(m^2\) yerine \(m\) ile bölmedir. \(0\), diğer sınıf kanallarının (\(c\ne k\)) gradyanıdır, bu pikselin \(k\) kanalının değil. Bölüm 2, adım 2-4.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Eşleşme kuralı "\(\mathrm{IoU}>0{,}5\)" yerine "\(\mathrm{IoU}\ge0{,}5\)" olsaydı, \(|g|=10\) ve \(g\) içinde kalan, ayrık, 5'er piksellik \(p_1\), \(p_2\) için ne olurdu?</p>
+    <button>Hiçbiri eşleşmezdi; iki FP ve bir FN</button>
+    <button>Yalnız \(p_1\) eşleşirdi (ilk gelen)</button>
+    <button>\(g\), \(p_1\) ve \(p_2\)'nin birleşimiyle eşleşirdi</button>
+    <button>İkisi de \(g\) ile eşleşirdi: eşleşmenin tekliği bozulurdu</button>
+    <p class="aciklama">Doğru: \(\mathrm{IoU}(p_i,g)=5/10=0{,}5\) her ikisi için; \(\ge\) kuralıyla iki tahmin tek \(g\)'ye eşleşirdi ve TP/FP/FN kümeleri belirsiz olurdu. Teorem 1'in eşitlik durumu tam budur: IoU toplamı \(1\)'e dayanır. Eşik kesin büyüktür (bu yüzden Şekil 2'de \(g_2\)-\(p_2\) eşleşmez). "Hiçbiri eşleşmezdi" \(>\) kuralının sonucudur. İlk gelen mantığı panoptikte yoktur. Birleşim alma, tanımda yok. Bölüm 5, adım 6.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Birleştirme: A skoru \(0{,}9\) (100 piksel), B skoru \(0{,}8\) (100 piksel), 70 piksel ortak; sıra azalan skor, \(\tau_\rho=0{,}5\). Sonuç nedir?</p>
+    <button>A 100 piksel, B 30 piksellik segment olarak kalır</button>
+    <button>A 30 piksel, B 100 piksel</button>
+    <button>A 100 piksel; B atılır; B'nin 30 özgün pikseli doku haritasına bırakılır</button>
+    <button>İkisi de 100 piksel olarak korunur</button>
+    <p class="aciklama">Doğru: A önce boyanır. B için \(\rho=30/100=0{,}3<0{,}5\): atılır. İlk seçenekte \(\rho\) eşiği yok sayılır. İkinci seçenek artan skor sırasıdır. Dördüncüsü örtüşmeyi korur; panoptik çıktıda her piksel tek etiket alır. Bölüm 6, adım 2-4 ve Örnek 6.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>RLE ve IoU.</strong> \(3\times4\) maske \(A\) (satırlar): \((1,1,0,0)\), \((0,1,1,0)\), \((0,0,1,1)\). \(B\): sütun 1 ve 2'nin üç satırı da 1, kalanı 0. Sütun öncelikli RLE'lerini, alanları, kesişimi ve IoU'yu bul. Bu IoU panoptik eşleşmede (IoU \(>0{,}5\)) ne sonuç verir?
+      <details><summary>Cevap</summary>
+      <p>\(A\) akışı sütun sütun: \((1,0,0),(1,1,0),(0,1,1),(0,0,1)\): \(1,0,0,1,1,0,0,1,1,0,0,1\). Akış 1 ile başladığından \(c_0=0\): \(A=[0,1,2,2,2,2,2,1]\) (toplam 12), alan \(1+2+2+1=6\). \(B\): \(0,0,0,\ 1,1,1,\ 1,1,1,\ 0,0,0\): \(B=[3,6,3]\), alan 6. Bir aralıkları \(A\): \([0,1),[3,5),[7,9),[11,12)\); \(B\): \([3,9)\). Kesişim \([3,5)\) ve \([7,9)\): \(2+2=4\). IoU \(=4/(6+6-4)=0{,}5\). Kesin büyük değil: eşleşmez (Şekil 2'deki \(g_2\)-\(p_2\) durumu).</p></details></li>
+    <li><strong>Maske kaybı.</strong> \(K=3\), \(m=2\), gerçek sınıf 2. Sınıf 2'nin logitleri \((0;\,2;\,-2;\,0)\), hedef \((1;\,1;\,0;\,0)\). \(L_{mask}\) ve sınıf 2 kanalının gradyanı nedir? Sınıf 0 ve 1 kanallarının gradyanı kaçtır?
+      <details><summary>Cevap</summary>
+      <p>\(\sigma=(0{,}5;\ 0{,}8808;\ 0{,}1192;\ 0{,}5)\). Kayıplar: \(y=1\) için \(-\ln0{,}5=0{,}6931\) ve \(-\ln0{,}8808=0{,}1269\); \(y=0\) için \(-\ln(1-0{,}1192)=0{,}1269\) ve \(-\ln0{,}5=0{,}6931\). Ortalama \((2\cdot0{,}6931+2\cdot0{,}1269)/4=0{,}4100\). Gradyan \((\sigma-y)/4=(-0{,}1250;\ -0{,}0298;\ 0{,}0298;\ 0{,}1250)\). Sınıf 0 ve 1 kanallarında gradyan sıfırdır; bu kanallar bu RoI için kayba girmez.</p></details></li>
+    <li><strong>PQ ayrıştırması.</strong> Bir sınıfta üç eşleşme (IoU \(0{,}9\), \(0{,}8\), \(0{,}7\)), \(\mathrm{FP}=2\), \(\mathrm{FN}=1\). PQ, SQ, RQ'yu hesapla. RQ'nun \(F_1\) olduğunu aynı sayılarla göster.
+      <details><summary>Cevap</summary>
+      <p>IoU toplamı \(2{,}4\). Payda \(3+0{,}5\cdot2+0{,}5\cdot1=4{,}5\). \(\mathrm{PQ}=2{,}4/4{,}5=0{,}5333\). \(\mathrm{SQ}=2{,}4/3=0{,}8\). \(\mathrm{RQ}=3/4{,}5=0{,}6667\). Çarpım \(0{,}8\cdot0{,}6667=0{,}5333\). \(F_1=2\cdot3/(2\cdot3+2+1)=6/9=0{,}6667\): aynı. Eşleşme kalitesi \(0{,}8\), tanıma kalitesi \(0{,}67\): kayıp daha çok tanımadan (FP ve FN) geliyor, sınırdan değil.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1703.06870">He, Gkioxari, Dollár, Girshick — Mask R-CNN, arXiv 1703.06870</a>. §3 (maske başlığı, \(L=L_{cls}+L_{box}+L_{mask}\), sınıf başına sigmoid, RoIAlign ve Şekil 3, ağ mimarisi ve Şekil 4), Tablo 2b (softmax ve sigmoid), Tablo 2c (RoIPool, RoIWarp, RoIAlign), §3 "Training" (pozitif RoI ve maske hedefi).</li>
+    <li><a href="https://arxiv.org/abs/1801.00868">Kirillov, He, Girshick, Rother, Dollár — Panoptic Segmentation, arXiv 1801.00868</a>. §3 (görev tanımı, şeyler ve dokular, örtüşme yok), §4.1 (eşleşme ve Teorem 1), §4.2 (Eş. 1 ve 2: PQ, SQ, RQ, void ve grup etiketleri), §4.3 (mevcut ölçütlerle karşılaştırma).</li>
+    <li><a href="https://arxiv.org/abs/1411.4038">Long, Shelhamer, Darrell — Fully Convolutional Networks, arXiv 1411.4038</a>. Maske başının FCN kökeni için (Ders 0024).</li>
+    <li><a href="https://arxiv.org/abs/2112.01527">Cheng ve ark. — Mask2Former, arXiv 2112.01527</a>. Panoptik çıktının tek mimariyle üretilmesi için (Ders 0026).</li>
+    <li>Ders 0014 (IoU, AP değerlendiricisi), 0015 (RoIAlign, Faster R-CNN), 0018 (Macar eşleme) ve 0024 (anlamsal bölütleme) bu dizinin önceki dersleridir. Sentetik panoptik sahneler bu derse özgü olarak kodda üretilmiştir; PQ sayıları sentetik sahnede ve COCO val2017 ilk 300 görüntüsünde (örnek maskelerinden türetilen panoptik gerçek, tek "arka plan" dokusu) hesaplanmıştır, resmî COCO panoptik değerlendirmesi değildir.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 25, şu adımı anlamadım". Her türetmeyi kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0024-anlamsal-bolutleme.html">← Anlamsal bölütleme: FCN, U-Net, DeepLab</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0026-mask2former.html">Mask2Former: maske sınıflandırma ile bölütleme →</a>
+</nav>
+
+</main>
+</body>
+</html>
