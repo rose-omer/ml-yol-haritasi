@@ -1,0 +1,836 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 15 — LLM nicemleme: GPTQ, AWQ, GGUF</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0014-flashattention.html">← FlashAttention: çevrimiçi softmax ve döşeme</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0016-vllm-ve-pagedattention.html">vLLM ve PagedAttention ile sunum →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 15 / 33</p>
+  <h1>LLM nicemleme: GPTQ, AWQ, GGUF</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> yalnız ağırlık nicemlemenin gerekçesini bayt sayarak gösterir (decode süresi \(\approx\) bayt \(\div\) bant genişliği); afin ve simetrik nicemlemeyi, grup başına ölçeğin bit maliyetini \(b+(16+b_z)/g\) ve hata sınırını \(s/2\) olarak türetir; GPTQ'nun amacını \(\lVert WX-\hat WX\rVert_2^2\) ve \(H=2XX^\top\) ile kurar, OBQ güncellemesini Lagrange çarpanıyla türetir ve Cholesky biçiminin saf OBQ ile <em>aynı</em> sonucu verdiğini gösterir (ölçülen fark 0); AWQ'nun eşdeğer dönüşümünü ve \(\Delta'/\Delta\cdot1/s\) hata oranını açıklar; LLM.int8()'in aykırı kanal ayrıştırmasını uygular; GGUF dosya başlığını ve k-quant süper blok yapısını (Q4_K = 4,5 bit/ağırlık) bayt bayt hesaplar; Ders 0008'in GPT'sini 4, 3 ve 2 bite RTN, GPTQ ve AWQ ile nicemleyip doğrulama perplexity'sinin nasıl değiştiğini ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0013): 7 milyar parametreli modelin fp16 ağırlığı kaç GB'tır? Bant genişliği 646 GB/s olan GPU'da batch 1 decode için token/s üst sınırı nedir?</summary>
+  <p>\(7\cdot10^9\cdot2\) bayt \(=14\) GB. Her token için ağırlıkların tamamı bellekten okunur: \(646/14=46{,}1\) token/s. Süreyi bayt sayısı belirler, FLOP değil (Ders 0013'te köşe noktası yaklaşık 123 FLOP/bayt; decode'da aritmetik yoğunluk yaklaşık 1). Ağırlığı 4 bite indirmek bayt sayısını 4'te 1'ine indirir. Bu dersin tüm gerekçesi budur.</p></details>
+  <details><summary>Soru 2 (Ders 0008): Doğrulama kaybı \(\mathcal L=3{,}2828\) olan modelin perplexity'si nedir? Kayıp 0,01 artarsa perplexity kaç kat artar?</summary>
+  <p>\(\mathrm{ppl}=e^{\mathcal L}=e^{3{,}2828}=26{,}65\). Kayıp \(\Delta\) kadar artarsa perplexity \(e^{\Delta}\) kat artar: \(\Delta=0{,}01\) için \(e^{0{,}01}=1{,}0101\), yani yaklaşık %1. Nicemleme kaybını kayıp farkı olarak yazmak bu yüzden doğaldır: fark, perplexity oranının logaritmasıdır.</p></details>
+  <details><summary>Soru 3 (doğrusal cebir): \(e\in\mathbb R^{1\times n}\) bir ağırlık satırının hatası, \(X\in\mathbb R^{n\times m}\) girdi matrisi olsun. \(\lVert eX\rVert_2^2\)'yi \(XX^\top\) ile yaz.</summary>
+  <p>\(\lVert eX\rVert_2^2=eXX^\top e^\top\). Hata, \(XX^\top\) ile ağırlıklı bir ikinci dereceden formdur: veride büyük değişen yönlerdeki hata pahalıdır, hiç değişmeyen yöndeki hata bedavadır. GPTQ bu formu \(H=2XX^\top\) diye adlandırır ve \(\lVert eX\rVert^2=\tfrac12\,eHe^\top\) olur. Bu derste her şey bu formdan çıkar.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Büyük dil modelinin üretim maliyeti iki şeyle ölçülür: ağırlıkların kapladığı bellek ve her token'da okunan bayt. Ders 0013'te decode'un bellek bant genişliğiyle sınırlı olduğunu gördün. Bu durumda ağırlığı küçültmek hem sığdırma hem hız kazandırır.</p>
+  <ul>
+    <li><strong>Sığdırma.</strong> 7 milyar parametre fp16'da 14,00 GB tutar; 4-bit ve grup 128'de 3,64 GB. 16 GB'lık kartta ilki KV önbelleğe yer bırakmaz, ikincisi bırakır.</li>
+    <li><strong>Hız.</strong> Decode süresi yaklaşık bayt \(\div\) bant genişliği. 646 GB/s ile üst sınır fp16'da 46,1 token/s, 4-bit g128'de 177,6 token/s (bu derste hesaplandı; int4 çekirdeği ölçülmedi, gerçek hız çekirdeğe bağlıdır).</li>
+    <li><strong>Neden yalnız ağırlık.</strong> Decode'da bir token'ın aktivasyonu \(d\) elemandır; ağırlık \(\sim d^2\) elemandır. Okunan baytın neredeyse tamamı ağırlıktır. AWQ makalesi Şekil 3'te aynı sonucu verir: W4A16 aritmetik yoğunluğu 4 kat artırır; üretim aşaması bellek sınırlıdır. Aktivasyonu da nicemlemek (W8A8) hesabı hızlandırır ama aktivasyonda aykırı değerlerle uğraşmayı gerektirir; bu ders yalnız ağırlık yoluna odaklanır. W8A8, PTQ ve QAT genel çerçevesi Aşama 8, Ders 0006-0008'dedir; bu ders onlara dayanmaz.</li>
+    <li><strong>Bedel.</strong> Nicemleme yuvarlama hatası ekler. Önemli olan, bu hatanın modelin <em>çıkışını</em> ne kadar bozduğudur. Üç yöntem bu soruya üç cevap verir: RTN hatayı umursamaz; GPTQ çıkış hatasını doğrudan küçültür; AWQ hassas kanalları korur. GGUF ise bir dosya biçimi ve blok düzenidir: hangi bitin nerede durduğunu söyler.</li>
+  </ul>
+  <p>Bu derste çekirdek NumPy'de (float64) yazılır; gerçek bir 4-bit matris çarpımı çekirdeği yoktur. Nicemleme "sahte" yapılır: ağırlık nicemlenir, geri açılır ve fp32 olarak yerine konur. Bu, nicemleme <em>hatasını</em> doğru ölçer; <em>hızı</em> ölçmez.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Ağırlıkları bir cetvele yuvarlamak gibi düşün. 4-bit, cetvelde 16 çentik demektir. Çentik aralığı \(s\) kadardır ve cetvelin boyu grubun en büyük ve en küçük ağırlığına göre kurulur. Gruptaki tek bir büyük ağırlık cetveli uzatır ve bütün çentikleri seyreltir. Grup küçüldükçe cetvel kısalır ve hata düşer; ama her grup kendi ölçeğini saklar, bit/ağırlık artar.</p>
+  <p>RTN her ağırlığı ayrı ayrı en yakın çentiğe yuvarlar. GPTQ bir sütunu yuvarlar, yaptığı hatayı hemen henüz yuvarlanmamış sütunlara dağıtır: "bu sütunda 0,1 fazla verdim; sonrakiler biraz eksik versin ki çıkışta toplam tutsun". Hatanın nasıl dağıtılacağını veri belirler: \(X\)'te birlikte değişen kanallar birbirini telafi eder. AWQ ise hatayı azaltmaya değil, <em>nereye yazılacağını</em> seçmeye bakar: aktivasyonu büyük olan kanalın ağırlığını yuvarlama hatası çıkışa 10 kat büyür; bu kanalın ağırlığını \(s\) ile büyütür (çentiğe göre göreli hata \(s\) kat küçülür), aktivasyonunu \(s\)'e bölerek işlevi aynen korur.</p>
+  <figure>
+<svg viewBox="0 0 720 330" role="img" aria-label="GPTQ: sütun sütun nicemle, hatayı kalan sütunlara dağıt; blok sonunda toplu güncelle">
+<text x="20" y="22">GPTQ: W (d_çıkış x d_girdi), sütunlar soldan sağa</text>
+<rect class="zemin3" x="30" y="40" width="130" height="160"/><text x="95" y="124" text-anchor="middle">nicemlendi</text><text class="kucuk soluk" x="95" y="142" text-anchor="middle">Q (sabit)</text>
+<rect class="zemin1" x="160" y="40" width="140" height="160"/>
+<rect class="zemin2" x="200" y="40" width="22" height="160"/>
+<text x="230" y="60" class="kucuk">j. sütun</text>
+<text class="kucuk" x="170" y="120">blok içi</text><text class="kucuk" x="170" y="136">(B = 128)</text>
+<rect class="ince" x="300" y="40" width="380" height="160"/>
+<text x="490" y="124" text-anchor="middle">henüz nicemlenmemiş (güncellenir)</text>
+<path class="cizgi" d="M211,206 L211,236 L500,236 L500,206"/>
+<path class="cizgi" d="M495,214 L500,206 L505,214"/>
+<text class="kucuk" x="230" y="256">1) q = quant(w_j); E_j = (w_j - q) / U_jj</text>
+<text class="kucuk" x="230" y="274">2) blok içindeki sağ sütunlar: W[:, j:] -= E_j U[j, j:]</text>
+<text class="kucuk" x="230" y="292">3) blok bitince: kalan tüm sütunlar W[:, i2:] -= E U[blok, i2:]</text>
+<text class="kucuk soluk" x="30" y="316">U = Cholesky(H^-1)^T (üst üçgen) başta bir kez hesaplanır. Bütün satırlar aynı sütun sırasını izler, aynı U'yu paylaşır.</text>
+</svg>
+  <figcaption>Şekil 1. GPTQ akışı (2210.17323 Şekil 2 ve Algoritma 1). Yeşil: nicemlenmiş sütunlar. Mavi: işlenen blok; turuncu: o an nicemlenen sütun. Hata, blok içinde hemen, blok dışına blok bitince (tembel toplu güncelleme) dağıtılır.</figcaption>
+  </figure>
+  <figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="AWQ: W diag(s) ve diag(s)^-1 X ile eşdeğer dönüşüm; salient kanalın nicemleme hatası s kat küçülür">
+<text x="20" y="22">AWQ: işlevi koruyan dönüşüm</text>
+<rect class="kutu" x="30" y="40" width="130" height="44"/><text x="95" y="67" text-anchor="middle">y = W x</text>
+<path class="ince" d="M160,62 L215,62"/><path class="cizgi" d="M209,57 L216,62 L209,67"/>
+<rect class="kutu" x="216" y="40" width="270" height="44"/><text x="351" y="67" text-anchor="middle">y = (W diag(s)) (diag(s)^-1 x)</text>
+<path class="ince" d="M486,62 L530,62"/><path class="cizgi" d="M524,57 L531,62 L524,67"/>
+<rect class="kutu" x="531" y="40" width="160" height="44"/><text x="611" y="67" text-anchor="middle">Q(W diag(s)) (x / s)</text>
+<text class="kucuk soluk" x="30" y="108">Birinci eşitlik tam; ikincisinde yalnız Q yaklaşıktır. x/s önceki işleme (norm kazancı) eritilir, ek maliyet yok.</text>
+<text x="30" y="140">Girdi kanalı k (|x_k| büyük), grup içinde w_k küçük:</text>
+<rect class="zemin2" x="40" y="156" width="40" height="18"/><rect class="zemin2" x="84" y="156" width="40" height="18"/><rect class="zemin1" x="128" y="156" width="40" height="18"/><rect class="zemin2" x="172" y="156" width="40" height="18"/><text class="kucuk" x="40" y="190">s = 1: w_k çentiğe yuvarlanır, hata e</text>
+<rect class="zemin2" x="340" y="156" width="40" height="18"/><rect class="zemin2" x="384" y="156" width="40" height="18"/><rect class="zemin1" x="428" y="156" width="40" height="42"/><rect class="zemin2" x="472" y="156" width="40" height="18"/><text class="kucuk" x="340" y="212">s = 2: w_k s w_k'ya büyür; çentik aynı (Delta' = Delta)</text>
+<text class="kucuk" x="340" y="228">yuvarlama hatası aynı e; x/s ile çıkışa e / s yansır</text>
+<text class="kucuk soluk" x="40" y="250">Koşul: s w_k grubun en büyük |w|'unu aşmasın (aşarsa Delta' &gt; Delta olur, diğer kanallar bozulur).</text>
+</svg>
+  <figcaption>Şekil 2. AWQ'nun eşdeğer dönüşümü (2306.00978 denk. (2), (3) ve (4)). Mavi: öne çıkan kanalın ağırlığı. \(s>1\) ile ağırlık çentik aralığına göre büyür, yuvarlama hatası aynı kalır, çıkıştaki katkısı \(1/s\) ile küçülür.</figcaption>
+  </figure>
+  <figure>
+<svg viewBox="0 0 720 300" role="img" aria-label="GGUF dosya düzeni ve Q4_K süper blok düzeni">
+<text x="20" y="22">GGUF dosyası (baştan sona, küçük uçlu)</text>
+<rect class="zemin1" x="20" y="34" width="86" height="40"/><text x="63" y="50" text-anchor="middle" class="kucuk">"GGUF"</text><text x="63" y="66" text-anchor="middle" class="kucuk">sürüm u32 = 3</text>
+<rect class="zemin1" x="106" y="34" width="110" height="40"/><text x="161" y="50" text-anchor="middle" class="kucuk">tensor sayısı u64</text><text x="161" y="66" text-anchor="middle" class="kucuk">üst veri sayısı u64</text>
+<rect class="zemin2" x="216" y="34" width="150" height="40"/><text x="291" y="50" text-anchor="middle" class="kucuk">üst veri (anahtar,</text><text x="291" y="66" text-anchor="middle" class="kucuk">tür, değer) x n</text>
+<rect class="zemin2" x="366" y="34" width="150" height="40"/><text x="441" y="50" text-anchor="middle" class="kucuk">tensor bilgisi x n:</text><text x="441" y="66" text-anchor="middle" class="kucuk">ad, ne[], tür, ofset</text>
+<rect class="ince" x="516" y="34" width="40" height="40"/><text x="536" y="58" text-anchor="middle" class="kucuk">dolgu</text>
+<rect class="zemin3" x="556" y="34" width="144" height="40"/><text x="628" y="58" text-anchor="middle" class="kucuk">tensör verisi (hizalı)</text>
+<text class="kucuk soluk" x="20" y="94">Hizalama: general.alignment (varsayılan 32). Her tensörün ofseti veri bölgesine göre; ne[0] en hızlı boyut (girdi ekseni).</text>
+<text x="20" y="130">Q4_K süper blok: 256 ağırlık = 8 alt blok x 32</text>
+<rect class="zemin2" x="20" y="146" width="40" height="40"/><text x="40" y="170" text-anchor="middle" class="kucuk">d</text>
+<rect class="zemin2" x="60" y="146" width="40" height="40"/><text x="80" y="170" text-anchor="middle" class="kucuk">dmin</text>
+<rect class="zemin1" x="100" y="146" width="120" height="40"/><text x="160" y="170" text-anchor="middle" class="kucuk">8 sc + 8 m, 6'şar bit</text>
+<rect class="zemin3" x="220" y="146" width="460" height="40"/><text x="450" y="170" text-anchor="middle" class="kucuk">256 x 4-bit q</text>
+<text class="kucuk" x="20" y="206">2 + 2 + 12 + 128 = 144 bayt / 256 ağırlık = 4,5 bit/ağırlık</text>
+<text class="kucuk" x="20" y="226">alt blok j: w ~ (d sc_j) q - (dmin m_j), q in [0, 15]</text>
+<text class="kucuk soluk" x="20" y="250">Alt blok ölçeği ve kayması 6-bit tam sayıdır; süper blok onları fp16 d ve dmin ile gerçek sayıya çevirir (ölçek ölçeği).</text>
+<text class="kucuk soluk" x="20" y="268">Bit düzeni (hangi bit nerede) llama.cpp'de farklı; bayt sayısı ve matematik buradaki gibidir.</text>
+</svg>
+  <figcaption>Şekil 3. GGUF düzeni ve Q4_K süper bloğu. Yerleşim llama.cpp belgesinden bilinen biçimdir; bu ders kaynak notunda yoktur. Kodda bir deneme dosyası yazılıp geri okunarak yalnız <em>iç tutarlılık</em> sınandı, llama.cpp ile uyum sınanmadı.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Kaynaklar: Frantar ve ark., <em>GPTQ</em> (2210.17323: §3 denk. (1)-(3); §4 Adım 1-3, denk. (4), (5), Algoritma 1; §5 sonuçlar); Lin ve ark., <em>AWQ</em> (2306.00978: §3 denk. (1)-(5), Şekil 2-3, Tablo 2-3); Dettmers ve ark., <em>LLM.int8()</em> (2208.07339: §2, §3.2 denk. (1)-(8), α = 6,0). GGUF/k-quant düzeni, bit/ağırlık hesapları ve bellek tabloları bu makalelerde yok; derste türetilir ve kodla sayılır.</p>
+  <p><strong>Gösterim.</strong> Doğrusal katman \(y=Wx\), \(W\in\mathbb R^{d_{\text{çık}}\times d_{\text{gir}}}\) (PyTorch'un <code>weight</code>'i). Kalibrasyon girdileri \(A\in\mathbb R^{n\times d_{\text{gir}}}\) (satır = token); makalelerdeki \(X=A^\top\). Nicemleme bit sayısı \(b\) (makalelerde \(N\)), grup boyutu \(g\), ölçek \(s\), sıfır noktası \(z\). Bu dizide \(M\) katman sayısıdır, bu derste kullanılmaz.</p>
+
+  <h3>Bölüm 1. Afin ve simetrik nicemleme (tek paragraf)</h3>
+  <p>Bir grup \(w\in\mathbb R^g\) için afin nicemleme \(r=s\,(q-z)\) biçimindedir; \(q\in\{0,\dots,2^b-1\}\) tam sayı, \(s>0\) ölçek, \(z\) tam sayı sıfır noktası. Min-maks seçimi: \(s=(\max w-\min w)/(2^b-1)\), \(z=\mathrm{round}(-\min w/s)\), \(q=\mathrm{clip}(\mathrm{round}(w/s)+z,\,0,\,2^b-1)\), geri açılmış değer \(\hat w=s(q-z)\). Simetrik nicemleme \(z=0\) alır ve \(q\) işaretli tam sayıdır: \(s=\max|w|/(2^{b-1}-1)\), \(q\in[-(2^{b-1}-1),\,2^{b-1}-1]\). (AWQ denk. (1) paydayı \(2^{N-1}\) yazar; kodda \(2^{b-1}-1\) kullanıldı, çünkü \(+2^{b-1}\) \(b\) bitte yoktur.) Asimetrik dağılımda (örneğin ReLU çıkışı) afin, aralığı boşa harcamaz; ağırlıklarda dağılım yaklaşık simetriktir ama grup küçükken küçük örneklem asimetrisi afini üstün kılar (ölçüm: Bölüm 2'de afin g128 MSE 0,039; simetrik 0,093).</p>
+  <ol class="adim">
+    <li><strong>Hata sınırı.</strong> \(\mathrm{round}\) en çok 0,5 yanılır; kırpma yoksa \(|\hat w-w|\le s/2\). Elle örnekte \(s=0{,}040667\), sınır \(0{,}02033\), ölçülen en büyük hata \(0{,}01733\).</li>
+    <li><strong>Yuvarlama hatasının varyansı.</strong> Yuvarlama hatası \([-s/2,\,s/2]\) üzerinde düzgün dağılırsa varyansı \(s^2/12\) (ortalama mutlak hata \(s/4\)). AWQ bunu "RoundErr \(\approx 0{,}25\)" olarak kullanır (\(s\) birimiyle, denk. (3) öncesi). \(s\) hata ölçeğini belirler; \(s\) grubun aralığıyla orantılı olduğundan hata aralığın karesiyle büyür.</li>
+    <li><strong>Bit/ağırlık.</strong> Grup başına bir fp16 ölçek (16 bit) ve \(b_z\) bitlik sıfır noktası saklanırsa ağırlık başına \(b+\dfrac{16+b_z}{g}\) bit. \(b=4\), \(b_z=4\): \(g=128\) için \(4+20/128=4{,}156\); \(g=32\) için \(4{,}625\); \(g=16\) için \(5{,}250\). Satır başına tek ölçek (\(g=d_{\text{gir}}=1024\)) için \(4{,}020\). "4-bit" etiketi bu ek yükü saklar; model boyutunu hep bu formülle hesapla.</li>
+    <li><strong>Bellek.</strong> Boyut \(=N_{\text{param}}\cdot\text{bit/ağırlık}/8\) bayt. \(N=7\cdot10^9\): fp16 \(14{,}00\) GB; 8-bit \(7{,}00\); 4-bit g128 (fp16 \(s\) ve 4-bit \(z\)) \(3{,}64\) GB; yalnız fp16 \(s\) (simetrik): \(4{,}125\) bit, \(3{,}61\) GB.</li>
+    <li><strong>Decode üst sınırı.</strong> Her token için ağırlığın tamamı okunur: \(\text{token/s}\le \mathrm{BW}/\text{bayt}\). \(\mathrm{BW}=646\) GB/s (Ders 0013 kopyalama ölçümü): fp16 \(46{,}1\); 8-bit \(92{,}3\); 4-bit g128 \(177{,}6\). Bu bir üst sınırdır: geri açma (dequantize) hesabı, KV önbellek okuması ve çekirdek başlatma süreyi uzatır. Ölçüm: fp16 \(8192\times8192\) matris-vektör çarpımı 232 µs ve 128 MiB okur, yani 578 GB/s (Ders 0013 kopyalama ölçümü olan 646 GB/s'in altında; aşağıdaki üst sınırlar 646 ile hesaplandı).</li>
+  </ol>
+
+  <h3>Bölüm 2. RTN ve grup başına ölçek</h3>
+  <p>RTN (round-to-nearest): her ağırlık kendi grubunun ızgarasında en yakın çentiğe yuvarlanır; veri kullanılmaz. Hata \(\propto s^2\) ve \(s\propto\) grup aralığı olduğundan tek aykırı değer bütün grubu bozar. Satırı gruplara bölmek aykırının etkisini yalnız kendi grubuna hapseder.</p>
+  <ol class="adim">
+    <li>16 ağırlık, biri 1,50 (diğerleri \(\le0{,}31\)). Grup 16: tek ölçek \(s=(1{,}50+0{,}30)/15=0{,}12\); küçük ağırlıkların hepsi 0,12'lik çentiklere yuvarlanır: MSE \(1{,}719\times10^{-3}\).</li>
+    <li>Grup 8: \(s=(0{,}0407;\ 0{,}1073)\); aykırı yalnız ikinci grubu bozar. MSE \(4{,}865\times10^{-4}\) (3,5 kat düşüş).</li>
+    <li>Grup 4: \(s=(0{,}0353;\ 0{,}0320;\ 0{,}1013;\ 0{,}0113)\); MSE \(3{,}192\times10^{-4}\).</li>
+    <li>Sentetik \(512\times1024\) matris, 8 sütun 8 kat geniş: MSE satır başına \(0{,}202\), \(g=256\): \(0{,}069\), \(g=128\): \(0{,}039\), \(g=64\): \(0{,}023\), \(g=32\): \(0{,}0138\), \(g=16\): \(0{,}0083\). (g=256)'dan sonra grubu yarıya indirmek MSE'yi yaklaşık 1,7 kat düşürür, bit/ağırlık \(4{,}02\to5{,}25\) artar. Pratikte \(g=128\) ve \(g=64\) denge noktalarıdır.</li>
+  </ol>
+
+  <h3>Bölüm 3. Aykırı kanallar ve LLM.int8()</h3>
+  <p>LLM.int8() (2208.07339) iki parça kullanır. Birincisi <em>vektörel</em> nicemleme: \(X\)'in her satırı ve \(W\)'nin her sütunu kendi mutlak maksimumuyla ölçeklenir (§2.1):</p>
+  <p>\(C\approx \dfrac{1}{127^2}\,\big(X_{i8}W_{i8}\big)\circ(c_x\otimes c_w)\), \(\ X_{i8}=\mathrm{round}\!\big(127\,X/c_x\big)\), \(W_{i8}=\mathrm{round}\!\big(127\,W/c_w\big)\), \(c_x,c_w\) satır ve sütun mutlak maksimumları.</p>
+  <p>İkincisi karışık duyarlıkta ayrıştırma (denk. (8)): eşik \(\alpha=6{,}0\) üstünde en az bir büyük değer içeren özellik boyutları kümesi \(O\) fp16'da çarpılır, kalan %99,9'u 8-bitte:</p>
+  <p>\(C_{f16}\approx\sum_{h\in O}X^h_{f16}W^h_{f16}+S_{f16}\cdot\sum_{h\notin O}X^h_{i8}W^h_{i8}\).</p>
+  <p>Makalenin gözlemi: yaklaşık 6,7 milyar parametrede bütün katmanlar ve dizi konumlarının %75'i büyüklüğü diğerlerinin 20 katına varan özelliklerden etkilenir; 150 000 aykırı değer yalnız 6 özellik boyutunda toplanır; bu boyutları sıfırlamak doğrulama perplexity'sini %600-1000 bozar, rastgele aynı sayıda boyutu sıfırlamak yaklaşık %0,1 bozar. \(|O|\le7\) (13B'ye dek), ek bellek yaklaşık %0,1.</p>
+  <ol class="adim">
+    <li>Bir tek büyük özellik satırın \(c_x\)'ini büyütür; diğer tüm özelliklerin çentiği \(c_x/127\) olur ve onların bilgisi birkaç tam sayıya sıkışır. Ayrıştırma bu özelliği çıkarır, \(c_x\)'i küçültür.</li>
+    <li>Sentetik \(X\in\mathbb R^{256\times256}\), iki kanal 40 kat: vektörel int8 bağıl hata \(0{,}03367\), ayrıştırmalı \(0{,}00282\) (12 kat iyi); aykırısız \(X\)'te vektörel hata \(0{,}00986\).</li>
+    <li><strong>Gerçek GPT'de ölçüm</strong> (128 pencere, 256 token; "kanal en büyük \(|a|\)", yani makaledeki \(O\) tanımı): \(W_{qkv}\), \(W_1\), \(W_o\) girdilerinde hiçbir kanal 6,0'ı aşmaz (en büyük \(|a|\) 5,49; ortanca kanala oran 1,2-2,7). \(W_2\) girdisinde (SwiGLU ara çıktısı) 21-370 kanal 6,0'ı aşar (en büyük 10,19-18,26, oran 3,6-4,2). 6,0 eşiği 6,7B ölçeğinin hidden-state'i için ayarlandı; bu 11 milyonluk modelde ve SwiGLU ara çıktısında evrensel bir sabit değildir: eşiği modelin aktivasyon dağılımından ölç.</li>
+  </ol>
+
+  <h3>Bölüm 4. GPTQ'nun amacı ve OBQ güncellemesi</h3>
+  <ol class="adim">
+    <li><strong>Katman başına amaç</strong> (denk. (1)). \(\hat W=\arg\min\lVert WX-\hat WX\rVert_2^2\); ızgara önceden sabit, ağırlıklar ızgara üzerinde serbest.</li>
+    <li><strong>Satırlara ayrışma.</strong> \(\lVert(W-\hat W)X\rVert_F^2=\sum_{r}\lVert(w_r-\hat w_r)X\rVert_2^2\): her satır bağımsız bir problemdir.</li>
+    <li><strong>Tek satırda ikinci dereceden form.</strong> \(\delta=\hat w-w\) için \(\lVert\delta X\rVert^2=\delta XX^\top\delta^\top=\tfrac12\,\delta H\delta^\top\), \(H=2XX^\top\) (Hessian). Satırın \(H\)'si yalnız \(X\)'e bağlıdır, tüm satırlar için aynıdır.</li>
+    <li><strong>q. ağırlığı \(\mathrm{quant}(w_q)\)'ya sabitle, kalanları en iyiye ayarla.</strong> Kısıt: \(e_q^\top\delta=c\), \(c=\mathrm{quant}(w_q)-w_q\). Lagrange: \(\mathcal L=\tfrac12\delta^\top H\delta+\lambda(e_q^\top\delta-c)\). \(\nabla_\delta\mathcal L=H\delta+\lambda e_q=0\Rightarrow\delta=-\lambda H^{-1}e_q\). Kısıta koy: \(-\lambda[H^{-1}]_{qq}=c\Rightarrow\lambda=-c/[H^{-1}]_{qq}\). Sonuç:</li>
+    <li>\(\delta_F=\dfrac{c}{[H^{-1}_F]_{qq}}\,(H^{-1}_F)_{:,q}=-\dfrac{w_q-\mathrm{quant}(w_q)}{[H^{-1}_F]_{qq}}\,(H^{-1}_F)_{:,q}\) — GPTQ denk. (2) (\(F\): henüz nicemlenmemiş ağırlıklar). Minimum hata \(\tfrac12\delta^\top H\delta=\dfrac{c^2}{2[H_F^{-1}]_{qq}}\); OBQ'nun seçim ölçütü \((\mathrm{quant}(w_q)-w_q)^2/[H_F^{-1}]_{qq}\) buna orantılıdır.</li>
+    <li><strong>\(q\)'yu kümeden at</strong> (denk. (3)). \(q\) sabitlenince \(F\) bir eleman küçülür ve yeni Hessian \(H_{-q}\)'dur (satır ve sütun atılmış, yeniden hesaplanan ters değil). Blok matris tersi kuralı: \(H_{-q}^{-1}=H^{-1}-\dfrac{H^{-1}_{:,q}\,H^{-1}_{q,:}}{[H^{-1}]_{qq}}\) (sonra \(q\) satırı ve sütunu atılır). Bu, Gauss yok etmesinin bir adımıdır (Schur tümleyeni). 3 boyutlu elle örnekte \(H_F^{-1}=\tfrac1{12}\left(\begin{smallmatrix}4&-2\\-2&4\end{smallmatrix}
+ight)\) bu formülle çıktı (Elle örnek 3).</li>
+    <li><strong>Keyfi sıra içgörüsü</strong> (§4 Adım 1). OBQ en az hata veren ağırlığı seçer (her satırda farklı sıra); GPTQ bütün satırlarda aynı sütun sırasını kullanır. O zaman \(F\) ve \(H_F^{-1}\) tüm satırlar için ortaktır; denk. (3)'ü \(d_{\text{satır}}d_{\text{sütun}}\) kez değil yalnız \(d_{\text{sütun}}\) kez uygularız. Süre \(O(d_{\text{satır}}d_{\text{sütun}}^3)\)'ten \(O(\max\{d_{\text{satır}}d_{\text{sütun}}^2,\,d_{\text{sütun}}^3\})\)'e iner. Makale, büyük katmanlarda sıranın etkisinin küçük olduğunu söyler. <em>Bu derste küçük sentetik katmanda sıra etkili çıktı</em> (Bölüm 7 ölçümü: sıralı 1289,5, rastgele 960,7, \(H_{jj}\)'ye göre azalan 494,8). Bu, makaleyle çelişmez (makale büyük, çok parametreli katmanlardan söyler); ama küçük katmanda "sıralı" varsayılan olarak güvenli değildir. Azalan \(H_{jj}\) sıralaması (aktivasyonu büyük sütun önce) GPTQ'nun yaygın uygulamalarında bir seçenek olarak bulunur; bu seçenek makalede yoktur.</li>
+  </ol>
+
+  <h3>Bölüm 5. Tembel toplu güncelleme ve Cholesky</h3>
+  <ol class="adim">
+    <li><strong>Tembel toplu güncelleme</strong> (Adım 2). \(j\). sütunun son kararı yalnız \(j\) sütununa yapılmış güncellemelere bağlıdır. \(B=128\) sütunluk bloğu işlerken güncellemeleri blokla sınırlı tut; blok bitince kalan matrise tek seferde uygula (denk. (4), (5): çok ağırlıklı \(\delta_F=-(w_Q-\mathrm{quant}(w_Q))\,([H_F^{-1}]_{QQ})^{-1}(H_F^{-1})_{:,Q}\)). Toplam hesap değişmez, bellek trafiği düşer (makale: "order of magnitude speedup"). Ölçüm: blok 96 ile blok 32 aynı çıktıyı verir (en büyük fark 0).</li>
+    <li><strong>Sayısal sorun</strong> (Adım 3). Denk. (5)'in tekrar tekrar uygulanması hata biriktirir; \(H^{-1}_F\) indefinit olabilir ve ağırlıklar yanlış yöne atılır. Makale: birkaç milyar parametreden büyük modellerde "neredeyse kesin" olur. Çare: sönümleme (köşegene ortalama köşegenin %1'i, \(\lambda\)) ve Cholesky.</li>
+    <li><strong>Cholesky neden aynı şeyi verir.</strong> \(H^{-1}=U^\top U\), \(U\) üst üçgen. İlk satır: \(U_{0,:}=(H^{-1})_{0,:}/\sqrt{[H^{-1}]_{00}}\). Böylece \(U_{0,:}^\top U_{0,:}=\dfrac{(H^{-1})_{:,0}(H^{-1})_{0,:}}{[H^{-1}]_{00}}\), yani denk. (3)'teki çıkarılan terim. Dolayısıyla \(H^{-1}-U_{0,:}^\top U_{0,:}=U_{1:}^\top U_{1:}\): ters Hessian'ın 0. satır ve sütunu atılmış hâli, kalan \(U\)'nun Cholesky çarpımıdır. Tümevarımla \(j\). adımın \([H_{F_j}^{-1}]_{j,j:}=\sqrt{[H_{F_j}^{-1}]_{jj}}\;U_{j,j:}\) ve \([H_{F_j}^{-1}]_{jj}=U_{jj}^2\).</li>
+    <li><strong>Güncelleme eşitliği.</strong> Algoritma 1: \(E_j=(w_j-q_j)/U_{jj}\); \(W_{:,j:}\mathrel{-}=E_j\,U_{j,j:}\). Yerine koy: \(\dfrac{w_j-q_j}{U_{jj}}U_{j,j:}=\dfrac{w_j-q_j}{U_{jj}^2}\,[H_{F_j}^{-1}]_{j,j:}=\dfrac{w_j-q_j}{[H_{F_j}^{-1}]_{jj}}[H_{F_j}^{-1}]_{j,j:}\): denk. (2). <strong>Doğrulama:</strong> 40 satır, 96 girdi, 3-bit: Cholesky ile saf OBQ (denk. 2-3) en büyük fark \(0\) (kodda iki yol ayrı yazıldı, <code>gptq</code> ve <code>obq_saf</code>).</li>
+    <li><strong>Sönümleme.</strong> \(H\leftarrow H+0{,}01\,\overline{\mathrm{diag}(H)}\,I\). \(H\) tekil olabilir (örnek sayısı \(m<d_{\text{gir}}\), ya da hiç etkinleşmeyen kanal). Ölçüm: 60 örnek, 96 girdi, \(H\)'nin rankı 60: sönümsüz ters tanımsız; sönümlemeyle GPTQ çalışır ve kalibrasyon dışı örneklerde de RTN'den iyidir (1862 / 2972). Sönümleme çok büyükse GPTQ RTN'e yaklaşır (1,00 için hata 2140,3; 0,01 için 1281,9).</li>
+    <li><strong>Izgara ve grup.</strong> Grup başına ölçek isteniyorsa, \(g\) sütunluk grubun ilk sütununda ölçek ve sıfır noktası, <em>o ana dek güncellenmiş</em> ağırlıklardan hesaplanır (yaygın uygulama; makale ızgaranın önceden sabit olduğunu söyler). Bu yüzden blok boyutu \(g\)'nin katıdır.</li>
+    <li><strong>Maliyet ve sonuç (makaleden).</strong> OPT-175B 4,2 saatte, BLOOM-176B 3,8 saatte nicemlenir (Tablo 2); kalibrasyon verisi C4'ten 128 rastgele 2048 token'lık parça. §5: OPT-175B 4-bit'te GPTQ yalnız 0,03 perplexity kaybeder, RTN 2,2; 3-bit'te RTN çöker, GPTQ makul kalır.</li>
+  </ol>
+
+  <h3>Bölüm 6. AWQ</h3>
+  <ol class="adim">
+    <li><strong>Gözlem.</strong> Ağırlıkların %0,1-1'i "öne çıkan" (salient): bunları fp16 bırakmak 3-bit RTN'in perplexity'sini kurtarır (OPT-6.7B, INT3-g128: RTN 23,54; %1 fp16 11,39; FP16 10,86; Tablo 3). Öne çıkan kanalı ağırlığın değil <em>aktivasyonun</em> büyüklüğü belirler.</li>
+    <li><strong>Neden.</strong> Çıkış hatası \(\Delta\,\mathrm{RoundErr}(w/\Delta)\cdot x\): \(x\) büyükse aynı yuvarlama hatası çıkışa büyük yansır. Fp16'da karma duyarlıklı depolama donanıma uygun değil; çözüm kanalı ölçeklemek.</li>
+    <li><strong>Eşdeğer dönüşüm</strong> (denk. (2)). \(w\) ağırlığını \(s>1\) ile çarp, \(x\)'i \(s\)'e böl: \(Q(ws)\cdot\dfrac xs=\Delta'\,\mathrm{Round}\!\Big(\dfrac{ws}{\Delta'}\Big)\cdot x\cdot\dfrac1s\). \(\Delta'\) ölçeklenmiş grubun yeni çentik aralığıdır.</li>
+    <li><strong>Üç varsayım</strong> (denk. (3) öncesi): (a) \(\mathrm{RoundErr}\) değişmez (\(\sim0{,}25\) çentik); (b) tek elemanı büyütmek grubun maksimumunu değiştirmez, \(\Delta'\approx\Delta\); (c) \(\Delta\) ve \(x\) fp16'da hatasızdır. Sonuç: \(\mathrm{Err}(Q(w)x)=\Delta\,\mathrm{RoundErr}(w/\Delta)\,x\) ve \(\mathrm{Err}(Q(ws)(x/s))=\Delta'\,\mathrm{RoundErr}(ws/\Delta')\,x\,\dfrac1s\). Oran \(\dfrac{\Delta'}{\Delta}\cdot\dfrac1s\). \(\Delta'\approx\Delta\) ve \(s>1\) ise öne çıkan ağırlığın göreli hatası küçülür.</li>
+    <li><strong>Sınır.</strong> (b) kırılırsa (\(sw\) grubun en büyüğünü aşarsa) \(\Delta'>\Delta\) olur ve gruptaki <em>öteki</em> kanalların hatası \(\Delta'/\Delta\) kat büyür (Tablo 2: \(s=4\)'te kanalların %21,2'sinde oran 1'den büyük). En iyi \(s\) bu yüzden sınırlıdır (OPT-6.7B'de \(s=2\), perplexity 23,54'ten 11,92'ye).</li>
+    <li><strong>Ölçek araması</strong> (denk. (4), (5)). \(L(s)=\lVert Q(W\,\mathrm{diag}(s))(\mathrm{diag}(s)^{-1}X)-WX\rVert\), \(s=s_X^{\alpha}\), \(s_X\) kanal başına ortalama \(|x|\); \(\alpha\in[0,1]\) üzerinde ızgara (makale: 20 nokta; kod: 21 nokta, uçlar dahil). \(\alpha=0\) hiç ölçekleme yok (RTN); \(\alpha=1\) en saldırgan. Kanalları normla: \(s\leftarrow s/\sqrt{\max s\cdot\min s}\) (referans uygulamadaki gibi; işlevi etkilemez, yalnız kayar). Makale ayrıca ağırlık kırpma (clipping) uygular; bu derste uygulanmadı.</li>
+    <li><strong>Eritme.</strong> \(\mathrm{diag}(s)^{-1}\) bir önceki işleme (RMSNorm kazancı, ya da \(W_3\)'ün çıkış satırları, ya da \(W_{qkv}\)'nin \(V\) kısmı) erir; ek çalışma zamanı maliyeti yoktur. \(W_1\) ve \(W_3\) aynı girdiyi okur: ortak \(s\) aranır (kodda öyle). \(W_2\)'nin ölçeği \(W_3\)'ün satırlarına, \(W_o\)'nunki \(V\) satırlarına erir (dikkat konumları karıştırır, kanalları değil; \(P\,(V\mathrm{diag}(s^{-1}))=(PV)\mathrm{diag}(s^{-1})\)). Eritme bu derste kodlanmadı; sahte nicemlemede \(Q(W\mathrm{diag}(s))/s\) doğrudan yerine yazıldı.</li>
+    <li><strong>Neden GPTQ'dan farklı.</strong> AWQ geri yayılım ve regresyon kullanmaz; yalnız kanal başına ortalama büyüklük ölçer, bu yüzden kalibrasyon kümesine aşırı uymaz (makale §3). GPTQ ise \(H\)'nin tamamını (kanallar arası ilişki) kullanır ve daha çok kalibrasyon örneği ister.</li>
+  </ol>
+
+  <h3>Bölüm 7. GGUF ve k-quant</h3>
+  <p>GGUF, llama.cpp'nin tek dosyalık model biçimidir. Aşağıdaki yerleşim llama.cpp belgesinden bilinir; bu dizinin kaynak notunda yoktur, bu yüzden kodda bir deneme dosyası yazılıp okunarak <em>iç tutarlılık</em> sınanır ve bayt sayıları elle toplanır. Dış doğrulama (llama.cpp ile okuma) yapılmadı.</p>
+  <ol class="adim">
+    <li><strong>Başlık.</strong> 4 bayt <code>GGUF</code>, \(u32\) sürüm (3), \(u64\) tensor sayısı, \(u64\) üst veri çifti sayısı. Hepsi küçük uçlu (little-endian). Deneme dosyası: sürüm 3, tensor 2, üst veri 5.</li>
+    <li><strong>Üst veri.</strong> Her çift: dize anahtar (\(u64\) uzunluk + bayt), \(u32\) tür kodu (4 = UINT32, 6 = FLOAT32, 8 = STRING), değer. Örnek anahtarlar: <code>general.architecture</code>, <code>general.alignment</code> (varsayılan 32), <code>llama.block_count</code>, <code>llama.rope.freq_base</code>. Model hiperparametreleri ve (gerçek dosyalarda) tokenizer burada durur.</li>
+    <li><strong>Tensor bilgisi.</strong> Her tensor: ad, boyut sayısı \(u32\), \(u64\) boyutlar, \(u32\) tür (F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q4_K = 12, Q6_K = 14), \(u64\) ofset. Boyutlar <em>içten dışa</em> yazılır: <code>ne[0]</code> en hızlı eksendir, yani PyTorch'un \((d_{\text{çık}},d_{\text{gir}})\) matrisi için <code>ne = [d_gir, d_çık]</code>. Ofset veri bölgesinin başına göredir.</li>
+    <li><strong>Hizalama.</strong> Bilgi bölümü ve her tensör <code>general.alignment</code> katına dolgulanır; veri bölgesi bu sınırdan başlar. Ölçüm: veri bölgesi 352. bayttan, ikinci tensörün ofseti 288 (ilk tensör \(8\cdot34=272\) bayt, 32'ye yuvarlanınca 288).</li>
+    <li><strong>Blok biçimleri.</strong> Q8_0: 32 ağırlık, fp16 \(d\) + 32 int8 = 34 bayt = 8,5 bit/ağırlık. Q4_0: 32 ağırlık, fp16 \(d\) + 16 bayt (32 x 4-bit) = 18 bayt = 4,5 bit/ağırlık; \(w\approx d(q-8)\). Bunlar "eski" (legacy) biçimlerdir: tek ölçek, sıfır noktası yok.</li>
+    <li><strong>k-quant.</strong> <em>Süper blok</em> 256 ağırlık. Q4_K: 8 alt blok x 32; alt blok \(j\) için \(w\approx d\,\mathrm{sc}_j\,q-d_{\min}\,m_j\), \(q\in[0,15]\), \(\mathrm{sc}_j\) ve \(m_j\) 6-bit, \(d\) ve \(d_{\min}\) fp16. Bayt: \(128\) (\(q\)) \(+12\) (\(16\times6\) bit) \(+2+2=144\); \(144\cdot8/256=4{,}5\) bit/ağırlık. Q6_K: 16 alt blok x 16; \(w\approx d\,\mathrm{sc}_j(q-32)\), \(q\) 6-bit, \(\mathrm{sc}_j\) int8: \(192+16+2=210\) bayt \(=6{,}5625\) bit/ağırlık. Fikir: ölçeğin ölçeği. Küçük alt blok (32) ölçeği yerel tutar (Bölüm 2'deki grup etkisi), ama ölçekleri 6 bitte sakladığı için ek yük ağırlık başına 0,5 bit kalır.</li>
+    <li><strong>"M", "S", "L" soneki.</strong> <code>Q4_K_M</code> tek biçim değil, <em>karışımdır</em>: çoğu tensor Q4_K, bazı tensörler (dikkat \(V\) ve FFN aşağı izdüşümü gibi) Q6_K tutulur; tam liste llama.cpp sürümüne göre değişir ve bu derste doğrulanmadı. Dosya başına ortalama bit/ağırlık bu yüzden 4,5'ten biraz büyüktür.</li>
+    <li><strong>Kayıp karşılaştırması</strong> (benzetim; bit düzeni birebir değil, matematik aynı). Ağırlık varyansına bölünmüş MSE, Ders 0008 GPT'sinin blok 2 \(W_2\)'si (\(384\times1024\)): Q4_0 \(7{,}43\times10^{-3}\); Q4_K \(6{,}17\times10^{-3}\) (aynı 4,5 bit); afin RTN g32 \(6{,}55\times10^{-3}\) (4,625 bit); afin RTN g128 \(1{,}02\times10^{-2}\) (4,156 bit); Q6_K \(3{,}55\times10^{-4}\); Q8_0 \(2{,}89\times10^{-5}\). Aykırı sütunlu gauss ağırlıkta Q4_K \(7{,}55\times10^{-3}\), Q4_0 \(1{,}24\times10^{-2}\): alt bloktaki min-maks (kayma terimi) aykırıyı daha iyi taşır.</li>
+  </ol>
+
+  <h3>Bölüm 8. Kaybı ölçmek ve biçim seçimi</h3>
+  <ol class="adim">
+    <li><strong>Perplexity farkı.</strong> \(\mathrm{ppl}_q/\mathrm{ppl}_{fp}=e^{\mathcal L_q-\mathcal L_{fp}}\). GPTQ makalesi (§5): perplexity tabanlı görevler nicemlemeye özellikle duyarlıdır; bu yüzden ana ölçüt odur. Dikkat: doğrulama kaybı bu küçük modelin yalnız Shakespeare'de ölçüsüdür; görev doğruluğu (zero-shot, kod, matematik) ayrıca ölçülmeli: aynı perplexity farkı farklı görevlerde farklı doğruluk kaybı verir. Bu derste görev doğruluğu ölçülmedi.</li>
+    <li><strong>Gürültü tabanı.</strong> Aşağıdaki tabloda 4-bit satırlarının farkı \(-0{,}0006\) ile \(-0{,}0014\) arasındadır (kayıp <em>düştü</em>). Bu, nicemlemenin modeli iyileştirdiği anlamına gelmez: fark ölçüm ve yuvarlama gürültüsü düzeyindedir. 4-bit'te bu küçük modelde yöntemler ayrışmaz; 3 ve 2 bitte ayrışır.</li>
+    <li><strong>Hangi biçim hangi çalışma zamanında</strong> (genel bilgi; bu derste çalıştırılmadı, vLLM bu makinede yok):</li>
+  </ol>
+  <table>
+    <tr><th>Biçim</th><th>Ne saklar</th><th>Tipik çalışma zamanı</th><th>Not</th></tr>
+    <tr><td>GPTQ</td><td>4/3/8-bit, grup ölçeği, sıfır noktası (paketli tam sayılar)</td><td>vLLM, Transformers (GPU)</td><td>Hessian'lı kalibrasyon gerekir</td></tr>
+    <tr><td>AWQ</td><td>4-bit, grup ölçeği; ölçekler önceki işleme eritilmiş</td><td>vLLM, Transformers (GPU)</td><td>Kalibrasyon hafif, geri yayılım yok</td></tr>
+    <tr><td>GGUF (k-quant)</td><td>Tensor başına blok biçimi + üst veri + tokenizer</td><td>llama.cpp (CPU ve GPU)</td><td>Tek dosya; tensör başına farklı tür olabilir</td></tr>
+    <tr><td>bitsandbytes (LLM.int8, NF4)</td><td>İş anında nicemleme</td><td>Transformers, PEFT/QLoRA (Ders 0020)</td><td>Kalibrasyon yok</td></tr>
+  </table>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: 8 ağırlık, 4-bit afin nicemleme</h3>
+  <p>\(w=(0{,}12;\ -0{,}05;\ 0{,}31;\ -0{,}22;\ 0{,}04;\ 0{,}18;\ -0{,}30;\ 0{,}09)\).</p>
+  <ol class="adim">
+    <li>\(\min=-0{,}30\), \(\max=0{,}31\). \(s=0{,}61/15=0{,}040667\).</li>
+    <li>\(z=\mathrm{round}(0{,}30/0{,}040667)=\mathrm{round}(7{,}377)=7\).</li>
+    <li>\(w/s=(2{,}951;\ -1{,}230;\ 7{,}623;\ -5{,}410;\ 0{,}984;\ 4{,}426;\ -7{,}377;\ 2{,}213)\).</li>
+    <li>\(q=\mathrm{round}(w/s)+7=(10;\ 6;\ 15;\ 2;\ 8;\ 11;\ 0;\ 9)\). En büyük ağırlık 15'e, en küçük 0'a düştü: aralığın uçları kullanıldı.</li>
+    <li>\(\hat w=s(q-z)=(0{,}1220;\ -0{,}0407;\ 0{,}3253;\ -0{,}2033;\ 0{,}0407;\ 0{,}1627;\ -0{,}2847;\ 0{,}0813)\).</li>
+    <li>Hata \(\hat w-w=(0{,}0020;\ 0{,}0093;\ 0{,}0153;\ 0{,}0167;\ 0{,}0007;\ -0{,}0173;\ 0{,}0153;\ -0{,}0087)\). En büyüğü \(0{,}0173\le s/2=0{,}0203\). \(-0{,}30\) tam ucu olmasına karşın \(0{,}0153\) yanıldı: \(z\) tam sayıya yuvarlandığı için sıfır noktası ızgarayı kaydırır.</li>
+    <li>Simetrik: \(s=0{,}31\to\max|w|=0{,}31\), \(s=0{,}31/7=0{,}044286\); \(q=(3;-1;7;-5;1;4;-7;2)\); en büyük hata \(0{,}01286\). Bu tek grupta simetrik daha iyi çıktı, ama \(4\) bitte yalnız 15 çentik kullanır (\(-7\ldots7\)); büyük matrislerde ölçülen sonuç tersidir (Bölüm 4: 0,093 \(\gg\) 0,039).</li>
+  </ol>
+
+  <h3>Örnek 2: grup başına ölçek, 16 ağırlık</h3>
+  <p>Örnek 1'in 8 ağırlığı ve ikinci 8 ağırlık \((1{,}50;\ -0{,}02;\ 0{,}07;\ 0{,}15;\ -0{,}11;\ 0{,}06;\ 0{,}02;\ -0{,}09)\).</p>
+  <ol class="adim">
+    <li>Grup 16: \(s=(1{,}50+0{,}30)/15=0{,}12\). İlk 8 ağırlığın çoğu 0,12'nin katlarına gider: \(0{,}04\to0\), \(-0{,}05\to0\), \(0{,}09\to0{,}12\)... MSE \(1{,}719\times10^{-3}\).</li>
+    <li>Grup 8: \(s_1=0{,}040667\) (Örnek 1), \(s_2=(1{,}50+0{,}11)/15=0{,}10733\). MSE \(4{,}865\times10^{-4}\).</li>
+    <li>Grup 4: \(s=(0{,}0353;\ 0{,}0320;\ 0{,}1013;\ 0{,}0113)\). Son grup \((−0{,}11;\ 0{,}06;\ 0{,}02;\ -0{,}09)\) kendi küçük ölçeğiyle neredeyse kayıpsızdır. MSE \(3{,}192\times10^{-4}\).</li>
+    <li>Bit maliyeti: 16 ağırlık için ölçek ve \(z\) (fp16 + 4-bit): \(g=16\): \(4+20/16=5{,}25\); \(g=8\): \(6{,}5\); \(g=4\): \(9\) bit/ağırlık. MSE düşer, ama yalnız büyük grupta "4-bit" etiketi doğrudur.</li>
+  </ol>
+
+  <h3>Örnek 3: GPTQ, 1 satır, 3 ağırlık, ızgara adımı 0,5</h3>
+  <p>\(w=(0{,}7;\ 0{,}3;\ 0{,}3)\), \(\mathrm{quant}(x)=0{,}5\,\mathrm{round}(2x)\), \(H=2XX^\top=\left(\begin{smallmatrix}4&2&0\\2&4&2\\0&2&4\end{smallmatrix}
+ight)\) (\(XX^\top=\tfrac12H\)).</p>
+  <ol class="adim">
+    <li>\(\det H=4(16-4)-2(8-0)=32\). \(H^{-1}=\tfrac1{32}\left(\begin{smallmatrix}12&-8&4\\-8&16&-8\\4&-8&12\end{smallmatrix}
+ight)=\left(\begin{smallmatrix}0{,}375&-0{,}25&0{,}125\\-0{,}25&0{,}5&-0{,}25\\0{,}125&-0{,}25&0{,}375\end{smallmatrix}
+ight)\).</li>
+    <li><strong>RTN</strong>: \(0{,}7\to0{,}5\); \(0{,}3\to\mathrm{round}(0{,}6)=1\to0{,}5\); \(0{,}3\to0{,}5\). \(\hat w=(0{,}5;0{,}5;0{,}5)\), \(\delta=\hat w-w=(-0{,}2;\ 0{,}2;\ 0{,}2)\). Çıkış hatası \(\tfrac12\delta H\delta^\top=0{,}24\).</li>
+    <li><strong>GPTQ, adım 1</strong> (OBQ yolu): \(w_1=0{,}7\to q=0{,}5\). \([H^{-1}]_{11}=0{,}375\). Oran \((w_1-q)/[H^{-1}]_{11}=0{,}2/0{,}375=0{,}5333\). Güncelleme (denk. 2): \(w_2=0{,}3-0{,}5333\cdot(-0{,}25)=0{,}4333\); \(w_3=0{,}3-0{,}5333\cdot0{,}125=0{,}2333\).</li>
+    <li>1. sütunu at (denk. 3): \(H_F^{-1}=\left(\begin{smallmatrix}0{,}5-0{,}0625/0{,}375&-0{,}25+0{,}03125/0{,}375\\ \cdot&0{,}375-0{,}015625/0{,}375\end{smallmatrix}
+ight)=\left(\begin{smallmatrix}0{,}3333&-0{,}1667\\-0{,}1667&0{,}3333\end{smallmatrix}
+ight)\). Doğrudan: \(\left(\begin{smallmatrix}4&2\\2&4\end{smallmatrix}
+ight)^{-1}=\tfrac1{12}\left(\begin{smallmatrix}4&-2\\-2&4\end{smallmatrix}
+ight)\). Aynı.</li>
+    <li><strong>Adım 2</strong>: \(w_2=0{,}4333\to\mathrm{round}(0{,}867)=1\to q=0{,}5\). Oran \((0{,}4333-0{,}5)/0{,}3333=-0{,}2\). \(w_3=0{,}2333-(-0{,}2)(-0{,}1667)=0{,}2333-0{,}0333=0{,}2\). \(H_F^{-1}=0{,}3333-0{,}1667^2/0{,}3333=0{,}25\).</li>
+    <li><strong>Adım 3</strong>: \(w_3=0{,}2\to\mathrm{round}(0{,}4)=0\to q=0\).</li>
+    <li>\(\hat w_{\mathrm{GPTQ}}=(0{,}5;\ 0{,}5;\ 0{,}0)\), \(\delta=(-0{,}2;\ 0{,}2;\ -0{,}3)\). Çıkış hatası \(\tfrac12\delta H\delta^\top=\tfrac12(0{,}16+0{,}16+0{,}36-0{,}16-0{,}24)=0{,}14\). RTN'in 0,24'ünden küçük: üçüncü ağırlığı 0'a çekmek, ilk ikisinin yukarı yuvarlamasını çıkışta kısmen dengeledi (\(H\)'de 1-2 ve 2-3 komşuları pozitif ilişkili).</li>
+    <li><strong>Cholesky yolu</strong>: \(U=\left(\begin{smallmatrix}0{,}6124&-0{,}4082&0{,}2041\\0&0{,}5774&-0{,}2887\\0&0&0{,}5\end{smallmatrix}
+ight)\), \(U^\top U-H^{-1}\) en büyük fark \(5{,}6\times10^{-17}\). Adım 1: \(E_1=0{,}2/0{,}6124=0{,}3266\); \(w_2=0{,}3-0{,}3266\cdot(-0{,}4082)=0{,}4333\) (aynı). Adım 2: \(E_2=-0{,}0667/0{,}5774=-0{,}1155\); \(w_3=0{,}2333-(-0{,}1155)(-0{,}2887)=0{,}2\). Adım 3: \(E_3=0{,}2/0{,}5=0{,}4\). Sonuç aynı \(\hat w\).</li>
+  </ol>
+
+  <h3>Örnek 4: AWQ, tek salient kanal (\(g=8\), simetrik 4-bit)</h3>
+  <p>\(w=(0{,}20;\ -0{,}35;\ 0{,}28;\ 0{,}40;\ -0{,}12;\ 0{,}31;\ -0{,}40;\ 0{,}15)\), \(x=(1,1,1,1,1,1,1,10)\). Kanal 7'nin aktivasyonu 10 kat; \(w_7=0{,}15\) grubun en büyüğü değil.</p>
+  <ol class="adim">
+    <li>\(\Delta=0{,}40/7=0{,}057143\). \(s=1\): \(0{,}15/\Delta=2{,}625\to3\); \(\hat w_7=0{,}1714\), hata \(+0{,}02143\). Çıkış hatası \(x\cdot(\hat w-w)=+0{,}23714\) (onun \(10\times0{,}02143=0{,}2143\) kanal 7'den, kalan \(0{,}0229\) öbür kanallardan). Öbür kanalların toplam \(|\)hata\(|\)'ı \(0{,}07143\).</li>
+    <li>\(s_7=1{,}5\): \(w_7s=0{,}225\), \(0{,}225/0{,}057143=3{,}94\to4\); \(\hat w_7=4\Delta/1{,}5=0{,}15238\); hata \(+0{,}00238\); çıkış hatası \(+0{,}04667\). \(\Delta'=\Delta\) (en büyük hâlâ 0,40).</li>
+    <li>\(s_7=2\): \(0{,}30/0{,}057143=5{,}25\to5\); \(\hat w_7=5\Delta/2=0{,}14286\); hata \(-0{,}00714\); çıkış hatası \(-0{,}04857\). Oran \(|{-0{,}00714}|/0{,}02143=0{,}33\): beklenen \(\Delta'/\Delta\cdot1/s=0{,}5\)'ten küçük, çünkü yuvarlama hatası ortalamada değil bu tek örnekte \(0{,}375\to0{,}25\) çentik oldu (varsayım (a) ortalama içindir).</li>
+    <li>\(s_7=3\): \(w_7s=0{,}45>0{,}40\): artık grubun en büyüğü; \(\Delta'=0{,}45/7=0{,}064286\), \(\Delta'/\Delta=1{,}125\). Salient kanal tam yuvarlanır (hata 0), ama öbür kanalların toplam hatası \(0{,}07143\to0{,}10714\) büyür. Varsayım (b) kırıldı.</li>
+    <li><strong>İstatistik (20 000 rastgele grup, 128 kanal, kanal 3'te \(|x|\times10\))</strong>, toplam çıkış MSE'si: \(s=1\): \(9{,}24\times10^{-3}\); \(1{,}5\): \(7{,}12\); \(2\): \(6{,}80\); \(3\): \(8{,}63\); \(4\): \(12{,}46\) (\(\times10^{-3}\)). Salient kanal MSE'si \(4{,}01\to0{,}137\times10^{-3}\) düşer, ama kalan kanalların hatası \(5{,}23\to12{,}32\times10^{-3}\) yükselir. En iyi \(s=2\) civarı: makalenin OPT-6.7B bulgusuyla aynı yerde.</li>
+  </ol>
+
+  <h3>Örnek 5: LLM.int8() ayrıştırması</h3>
+  <p>\(x=(0{,}5;\ -1;\ 30)\), \(w=(0{,}10;\ -0{,}07;\ 0{,}10)\). Gerçek: \(0{,}05+0{,}07+3{,}00=3{,}12\). Eşik 6,0: boyut 3 aykırı.</p>
+  <ol class="adim">
+    <li>Vektörel int8, hepsi birlikte: \(c_x=30\), \(c_w=0{,}10\). \(x_{i8}=\mathrm{round}(127x/30)=(2;\ -4;\ 127)\); \(w_{i8}=\mathrm{round}(127w/0{,}1)=(127;\ -89;\ 127)\). Toplam \(2\cdot127+(-4)(-89)+127\cdot127=254+356+16129=16739\). \(C=16739\cdot30\cdot0{,}1/127^2=3{,}1135\) (hata 0,0065). Aykırısız kısım (ilk iki boyut): \(610\cdot3/16129=0{,}1135\) iken doğrusu \(0{,}12\): %5,4 hata. Aykırı \(c_x\)'i 30'a çekti, küçük özelliklerin ikisi birkaç tam sayıya sıkıştı.</li>
+    <li>Ayrıştırmalı: boyut 3 fp16: \(30\cdot0{,}1=3{,}0\) (tam). Kalan iki boyut kendi ölçekleriyle: \(c_x=1\), \(c_w=0{,}1\): \(x_{i8}=(64;\ -127)\), \(w_{i8}=(127;\ -89)\); \(64\cdot127+127\cdot89=19431\); \(19431\cdot1\cdot0{,}1/16129=0{,}12047\) (doğrusu 0,12; %0,4 hata). Toplam \(3{,}12047\).</li>
+  </ol>
+
+  <h3>Örnek 6: bellek ve Q4_K bayt sayımı</h3>
+  <ol class="adim">
+    <li>7B, Q4_K: \(7\cdot10^9\cdot4{,}5/8=3{,}94\) GB. Q6_K: \(7\cdot10^9\cdot6{,}5625/8=5{,}74\) GB. fp16 \(14{,}00\) GB. 70B fp16: \(140\) GB.</li>
+    <li>Q4_K süper blok: \(256\times4\) bit \(=128\) bayt; 8 alt blok için \(\mathrm{sc}\) ve \(m\) \(=16\) sayı \(\times6\) bit \(=96\) bit \(=12\) bayt; \(d,d_{\min}\) \(=2\cdot2\) bayt \(=4\). Toplam \(144\) bayt. \(144\cdot8/256=4{,}5\).</li>
+    <li>Q4_0: \(32\times4=128\) bit \(=16\) bayt \(+2=18\) bayt; \(18\cdot8/32=4{,}5\) (aynı bit/ağırlık, ama tek ölçek; kayıp Bölüm 7'de 7,43 vs \(6{,}17\times10^{-3}\)).</li>
+    <li>GGUF deneme dosyasında ilk tensor (Q8_0, \(4\times64\) ağırlık \(=8\) blok): \(8\cdot34=272\) bayt, 32'ye yuvarlanınca 288: ikinci tensörün ofseti (ölçülen 288).</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0015_nicemleme.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0015_nicemleme.py &gt; asama-7\kod\cikti\0015_cikti.txt</code>. Tek GPU, tohum sabit (15); çalışma süresi 128 saniye (kapıda kuyruk beklemesi hariç); tepe GPU belleği 0,48 GiB. Ders 0008'in GPT'sini (<code>cikti/0008_gpt.pt</code>) <code>import_module("0008_gpt")</code> ile içe aktarır, yeniden yazmaz.</p>
+  <p><strong>Önemli sınırlar.</strong> (1) Nicemleme <em>sahte</em> (fake-quant): ağırlık nicemlenir, geri açılır, fp32 olarak yerine yazılır. Bellek ve hız kazancı ölçülmedi; gerçek 4-bit çekirdek (Marlin, ExLlama vb.) bu ortamda yok. (2) Model küçüktür (11 M parametre, \(d=384\)); 4-bit bu ölçekte neredeyse bedavadır, büyük modellerdeki davranışı (GPTQ makalesinde 175B) buradan çıkarma. (3) GPTQ ardışıktır (blok \(b\), nicemlenmiş \(0..b-1\) bloklarının çıktısıyla kalibre edilir); blok içindeki beş katmanın girdileri aynı geçişte toplanır. AWQ ise nicemlenmemiş modelin aktivasyonlarını kullanır ve ağırlık kırpma yapmaz. (4) Kalibrasyon: eğitim kümesinden 128 pencere \(\times\) 256 token (32 768 token); doğrulama kümesine dokunulmaz. (5) Gömme ve bağlı çıkış başı, RMSNorm kazançları fp32 kalır (nicemlenen: 10,62 M / toplam 11,02 M). (6) GGUF yazıcı ve okuyucu yalnız kendi içinde sınandı; llama.cpp ile uyum sınanmadı. Q4_K ve Q6_K matematiği llama.cpp düzeninden benzetildi, bit düzeni birebir değildir. (7) GPU canlı uygulamayla paylaşılır; süreler gürültülüdür.</p>
+  <p><strong>Afin nicemleme ve RTN</strong> (dosyadan birebir):</p>
+<pre><code>def afin_param(w, bit):
+    """Son eksen boyunca min-maks afin parametreleri: s = (max-min)/(2^N-1), z = round(-min/s). r = s (q - z)."""
+    lo, hi = w.min(-1, keepdims=True), w.max(-1, keepdims=True)
+    s = (hi - lo) / (2 ** bit - 1)
+    s = np.where(s == 0, 1.0, s)
+    z = np.round(-lo / s)
+    return s, z
+
+def afin_nicemle(w, s, z, bit):
+    """q = clip(round(w/s) + z, 0, 2^N-1); geri açılmış deger s (q - z). Döner: (q, w_hat)."""
+    q = np.clip(np.round(w / s) + z, 0, 2 ** bit - 1)
+    return q, s * (q - z)
+
+def rtn(W, bit, grup=-1, simetrik=False):
+    """Yuvarlamaya en yakın nicemleme. W (çıkış, girdi); grup girdi ekseninde; grup &lt;= 0: satır başına tek ölçek."""
+    d_out, d_in = W.shape
+    g = d_in if grup &lt;= 0 else grup
+    assert d_in % g == 0
+    Wg = W.reshape(d_out, d_in // g, g)
+    if simetrik:
+        _, Wh = simetrik_nicemle(Wg, bit)
+    else:
+        s, z = afin_param(Wg, bit)
+        _, Wh = afin_nicemle(Wg, s, z, bit)
+    return Wh.reshape(d_out, d_in)</code></pre>
+  <p><strong>GPTQ</strong> (2210.17323 Algoritma 1; dosyadan birebir):</p>
+<pre><code>def hessian(A):
+    """H = 2 X X^T = 2 A^T A (girdi x girdi)."""
+    return 2.0 * A.T @ A
+
+def sogutma(H, oran=0.01):
+    """Ölü sütunlar ve sönümleme (damping): H_jj = 0 ise 1; köşegene ortalama köşegenin %1'i eklenir."""
+    H = H.copy()
+    olu = np.diag(H) == 0
+    H[olu, olu] = 1.0
+    H += oran * np.mean(np.diag(H)) * np.eye(H.shape[0])
+    return H, olu
+
+def gptq(W, H, bit, grup=-1, blok=128, oran=0.01, sira=None, ayrinti=None):
+    """GPTQ Algoritma 1 (2210.17323): Cholesky(H^-1)^T, blok blok sütun sütun nicemle, hatayı sağdakilere yay.
+    Izgara: grup &lt;= 0 ise başta satır başına tek (min-maks); grup &gt; 0 ise her grubun ilk sütununda,
+    o ana dek güncellenmiş ağırlıklardan bulunur (referans uygulama davranışı)."""
+    W = W.astype(np.float64).copy()
+    d_out, d_in = W.shape
+    if sira is not None:
+        W, H = W[:, sira], H[np.ix_(sira, sira)]
+    Hd, olu = sogutma(H, oran)
+    W[:, olu] = 0.0
+    Hinv = np.linalg.inv(Hd)
+    U = np.linalg.cholesky(Hinv).T                      # üst üçgen; U^T U = H^-1
+    Q = np.zeros_like(W)
+    if grup &lt;= 0:
+        s, z = afin_param(W, bit)
+    else:
+        assert blok % grup == 0 and d_in % blok == 0
+    for i1 in range(0, d_in, blok):
+        i2 = min(i1 + blok, d_in)
+        W1 = W[:, i1:i2].copy()
+        E1 = np.zeros_like(W1)
+        U1 = U[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            if grup &gt; 0 and i % grup == 0:
+                s, z = afin_param(W1[:, i:i + grup], bit)
+            w = W1[:, i]
+            q = afin_nicemle(w[:, None], s, z, bit)[1][:, 0]
+            Q[:, i1 + i] = q
+            hata = (w - q) / U1[i, i]
+            W1[:, i:] -= hata[:, None] * U1[i, i:][None, :]
+            E1[:, i] = hata
+        W[:, i2:] -= E1 @ U[i1:i2, i2:]
+        if ayrinti is not None:
+            ayrinti.append(float((E1 ** 2).sum()))
+    if sira is not None:
+        Qgeri = np.zeros_like(Q)
+        Qgeri[:, sira] = Q
+        Q = Qgeri
+    return Q</code></pre>
+  <p><strong>Saf OBQ</strong> (denk. 2 ve 3; Cholesky yolunu doğrulamak için):</p>
+<pre><code>def obq_saf(W, H, bit, oran=0.0):
+    """Aynı sütun sırasında OBQ: denk. (2) ile güncelle, denk. (3) ile ters Hessian'dan satır/sütun at (Cholesky yok).
+    Izgara satır başına, başta sabit. gptq(grup=-1, blok=d_in) ile aynı sonucu vermeli."""
+    W = W.astype(np.float64).copy()
+    d_out, d_in = W.shape
+    Hd, olu = sogutma(H, oran)
+    W[:, olu] = 0.0
+    s, z = afin_param(W, bit)
+    Hi = np.linalg.inv(Hd)
+    Q = np.zeros_like(W)
+    for j in range(d_in):
+        # kalan indeksler j..d_in-1; Hi şu an yalnız onların tersi (j. satır/sütun başta)
+        w = W[:, j]
+        q = afin_nicemle(w[:, None], s, z, bit)[1][:, 0]
+        Q[:, j] = q
+        delta = -((w - q) / Hi[0, 0])[:, None] * Hi[0:1, :]          # denk. (2): tüm kalan ağırlıklar
+        W[:, j:] += delta
+        Hi = (Hi - np.outer(Hi[:, 0], Hi[0, :]) / Hi[0, 0])[1:, 1:]  # denk. (3)
+    return Q</code></pre>
+  <p><strong>AWQ ölçek araması</strong> (2306.00978 denk. 5):</p>
+<pre><code>def awq_ara(W, A, bit, grup, n_izgara=21, n_tok=2048):
+    """Denk. (5): s = sX^alpha, alpha in [0,1] ızgara araması; L(s) = ||Q(W diag(s)) diag(s)^-1 X - W X||.
+    sX: kanal başına ortalama |aktivasyon|. s, referans uygulamadaki gibi sqrt(max*min) ile normlanır."""
+    A = A[:n_tok]
+    sx = np.maximum(np.abs(A).mean(0), 1e-8)
+    ref = A @ W.T
+    en_iyi = (1e300, 0.0, np.ones(W.shape[1]))
+    egri = []
+    for a in np.linspace(0.0, 1.0, n_izgara):
+        s = sx ** a
+        s = s / math.sqrt(s.max() * s.min())
+        Wh = rtn(W * s[None, :], bit, grup) / s[None, :]
+        hata = float(((A @ Wh.T - ref) ** 2).mean())
+        egri.append((a, hata))
+        if hata &lt; en_iyi[0]:
+            en_iyi = (hata, a, s)
+    return en_iyi[1], en_iyi[2], rtn(W * en_iyi[2][None, :], bit, grup) / en_iyi[2][None, :], egri</code></pre>
+  <p><strong>LLM.int8() vektörel nicemleme ve ayrıştırma</strong> (2208.07339 denk. 8):</p>
+<pre><code>def int8_vektorel(X, W):
+    """Satır başına (X) ve sütun başına (W) absmax; C = X_i8 W_i8 * (Cx ⊗ Cw) / 127^2 (2208.07339 Bölüm 2.1)."""
+    Cx = np.abs(X).max(1, keepdims=True)
+    Cw = np.abs(W).max(0, keepdims=True)
+    Xi = np.round(127 * X / Cx)
+    Wi = np.round(127 * W / Cw)
+    return (Xi @ Wi) * (Cx * Cw) / 127 ** 2
+
+def int8_ayristirma(X, W, esik=6.0):
+    """Denk. (8): |x| &gt; esik içeren özellik boyutları O fp'de, kalan 8-bit. Döner (C, |O|)."""
+    O = np.abs(X).max(0) &gt; esik
+    C = X[:, O] @ W[O, :]
+    if (~O).any():
+        C = C + int8_vektorel(X[:, ~O], W[~O, :])
+    return C, int(O.sum())</code></pre>
+  <p><strong>Q4_K süper blok benzetimi:</strong></p>
+<pre><code>def q4_k(w):
+    """Süper blok 256 = 8 alt blok x 32. Alt blok: w ~ d sc_j q - dmin m_j; sc_j ve m_j 6-bit; d, dmin fp16.
+    Bayt: 128 (4-bit q) + 12 (8 sc + 8 m, 6'şar bit) + 2 + 2 = 144 / 256 = 4,5 bit/ağırlık. Bit düzeni birebir değil, matematik aynı."""
+    b = w.reshape(-1, 8, 32)
+    lo = np.minimum(b.min(2), 0.0)                       # alt blok minimumu, en çok 0 (m_j &gt;= 0)
+    hi = b.max(2)
+    sc = (hi - lo) / 15.0                                 # alt blok ölçeği
+    m = -lo                                               # alt blok kayması (&gt;= 0)
+    d = fp16(sc.max(1, keepdims=True) / 63)
+    dmin = fp16(m.max(1, keepdims=True) / 63)
+    dd = np.where(d == 0, 1.0, d)
+    dmm = np.where(dmin == 0, 1.0, dmin)
+    scq = np.clip(np.round(sc / dd), 0, 63)
+    mq = np.clip(np.round(m / dmm), 0, 63)
+    olcek = d * scq
+    olcek_g = np.where(olcek == 0, 1.0, olcek)[..., None]
+    q = np.clip(np.round((b + (dmin * mq)[..., None]) / olcek_g), 0, 15)
+    return (olcek[..., None] * q - (dmin * mq)[..., None]).reshape(w.shape)</code></pre>
+  <p><strong>GGUF yazıcı</strong> (başlık, üst veri, tensor bilgisi, hizalı veri):</p>
+<pre><code>def gguf_yaz(yol, ust_veri, tensorlar, hiza=32):
+    """GGUF v3: magic 'GGUF', surum u32, tensor sayisi u64, ust veri sayisi u64; ust veri; tensor bilgileri; hizalı veri.
+    ust_veri: [(anahtar, tur_kodu, deger)]; tur 4 = UINT32, 6 = FLOAT32, 8 = STRING.
+    tensorlar: [(ad, boyutlar (içten dışa: ne[0] en hızlı), tür_adı, bayt)]."""
+    def dize(s):
+        b = s.encode("utf-8")
+        return struct.pack("&lt;Q", len(b)) + b
+    f = bytearray(b"GGUF" + struct.pack("&lt;I", 3) + struct.pack("&lt;Q", len(tensorlar)) + struct.pack("&lt;Q", len(ust_veri) + 1))
+    f += dize("general.alignment") + struct.pack("&lt;I", 4) + struct.pack("&lt;I", hiza)
+    for ad, tur, deger in ust_veri:
+        f += dize(ad) + struct.pack("&lt;I", tur)
+        f += struct.pack("&lt;I", deger) if tur == 4 else struct.pack("&lt;f", deger) if tur == 6 else dize(deger)
+    ofset, bilgi = 0, bytearray()
+    for ad, boy, tur, bayt in tensorlar:
+        bilgi += dize(ad) + struct.pack("&lt;I", len(boy)) + b"".join(struct.pack("&lt;Q", x) for x in boy)
+        bilgi += struct.pack("&lt;I", GGML_TUR[tur]) + struct.pack("&lt;Q", ofset)
+        ofset += (len(bayt) + hiza - 1) // hiza * hiza
+    f += bilgi
+    f += b"\0" * ((-len(f)) % hiza)
+    for ad, boy, tur, bayt in tensorlar:
+        f += bytes(bayt) + b"\0" * ((-len(bayt)) % hiza)
+    Path(yol).write_bytes(bytes(f))
+    return len(f)</code></pre>
+  <p><strong>Çıktı</strong> (<code>asama-7/kod/cikti/0015_cikti.txt</code>'in tamamı, birebir):</p>
+<pre class="cikti">
+=== 1. Kurulum ===
+Python 3.12.10, torch 2.15.0+cu132, NumPy 2.5.4, aygıt NVIDIA GeForce RTX 5070 Ti
+
+=== 2. Elle örnek: afin ve simetrik nicemleme, grup başına ölçek (8 ağırlık, 4-bit) ===
+w          = [0.12, -0.05, 0.31, -0.22, 0.04, 0.18, -0.3, 0.09]
+min -0.30  maks 0.31  s = (maks-min)/15 = 0.040667  z = round(-min/s) = round(7.3770) = 7
+w/s        = [2.951, -1.23, 7.623, -5.41, 0.984, 4.426, -7.377, 2.213]
+q          = [10, 6, 15, 2, 8, 11, 0, 9]   (q = clip(round(w/s)+z, 0, 15))
+w_hat=s(q-z)= [0.122, -0.0407, 0.3253, -0.2033, 0.0407, 0.1627, -0.2847, 0.0813]
+hata       = [0.002, 0.0093, 0.0153, 0.0167, 0.0007, -0.0173, 0.0153, -0.0087]   |hata| en çok 0.01733 &lt;= s/2 = 0.02033
+simetrik: s = absmax/7 = 0.044286; q = [3, -1, 7, -5, 1, 4, -7, 2]; |hata| en çok 0.01286 (&lt;= s/2 = 0.02214)
+afin: |hata| &lt;= s/2 GEÇTİ
+16 ağırlık (biri 1,50), grup 16: MSE = 1.719e-03
+16 ağırlık (biri 1,50), grup  8: MSE = 4.865e-04
+16 ağırlık (biri 1,50), grup  4: MSE = 3.192e-04
+
+=== 3. Bellek hesabı: parametre x bit / 8 ve decode üst sınırı ===
+N = 7,0e9 parametre; bant genişliği 646 GB/s (Ders 0013 ölçümü)
+biçim                        bit/ağırlık       GB  üst sınır token/s
+fp16                              16.000    14.00               46.1
+int8 (satır başına ölçek)          8.000     7.00               92.3
+4-bit, satır başına ölçek          4.000     3.50              184.6
+4-bit g128 (fp16 s + 4-bit z)       4.156     3.64              177.6
+4-bit g128 (yalnız fp16 s)         4.125     3.61              179.0
+4-bit g32 (fp16 s + 4-bit z)       4.625     4.05              159.6
+ölçüm: fp16 W(8192x8192) @ x: 232 µs; okunan 128 MiB -&gt; 578 GB/s
+int4 çekirdeği bu derste ölçülmedi: üst sınır yalnız bayt sayımıdır (süre ~ bayt / bant genişliği).
+
+=== 4. RTN: grup boyutu, 4-bit, N(0, 1) ağırlık + aykırılar (sentetik) ===
+W 512x1024; 8 sütun 8 kat geniş (aykırı kanal)
+    grup          MSE  bit/ağırlık (fp16 s+4b z)
+   satır      0.20213                      4.020
+     256      0.06876                      4.078
+     128      0.03908                      4.156
+      64      0.02290                      4.312
+      32      0.01384                      4.625
+      16      0.00834                      5.250
+simetrik g128 MSE = 0.09260  (afin g128 0.03908)
+küçük grup MSE'yi düşürür (g16 &lt; g128 &lt; satır) GEÇTİ
+
+=== 5. Aykırı kanallar: gerçek GPT girdileri ve LLM.int8() ayrıştırması ===
+kanal başına |a| en büyüğü (128 pencere x 256 token), her doğrusal katmanın girdisi
+blok katman  en büyük  ortanca kanal    oran  |a|&gt;6 kanal
+   0     W1      4.78           3.75     1.3       0/384
+   0     W2     18.26           5.02     3.6     370/1024
+   0    W_o      1.95           1.04     1.9       0/384
+   0  W_qkv      4.15           2.92     1.4       0/384
+   1     W1      5.28           3.74     1.4       0/384
+   1     W2     11.42           2.98     3.8      57/1024
+   1    W_o      3.09           1.14     2.7       0/384
+   1  W_qkv      5.08           3.65     1.4       0/384
+   2     W1      5.16           3.88     1.3       0/384
+   2     W2     10.19           2.69     3.8      21/1024
+   2    W_o      3.10           1.69     1.8       0/384
+   2  W_qkv      4.80           3.75     1.3       0/384
+   3     W1      5.41           3.96     1.4       0/384
+   3     W2     11.26           3.09     3.6      36/1024
+   3    W_o      3.06           1.48     2.1       0/384
+   3  W_qkv      5.30           3.81     1.4       0/384
+   4     W1      5.49           4.01     1.4       0/384
+   4     W2     13.37           3.48     3.8      70/1024
+   4    W_o      2.68           1.54     1.7       0/384
+   4  W_qkv      5.09           3.88     1.3       0/384
+   5     W1      5.24           3.99     1.3       0/384
+   5     W2     16.79           4.00     4.2     130/1024
+   5    W_o      2.72           1.50     1.8       0/384
+   5  W_qkv      4.75           3.85     1.2       0/384
+sentetik X 256x256, 2 kanal x40: |O| = 2; bağıl hata: vektörel int8 0.03367, ayrıştırmalı 0.00282
+aykırısız X: vektörel int8 bağıl hata 0.00986
+ayrıştırma aykırılı girdide hatayı düşürür GEÇTİ
+
+=== 6. GPTQ elle örnek: 1 satır, 3 ağırlık, ızgara adımı 0,5, H = 2XX^T ===
+W = [0.7, 0.3, 0.3]; ızgara: q(x) = 0,5 round(2x); H =
+[[4. 2. 0.]
+ [2. 4. 2.]
+ [0. 2. 4.]]
+H^-1 = (1/32) [[12,-8,4],[-8,16,-8],[4,-8,12]] =
+[[ 0.375 -0.25   0.125]
+ [-0.25   0.5   -0.25 ]
+ [ 0.125 -0.25   0.375]]
+Cholesky(H^-1)^T = U =
+[[ 0.612372 -0.408248  0.204124]
+ [ 0.        0.57735  -0.288675]
+ [ 0.        0.        0.5     ]]
+U^T U - H^-1 en büyük fark: 5.55e-17
+--- OBQ yolu (denk. 2, 3) ---
+adım 1: w_1 = 0.700000 -&gt; q = 0.5; [H^-1_F]_qq = 0.375000; hata/[H^-1]qq = 0.533333
+        güncellenen kalan ağırlıklar = [0.433333, 0.233333]
+        yeni H^-1_F =
+[[ 0.333333 -0.166667]
+ [-0.166667  0.333333]]
+adım 2: w_2 = 0.433333 -&gt; q = 0.5; [H^-1_F]_qq = 0.333333; hata/[H^-1]qq = -0.200000
+        güncellenen kalan ağırlıklar = [0.2]
+        yeni H^-1_F =
+[[0.25]]
+adım 3: w_3 = 0.200000 -&gt; q = 0.0; [H^-1_F]_qq = 0.250000; hata/[H^-1]qq = 0.800000
+        güncellenen kalan ağırlıklar = []
+--- Cholesky yolu (Algoritma 1) ---
+adım 1: U_jj = 0.612372; E_j = (w-q)/U_jj = 0.326599; q = 0.5
+adım 2: U_jj = 0.577350; E_j = (w-q)/U_jj = -0.115470; q = 0.5
+adım 3: U_jj = 0.500000; E_j = (w-q)/U_jj = 0.400000; q = 0.0
+RTN : [0.5, 0.5, 0.5]  hata^T H hata / 2 (= ||(W-What)X||^2) = 0.240000
+GPTQ: [0.5, 0.5, 0.0]  hata^T H hata / 2 = 0.140000
+OBQ yolu = Cholesky yolu GEÇTİ
+GPTQ hatası &lt; RTN hatası GEÇTİ
+
+=== 7. GPTQ doğrulaması: Cholesky = saf OBQ, sütun sırası, blok boyutu (sentetik katman) ===
+Cholesky (Algoritma 1) ile saf OBQ (denk. 2-3) çıktıları: en büyük fark 0.00e+00
+Cholesky = saf OBQ (satır başına ızgara, 3-bit, d_in 96) GEÇTİ
+blok 96 ile blok 32 (tembel toplu güncelleme): en büyük fark 0.00e+00
+tembel toplu güncelleme sonucu değiştirmez GEÇTİ
+katman hatası ||WX - W_hat X||^2: RTN 3067.4523  GPTQ 1289.5468  (oran 2.38)
+sütun sırası sıralı      : hata 1289.5468
+sütun sırası rastgele    : hata 960.7427
+sütun sırası azalan H_jj : hata 494.8173
+her sıra RTN'den iyi (keyfi sıra içgörüsü) GEÇTİ
+sönümleme  0.00: hata 1289.5468
+sönümleme  0.01: hata 1281.8847
+sönümleme  0.10: hata 1523.5043
+sönümleme  1.00: hata 2140.2839
+60 örnek, 96 girdi: H'nin rankı 60 (&lt;96) -&gt; sönümsüz ters tanımsız
+sönümleme 0,01 ile GPTQ çalışır: hata 1889.1394 (RTN 3067.4523); kalibrasyon dışı örnekler (A[60:]) hata 1862.0569 / RTN 2972.3571
+
+=== 8. Aynı katmanda çıkış hatası: RTN, GPTQ, AWQ (sentetik, aykırı kanallı) ===
+W 256x256, grup 64; kalibrasyon A 4096x256; dışarıda tutulan 4096 örnek
+bit   yöntem  kalib. bağıl hata  dışarı bağıl hata
+  4      RTN            0.00840            0.00838
+  4     GPTQ            0.00135            0.00140
+  4      AWQ            0.00548            0.00548   (alpha* = 0.30)
+  3      RTN            0.03809            0.03812
+  3     GPTQ            0.00649            0.00672
+  3      AWQ            0.02458            0.02463   (alpha* = 0.35)
+AWQ eşdeğerlik (nicemlemesiz): (X/s)(W diag(s))^T - X W^T en büyük fark 4.44e-15
+AWQ dönüşümü işlevi değiştirmez GEÇTİ
+GPTQ kalibrasyon dışında da RTN'den iyi (4-bit) GEÇTİ
+AWQ RTN'den iyi (4-bit) GEÇTİ
+AWQ ızgarası (4-bit): 0.00:3.250e-02  0.10:2.538e-02  0.20:2.158e-02  0.30:2.121e-02  0.40:2.209e-02  0.50:2.332e-02  0.60:2.742e-02  0.70:3.360e-02  0.80:4.275e-02  0.90:5.624e-02  1.00:7.538e-02
+
+=== 9. AWQ elle örnek: tek kanalı büyütmenin göreli hatası (denk. 2-3) ===
+w = [0.2, -0.35, 0.28, 0.4, -0.12, 0.31, -0.4, 0.15]; x = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 10.0]; simetrik 4-bit, Delta = absmax/7 = 0.057143; salient kanal 7 (w = 0.15)
+s=1: w_hat = [0.2286, -0.3429, 0.2857, 0.4, -0.1143, 0.2857, -0.4, 0.1714]; kanal 7: 0.15 -&gt; 0.1714 (hata +0.02143); çıkış hatası x.(w_hat - w) = +0.23714; diğer kanallar toplam |hata| 0.07143
+s_7=1.5: w s_7 = 0.225; Delta' = 0.057143 (Delta'/Delta = 1.0000); kanal 7: w_hat = 0.15238 (hata +0.00238); çıkış hatası +0.04667; diğer kanallar toplam |hata| 0.07143
+s_7=2.0: w s_7 = 0.300; Delta' = 0.057143 (Delta'/Delta = 1.0000); kanal 7: w_hat = 0.14286 (hata -0.00714); çıkış hatası -0.04857; diğer kanallar toplam |hata| 0.07143
+s_7=3.0: w s_7 = 0.450; Delta' = 0.064286 (Delta'/Delta = 1.1250); kanal 7: w_hat = 0.15000 (hata +0.00000); çıkış hatası +0.00143; diğer kanallar toplam |hata| 0.10714
+20000 rastgele grup (128 kanal, kanal 3'te |x| x10), simetrik 4-bit: s -&gt; [kanal-3 çıkış MSE, kalan kanallar toplam MSE]
+  s = 1.0: kanal 3 4.013e-03  kalan 5.231e-03  toplam 9.244e-03
+  s = 1.5: kanal 3 1.719e-03  kalan 5.397e-03  toplam 7.116e-03
+  s = 2.0: kanal 3 8.748e-04  kalan 5.928e-03  toplam 6.803e-03
+  s = 3.0: kanal 3 3.047e-04  kalan 8.320e-03  toplam 8.625e-03
+  s = 4.0: kanal 3 1.368e-04  kalan 1.232e-02  toplam 1.246e-02
+
+=== 10. GGUF: blok biçimleri, bit/ağırlık, hata ve dosya başlığı ===
+bayt / blok ve bit/ağırlık (llama.cpp düzeni; bu ders kaynak notunda değil, kodda bayt sayımıyla):
+  F16  :   1 ağırlık /   2 bayt = 16.0000 bit/ağırlık
+  Q8_0 :  32 ağırlık /  34 bayt = 8.5000 bit/ağırlık
+  Q4_0 :  32 ağırlık /  18 bayt = 4.5000 bit/ağırlık
+  Q4_K : 256 ağırlık / 144 bayt = 4.5000 bit/ağırlık
+  Q6_K : 256 ağırlık / 210 bayt = 6.5625 bit/ağırlık
+Q4_K: 128 + 12 + 2 + 2 = 144 bayt GEÇTİ
+Q6_K: 192 + 16 + 2 = 210 bayt GEÇTİ
+Q4_0: 16 + 2 = 18 bayt GEÇTİ
+Q8_0: 32 + 2 = 34 bayt GEÇTİ
+ortalama kare hata (MSE) / ağırlık varyansı, 4-bit sınıfı biçimler ve 6/8-bit:
+                 biçim  bit/ağırlık   N(0,.03²)  +6 aykırı sütun  GPT blok2 W2
+                  Q4_0       4.5000   7.377e-03        1.237e-02     7.434e-03
+       Q4_K (benzetim)       4.5000   6.132e-03        7.553e-03     6.165e-03
+          RTN g32 afin       4.6250   6.517e-03        8.029e-03     6.551e-03
+         RTN g128 afin       4.1562   1.009e-02        1.889e-02     1.017e-02
+       Q6_K (benzetim)       6.5625   3.527e-04        4.935e-04     3.553e-04
+                  Q8_0       8.5000   2.859e-05        4.851e-05     2.890e-05
+Q4_K, Q4_0'dan düşük hata (GPT W2) GEÇTİ
+Q6_K &lt; Q4_K &lt; Q4_0 hata sırası GEÇTİ
+dosya: 0015_deneme.gguf, 704 bayt; magic b'GGUF', sürüm 3, tensor 2, üst veri 5
+  üst veri general.alignment = 32
+  üst veri general.architecture = 'llama'
+  üst veri general.name = 'ders15-deneme'
+  üst veri llama.block_count = 6
+  üst veri llama.rope.freq_base = 10000.0
+  tensor blk.2.ffn_down.weight: ne = [64, 4] (ne[0] en hızlı = girdi ekseni), tür kodu 8, ofset 0 (veri bölgesi 352. bayttan)
+  tensor token_embd.weight: ne = [8, 2] (ne[0] en hızlı = girdi ekseni), tür kodu 0, ofset 288 (veri bölgesi 352. bayttan)
+Q8_0 tensoru dosyadan okundu ve açıldı: en büyük |hata| 1.68e-04 (&lt;= d/2 = 1.76e-04)
+GGUF yaz-oku-aç turu GEÇTİ
+
+=== 11. Gerçek katmanda GPTQ ve RTN: blok 2, W2 (aşağı izdüşüm) ve W1, 4-bit g128 ve 3-bit g128 ===
+katman bit  RTN bağıl hata       GPTQ        AWQ  alpha*
+ W_qkv   4         0.00262    0.00085    0.00261    0.20
+ W_qkv   3         0.01201    0.00401    0.01201    0.10
+   W_o   4         0.00383    0.00151    0.00375    0.10
+   W_o   3         0.01769    0.00694    0.01744    0.15
+    W1   4         0.00565    0.00201    0.00565    0.00
+    W1   3         0.02616    0.00941    0.02616    0.00
+    W2   4         0.00453    0.00252    0.00449    0.10
+    W2   3         0.02105    0.01177    0.02085    0.20
+
+=== 12. Ders 0008 GPT'sini nicemle: doğrulama kaybı ve perplexity (fp32, Ders 0008 pencereleri) ===
+fp32 doğrulama kaybı 3.2828, perplexity 26.650  (Ders 0008'in bf16 autocast ölçümü farklı çıkabilir)
+nicemlenen doğrusal ağırlık 10.62 M / toplam 11.02 M (gömme+çıkış başı bağlı, fp32 kalır)
+bit     yöntem   grup  val kaybı   Δ kayıp      ppl    Δ ppl  süre s
+  4        rtn  satır     3.2819   -0.0009   26.626   -0.024     0.5
+  4        rtn    128     3.2821   -0.0007   26.631   -0.019     0.5
+  4       gptq    128     3.2822   -0.0006   26.633   -0.017    19.1
+  4        awq    128     3.2814   -0.0014   26.614   -0.036    17.2
+  3        rtn  satır     3.2943   +0.0115   26.958   +0.308     0.4
+  3        rtn    128     3.2937   +0.0109   26.942   +0.292     0.5
+  3       gptq    128     3.2844   +0.0016   26.692   +0.042    17.9
+  3        awq    128     3.2904   +0.0076   26.853   +0.203    17.2
+  2        rtn  satır     3.4163   +0.1335   30.455   +3.805     0.4
+  2        rtn    128     3.3635   +0.0807   28.891   +2.241     0.5
+  2       gptq    128     3.3250   +0.0422   27.800   +1.150    18.8
+  2        awq    128     3.3634   +0.0806   28.887   +2.237    17.8
+şekiller: 0015_katman_hatasi.png, 0015_gpt_nicemleme.png
+tepe GPU belleği 0.48 GiB
+toplam süre 128 s</pre>
+  <p>Şekiller: <code>0015_katman_hatasi.png</code>, <code>0015_gpt_nicemleme.png</code>.</p>
+<figure>
+<img src="../kod/cikti/0015_katman_hatasi.png" alt="Grup boyutu, katman hatası ve AWQ ölçek araması" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Solda grup boyutuna göre 4-bit RTN hatası (aykırı sütunlu sentetik matris). Ortada sentetik katmanda kalibrasyon dışı bağıl çıkış hatası (log eksen): GPTQ en düşük, AWQ ikinci, RTN en yüksek. Sağda AWQ'nun \(\alpha\) ızgarası: en iyi \(\alpha=0{,}30\), \(\alpha=0\) (RTN) ve \(\alpha=1\) daha kötü.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0015_gpt_nicemleme.png" alt="GPT nicemleme perplexity ve kanal en büyük aktivasyonu" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Solda Ders 0008 GPT'sinin doğrulama perplexity'si: kesikli çizgi fp32; gri RTN, mavi GPTQ, turuncu AWQ. Sağda her doğrusal katmanın girdisinde kanal başına en büyük \(|a|\): kırmızı çizgi LLM.int8() eşiği 6,0; yalnız \(W_2\) girdileri (SwiGLU ara çıktısı) aşar.</figcaption>
+</figure>
+</section>
+
+<section id="gpt">
+  <h2>Ders 0008'in GPT'sini nicemlemek: bulgular</h2>
+  <p>Ders 0008'in GPT'si (\(V=1024\), \(d=384\), \(h=6\), \(M=6\), 11,02 M parametre) altı blokta 10,62 M doğrusal ağırlık taşır. Hepsi nicemlendi; gömme, bağlı çıkış başı ve normlar fp32 kaldı. Ölçüt: Ders 0008 ile aynı örtüşmesiz \(T=256\) pencereleri üzerinde fp32 doğrulama kaybı (bf16 autocast yok). Taban: kayıp 3,2828, perplexity 26,650.</p>
+  <table>
+    <tr><th>Bit</th><th>Yöntem</th><th>Grup</th><th>Doğrulama kaybı</th><th>Δ kayıp</th><th>Perplexity</th><th>Süre (s)</th></tr>
+    <tr><td>4</td><td>RTN</td><td>satır</td><td>3,2819</td><td>−0,0009</td><td>26,626</td><td>0,5</td></tr>
+    <tr><td>4</td><td>RTN</td><td>128</td><td>3,2821</td><td>−0,0007</td><td>26,631</td><td>0,5</td></tr>
+    <tr><td>4</td><td>GPTQ</td><td>128</td><td>3,2822</td><td>−0,0006</td><td>26,633</td><td>19,1</td></tr>
+    <tr><td>4</td><td>AWQ</td><td>128</td><td>3,2814</td><td>−0,0014</td><td>26,614</td><td>17,2</td></tr>
+    <tr><td>3</td><td>RTN</td><td>satır</td><td>3,2943</td><td>+0,0115</td><td>26,958</td><td>0,4</td></tr>
+    <tr><td>3</td><td>RTN</td><td>128</td><td>3,2937</td><td>+0,0109</td><td>26,942</td><td>0,5</td></tr>
+    <tr><td>3</td><td>GPTQ</td><td>128</td><td>3,2844</td><td>+0,0016</td><td>26,692</td><td>17,9</td></tr>
+    <tr><td>3</td><td>AWQ</td><td>128</td><td>3,2904</td><td>+0,0076</td><td>26,853</td><td>17,2</td></tr>
+    <tr><td>2</td><td>RTN</td><td>satır</td><td>3,4163</td><td>+0,1335</td><td>30,455</td><td>0,4</td></tr>
+    <tr><td>2</td><td>RTN</td><td>128</td><td>3,3635</td><td>+0,0807</td><td>28,891</td><td>0,5</td></tr>
+    <tr><td>2</td><td>GPTQ</td><td>128</td><td>3,3250</td><td>+0,0422</td><td>27,800</td><td>18,8</td></tr>
+    <tr><td>2</td><td>AWQ</td><td>128</td><td>3,3634</td><td>+0,0806</td><td>28,887</td><td>17,8</td></tr>
+  </table>
+  <ol class="adim">
+    <li><strong>4-bit: ayrışma yok.</strong> Dört satırın kayıp farkı \(-0{,}0006\) ile \(-0{,}0014\). Negatif işaret nicemlemenin modeli iyileştirdiği anlamına gelmez; fark ölçüm gürültüsü düzeyindedir (tek tohum, tek kalibrasyon kümesi; gürültü büyüklüğü ayrıca ölçülmedi). Bu ölçekte 4-bit g128 RTN yeterlidir.</li>
+    <li><strong>3-bit: GPTQ belirgin kazanır.</strong> RTN g128'de kayıp \(+0{,}0109\) (perplexity 26,650\(\to\)26,942); GPTQ'da \(+0{,}0016\) (26,692). Kayıp farkı 6,8 kat küçük. AWQ \(+0{,}0076\) ile arada (1,4 kat). Satır başına ölçekten g128'e geçmek RTN'e yalnız \(0{,}0006\) kazandırır: bu modelde aykırı kanal sorunu zayıf (Bölüm 3).</li>
+    <li><strong>2-bit: hepsi bozulur, GPTQ en az.</strong> Satır başına RTN \(+0{,}1335\) (perplexity 30,46); g128 \(+0{,}0807\) (28,89): grup ölçeği burada kayıp farkını 1,65 kat küçültür. GPTQ \(+0{,}0422\) (27,80): g128 RTN'in yarısı. AWQ RTN ile aynı (\(+0{,}0806\) ve \(+0{,}0807\)); bu çalıştırmada her katman için seçilen \(\alpha\) yazdırılmadı, bu yüzden nedenini (ızgaranın \(\alpha\approx0\) seçmesi) varsaymayacağım. Bölüm 11 tablosunda 4 ve 3 bit için seçilen \(\alpha^\ast\): \(W_{qkv}\) 0,20 ve 0,10; \(W_1\) 0,00 ve 0,00; \(W_2\) 0,10 ve 0,20.</li>
+    <li><strong>Tek katmanda GPTQ'nun etkisi</strong> (Bölüm 11, blok 2, bağıl çıkış hatası \(\lVert(W-\hat W)A^\top\rVert^2/\lVert WA^\top\rVert^2\)): 4-bit \(W_{qkv}\) 0,00262\(\to\)0,00085 (3,1 kat); \(W_o\) 0,00383\(\to\)0,00151 (2,5 kat); \(W_1\) 0,00565\(\to\)0,00201 (2,8 kat); \(W_2\) 0,00453\(\to\)0,00252 (1,8 kat). AWQ bu gerçek katmanlarda RTN'e çok yakın (\(W_1\)'de \(\alpha^\ast=0\), eşit): girdi kanallarının en büyüğü ortancanın 1,3 katı, korunacak "salient" kanal yok. Sentetik katmanda (kanallar 9-15 kat farklı) AWQ RTN'e göre hatayı 0,00838'den 0,00548'e indirdi, GPTQ 0,00140'a.</li>
+    <li><strong>Katman hatasından perplexity'ye.</strong> Katman hatasının 2-3 kat düşmesi, 3-bit modelde kayıp farkının 6,8 kat düşmesine karşılık gelir: hatalar katmanlar boyunca birikir ve ardışık GPTQ, önceki blokların nicemleme hatasını sonraki bloğun kalibrasyonunda görür ve telafi eder.</li>
+    <li><strong>Süre.</strong> RTN yarım saniye. GPTQ ve AWQ 17-19 saniye (6 blok; blok başına 128 pencerelik kalibrasyon geçişi ve beş katman). GPTQ makalesinde OPT-175B için 4,2 saat (Tablo 2); maliyet katman boyutuyla \(O(d_{\text{gir}}^3)\) büyür.</li>
+    <li><strong>Neyi söylemez.</strong> Tek model, tek veri kümesi (Shakespeare), tek tohum. Büyük modellerin (GPTQ makalesi: büyük model nicemlemeye daha dayanıklı) davranışını, görev doğruluğunu ya da gerçek 4-bit çekirdeğin hızını bu sayılardan çıkarma.</li>
+  </ol>
+
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: "4-bit" etiketine bakıp boyutu \(N/2\) bayt sanmak</span>Belirti: dosya beklenenden büyük. Neden: grup başına ölçek ve sıfır noktası ağırlık başına \((16+4)/g\) bit ekler (Bölüm 1, adım 3). Ölçüm (4-bit, afin, fp16 ölçek + 4-bit \(z\)): \(g=128\): 4,156; \(g=64\): 4,312; \(g=32\): 4,625; \(g=16\): 5,250 bit/ağırlık. Q4_K ve Q4_0 de 4,5'tir. Çözüm: boyutu hep \(b+(16+b_z)/g\) ile hesapla, "Q4" dosyasında 4 bit/ağırlık bekleme.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Aykırı kanallı katmanı satır başına tek ölçekle nicemlemek</span>Belirti: 4-bit'te beklenmedik büyük hata. Neden: tek büyük ağırlık satırın bütün çentiklerini seyreltir (Bölüm 2). Ölçüm (\(512\times1024\), 8 sütun 8 kat geniş): MSE satır başına 0,202; \(g=128\): 0,039; \(g=32\): 0,0138. Çözüm: grup başına ölçek; aykırı kanal varsa AWQ ya da LLM.int8() ayrıştırması.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: GPTQ'yu sönümlemeden ya da az örnekle çalıştırmak</span>Belirti: nan, ya da kalibrasyon dışında RTN'den kötü sonuç. Neden: \(m&lt;d_{\text{gir}}\) ise \(H=2XX^\top\) tekildir. Ölçüm: 60 örnek, 96 girdi: rank 60; sönümleme 0,01 ile çalışır ama hata 1889,1 (2000 örnekle 1281,9; RTN 3067,5). Çözüm: örnek sayısı \(\gg d_{\text{gir}}\) olsun (makale: 128 \(\times\) 2048 token), sönümlemeyi (%1) bırakma, \(H\)'nin rankını yazdır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Sütun sırasının her katmanda önemsiz olduğunu varsaymak</span>Belirti: aynı katmanda ardışık sıra ile \(H_{jj}\)'ye göre sıra farklı hata verir. Neden: makalenin "keyfi sıra" içgörüsü büyük katmanlar içindir (§4 Adım 1). Ölçüm (\(40\times96\), 3-bit, kanal ölçekleri lognormal sentetik girdi): sıralı 1289,5; rastgele 960,7; azalan \(H_{jj}\) 494,8; RTN 3067,5. Çözüm: kendi katmanında sıralamayı bir kez ölç; yaygın uygulamalardaki "aktivasyon sırası" seçeneğini bil (makalede yok). Bu seçenek grup ölçeğiyle birlikte kullanılacaksa sütunların grup üyeliği karışır, uygulamanın bunu nasıl çözdüğüne bak.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: AWQ'nun her modelde kazandıracağını sanmak</span>Belirti: AWQ ile RTN aynı çıkar. Neden: AWQ kanallar arasında aktivasyon büyüklüğü farkından kazanır. Ölçüm (gerçek GPT, blok 2, 4-bit g128, bağıl hata): \(W_{qkv}\) için RTN 0,00262, AWQ 0,00261; \(W_1\) 0,00565 / 0,00565 (girdi kanallarının en büyüğü ortancanın yalnız 1,3 katı). Sentetik katmanda (kanallar 9-15 kat farklı) 0,00838'den 0,00548'e düştü. Çözüm: önce \(\max|a|/\mathrm{medyan}\) oranına bak; küçükse AWQ ek fayda vermez.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Perplexity farkına bakıp 4-bit'in "bedava" olduğunu genellemek</span>Belirti: 4-bit tablo satırlarının hepsi fp32 ile aynı. Neden: bu 11 M parametreli modelde 4-bit hata ölçüm gürültüsü düzeyindedir (kayıp farkı \(-0{,}0006\) ile \(-0{,}0014\)); 3 ve 2 bitte yöntemler ayrışır. Üstelik perplexity görev doğruluğunu garanti etmez. Çözüm: hedef bit genişliğinde, hedef modelde, hedef görevde ölç; bu derstekileri büyük modele taşıma.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: GGUF tensör boyutlarını PyTorch sırasıyla yazmak</span>Belirti: llama.cpp'de şekil uyuşmazlığı, ya da matris devrik okunur. Neden: <code>ne[0]</code> en hızlı eksendir. \((d_{\text{çık}},d_{\text{gir}})=(4,64)\) matrisi dosyada <code>ne = [64, 4]</code> olur (deneme dosyasında ölçüldü). Çözüm: boyutları tersine çevir; kuantize eksen \(d_{\text{gir}}\)'dir ve blok boyutunun (32 ya da 256) katı olmalıdır (Q4_K için \(d_{\text{gir}}=384\) olmaz, 1024 olur).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Q4_K süper bloğunda 256 ağırlık kaç bayttır ve bit/ağırlık nedir?</p>
+    <button>128 bayt; 4,0</button>
+    <button>144 bayt; 4,5</button>
+    <button>140 bayt; 4,375</button>
+    <button>210 bayt; 6,5625</button>
+    <p class="aciklama">Doğru: \(128\) (4-bit \(q\)) \(+12\) (16 sayı \(\times\) 6 bit) \(+2+2\) (fp16 \(d\), \(d_{\min}\)) \(=144\); \(144\cdot8/256=4{,}5\). 128 yalnız \(q\)'dur, ölçekleri unutur. 140 bir ölçek çiftini eksik sayar. 210 bayt Q6_K'dır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. GPTQ'nun katman başına minimize ettiği nicelik hangisidir?</p>
+    <button>\(\lVert W-\hat W\rVert_F^2\) (ağırlık hatası)</button>
+    <button>Doğrulama kaybı (uçtan uca geri yayılım)</button>
+    <button>\(\lVert WX-\hat WX\rVert_2^2\) (kalibrasyon girdilerinde çıkış hatası)</button>
+    <button>\(\max|W-\hat W|\)</button>
+    <p class="aciklama">Doğru: denk. (1). Ağırlık hatasını küçülten yöntem RTN'dir (her ağırlığı ayrı yuvarlar). GPTQ geri yayılım kullanmaz, katman katman çalışır. Ağırlık hatası ile çıkış hatası farklıdır: \(H\) ağırlıklı formdur, bazı yönlerdeki hata bedavadır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. GPTQ Algoritma 1'de \(\mathrm{Cholesky}(H^{-1})^\top\) kullanılmasının sonucu nedir?</p>
+    <button>Denk. (2)-(3) ile aynı güncellemeyi, ters Hessian'ı tekrar tekrar güncellemeden ve sayısal olarak kararlı verir</button>
+    <button>Daha az hata veren farklı bir nicemleme sonucu verir</button>
+    <button>Hessian'ı hiç hesaplamayı gereksiz kılar</button>
+    <button>Sütun sırasını otomatik seçer</button>
+    <p class="aciklama">Doğru: \(U_{j,j:}=[H^{-1}_{F_j}]_{j,j:}/\sqrt{[H^{-1}_{F_j}]_{jj}}\), yani güncelleme \(E_jU_{j,j:}\) denk. (2)'dir; kodda saf OBQ ile fark 0 çıktı. Sonuç iyileşmez, yalnız kararlılık ve hız kazanılır. \(H\) yine gerekir. Sıra seçimi ayrı bir konudur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. AWQ'da \(s=s_X^{\alpha}\) ve \(\alpha=0\) seçilirse ne olur?</p>
+    <button>En saldırgan ölçekleme: aktivasyonu en büyük kanal en çok büyür</button>
+    <button>Bütün ağırlıklar fp16'da kalır</button>
+    <button>Ölçekler sıfır olur ve çıkış sıfırlanır</button>
+    <button>\(s=1\): ölçekleme yok, sonuç RTN ile aynıdır</button>
+    <p class="aciklama">Doğru: \(s_X^0=1\). \(\alpha=1\) en saldırgan uçtur (denk. 5 açıklaması). Ağırlıklar yine nicemlenir. Ölçek 1'dir, sıfır değil. Kodda \(\alpha=0\) hatası \(3{,}25\times10^{-2}\), en iyi \(\alpha=0{,}30\) hatası \(2{,}12\times10^{-2}\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Doğrulama kaybı 3,2828'den 3,2937'ye çıkıyor (3-bit RTN g128). Perplexity yaklaşık kaç kat artar?</p>
+    <button>1,109 kat</button>
+    <button>1,011 kat</button>
+    <button>1,0033 kat</button>
+    <button>2,718 kat</button>
+    <p class="aciklama">Doğru: \(e^{\Delta}=e^{0{,}0109}=1{,}0110\) (26,650 \(\to\) 26,942). 1,109 farkı 10 ile çarpmak olur. 1,0033 \(\Delta\)'yı 3'e bölmektir. \(e=2{,}718\) kayıp 1 artınca olur.</p>
+  </div>
+  <p id="puan"></p>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Bellek ve decode sınırı.</strong> 13 milyar parametreli model. fp16, Q6_K (6,5625 bit) ve Q4_K (4,5 bit) için dosya boyutunu GB olarak ve 646 GB/s'te token/s üst sınırını hesapla. Hangisi 16 GB'lık karta sığar?
+      <details><summary>Cevap</summary>
+      <p>fp16: \(13\cdot10^9\cdot16/8=26{,}0\) GB; \(646/26=24{,}8\) token/s; sığmaz. Q6_K: \(13\cdot10^9\cdot6{,}5625/8=10{,}66\) GB; \(646/10{,}66=60{,}6\) token/s; sığar (KV önbellek için ~5 GB kalır). Q4_K: \(13\cdot10^9\cdot4{,}5/8=7{,}31\) GB; \(646/7{,}31=88{,}3\) token/s. Bunlar üst sınırdır; gerçek hız çekirdeğe bağlıdır.</p>
+<pre><code>N, BW = 13e9, 646e9
+for ad, b in (("fp16", 16), ("Q6_K", 6.5625), ("Q4_K", 4.5)):
+    gb = N * b / 8 / 1e9
+    print(ad, round(gb, 2), round(BW / (gb * 1e9), 1))</code></pre></details></li>
+    <li><strong>Elle GPTQ, 2 ağırlık.</strong> \(H=2XX^\top=\left(\begin{smallmatrix}4&2\\2&4\end{smallmatrix}
+ight)\), \(w=(0{,}7;\ 0{,}2)\), ızgara adımı 0,5. RTN ve GPTQ sonuçlarını ve \(\tfrac12\delta H\delta^\top\) hatalarını hesapla.
+      <details><summary>Cevap</summary>
+      <p>\(H^{-1}=\tfrac1{12}\left(\begin{smallmatrix}4&-2\\-2&4\end{smallmatrix}
+ight)\), \([H^{-1}]_{11}=1/3\). RTN: \(0{,}7\to0{,}5\), \(0{,}2\to\mathrm{round}(0{,}4)=0\to0\). \(\delta=(-0{,}2;\ -0{,}2)\); \(\tfrac12(4\cdot0{,}04+2\cdot2\cdot0{,}04+4\cdot0{,}04)=\tfrac12\cdot0{,}48=0{,}24\).</p>
+      <p>GPTQ: \(w_1\to0{,}5\); \((0{,}7-0{,}5)/(1/3)=0{,}6\); \(w_2=0{,}2-0{,}6\cdot(-1/6)=0{,}3\to\mathrm{round}(0{,}6)=1\to0{,}5\). \(\hat w=(0{,}5;\ 0{,}5)\), \(\delta=(-0{,}2;\ 0{,}3)\); \(\tfrac12(4\cdot0{,}04+2\cdot2\cdot(-0{,}06)+4\cdot0{,}09)=\tfrac12(0{,}16-0{,}24+0{,}36)=0{,}14\). GPTQ'nun ikinci ağırlığı yukarı yuvarlaması, birinci ağırlığın aşağı yuvarlamasını çıkışta dengeler (\(H_{12}>0\)).</p>
+<pre><code>import numpy as np
+H = np.array([[4., 2], [2, 4]]); Hi = np.linalg.inv(H)
+w = np.array([0.7, 0.2]); q = lambda x: 0.5 * np.round(2 * x)
+e = (w[0] - q(w[0])) / Hi[0, 0]
+w2 = w[1] - e * Hi[0, 1]
+g = np.array([q(w[0]), q(w2)]); r = q(w)
+f = lambda d: 0.5 * d @ H @ d
+print(f(g - w), f(r - w))   # 0.14 0.24</code></pre></details></li>
+    <li><strong>AWQ ölçeği ve eşdeğerlik.</strong> \(s_X=(0{,}5;\ 2;\ 8)\), \(\alpha=0{,}5\). Normlanmış \(s\)'yi hesapla. \(w=(0{,}2;\ -0{,}1;\ 0{,}3)\), \(x=(1;1;1)\) için \(Wx\) ile \((w\circ s)\cdot(x/s)\)'in eşit olduğunu göster. Hangi kanalın ağırlığı en çok büyür?
+      <details><summary>Cevap</summary>
+      <p>\(s_X^{0{,}5}=(0{,}7071;\ 1{,}4142;\ 2{,}8284)\). Normlayıcı \(\sqrt{\max\cdot\min}=\sqrt{2{,}8284\cdot0{,}7071}=\sqrt2=1{,}4142\). \(s=(0{,}5;\ 1;\ 2)\).</p>
+      <p>\(w\circ s=(0{,}1;\ -0{,}1;\ 0{,}6)\); \(x/s=(2;\ 1;\ 0{,}5)\); çarpım \(0{,}2-0{,}1+0{,}3=0{,}4\); \(Wx=0{,}2-0{,}1+0{,}3=0{,}4\). Eşit. 3. kanal (aktivasyonu en büyük) \(2\) kat büyür; 1. kanal yarıya iner. Dikkat: \(0{,}6\) artık grubun en büyüğü olabilir (\(\Delta'>\Delta\)); gerçek AWQ bunu \(\alpha\) araması ile dengeler (Örnek 4).</p>
+<pre><code>import numpy as np
+sx = np.array([.5, 2, 8]); s = sx ** .5
+s = s / np.sqrt(s.max() * s.min())
+w = np.array([.2, -.1, .3]); x = np.ones(3)
+print(s, w @ x, (w * s) @ (x / s))</code></pre></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "4-bit neden neredeyse bedava, 2-bit neden değil: küçük bir GPT'de RTN, GPTQ ve AWQ". Üç şekil: (1) Şekil 1 gibi GPTQ'nun hatayı sağa dağıtışı ve 3 ağırlıklık örnek (0,24'ten 0,14'e); (2) Şekil 5 sol: bit sayısına göre perplexity (RTN, GPTQ, AWQ); (3) Şekil 3: Q4_K süper blok baytları.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2210.17323">Frantar ve ark. — GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers</a> (2022). §3 denklem (1)-(3); §4 Adım 1 (keyfi sıra), Adım 2 (tembel toplu güncelleme, denklem (4), (5)), Adım 3 (Cholesky), Algoritma 1; §5 (kalibrasyon verisi, Tablo 2 süreler, OPT-175B sonuçları).</li>
+    <li><a href="https://arxiv.org/abs/2306.00978">Lin ve ark. — AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration</a> (2023). §3: denklem (1)-(5), Tablo 1-3, Şekil 2-3; ek: ızgara boyutu 20.</li>
+    <li><a href="https://arxiv.org/abs/2208.07339">Dettmers ve ark. — LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale</a> (2022). §2 (vektörel nicemleme, zeropoint, denklem (1)-(5)); §3.2 (karışık duyarlıkta ayrıştırma, denklem (8), eşik 6,0); aykırı özellik analizi.</li>
+  </ul>
+  <p>Afin/simetrik formül özeti, bit/ağırlık hesapları, bellek ve decode üst sınırı tabloları, Lagrange türetmesi, Cholesky eşitliği ispatı, AWQ eritme tartışması, GGUF başlık düzeni, Q4_0/Q4_K/Q6_K/Q8_0 blok yapıları, "Q4_K_M" karışım açıklaması ve çalışma zamanı eşleştirmesi bu makalelerde yoktur ya da farklı biçimde vardır: derste yaygın bilgiyle (llama.cpp belgesi ve kaynak kodundan bilinen yerleşim) verildi, bayt sayıları ve matematik kodla sınandı. llama.cpp ile okuma uyumu ve gerçek 4-bit çekirdeğin hızı sınanmadı.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 15, şu adımı anlamadım". Bölüm 4'teki Lagrange türetmesini (adım 4-5) \(2\times2\) \(H\) ile kâğıtta bir kez kendin yap; sonra Bölüm 5, adım 3'teki Cholesky eşitliğini 2 boyutlu \(U\) ile doğrula.</p>
+</section>
+
+<nav class="alt">
+  <a href="0014-flashattention.html">← FlashAttention: çevrimiçi softmax ve döşeme</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0016-vllm-ve-pagedattention.html">vLLM ve PagedAttention ile sunum →</a>
+</nav>
+
+</main>
+</body>
+</html>

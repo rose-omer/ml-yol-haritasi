@@ -1,0 +1,802 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 12 — Kod çözme ve örnekleme stratejileri</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0011-on-egitimde-kararlilik.html">← Ön eğitimde kararlılık</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0013-kv-onbellek-mqa-gqa.html">KV önbellek, MQA ve GQA →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 12 / 33</p>
+  <h1>Kod çözme ve örnekleme stratejileri</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> üretim döngüsünü ve üç durma koşulunu yazarsın; sıcaklık, top-k, top-p ve min-p'yi "dağılımı kes ve yeniden ölçekle" işlemi olarak türetirsin; ışın aramasının açık uçlu üretimde neden zayıfladığını ölçersin; JSON biçimini logit maskelemeyle zorlarsın; spekülatif kod çözmenin çıktı dağılımını değiştirmediğini kâğıtta ispatlar, beklenen kabul sayısını ve hızlanmayı hesaplarsın. Hepsini Ders 0008'in GPT'sinde çalıştırıp sayılarla doğrularsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0001, 0008): Doğrulama kaybı 3,0 nat ise perplexity nedir? Token başına ortalama log olasılık kaçtır?</summary>
+  <p>Perplexity \(= \exp(-\frac1N\sum\ln p) = e^{3{,}0} = 20{,}09\). Token başına ortalama log olasılık \(-3{,}0\) nattır. Bu derste "bir dizinin hedef model altındaki puanı" aynı büyüklüktür.</p></details>
+  <details><summary>Soru 2 (Ders 0008): Eğitimde bütün konumların kaybı tek ileri geçişle hesaplanır. Üretimde neden hâlâ token token ilerleriz?</summary>
+  <p>Eğitimde hedef token'lar bilinir (öğretmen zorlaması, teacher forcing); nedensel maske her konumun yalnız öncesini görmesini sağlar. Üretimde \(x_{t+1}\) henüz yoktur; onu seçmeden \(x_{t+2}\) için bağlam kurulamaz. Bu seri bağımlılık bu dersin hız sorunudur.</p></details>
+  <details><summary>Soru 3 (Ders 0003): \(\mathrm{softmax}(z + c\mathbf 1) = \mathrm{softmax}(z)\) neden doğrudur?</summary>
+  <p>\(\dfrac{e^{z_i+c}}{\sum_j e^{z_j+c}} = \dfrac{e^{c}e^{z_i}}{e^{c}\sum_j e^{z_j}} = \dfrac{e^{z_i}}{\sum_j e^{z_j}}\). Ortak çarpan sadeleşir. Bölüm 3'te \(z_{max}\)'ı çıkararak limitleri bu özellikle alacağız.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Dil modeli yalnız bir dağılım verir: \(p(\cdot \mid x_{&lt;t})\). Metni o dağılımdan nasıl seçtiğin sonucu belirler. Üç ayrı sorun var:</p>
+  <ul>
+    <li><strong>Ne seçeceğiz?</strong> En olası token'ı almak (açgözlü) tekrar döngüsüne düşer. Tam dağılımdan örneklemek kuyruktan anlamsız token çeker. Kesme yöntemleri ikisi arasında denge kurar.</li>
+    <li><strong>Çıktı biçimi.</strong> Bir uygulama JSON ister. Model "genelde" geçerli JSON verir; "her zaman" vermez. Maskeleme bunu garantiye çevirir.</li>
+    <li><strong>Hız.</strong> Her token bir ileri geçiştir. Küçük bir taslak modelle birkaç token tahmin edip büyük modelle tek geçişte doğrulamak, dağılımı bozmadan geçiş sayısını azaltır.</li>
+  </ul>
+  <p>Sonraki dersler bu döngünün maliyetine iner: Ders 0013 KV önbellek, Ders 0016 vLLM ile sunum. Burada döngünün <em>ne yaptığını</em> kuruyoruz; maliyeti sonra düşüreceğiz.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Her adımda model \(V\) tane logit verir. Üretim bu logit'leri bir dizi küçük işlemden geçirir:</p>
+  <ol>
+    <li>Cezaları uygula (tekrar, frekans, varlık). Logit'i değiştirir.</li>
+    <li>\(T_s\)'e böl. Dağılımı keskinleştirir ya da düzleştirir.</li>
+    <li>Softmax ile olasılığa çevir.</li>
+    <li>Kes: top-k, top-p ya da min-p ile kuyruğu at. Kalanı yeniden ölçekle.</li>
+    <li>Birini çek (ya da en büyüğünü al).</li>
+  </ol>
+  <p>Şekil 1, \(V=6\) küçük bir örnekte üç kesme kuralının hangi token'ları tuttuğunu gösterir. Üçü de aynı şeyi yapar: bir <em>maske</em> koyar. Fark, maskenin nasıl bulunduğudur: sabit sayı (top-k), kümülatif kütle (top-p), en olası token'a oran (min-p).</p>
+<figure>
+<svg viewBox="0 0 720 310" role="img" aria-label="Altı token'lık dağılımda top-k, top-p ve min-p kesmeleri">
+<path class="eksen" d="M55,250 L545,250"/>
+<rect class="zemin1" x="70" y="38.2" width="60" height="211.8"/>
+<rect class="zemin1" x="150" y="172.1" width="60" height="77.9"/>
+<rect class="zemin1" x="230" y="202.8" width="60" height="47.2"/>
+<rect class="zemin1" x="310" y="221.3" width="60" height="28.7"/>
+<rect class="zemin2" x="390" y="239.5" width="60" height="10.5"/>
+<rect class="zemin2" x="470" y="246.1" width="60" height="3.9"/>
+<text x="100" y="30" text-anchor="middle">0,557</text>
+<text x="180" y="164" text-anchor="middle">0,205</text>
+<text x="260" y="195" text-anchor="middle">0,124</text>
+<text x="340" y="213" text-anchor="middle">0,075</text>
+<text x="420" y="231" text-anchor="middle">0,028</text>
+<text x="500" y="238" text-anchor="middle">0,010</text>
+<text x="100" y="266" text-anchor="middle">a</text>
+<text x="180" y="266" text-anchor="middle">b</text>
+<text x="260" y="266" text-anchor="middle">c</text>
+<text x="340" y="266" text-anchor="middle">d</text>
+<text x="420" y="266" text-anchor="middle">e</text>
+<text x="500" y="266" text-anchor="middle">f</text>
+<path d="M60,228.8 L545,228.8" stroke="var(--s4)" stroke-width="1.3" stroke-dasharray="5 4" fill="none"/>
+<text class="kucuk" x="548" y="224" style="fill:var(--s4)">min-p eşiği</text>
+<text class="kucuk" x="548" y="238" style="fill:var(--s4)">0,1 · 0,557 = 0,0557</text>
+<path class="s1" d="M70,277 L290,277"/>
+<text class="kucuk" x="300" y="281">top-k = 3: {a, b, c}, kütle 0,887</text>
+<path class="s3" d="M70,295 L370,295"/>
+<text class="kucuk" x="380" y="299">top-p = 0,9: {a, b, c, d}, kütle 0,962 (c'ye kadar 0,887 &lt; 0,9)</text>
+<text class="kucuk soluk" x="548" y="60">z = (2; 1; 0,5; 0; −1; −2)</text>
+<text class="kucuk soluk" x="548" y="76">T<tspan baseline-shift="sub" font-size="9">s</tspan> = 1</text>
+</svg>
+<figcaption>Şekil 1. \(z = (2, 1, 0{,}5, 0, -1, -2)\) logit'lerinin softmax'ı. Mor kesikli çizgi min-p eşiğidir (\(\rho=0{,}1\)): çizginin üstündeki \(a..d\) kalır. Mavi çubuklar min-p ve top-p kümesidir; top-k=3 yalnız \(a,b,c\)'yi tutar. Aynı dağılım sivrileşince top-p ve min-p kümeleri küçülür, düzleşince büyür; top-k hep 3 token tutar (Bölüm 4).</figcaption>
+</figure>
+  <p>İkinci sezgi hız içindir. Bir iş yerinde stajyer taslak yazar, usta yalnız okur. Usta, staja güvenebildiği yere kadar onaylar; ilk hatada düzeltir ve kendi yazısına geçer. Okumak yazmaktan ucuzdur, çünkü usta bütün taslağı <em>tek bakışta</em> (tek ileri geçişle, paralel) kontrol edebilir. Kural öyle kurulmuştur ki sonuç, ustanın baştan yazacağı metinle <em>aynı olasılıkla</em> çıkar. Şekil 2 tek bir token için bu kuralı çizer; Şekil 3 bir yinelemenin zamanlamasını.</p>
+<figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="Spekülatif örneklemede p ve q çubukları; kabul edilen ve reddedilen kütle">
+<path class="eksen" d="M40,200 L700,200"/>
+<rect x="64" y="80" width="30" height="120" style="fill:var(--dogru-zemin);stroke:var(--s3)"/>
+<rect x="64" y="140" width="30" height="60" style="fill:var(--s3);fill-opacity:.35;stroke:var(--s3)"/>
+<rect x="98" y="140" width="30" height="60" class="zemin2"/>
+<rect x="224" y="80" width="30" height="120" style="fill:var(--s3);fill-opacity:.35;stroke:var(--s3)"/>
+<rect x="258" y="50" width="30" height="150" class="zemin2"/>
+<rect x="384" y="155" width="30" height="45" style="fill:var(--dogru-zemin);stroke:var(--s3)"/>
+<rect x="384" y="170" width="30" height="30" style="fill:var(--s3);fill-opacity:.35;stroke:var(--s3)"/>
+<rect x="418" y="170" width="30" height="30" class="zemin2"/>
+<rect x="544" y="185" width="30" height="15" style="fill:var(--s3);fill-opacity:.35;stroke:var(--s3)"/>
+<rect x="578" y="140" width="30" height="60" class="zemin2"/>
+<text x="95" y="216" text-anchor="middle">a</text>
+<text x="255" y="216" text-anchor="middle">b</text>
+<text x="415" y="216" text-anchor="middle">c</text>
+<text x="575" y="216" text-anchor="middle">d</text>
+<text class="kucuk" x="79" y="74" text-anchor="middle">p=0,40</text>
+<text class="kucuk" x="113" y="134" text-anchor="middle">q=0,20</text>
+<text class="kucuk" x="239" y="74" text-anchor="middle">p=0,40</text>
+<text class="kucuk" x="273" y="44" text-anchor="middle">q=0,50</text>
+<text class="kucuk" x="399" y="149" text-anchor="middle">p=0,15</text>
+<text class="kucuk" x="433" y="164" text-anchor="middle">q=0,10</text>
+<text class="kucuk" x="559" y="179" text-anchor="middle">p=0,05</text>
+<text class="kucuk" x="593" y="134" text-anchor="middle">q=0,20</text>
+<text class="kucuk" x="95" y="234" text-anchor="middle">min = 0,20</text>
+<text class="kucuk" x="255" y="234" text-anchor="middle">min = 0,40</text>
+<text class="kucuk" x="415" y="234" text-anchor="middle">min = 0,10</text>
+<text class="kucuk" x="575" y="234" text-anchor="middle">min = 0,05</text>
+<text class="kucuk soluk" x="95" y="250" text-anchor="middle">(p−q)₊ = 0,20</text>
+<text class="kucuk soluk" x="255" y="250" text-anchor="middle">(p−q)₊ = 0</text>
+<text class="kucuk soluk" x="415" y="250" text-anchor="middle">(p−q)₊ = 0,05</text>
+<text class="kucuk soluk" x="575" y="250" text-anchor="middle">(p−q)₊ = 0</text>
+<rect x="470" y="20" width="14" height="10" class="zemin1" style="fill:var(--dogru-zemin);stroke:var(--s3)"/>
+<text class="kucuk" x="490" y="29">p (yeşil: min(p,q) kısmı koyu)</text>
+<rect x="470" y="36" width="14" height="10" class="zemin2"/>
+<text class="kucuk" x="490" y="45">q (taslak)</text>
+</svg>
+<figcaption>Şekil 2. \(V=4\) için \(p = (0{,}40;\ 0{,}40;\ 0{,}15;\ 0{,}05)\) ve \(q = (0{,}20;\ 0{,}50;\ 0{,}10;\ 0{,}20)\). Her token'da \(p\) (yeşil) ve \(q\) (turuncu) yan yana. Koyu yeşil kısım \(\min(p,q)\)'dur: taslak token'ı o kütleyle kabul edilir (toplam \(\beta = 0{,}75\)). \(p\)'nin kabulle karşılanmayan kısmı \((p-q)_+\)'dır: \(a\) için 0,20, \(c\) için 0,05 (toplam 0,25 = \(1-\beta\)). Ret olunca bu kütleden çekilir.</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 720 150" role="img" aria-label="Bir spekülatif yinelemenin zamanlaması">
+<rect class="zemin2" x="30" y="40" width="70" height="30"/><text x="65" y="60" text-anchor="middle">q: x₁</text>
+<rect class="zemin2" x="104" y="40" width="70" height="30"/><text x="139" y="60" text-anchor="middle">q: x₂</text>
+<rect class="zemin2" x="178" y="40" width="70" height="30"/><text x="213" y="60" text-anchor="middle">q: x₃</text>
+<rect class="zemin2" x="252" y="40" width="70" height="30"/><text x="287" y="60" text-anchor="middle">q: x₄</text>
+<rect class="zemin1" x="340" y="30" width="250" height="50"/>
+<text x="465" y="52" text-anchor="middle">p: tek geçiş, 5 konum</text>
+<text class="kucuk" x="465" y="68" text-anchor="middle">p₁ … p₅ aynı anda</text>
+<rect class="zemin3" x="608" y="40" width="82" height="30"/><text x="649" y="60" text-anchor="middle">kabul/ret</text>
+<path class="cizgi" d="M30,100 L690,100"/>
+<text class="kucuk soluk" x="176" y="120" text-anchor="middle">γ = 4 küçük adım (seri), her biri c·T</text>
+<text class="kucuk soluk" x="465" y="120" text-anchor="middle">1 büyük adım, T</text>
+<text class="kucuk soluk" x="649" y="120" text-anchor="middle">n ≤ γ kabul + 1</text>
+</svg>
+<figcaption>Şekil 3. Bir yineleme (\(\gamma=4\)): taslak model dört token'ı seri önerir (her adım \(cT\)); hedef model önek ve dört öneriyi tek geçişte işler, beş dağılımı birden verir (\(T\)). Sonuç \(n+1\) token'dır; \(n\) kabul edilen öneri sayısıdır. Süre \(T(c\gamma+1)\) (Bölüm 8.5).</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Kaynaklar: Holtzman ve ark., <em>The Curious Case of Neural Text Degeneration</em> (1904.09751; denklem numaraları makalenin); Leviathan ve ark., <em>Fast Inference from Transformers via Speculative Decoding</em> (2211.17192). Min-p ve tekrar/frekans/varlık cezaları bu iki makalede yoktur; kaynak notunda da bulunmaz. Onları yaygın kütüphane tanımlarıyla, açıkça işaretleyerek veriyoruz. Gösterim: model uzunluğu \(T\), sıcaklık \(T_s\), sözlük \(V\).</p>
+
+  <h3>Bölüm 1. Otoregresif üretim ve durma koşulları</h3>
+  <ol class="adim">
+    <li>Model, dizinin olasılığını zincir kuralıyla çarpar (1904.09751 §2, denklem (1)): \[ P(x_{1:m+n}) = \prod_{i=1}^{m+n} P(x_i \mid x_1\dots x_{i-1}). \]</li>
+    <li>Bir adım: \(z_t = f_\theta(x_{\le t}) \in \mathbb R^V\) logit'leri, \(p_t = \mathrm{softmax}(z_t)\). Bir <em>seçim kuralı</em> \(p_t\)'den \(x_{t+1}\)'i seçer. Token eklenir, döngü sürer.</li>
+    <li>Dizi uzayı \(V^n\) büyüklüğündedir. \(V=1024\), \(n=64\) için \(1024^{64} = 2^{640} \approx 10^{192{,}7}\) dizi. Tam arama imkânsızdır; her yöntem bu uzayı bir buluşsal kuralla tarar.</li>
+    <li>Durma koşulları. Üçü de bir <em>veya</em>'dır: (a) en çok yeni token sayısı (her zaman koy; sonsuz döngüye karşı son güvenlik); (b) EOS token'ı üretildi (model eğitimde onu görmüş olmalı); (c) durma dizesi metinde göründü (ör. <code>"\n\n"</code> ya da bir rol etiketi). Dize token sınırına denk gelmeyebilir; bu yüzden token id'sinde değil, çözülmüş metinde aranır ve eşleşen kısım kesilir.</li>
+    <li>Bu dersin hedef modeli (Ders 0008) EOS görmedi: çıkış boyu \(V=1024\) (id 0..1023), EOS id'si 1024. Durma koşulu (b) bu yüzden kodda bir deneme token'ıyla (<code>\n\n</code>) gösterilir; gerçek bir EOS değildir.</li>
+  </ol>
+
+  <h3>Bölüm 2. Açgözlü ve ışın araması</h3>
+  <p><strong>Açgözlü.</strong> \(x_{t+1} = \arg\max_v p_t(v)\). Her adımda en olası token'ı alır; toplamda en olası diziyi bulmayı garanti etmez. Örnek: ilk adımda \(P(a)=0{,}5\), \(P(b)=0{,}4\), \(P(c)=0{,}1\). \(a\)'dan sonra olasılık 5 token'a eşit dağılır (her biri 0,2); \(b\)'den sonra \(d\) 0,9 alır. Açgözlü \(a\)'yı seçer ve en iyi iki adımlı dizisi \(0{,}5\times0{,}2 = 0{,}10\) olur. \(b\,d\) dizisi \(0{,}4\times0{,}9 = 0{,}36\)'dır.</p>
+  <p><strong>Tekrar döngüsü.</strong> Holtzman ve ark. (Şekil 4) bir ifadenin olasılığının her tekrarda arttığını gösterir: aynı ifade ne kadar çok geçtiyse bir kez daha gelme olasılığı o kadar yükselir. Açgözlü kural bu pozitif geri beslemeyi hiç kırmaz, çünkü rastgelelik yoktur. Bir kez \(A\,B\,A\) kalıbına girince model aynı bağlamı yeniden görür ve aynı token'ı verir. Bu, tam bağlamlı bir model için kesin bir periyodiklik teoremi değildir; gözlemdir. Ölçüt olarak iki sayı kullanırız: <em>distinct-n</em> (benzersiz n-gram oranı) ve <em>tekrar-3gram</em> (daha önce görülmüş 3-gram'ların oranı).</p>
+
+  <p><strong>Işın araması (beam search).</strong> Genişlik \(b\). Algoritma:</p>
+  <ol class="adim">
+    <li>Işın kümesi \(\mathcal B_0 = \{(\text{istem}, 0)\}\): çiftler (dizi, toplam log olasılık).</li>
+    <li>Her \((y, S) \in \mathcal B_{t-1}\) ve her \(v\) için aday \((y\,v,\ S + \ln p(v \mid y))\): \(b\cdot V\) aday.</li>
+    <li>En yüksek puanlı \(b\) adayı tut: \(\mathcal B_t\).</li>
+    <li>EOS ile biten adayı <em>biten</em> listesine al; ışından çıkar.</li>
+    <li>Işın boşalınca ya da en çok uzunlukta dur. Biten listesinden \(S(y)/|y|^{\alpha}\)'yı en büyük olanı seç.</li>
+  </ol>
+  <p>\(b=1\) açgözlüdür. Maliyet \(b\) kat artar (her adımda \(b\) dizi için ileri geçiş).</p>
+  <p><strong>Uzunluk normalizasyonu.</strong> Her \(\ln p \le 0\) olduğundan \(S\) dizi uzadıkça azalır: normalizasyonsuz (\(\alpha=0\)) kısa diziler kayırılır. \(\alpha = 1\) ortalama token log olasılığını (\(-\ln\)perplexity) kullanır; uzun diziler dezavantajını kaybeder. Bu form kaynak notunda yoktur; \(\alpha\)'lı biçim yaygın uygulamadır. Elle örnek 2 ikisini sayıyla gösterir.</p>
+  <p><strong>Açık uçlu üretimde zayıflık.</strong> Çeviri ve özetleme gibi çıktının girdiyle dar sınırlandığı görevlerde ışın iyi çalışır (1904.09751, §2.1). Açık uçlu üretimde Holtzman ve ark. şunu bulur: ışın metni, insan metninden çok daha az şaşırtıcıdır (yüksek olasılık, Şekil 6) ve genişlik arttıkça tekrara düşer (Şekil 3, Şekil 10). Sebep: insan metni model olasılığının tepe noktasında yaşamaz; düşük olasılıklı seçimler içerir. "En olası dizi" ile "iyi metin" aynı şey değildir.</p>
+
+  <h3>Bölüm 3. Sıcaklık</h3>
+  <ol class="adim">
+    <li>Tanım (1904.09751 §3.3, denklem (4)): \[ p_i(T_s) = \frac{\exp(z_i/T_s)}{\sum_{j}\exp(z_j/T_s)}. \] \(T_s = 1\) modelin kendi dağılımıdır.</li>
+    <li><strong>\(T_s \to 0^+\).</strong> Ders 0003 özelliğiyle \(z_{max}\)'ı çıkar: \(p_i = \dfrac{\exp(-\Delta_i/T_s)}{\sum_j \exp(-\Delta_j/T_s)}\), \(\Delta_i = z_{max} - z_i \ge 0\).</li>
+    <li>En büyük logit tektir diyelim (\(\Delta_{i^*}=0\), diğerleri \(>0\)). Payda \(\to 1\); \(i \ne i^*\) için pay \(\exp(-\Delta_i/T_s) \to 0\). Sonuç: \(p_{i^*} \to 1\). Dağılım açgözlü seçime yakınsar. En büyük değer \(m\) kez tekrarlanıyorsa kütle bu \(m\) token'a \(1/m\) olarak bölünür.</li>
+    <li><strong>\(T_s \to \infty\).</strong> \(\exp(z_i/T_s) = 1 + z_i/T_s + O(T_s^{-2})\). Pay ve paydayı bu açılımla yaz: \[ p_i = \frac{1 + z_i/T_s}{V + \sum_j z_j/T_s} + O(T_s^{-2}) = \frac1V + \frac{z_i - \bar z}{V\,T_s} + O(T_s^{-2}), \quad \bar z = \tfrac1V\sum_j z_j. \] Limit düzgün dağılım \(1/V\)'dir; birinci derece düzeltme logit'in ortalamadan sapmasıyla orantılıdır.</li>
+    <li><strong>Entropi.</strong> \(\beta = 1/T_s\), \(Z(\beta) = \sum_j e^{\beta z_j}\), \(E_\beta[z] = \sum_i p_i z_i\). \(\ln p_i = \beta z_i - \ln Z\) olduğundan \[ H = -\sum_i p_i\ln p_i = \ln Z(\beta) - \beta\,E_\beta[z]. \]</li>
+    <li>Türev: \(\dfrac{d\ln Z}{d\beta} = E_\beta[z]\) ve \(\dfrac{dE_\beta[z]}{d\beta} = \mathrm{Var}_\beta(z)\) (kümülant özellikleri). Böylece \[ \frac{dH}{d\beta} = E_\beta[z] - E_\beta[z] - \beta\,\mathrm{Var}_\beta(z) = -\beta\,\mathrm{Var}_\beta(z), \qquad \frac{dH}{dT_s} = \frac{\mathrm{Var}_p(z)}{T_s^{3}} \ge 0. \]</li>
+    <li>Sonuç: entropi \(T_s\) ile monoton artar; \(T_s \to 0\)'da \(H \to 0\), \(T_s\to\infty\)'da \(H \to \ln V\). \(T_s&lt;1\) kuyruk kütlesini küçültür; Holtzman ve ark. bunun kaliteyi artırdığını ama çeşitliliği düşürdüğünü not eder.</li>
+  </ol>
+
+  <h3>Bölüm 4. Kesme: top-k, top-p, min-p</h3>
+  <p>Hepsi aynı kalıptır: maske \(m \in \{0,1\}^V\) seç, \[ p'_i = \frac{m_i\,p_i}{\sum_j m_j p_j}. \] Fark maskenin tanımındadır. \(p^{\mathrm{kütle}} = \sum_j m_j p_j\) tutulan kütledir.</p>
+  <ol class="adim">
+    <li><strong>top-k</strong> (§3.2): \(m_i = 1\) iff \(i\) en büyük \(k\) olasılıktan biri. Küme boyutu sabit, tutulan kütle bağlama göre "çılgınca değişir" (makale). Düz dağılımda \(k\) küçükse makul seçenekler atılır; sivri dağılımda \(k\) büyükse uygunsuz adaylar yeniden ölçekleme ile olasılık kazanır.</li>
+    <li><strong>top-p / nucleus</strong> (§3.1, (2) ve (3)): olasılıkları azalan sırala, \(c_k = \sum_{j\le k} p_{(j)}\). \(V^{(p)}\), \(\sum_{x \in V^{(p)}} P(x) \ge p\) olan <em>en küçük</em> kümedir. Boyutu \(k^* = \min\{k : c_k \ge p\}\).</li>
+    <li>Kodda kullanılan eşdeğer koşul: sıradaki \(j\). token kümededir iff \(c_{j-1} &lt; p\). İspat: \(c\) monoton arttığından \(j \le k^* \iff c_k &lt; p\ \forall k &lt; j \iff c_{j-1} &lt; p\). Kod bunu kaba kuvvetle bulunan en küçük kümeyle 2000 rastgele dağılımda karşılaştırır.</li>
+    <li>Küme boyutu dağılımın şekline uyar: sivri dağılımda 1-2 token, düz dağılımda yüzlerce. Makalenin Şekil 5'i bunu insan cümlelerinde gösterir.</li>
+    <li><strong>min-p</strong> (kaynak notunda yok; yaygın tanım): \(m_i = 1\) iff \(p_i \ge \rho\,p_{max}\). Eşik, mutlak kütleye değil en olası token'a göre ölçeklenir: sivri dağılımda \(p_{max}\) büyük, eşik yüksek, küme küçük; düz dağılımda eşik düşük, küme büyük. \(\rho=0\) saf örnekleme, \(\rho=1\) açgözlüdür.</li>
+    <li>İşlem sırası kodda: ceza \(\to\) \(T_s\) \(\to\) softmax \(\to\) kesme \(\to\) yeniden ölçekleme. Sırayı değiştirmek sonucu değiştirir (kesmeyi sıcaklıktan önce yapmak farklı küme verir). Hedefini bil.</li>
+  </ol>
+
+  <h3>Bölüm 5. Tekrar, frekans ve varlık cezası (kaynak notunda yok)</h3>
+  <ol class="adim">
+    <li>\(n_i\): token \(i\)'nin istem ve üretilmiş metinde kaç kez geçtiği. Frekans cezası: \(z_i \leftarrow z_i - c_f\,n_i\). Varlık cezası: \(z_i \leftarrow z_i - c_p\,\mathbf 1[n_i&gt;0]\). Tekrar cezası (HF/CTRL tanımı): görülmüş \(i\) için \(z_i&gt;0\) ise \(z_i/\theta\), değilse \(z_i\theta\) (\(\theta&gt;1\)).</li>
+    <li>Olasılığa etkisi: \(p_i \propto \exp(z_i - c_f n_i) = e^{z_i}\,e^{-c_f n_i}\). Her tekrar olasılığı normalizasyon öncesi \(e^{-c_f}\) çarpanıyla küçültür; ceza tekrarla katlanır. Varlık cezası tek seferlik sabit \(e^{-c_p}\) çarpanıdır.</li>
+    <li>Yan etki: ceza <em>her</em> tekrar eden token'a uygulanır; noktalama, ek ve "the" gibi meşru tekrarlar da cezalanır. BPE'de bir sözcüğün parçaları ayrı token'dır; parçalar da cezalanır. Ceza dağılımı değiştirir; "doğru" tekrar için araç değil, tekrar döngüsü için yamadır.</li>
+  </ol>
+
+  <h3>Bölüm 6. Sınırlı (constrained) kod çözme</h3>
+  <ol class="adim">
+    <li>Biçimi bir sonlu durumlu otomatla (DFA) yaz: durumlar \(S\), geçiş \(\delta(s, c)\) (karakter \(c\) için), başlangıç \(s_0\), kabul durumu. Her token \(v\)'nin bir karakter dizisi \(c(v)\) vardır. \(\delta^*(s, c(v))\) tanımlıysa (hiçbir karakterde takılmıyorsa) \(v\) durum \(s\)'de <em>izinlidir</em>: \(A(s) = \{v : \delta^*(s,c(v)) \ne \bot\}\).</li>
+    <li>Maske tablosu \(\mathrm{nxt}[s, v] = \delta^*(s, c(v))\) (ya da \(-1\)) bir kez kurulur. Adım başına maliyet bir indekslemedir.</li>
+    <li>Logit maskeleme: \(z'_v = z_v\) (\(v \in A(s)\)), değilse \(-\infty\). Softmax sonrası \[ p'(v) = \frac{p(v)\,\mathbf 1[v\in A(s)]}{Z(s)}, \qquad Z(s) = \sum_{v \in A(s)} p(v). \] Seçilen \(v\) ile durum \(s \leftarrow \mathrm{nxt}[s,v]\).</li>
+    <li>Garanti: bitişe ulaşan her dizi biçime uyar. Garanti <em>değil</em>: dizinin anlamlı olması ve model dağılımına sadık olması. Token düzeyinde yeniden ölçekleme, "geçerli diziler arasından koşullu örnekleme" ile aynı değildir; elle örnek 4 farkı sayıyla gösterir. Bir adımda \(Z(s)\) küçükse model biçimi sevmiyor demektir; kod bu kütleyi ölçer.</li>
+    <li>Gerçek dilbilgileri (JSON Şeması, bağlamdan bağımsız dilbilgisi) yığın otomatı ister; ilke aynıdır: izinli token kümesini durumdan hesapla, maskele.</li>
+  </ol>
+
+  <h3>Bölüm 7. Dizi log olasılığı ile yanıt puanlama</h3>
+  <ol class="adim">
+    <li>Bir yanıt \(y_{1:n}\)'in istem \(x\) altındaki puanı \[ \ln P(y \mid x) = \sum_{t=1}^{n} \ln p(y_t \mid x, y_{&lt;t}). \]</li>
+    <li>Bunu hesaplamak için üretim gerekmez. \(x\) ve \(y\) birleştirilir, <em>tek</em> ileri geçişle \(n\) konumun logit'i alınır (Soru 2'deki öğretmen zorlaması). Kod adım adım toplamı bununla karşılaştırır.</li>
+    <li>Uzunluk yanlılığı: toplam, uzun yanıtı cezalar (Bölüm 2). Çözüm: \(\frac1n\ln P\) (token başına) \(= -\ln\)perplexity. Token sayısı tokenizer'a bağlıdır; farklı tokenizer'lı modelleri kıyaslarken bayt başına normalleştir.</li>
+    <li>Kullanım: çoktan seçmeli değerlendirmede her şıkkı puanla, en yüksek puanlıyı seç (Ders 0023'te karşılaşacaksın); "yeniden sıralama": ışın ya da örneklemeyle çok aday üret, hedef model puanıyla sırala.</li>
+  </ol>
+
+  <h3>Bölüm 8. Spekülatif kod çözme (2211.17192)</h3>
+  <p><strong>8.1 Algoritma.</strong> Hedef model \(M_p\) (dağılım \(p\)), taslak model \(M_q\) (dağılım \(q\)), taslak uzunluğu \(\gamma\). Makale §2.2: top-k, nucleus, sıcaklık gibi her yöntem "ayarlanmış dağılıma" çevrilir; \(p\) ve \(q\) bu ayarlanmış dağılımlardır. Açgözlü, one-hot dağılımdır. Algoritma 1 (§2.3):</p>
+  <ol class="adim">
+    <li>\(i = 1..\gamma\): \(q_i \leftarrow M_q(\text{önek} + x_{1..i-1})\); \(x_i \sim q_i\). (Seri, küçük model.)</li>
+    <li>\(M_p\)'yi <em>paralel</em> çalıştır: \(p_1, \dots, p_{\gamma+1} \leftarrow M_p(\text{önek}),\dots,M_p(\text{önek}+x_{1..\gamma})\). Tek ileri geçiş, \(\gamma+1\) konum.</li>
+    <li>\(r_i \sim U(0,1)\). Kabul edilen sayı: \(n = \min(\{i-1 : r_i &gt; p_i(x_i)/q_i(x_i)\} \cup \{\gamma\})\).</li>
+    <li>\(p' \leftarrow p_{n+1}\). \(n&lt;\gamma\) ise \(p' \leftarrow \mathrm{norm}(\max(0,\ p_{n+1} - q_{n+1}))\).</li>
+    <li>\(t \sim p'\). Çıktı: \(x_1,\dots,x_n, t\) (\(n+1\) token).</li>
+  </ol>
+  <p>Her yineleme en az 1 token üretir; seri hedef çağrısı sayısı sade yöntemden hiçbir zaman fazla olmaz.</p>
+
+  <p><strong>8.2 Çıktı dağılımının hedefinkiyle aynı olduğunun ispatı</strong> (Ek A.1). Tek konum için \(x' \in V\) sabit.</p>
+  <ol class="adim">
+    <li>Kabul olasılığı \(\beta = \mathbb E_{x\sim q}\min(1, p(x)/q(x)) = \sum_x q(x)\min(1, p(x)/q(x)) = \sum_x \min(q(x), p(x))\) (Teorem 3.5).</li>
+    <li>"Önerilen \(x'\) ve kabul": \(P(\text{kabul}, x=x') = q(x')\min\!\big(1, \tfrac{p(x')}{q(x')}\big) = \min(q(x'), p(x'))\).</li>
+    <li>Artık dağılım: \((p-q)_+ = \max(0, p-q) = p - \min(p,q)\). Toplamı \(\sum_x (p - \min(p,q)) = 1 - \beta\). Bu yüzden \(p'(x) = \dfrac{p(x) - \min(q(x),p(x))}{1-\beta}\).</li>
+    <li>Ret olasılığı \(1-\beta\). "Ret ve \(x'\) çekildi": \(P(\text{ret}, x=x') = (1-\beta)\,p'(x') = p(x') - \min(p(x'), q(x'))\).</li>
+    <li>Topla: \(P(x = x') = \min(p(x'),q(x')) + p(x') - \min(p(x'),q(x')) = p(x')\). \(\square\)</li>
+    <li>Çok konum (bu dersin eklemesi; makale tek adımı kanıtlar): \(i\). konumda önceki \(i-1\) öneri kabul edildiyse \(p_i\) ve \(q_i\) <em>aynı önek</em> üzerindedir; adım 1-5 geçerlidir ve çıktı \(p_i(\cdot \mid \text{önek})\)'a uyar. \(\gamma\) öneri de kabul edilirse son token doğrudan \(p_{\gamma+1}\)'den çekilir. Çıkış tokenları sırayla koşullu olarak \(p\)'ye uyduğundan zincir kuralıyla bütün dizi \(p\)'nin dizi dağılımına uyar. Kod bunu hem \(V=5\) oyuncakta ilk iki token'ın ortak dağılımıyla hem gerçek modelde histogramla sınar.</li>
+    <li>Uyarı: ispat tam \(p\) ve \(q\) vektörlerini ister. Kesme (top-p vb.) kullanıyorsan <em>ikisine de</em> aynı yöntemi uygulayıp ayarlanmış dağılımları ver.</li>
+  </ol>
+
+  <p><strong>8.3 Kabul oranı.</strong> Tanım 3.2: \(D_{LK}(p,q) = \sum_x |p(x) - M(x)|\), \(M = (p+q)/2\). Lemma 3.3: \(|p - M| = |p-q|/2\) olduğundan \(D_{LK} = \tfrac12\sum|p-q|\). \(|p-q| = p + q - 2\min(p,q)\) yerine koy: \(D_{LK} = \tfrac12(2 - 2\sum\min(p,q)) = 1 - \sum_x \min(p,q)\). Bu toplam varyasyon uzaklığıdır. Teorem 3.5: \(\beta = 1 - D_{LK}\). Corollary 3.6: \(\alpha = \mathbb E[\beta] = \mathbb E[\min(p,q)]\); \(\alpha\) taslağın hedefe ne kadar benzediğini ölçer.</p>
+
+  <p><strong>8.4 Yineleme başına token sayısı.</strong> \(\beta\)'ların bağımsız ve aynı dağılımlı (i.i.d.) olduğunu varsay (makale: yaklaşık varsayım). \(P(n \ge k) = \alpha^k\), \(k = 0..\gamma\). Üretilen token sayısı \(n+1\). Beklenti: \[ \mathbb E[n+1] = 1 + \sum_{k=1}^{\gamma} P(n\ge k) = \sum_{k=0}^{\gamma}\alpha^k = \frac{1-\alpha^{\gamma+1}}{1-\alpha}. \tag{1} \] Uç durumlar: \(\alpha \to 0\) ise 1; \(\alpha \to 1\) ise \(\gamma+1\); \(\gamma\to\infty\) ise \(1/(1-\alpha)\).</p>
+
+  <p><strong>8.5 Duvar saati.</strong> Maliyet katsayısı \(c = T_q/T_p\) (Tanım 3.7). Bir yineleme \(T\,c\gamma\) (taslak) \(+\,T\) (hedef) sürer ve ortalama (1) kadar token üretir. Token başına maliyet \(T\,(c\gamma+1)(1-\alpha)/(1-\alpha^{\gamma+1})\); sade yöntemde \(T\). Oran (Teorem 3.8): \[ \text{hızlanma} = \frac{1-\alpha^{\gamma+1}}{(1-\alpha)(\gamma c + 1)}. \] \(\gamma=1\) için \((1+\alpha)/(1+c)\); bu 1'den büyük iff \(\alpha > c\) (Corollary 3.9). Varsayım: \(\gamma+1\) hedef değerlendirmesi, bir tanesinden daha uzun sürmeden paralel koşar. Decode bellek bant genişliği sınırlı olduğu için bu yaklaşık doğrudur (Ders 0013).</p>
+
+  <p><strong>8.6 İşlem artışı.</strong> Teorem 3.11: toplam işlem sayısı \((1-\alpha)(\gamma\hat c + \gamma + 1)/(1-\alpha^{\gamma+1})\) kat artar (\(\hat c\): taslak ve hedefin işlem oranı). Spekülatif kod çözme gecikmeyi işlemle satın alır; reddedilen öneriler için harcanan işlem boşa gider.</p>
+
+  <p><strong>8.7 Sıfır sıcaklık.</strong> \(p\) ve \(q\) one-hot ise \(\min(1,p/q) \in \{0, 1\}\): öneri yalnız iki modelin en büyük token'ı aynıysa kabul edilir. Çıktı, hedef modelin açgözlü çıktısıyla özdeştir.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: \(V=6\), sıcaklık ve üç kesme</h3>
+  <p>\(z = (2;\ 1;\ 0{,}5;\ 0;\ -1;\ -2)\), token adları \(a..f\).</p>
+  <ul>
+    <li>\(\exp(z) = (7{,}3891;\ 2{,}7183;\ 1{,}6487;\ 1{,}0000;\ 0{,}3679;\ 0{,}1353)\), toplam \(13{,}2593\).</li>
+    <li>\(p = (0{,}5573;\ 0{,}2050;\ 0{,}1243;\ 0{,}0754;\ 0{,}0277;\ 0{,}0102)\). Entropi \(1{,}2511\) nat (en çok \(\ln 6 = 1{,}7918\)).</li>
+    <li>Birikimli kütle: \((0{,}5573;\ 0{,}7623;\ 0{,}8866;\ 0{,}9620;\ 0{,}9898;\ 1{,}0000)\).</li>
+    <li><strong>top-k=3:</strong> \(\{a,b,c\}\), kütle \(0{,}8866\). Yeni \(p' = p/0{,}8866 = (0{,}6285;\ 0{,}2312;\ 0{,}1402;\ 0;\ 0;\ 0)\).</li>
+    <li><strong>top-p=0,9:</strong> \(c_3 = 0{,}8866 &lt; 0{,}9\) olduğundan \(d\) de girer (\(c_3 &lt; p\) koşulu). \(c_4 = 0{,}9620 \ge 0{,}9\). Küme \(\{a,b,c,d\}\), \(p' = (0{,}5793;\ 0{,}2131;\ 0{,}1293;\ 0{,}0784;\ 0;\ 0)\). top-p=0,8 ise \(c_2 = 0{,}7623 &lt; 0{,}8\), \(c_3 = 0{,}8866 \ge 0{,}8\): küme \(\{a,b,c\}\).</li>
+    <li><strong>min-p=0,1:</strong> eşik \(0{,}1\times0{,}5573 = 0{,}0557\). \(d\) (0,0754) kalır, \(e\) (0,0277) atılır: \(\{a,b,c,d\}\). min-p=0,15: eşik \(0{,}0836\), \(d\) atılır: \(\{a,b,c\}\).</li>
+    <li><strong>Sıcaklık.</strong> \(T_s=0{,}5\): \(z/T_s = (4;2;1;0;-2;-4)\), \(p = (0{,}8290;\ 0{,}1122;\ 0{,}0413;\ 0{,}0152;\ 0{,}0021;\ 0{,}0003)\), entropi \(0{,}6110\). \(T_s=2\): \(p = (0{,}3565;\ 0{,}2162;\ 0{,}1684;\ 0{,}1311;\ 0{,}0795;\ 0{,}0482)\), entropi \(1{,}6128\). Entropi \(T_s\) ile artıyor: \(0{,}6110 &lt; 1{,}2511 &lt; 1{,}6128 &lt; 1{,}7918\).</li>
+    <li><strong>Bağlama göre küme boyutu.</strong> Sivri (\(p_{max}=0{,}9646\)): top-k=3 → 3 token; top-p=0,9 → 1; min-p=0,1 → 1. Orta (\(p_{max}=0{,}5573\)): 3, 4, 4. Düz (\(p_{max}=0{,}2109\)): 3, 6, 6. top-k bağlamı görmez; top-p ve min-p uyum sağlar.</li>
+  </ul>
+
+  <h3>Örnek 2: ışın aramasında uzunluk normalizasyonu</h3>
+  <p>Sözlük \(\{x, y, \$\}\), \(\$\) = EOS. Olasılıklar yalnız son token'a bağlı: başlangıçta \((x,y,\$) = (0{,}5;\ 0{,}4;\ 0{,}1)\); \(x\)'ten sonra \((0{,}2;\ 0{,}2;\ 0{,}6)\); \(y\)'den sonra \((0{,}1;\ 0{,}85;\ 0{,}05)\). 4 içerik token'ından sonra EOS zorunlu.</p>
+  <ul>
+    <li>Dizi \(x\$\): \(0{,}5\times0{,}6 = 0{,}30\); uzunluk 2 (EOS dahil); \(\ln 0{,}30 = -1{,}204\); \(\alpha=1\) puanı \(-0{,}602\).</li>
+    <li>Dizi \(yyyy\$\): \(0{,}4\times0{,}85^3 = 0{,}4\times0{,}614125 = 0{,}2457\); uzunluk 5; \(\ln = -1{,}404\); puan \(-0{,}281\).</li>
+    <li>\(\alpha=0\): \(x\$\) kazanır (0,30 &gt; 0,2457). \(\alpha=1\): \(yyyy\$\) kazanır (\(-0{,}281 &gt; -0{,}602\)).</li>
+    <li><strong>\(b=2\) izi.</strong> Adım 1: aday \(x\) 0,5; \(y\) 0,4; \(\$\) 0,1; tut \(x,y\). Adım 2: \(x\$\) 0,30; \(yy\) 0,34; ... en iyi iki: \(yy\) 0,34 ve \(x\$\) 0,30; \(x\$\) biter. Adım 3: \(yyy\) 0,289; \(yyx\) 0,034. Adım 4: \(yyyy\) 0,2457; \(yyyx\) 0,0289. Adım 5: zorunlu EOS, \(yyyy\$\) 0,2457 ve \(yyyx\$\) 0,0289 biter. Biten: \(x\$\), \(yyyy\$\), \(yyyx\$\). \(\alpha=0\) → \(x\$\); \(\alpha=1\) → \(yyyy\$\).</li>
+    <li><strong>\(b=1\)</strong> (açgözlü): \(x\), sonra \(x\$\). Tek biten \(x\$\); \(\alpha=1\) ile bile \(yyyy\$\)'yı bulamaz. Genişlik, normalizasyonun işe yaraması için adaylar bulmak zorundadır.</li>
+  </ul>
+
+  <h3>Örnek 3: spekülatif örnekleme, \(V=4\) (Şekil 2)</h3>
+  <p>\(p = (0{,}40;\ 0{,}40;\ 0{,}15;\ 0{,}05)\), \(q = (0{,}20;\ 0{,}50;\ 0{,}10;\ 0{,}20)\).</p>
+  <ul>
+    <li>\(\min(p,q) = (0{,}20;\ 0{,}40;\ 0{,}10;\ 0{,}05)\); \(\beta = 0{,}75\); \(D_{LK} = 0{,}25\).</li>
+    <li>\(\min(1,p/q) = (1;\ 0{,}8;\ 1;\ 0{,}25)\) (\(p/q = 2;\ 0{,}8;\ 1{,}5;\ 0{,}25\)).</li>
+    <li>\((p-q)_+ = (0{,}20;\ 0;\ 0{,}05;\ 0)\), toplam \(0{,}25 = 1-\beta\). \(p' = (0{,}8;\ 0;\ 0{,}2;\ 0)\).</li>
+    <li>Kabul kütlesi \(q\min(1,p/q) = (0{,}20;\ 0{,}40;\ 0{,}10;\ 0{,}05)\). Ret kütlesi \((1-\beta)p' = 0{,}25\times(0{,}8;\ 0;\ 0{,}2;\ 0) = (0{,}20;\ 0;\ 0{,}05;\ 0)\).</li>
+    <li>Toplam: \((0{,}40;\ 0{,}40;\ 0{,}15;\ 0{,}05) = p\). \(q\)'da 0,20 olan \(d\), \(p\)'de 0,05'e iner: fazlalık reddedilir ve \(p'\)'de \(d\) hiç yoktur.</li>
+    <li>\(\gamma=3\), \(\alpha=0{,}75\) varsayımıyla (1): \((1 - 0{,}75^4)/0{,}25 = (1-0{,}3164)/0{,}25 = 2{,}7344\) token/yineleme. \(c=0{,}1\) ile hızlanma \(2{,}7344/(3\times0{,}1+1) = 2{,}1034\).</li>
+  </ul>
+
+  <h3>Örnek 4: maskeleme neden "koşullu örnekleme" değildir</h3>
+  <p>Geçerli yalnız iki dizi var: \(ab\) ve \(cd\). Model: \(P(a)=0{,}5\), \(P(c)=0{,}1\) (kalan 0,4 geçersiz token'larda); \(P(b\mid a)=0{,}1\), \(P(d\mid c)=0{,}9\).</p>
+  <ul>
+    <li>Geçerli dizi olasılıkları: \(P(ab)=0{,}05\), \(P(cd)=0{,}09\). Geçerlik koşuluyla: \(ab\): \(0{,}05/0{,}14 = 0{,}357\); \(cd\): \(0{,}643\).</li>
+    <li>Token düzeyinde maskeleme: ilk adım \(Z=0{,}6\); \(P'(a)=0{,}5/0{,}6=0{,}833\), \(P'(c)=0{,}167\). İkinci adım zorunlu (\(b\) ya da \(d\)). Sonuç: \(ab\): \(0{,}833\), \(cd\): \(0{,}167\).</li>
+    <li>İki dağılım ters yönlü. Maskeleme gelecekteki geçerlik kütlesini (\(P(b\mid a)\) küçük) görmez. Garanti geçerlik, ama dağılım düzeltilmedi.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0012_kod_cozme.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0012_kod_cozme.py &gt; asama-7\kod\cikti\0012_cikti.txt</code>. Tek GPU, tohum sabit, toplam 60 saniye, tepe GPU belleği 0,53 GiB. Hedef model Ders 0008'in kayıtlı GPT'sidir (<code>0008_gpt.py</code> içe aktarılır; yeniden yazılmadı); veri ve BPE de Ders 0008 ve 0002'dendir. Kullanılan sürümler: Python 3.12.10, torch 2.15.0+cu132. Bu derste vLLM yoktur; PagedAttention Ders 0016'dadır.</p>
+  <p><strong>Önemli kısıt.</strong> Üretim <em>KV önbelleksiz</em>: her adımda bütün önek yeniden işlenir (Ders 0013'te önbellek eklenecek). Mutlak hız sayıları bu yüzden düşüktür ve yalnız aynı kurulumun kendi içinde karşılaştırılabilir.</p>
+  <p><strong>Yardımcı fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>isle(logit, T, top_k, top_p, min_p)</code>: sıcaklık, softmax, üç kesme, yeniden ölçekleme. Sıra Bölüm 4'teki gibi. top-p'de "kendinden önceki kütle &lt; p" koşulunu kullanır.</li>
+    <li><code>ceza_uygula(logit, gecmis, tekrar, frekans, varlik)</code>: Bölüm 5'in üç cezası; geçmiş sayımını <code>scatter_add_</code> ile yapar.</li>
+    <li><code>uret(model, ids, n, mod, ...)</code>: toplu üretim döngüsü; <code>uret_tek</code>: üç durma koşuluyla tek dizi.</li>
+    <li><code>isin_ara(model, ids, n, b)</code>: ışın araması; her adımda \(b\cdot V\) adaydan \(b\) en iyiyi tutar. <code>dizi_logp</code>: teacher forcing ile token başına log olasılık.</li>
+    <li><code>spek_adim</code> ve <code>spek_uret</code>: Algoritma 1. <code>q_fn</code> ve <code>p_fn</code> arayüzü sayesinde aynı kod hem oyuncak tablolarla (NumPy) hem gerçek modellerle çalışır (<code>model_fn</code> bağlar).</li>
+    <li><code>ngram_orani</code> (distinct-n) ve <code>tekrar_orani</code>: tekrar ölçütleri. <code>hedef_nll</code>: üretilen metnin hedef model altındaki token başına NLL'i.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Kurulum: model, veri, tokenizer. Doğrulama kaybı Ders 0008'in 3,2828'iyle aynı çıkar.</li>
+    <li>Elle örnek 1: \(V=6\); sıcaklık, top-k, top-p, min-p; sivri/orta/düz bağlamda küme boyutu; top-p kümesi kaba kuvvetle bulunan en küçük kümeyle 2000 rastgele dağılımda eşit.</li>
+    <li>Sıcaklık: limitler, \(dH/dT_s\) sonlu farkı ile \(\mathrm{Var}_p(z)/T_s^3\), \(T_s=200\)'de birinci derece açılım, gerçek bağlamda entropi ve %99 kütle için token sayısı.</li>
+    <li>Durma koşulları: en çok uzunluk, EOS (deneme token'ı), durma dizesi.</li>
+    <li>Açgözlü ve ışın: oyuncakta kesin en iyi ve \(b=1,2\), \(\alpha=0,1\); gerçek modelde 8 istem, 64 token, \(b=1,4,16\); \(b=1\)'in açgözlüyle eşitliği; ışın puanının teacher forcing toplamıyla eşitliği.</li>
+    <li>12 yöntemin karşılaştırması: 8 istem \(\times\) 4 örnek, 96 token.</li>
+    <li>Cezalar: elle örnek.</li>
+    <li>Sınırlı kod çözme: 26 durumlu DFA ile JSON; 200 örnek; kısıtsız taban.</li>
+    <li>Dizi puanlama: toplam ve token başına log olasılık; adım adım ve tek geçiş eşitliği.</li>
+    <li>Spekülatif: taslak modelin eğitimi (10a); oyuncakta kesin ve deneysel doğruluk (10.1), ardışık çok token'lı ortak dağılım (10.2), gerçek modelde histogram ve ki-kare (10.3), Algoritma 1'in gerçek modellerle kabul oranı ve hızı (10.4), üretilen metnin hedef altındaki NLL'i (10.5).</li>
+  </ol>
+<pre><code>def isle(logit, T=1.0, top_k=None, top_p=None, min_p=None):
+    """logit (..., V) -&gt; olasılık (..., V). Sıra: sıcaklık, softmax, top-k, top-p, min-p, yeniden normalleştir.
+    top-p: azalan sırada, 'kendinden önceki birikimli kütle &lt; p' olan her token kümede (en küçük küme, kütle &gt;= p)."""
+    p = torch.softmax(logit.double() / T, dim=-1)
+    tut = torch.ones_like(p, dtype=torch.bool)
+    sirali, idx = p.sort(dim=-1, descending=True)
+    if top_k is not None:
+        sira = torch.arange(p.size(-1), device=p.device).expand_as(p)
+        tut &amp;= torch.zeros_like(tut).scatter(-1, idx, sira &lt; top_k)
+    if top_p is not None:
+        onceki = sirali.cumsum(-1) - sirali
+        tut &amp;= torch.zeros_like(tut).scatter(-1, idx, onceki &lt; top_p)
+    if min_p is not None:
+        tut &amp;= p &gt;= min_p * sirali[..., :1]
+    p = p * tut
+    return p / p.sum(-1, keepdim=True)
+
+
+def ceza_uygula(logit, gecmis, tekrar=1.0, frekans=0.0, varlik=0.0):
+    """logit (B, V); gecmis (B, L) id. frekans: logit - c_f * sayı; varlık: logit - c_p * [sayı &gt; 0];
+    tekrar (HF/CTRL tanımı): görülen token için logit &gt; 0 ise / theta, değilse * theta."""
+    sayi = torch.zeros_like(logit).scatter_add_(1, gecmis, torch.ones_like(gecmis, dtype=logit.dtype))
+    var = (sayi &gt; 0)
+    cikti = logit - frekans * sayi - varlik * var.to(logit.dtype)
+    if tekrar != 1.0:
+        cikti = torch.where(var, torch.where(cikti &gt; 0, cikti / tekrar, cikti * tekrar), cikti)
+    return cikti
+
+
+def uret(model, ids, n, mod="ornekle", T=1.0, top_k=None, top_p=None, min_p=None, ceza=None, gen=None):
+    """ids (B, L) -&gt; (B, L+n). KV önbelleksiz (Ders 0013'te eklenir). mod: 'greedy' ya da 'ornekle'."""
+    for _ in range(n):
+        logit = sonraki_logit(model, ids)
+        if ceza:
+            logit = ceza_uygula(logit, ids, **ceza)
+        if mod == "greedy":
+            sonraki = logit.argmax(-1, keepdim=True)
+        else:
+            sonraki = torch.multinomial(isle(logit, T, top_k, top_p, min_p).float(), 1, generator=gen)
+        ids = torch.cat([ids, sonraki], dim=1)
+    return ids
+
+
+def isin_ara(model, ids, n, b):
+    """Işın araması, tek istem. ids (1, L). Model EOS bilmez: bütün adaylar aynı uzunlukta biter (n yeni token).
+    Döner: (en iyi dizi, toplam log olasılık)."""
+    diziler, puan = ids, torch.zeros(1, device=ids.device, dtype=torch.float64)
+    for _ in range(n):
+        logp = torch.log_softmax(sonraki_logit(model, diziler), -1).double()       # (b', V)
+        V = logp.size(-1)
+        aday = (puan[:, None] + logp).view(-1)
+        puan, idx = aday.topk(min(b, aday.numel()))
+        diziler = torch.cat([diziler[idx // V], (idx % V)[:, None]], dim=1)
+    en = int(puan.argmax())
+    return diziler[en:en + 1], float(puan[en])
+
+
+def spek_adim(q_fn, p_fn, onek, gamma, rng):
+    """Leviathan ve ark. Algoritma 1 (2211.17192 §2.3). q_fn(önek) -&gt; (V,) ; p_fn(önek, tahminler) -&gt; gamma+1 vektör.
+    Döner: (yeni token'lar, kabul edilen n, reddedildi mi)."""
+    tahmin, qs = [], []
+    for _ in range(gamma):
+        q = q_fn(onek + tahmin)
+        tahmin.append(ornekle_np(q, rng))
+        qs.append(q)
+    ps = p_fn(onek, tahmin)
+    n = gamma
+    for i in range(gamma):
+        if rng.random() &gt; ps[i][tahmin[i]] / qs[i][tahmin[i]]:        # r_i &gt; p_i(x)/q_i(x): reddet
+            n = i
+            break
+    if n &lt; gamma:
+        rez = np.maximum(ps[n] - qs[n], 0.0)
+        t = ornekle_np(rez / rez.sum(), rng)
+    else:
+        t = ornekle_np(ps[gamma], rng)
+    return tahmin[:n] + [t], n, n &lt; gamma
+
+
+def spek_uret(q_fn, p_fn, onek, n_yeni, gamma, rng, sayac=None):
+    cikti = list(onek)
+    while len(cikti) - len(onek) &lt; n_yeni:
+        yeni, n, red = spek_adim(q_fn, p_fn, cikti, gamma, rng)
+        cikti += yeni
+        if sayac is not None:
+            sayac["iter"] += 1
+            sayac["token"] += len(yeni)
+            sayac["kabul"] += n
+            sayac["deneme"] += n + int(red)
+    return cikti[:len(onek) + n_yeni]
+
+
+# --- bolum_kisitli içinden: DFA ve izinli-token tablosu ---
+L1, L2 = '{"ad":"', '","n":'
+n1, n2, K, D = len(L1), len(L2), 8, 3          # ad en çok K harf, n en çok D rakam
+# durumlar: 0..n1-1 L1 ilerleme | n1+i (i=0..K): i harf yazıldı | L2_BAS.. L2 ilerleme | R0+i (i=0..D): i rakam yazıldı | SON
+L2_BAS = n1 + K + 1                # L2'nin 1 karakteri eşleşti
+R0 = L2_BAS + (n2 - 1)             # L2 tamam, ilk rakam bekler
+SON = R0 + D + 1
+NS = SON + 1
+harf = lambda c: c.isascii() and c.isalpha()  # noqa: E731
+rakam = lambda c: c.isascii() and c.isdigit()  # noqa: E731
+
+def gecis(s, c):
+    if s &lt; n1:
+        return s + 1 if c == L1[s] else -1
+    if s &lt;= n1 + K:
+        i = s - n1
+        if harf(c) and i &lt; K:
+            return s + 1
+        return L2_BAS if (i &gt;= 1 and c == L2[0]) else -1
+    if s &lt; R0:
+        return s + 1 if c == L2[s - L2_BAS + 1] else -1
+    if s &lt;= R0 + D:
+        i = s - R0
+        if rakam(c) and i &lt; D and not (i == 0 and c == "0"):     # JSON'da öndeki sıfır yok
+            return s + 1
+        return SON if (i &gt;= 1 and c == "}") else -1
+    return -1
+
+V = g.CFG["V"]
+dizgeler = []
+for i in range(V):
+    try:
+        dizgeler.append(tok.decode_bayt([i]).decode("ascii"))
+    except UnicodeDecodeError:
+        dizgeler.append(None)
+nxt = torch.full((NS, V), -1, dtype=torch.long)
+for s in range(NS):
+    for i, d in enumerate(dizgeler):
+        if not d:
+            continue
+        c_s = s
+        for c in d:
+            c_s = gecis(c_s, c)
+            if c_s &lt; 0:
+                break
+        nxt[s, i] = c_s
+izinli = (nxt &gt;= 0).sum(1)
+print(f"durum sayısı {NS}; ASCII token sayısı {sum(d is not None for d in dizgeler)} / {V}")
+print(f"izinli token sayısı: başlangıç {int(izinli[0])}; ilk harf {int(izinli[n1])}; harf döngüsü {int(izinli[n1 + 1])}; sekizinci harftan sonra {int(izinli[n1 + K])}; "
+      f"ilk rakam {int(izinli[R0])}; rakam döngüsü {int(izinli[R0 + 1])}; üçüncü rakamdan sonra {int(izinli[R0 + D])}")</code></pre>
+<pre class="cikti"><code>=== 1. Kurulum: hedef model (Ders 0008), veri, tokenizer ===
+Python 3.12.10, torch 2.15.0+cu132, aygıt NVIDIA GeForce RTX 5070 Ti
+hedef model: 11,015,040 parametre, V=1024, bağlam 256; doğrulama kaybı 3.2828
+BPE: sözlük 1025, özel token {'&lt;|endoftext|&gt;': 1024}; modelin çıkış boyu 1024 (EOS id 1024 çıkış dışında)
+
+=== 2. Elle örnek: V=6 logit, sıcaklık, top-k, top-p, min-p ===
+z = [2.0, 1.0, 0.5, 0.0, -1.0, -2.0]
+exp(z) = [7.3891, 2.7183, 1.6487, 1.0000, 0.3679, 0.1353]  toplam 13.2593
+p = [0.5573, 0.2050, 0.1243, 0.0754, 0.0277, 0.0102]  (softmax; entropi 1.2511 nat, ln V = 1.7918)
+azalan sırada birikimli kütle = [0.5573, 0.7623, 0.8866, 0.9620, 0.9898, 1.0000]
+top-k=3: küme ['a', 'b', 'c'], kütle 0.8866, yeni p = [0.6285, 0.2312, 0.1402, 0.0000, 0.0000, 0.0000]
+top-p=0.9: küme ['a', 'b', 'c', 'd'], kütle 0.9620, yeni p = [0.5793, 0.2131, 0.1293, 0.0784, 0.0000, 0.0000]
+top-p=0.8: küme ['a', 'b', 'c'], kütle 0.8866, yeni p = [0.6285, 0.2312, 0.1402, 0.0000, 0.0000, 0.0000]
+min-p=0.1: eşik 0.1*0.5573 = 0.0557, küme ['a', 'b', 'c', 'd'], yeni p = [0.5793, 0.2131, 0.1293, 0.0784, 0.0000, 0.0000]
+min-p=0.15: eşik 0.15*0.5573 = 0.0836, küme ['a', 'b', 'c'], yeni p = [0.6285, 0.2312, 0.1402, 0.0000, 0.0000, 0.0000]
+T=0.5: z/T = [4.00, 2.00, 1.00, 0.00, -2.00, -4.00]  p = [0.8290, 0.1122, 0.0413, 0.0152, 0.0021, 0.0003]  entropi 0.6110
+T=1.0: z/T = [2.00, 1.00, 0.50, 0.00, -1.00, -2.00]  p = [0.5573, 0.2050, 0.1243, 0.0754, 0.0277, 0.0102]  entropi 1.2511
+T=2.0: z/T = [1.00, 0.50, 0.25, 0.00, -0.50, -1.00]  p = [0.3565, 0.2162, 0.1684, 0.1311, 0.0795, 0.0482]  entropi 1.6128
+--- küme boyutu bağlama göre (V=6) ---
+sivri: p_max 0.9646 entropi 0.200 | top-k=3 -&gt; 3 | top-p=0.9 -&gt; 1 | min-p=0.1 -&gt; 1
+orta : p_max 0.5573 entropi 1.251 | top-k=3 -&gt; 3 | top-p=0.9 -&gt; 4 | min-p=0.1 -&gt; 4
+düz  : p_max 0.2109 entropi 1.777 | top-k=3 -&gt; 3 | top-p=0.9 -&gt; 6 | min-p=0.1 -&gt; 6
+top-p kümesi = kaba kuvvetle bulunan en küçük küme (2000 rastgele): 1 = 1 GEÇTİ
+
+=== 3. Sıcaklık: limitler ve entropi ===
+T      | p_a      | entropi  | dH/dT sonlu fark | Var_p(z)/T^3
+  0.05 | 1.000000 | 0.000000 | +1.649094e-05    | +1.649091e-05
+  0.25 | 0.979301 | 0.109929 | +1.553476e+00    | +1.553476e+00
+  0.50 | 0.829014 | 0.611020 | +1.951223e+00    | +1.951223e+00
+  1.00 | 0.557275 | 1.251125 | +7.553508e-01    | +7.553508e-01
+  2.00 | 0.356475 | 1.612825 | +1.569507e-01    | +1.569507e-01
+  5.00 | 0.236518 | 1.759344 | +1.254984e-02    | +1.254984e-02
+ 50.00 | 0.173121 | 1.791420 | +1.354164e-05    | +1.354164e-05
+limitler: T=0.001 -&gt; p_a = 1.000000; T=1e6 -&gt; p = [0.166667, 0.166667, 0.166667, 0.166667, 0.166666, 0.166666] (1/V = 0.166667)
+T=200: tam p - birinci derece açılım 1/V + (z_i - zbar)/(V T), en büyük fark 5.50e-06
+--- gerçek bağlam (doğrulama[1000:1016]), V=1024: sıcaklığa göre entropi ve en büyük olasılık ---
+T=   0.1: entropi 0.0000 nat (ln V = 6.9315), p_max 1.0000, %99 kütle için token sayısı 1
+T=   0.3: entropi 0.0314 nat (ln V = 6.9315), p_max 0.9955, %99 kütle için token sayısı 1
+T=   0.5: entropi 0.2508 nat (ln V = 6.9315), p_max 0.9494, %99 kütle için token sayısı 3
+T=   0.7: entropi 0.7110 nat (ln V = 6.9315), p_max 0.8458, %99 kütle için token sayısı 15
+T=   1.0: entropi 2.0890 nat (ln V = 6.9315), p_max 0.5970, %99 kütle için token sayısı 269
+T=   1.5: entropi 4.7003 nat (ln V = 6.9315), p_max 0.2208, %99 kütle için token sayısı 692
+T=   2.0: entropi 5.8473 nat (ln V = 6.9315), p_max 0.0842, %99 kütle için token sayısı 830
+T=   5.0: entropi 6.7864 nat (ln V = 6.9315), p_max 0.0073, %99 kütle için token sayısı 995
+T=  20.0: entropi 6.9225 nat (ln V = 6.9315), p_max 0.0017, %99 kütle için token sayısı 1011
+T= 100.0: entropi 6.9311 nat (ln V = 6.9315), p_max 0.0011, %99 kütle için token sayısı 1014
+
+=== 4. Üretim döngüsü ve durma koşulları ===
+istem: '\nFor fear, I promise you, if I look pale'
+deneme EOS'u: id 46 = b'.' (model gerçek EOS bilmez; bu bir yer tutucudur)
+[en çok 40] 40 token, sebep: en çok uzunluk; metin: '\nTo make a brief to be a brief.\n\nPOLIXENES:\nI have a traitor to my heart.\n\nHERM'
+[EOS] 14 token, sebep: EOS token; metin: '\nTo make a brief to be a brief.'
+[durma dizesi '.\n'] 15 token, sebep: durma dizesi; metin: '\nTo make a brief to be a brief'
+
+=== 5. Açgözlü ve ışın araması ===
+oyuncak: 31 tam dizi, toplam olasılık 1.000000
+kesin en iyi (alpha=0.0): x$ log P -1.2040 P 0.3000 uzunluk 2 puan -1.2040
+kesin en iyi (alpha=1.0): yyyy$ log P -1.4038 P 0.2456 uzunluk 5 puan -0.2808
+ışın b=1, alpha=0.0: seçilen x$ log P -1.2040 puan -1.2040; bitenler: x$:0.3000
+ışın b=1, alpha=1.0: seçilen x$ log P -1.2040 puan -0.6020; bitenler: x$:0.3000
+ışın b=2, alpha=0.0: seçilen x$ log P -1.2040 puan -1.2040; bitenler: x$:0.3000, yyyy$:0.2456, yyyx$:0.0289
+ışın b=2, alpha=1.0: seçilen yyyy$ log P -1.4038 puan -0.2808; bitenler: x$:0.3000, yyyy$:0.2456, yyyx$:0.0289
+--- gerçek model: 8 istem, 64 yeni token ---
+ışın b=1 = açgözlü (aynı token'lar): 1 = 1 GEÇTİ
+ışın puanı - teacher-forcing toplam log P (mutlak): 3.77e-06 (eşik 1e-03) GEÇTİ
+açgözlü   : ortalama toplam log P   -88.493  (token başına -1.383); tekrar-3gram 0.264; distinct-2 0.661
+ışın b=4  : ortalama toplam log P   -49.584  (token başına -0.775); tekrar-3gram 0.373; distinct-2 0.577
+ışın b=16 : ortalama toplam log P   -37.871  (token başına -0.592); tekrar-3gram 0.480; distinct-2 0.472
+istem 0: '.\n\nKATHARINA:\nMoved!'
+  açgözlü  : "\n\nKING RICHARD III:\nAlas, my lord.\n\nKING RICHARD III:\nMy lord, I have done: I will not be a king.\n\nKING RICHARD III:\nI am a brief, I'll not be a brief.\n\nKING RICHARD III:"
+  ışın b=16: '\n\nPOLIXENES:\nAlas, my lord.\n\nHERMIONE:\nMadam, my lord.\n\nPOLIXENES:\nAlas, my lord.\n\nHERMIONE:\nSir,'
+
+=== 6. Örnekleme stratejileri: aynı 8 istem x 4 örnek, 96 yeni token ===
+yöntem                         | NLL (nat) | ppl   | distinct-1 | distinct-2 | distinct-3 | tekrar-3gram
+gerçek metin                   |     3.055 |  21.2 |      0.681 |      0.883 |      0.938 | 0.062
+açgözlü                        |     1.340 |   3.8 |      0.368 |      0.511 |      0.586 | 0.414
+saf örnekleme T=1              |     2.748 |  15.6 |      0.753 |      0.948 |      0.984 | 0.016
+T=0.7                          |     1.984 |   7.3 |      0.678 |      0.887 |      0.945 | 0.055
+top-k=40                       |     2.382 |  10.8 |      0.726 |      0.941 |      0.981 | 0.019
+top-p=0.9                      |     2.355 |  10.5 |      0.742 |      0.937 |      0.973 | 0.027
+top-p=0.5                      |     1.649 |   5.2 |      0.612 |      0.834 |      0.899 | 0.101
+min-p=0.05                     |     2.081 |   8.0 |      0.671 |      0.896 |      0.945 | 0.055
+min-p=0.2                      |     1.726 |   5.6 |      0.620 |      0.859 |      0.926 | 0.074
+açgözlü + tekrar cezası 1.3    |     1.453 |   4.3 |      0.746 |      0.921 |      0.976 | 0.024
+açgözlü + frekans 0.5          |     1.553 |   4.7 |      0.652 |      0.887 |      0.953 | 0.047
+açgözlü + varlık 1.0           |     1.375 |   4.0 |      0.646 |      0.834 |      0.907 | 0.093
+--- ilk dizinin ilk 40 token'ı ---
+gerçek metin                  :  in good time: let him that moved you hither | Remove you hence: I knew you at the first | You were a moveable.
+açgözlü                       :  |  | KING RICHARD III: | Alas, my lord. |  | KING RICHARD III: | My lord, I have done: I will not be a king. |  | KING RICHARD III
+saf örnekleme T=1             :  O fortune! how is the dark? |  | TRANIO: | I thank your sighty likeward flowers, | Mover'd to
+T=0.7                         :  O, you say, you well moved! |  | DERBY: | Well, then, Camillo! Mercutio, | Master Froth
+top-k=40                      :  O, you say, you well. | Good Catesar, tempherherd, drums and trumpets, | Mover'd to
+top-p=0.9                     :  O fortune! how is the dark? |  | TRANIO: | I thank your sights and brought it of a power. |  | H
+top-p=0.5                     :  O, you fit you well. |  | HERMIONE: | God save your husband! |  | GREMIO: | Here is
+min-p=0.05                    :  O, you say, you well. |  | HORTENSIO: | Berham, gentle Camillo! |  | GRUMIO: | What, art
+min-p=0.2                     :  |  | KING RICHARD III: | Need, I say, sir. |  | KING RICHARD III: | Madam, my lord. |  | KING RICHARD III: | What, that
+açgözlü + tekrar cezası 1.3   :  what's the matter? |  | POLIXENES: | I have done, my lord; and I will not be | shind to-morrow. But now
+açgözlü + frekans 0.5         :  what's the matter? |  | POLIXENES: | I have done, my lord. |  | KING RICHARD III: | Say, I will not be so; and
+açgözlü + varlık 1.0          :  what's the matter? |  | POLIXENES: | I have done, my lord. |  | KING RICHARD III: | Say, I will not be so; and
+
+=== 7. Cezalar: elle örnek ===
+logit = [3.0, 2.0, -1.0, 0.0]; geçmiş sayıları: a=2, b=0, c=1, d=0
+frekans c_f=0.5: [2.0, 2.0, -1.5, 0.0]   (3-0.5*2=2, 2, -1-0.5*1=-1.5, 0)
+varlık c_p=1.0 : [2.0, 2.0, -2.0, 0.0]   (3-1=2, 2, -1-1=-2, 0)
+tekrar theta=1.5: [2.0, 2.0, -1.5, 0.0]   (3/1.5=2, 2, -1*1.5=-1.5, 0)
+softmax önce [0.6964, 0.2562, 0.0128, 0.0347]  sonra (tekrar 1.5) [0.4618, 0.4618, 0.0139, 0.0625]
+
+=== 8. Sınırlı kod çözme: DFA ile logit maskeleme ===
+durum sayısı 26; ASCII token sayısı 896 / 1024
+izinli token sayısı: başlangıç 1; ilk harf 470; harf döngüsü 468; sekizinci harftan sonra 1; ilk rakam 9; rakam döngüsü 11; üçüncü rakamdan sonra 1
+kısıtlı: 200 örnekten 200 tanesi json.loads ile ayrışır ve şemaya uyar; 24 adımda bitmeyen: 0
+adım başına izinli token kütlesi (aktif dizilerde ortalama): ilk adım 0.0000, ortalama 0.0771, en küçük 0.0000
+örnekler: ['{"ad":"ldlylyau","n":333}', '{"ad":"ifesingb","n":333}', '{"ad":"edlyaldW","n":823}', '{"ad":"fulmensD","n":333}', '{"ad":"erneysio","n":333}']
+kısıtsız örnek (istem '{"ad":"' + 24 token): '{"ad":" in good sacred love\nOn herauntry was sudden and enjoy\nTo'
+kısıtsız: 200 örnekten 0 tanesi json.loads ile ayrışır
+kısıtlı örneklerin hepsi geçerli: 200 = 200 GEÇTİ
+
+=== 9. Dizi log olasılığı ile yanıt puanlama ===
+istem: '\n\nKATHARINA:\nCall you me d'
+aday                           | n  | toplam log P | token başına | ppl
+gerçek devam (12 token)        | 12 |      -37.865 |       -3.155 |  23.46
+gerçek devamın ilk 4 token'ı   |  4 |      -14.323 |       -3.581 |  35.90
+açgözlü devam (12)             | 12 |      -17.208 |       -1.434 |   4.20
+gerçeğin karıştırılmışı (12)   | 12 |     -113.330 |       -9.444 | 12633.93
+toplam log P'ye göre sıra: ["gerçek devamın ilk 4 token'ı", 'açgözlü devam (12)', 'gerçek devam (12 token)', 'gerçeğin karıştırılmışı (12)']
+token başına log P'ye göre sıra: ['açgözlü devam (12)', 'gerçek devam (12 token)', "gerçek devamın ilk 4 token'ı", 'gerçeğin karıştırılmışı (12)']
+adım adım toplam - tek geçiş toplam (mutlak): 2.03e-06 (eşik 1e-03) GEÇTİ
+
+=== 10a. Taslak model: aynı mimari, küçük (d=128, h=4, M=2); aynı veri ve BPE ===
+taslak: 525,440 parametre (hedef 11,015,040); oran 0.048
+adım     0 | doğrulama 6.9299 (ppl 1022.39)
+adım   100 | doğrulama 4.2144 (ppl 67.66)
+adım   200 | doğrulama 3.6798 (ppl 39.64)
+adım   300 | doğrulama 3.5157 (ppl 33.64)
+adım   400 | doğrulama 3.4612 (ppl 31.85)
+adım   500 | doğrulama 3.4513 (ppl 31.54)
+adım   600 | doğrulama 3.3836 (ppl 29.48)
+adım   700 | doğrulama 3.3775 (ppl 29.30)
+adım   800 | doğrulama 3.3671 (ppl 28.99)
+adım   900 | doğrulama 3.3406 (ppl 28.24)
+adım  1000 | doğrulama 3.3481 (ppl 28.45)
+adım  1100 | doğrulama 3.3458 (ppl 28.38)
+adım  1200 | doğrulama 3.3420 (ppl 28.28)
+en iyi taslak doğrulama kaybı 3.3406 (adım 900); eğitim 16 s
+
+=== 10. Spekülatif kod çözme ===
+--- 10.1 oyuncak, V=4 ---
+p = [0.40, 0.40, 0.15, 0.05], q = [0.20, 0.50, 0.10, 0.20]
+min(p,q) = [0.20, 0.40, 0.10, 0.05]; beta = sum min = 0.75; D_LK = 1 - beta = 0.25
+min(1, p/q) = [1.0000, 0.8000, 1.0000, 0.2500]
+(p-q)+ = [0.20, 0.00, 0.05, 0.00], toplam 0.25 = 1 - beta; p' = [0.80, 0.00, 0.20, 0.00]
+kabul kütlesi q min(1,p/q) = [0.2000, 0.4000, 0.1000, 0.0500]; ret kütlesi (1-beta) p' = [0.2000, 0.0000, 0.0500, 0.0000]
+toplam P(x) = [0.4000, 0.4000, 0.1500, 0.0500]  (p ile aynı mı: True)
+kesin: |çıktı dağılımı - p|_max: 1.11e-16 (eşik 1e-12) GEÇTİ
+deneysel (200,000 örnek) = [0.4009, 0.3994, 0.1503, 0.0494]; en büyük sapma 0.0009; 3 sigma bandı ~ 0.0034
+--- 10.2 oyuncak, V=5, gamma=3: 40,000 deneme, ilk iki token ortak dağılımı ---
+ki-kare 22.3, serbestlik 24, z = (ki-kare - dof)/sqrt(2 dof) = -0.25  (|z| &lt; 3 beklenir)
+aynı sayımın taslak dağılımına ki-karesi 26271.2 (reddedilir)
+ortak dağılım: |z|: 2.47e-01 (eşik 3e+00) GEÇTİ
+--- 10.3 gerçek modeller: tek bağlamda dağılım eşliği ---
+bu bağlamda: beta = sum min(p,q) = 0.4856, TV(p,q) = 0.5144, 1 - TV = 0.4856
+N = 500,000; kabul oranı 0.4863 (beklenen beta 0.4856)
+spekülatif          : ki-kare      660.5, serbestlik 606, z =    +1.57; TV(ampirik, p) = 0.00653
+hedeften doğrudan   : ki-kare      630.4, serbestlik 606, z =    +0.70; TV(ampirik, p) = 0.00574
+yalnız taslak       : ki-kare  2346593.1, serbestlik 606, z = +67386.72; TV(ampirik, p) = 0.51467
+--- 10.4 Algoritma 1, gerçek modeller: kabul oranı, token/yineleme, hız ---
+gerçek metin bağlamlarında (100 bağlam) E[beta] = 0.7206 (std 0.196)
+gamma=1: alpha_hat 0.7124; token/yineleme ölçülen 1.712, formül (1-a^(g+1))/(1-a) = 1.712; hedef çağrısı 226 (üretilen 387 token); 2.1 s
+gamma=2: alpha_hat 0.7254; token/yineleme ölçülen 2.237, formül (1-a^(g+1))/(1-a) = 2.252; hedef çağrısı 173 (üretilen 387 token); 1.9 s
+gamma=4: alpha_hat 0.7031; token/yineleme ölçülen 2.780, formül (1-a^(g+1))/(1-a) = 2.789; hedef çağrısı 141 (üretilen 392 token); 2.2 s
+gamma=8: alpha_hat 0.7352; token/yineleme ölçülen 3.531, formül (1-a^(g+1))/(1-a) = 3.540; hedef çağrısı 113 (üretilen 399 token); 2.9 s
+tek ileri geçiş (B=1, T=64): hedef 5.08 ms, taslak 1.79 ms; c = 0.352
+sade hedef örneklemesi: 6 x 64 token, 2.0 s = 187.4 token/s
+gamma=1: ölçülen  182.8 token/s -&gt; hızlanma 0.98x | Teorem 3.8 (alpha_hat ve ölçülen c ile) 1.27x
+gamma=2: ölçülen  204.6 token/s -&gt; hızlanma 1.09x | Teorem 3.8 (alpha_hat ve ölçülen c ile) 1.32x
+gamma=4: ölçülen  175.6 token/s -&gt; hızlanma 0.94x | Teorem 3.8 (alpha_hat ve ölçülen c ile) 1.16x
+gamma=8: ölçülen  131.9 token/s -&gt; hızlanma 0.70x | Teorem 3.8 (alpha_hat ve ölçülen c ile) 0.93x
+Teorem 3.8'e göre en iyi gamma = 2 (1.32x); alpha &gt; c koşulu: 0.725 &gt; 0.352: True
+--- 10.5 üretilen metnin hedef altında token başına NLL'si (T=1), 16 dizi x 96 token ---
+hedeften doğrudan     : NLL 2.7771 nat (std hatası 0.0611); distinct-2 0.949
+yalnız taslak         : NLL 3.2567 nat (std hatası 0.0781); distinct-2 0.946
+spekülatif (gamma=4)  : NLL 2.5350 nat (std hatası 0.1075); distinct-2 0.943
+PNG: 0012_kesme_ve_sicaklik.png 0012_spekulatif_histogram.png 0012_hizlanma.png
+
+toplam süre 60 s; tepe GPU belleği: 0.53 GiB</code></pre>
+  <p><strong>Çıktıyı oku.</strong></p>
+  <ul>
+    <li><strong>Bölüm 2:</strong> elle bulunan her sayı tutar (\(p\), birikimli kütle, kümeler, yeni \(p'\), sıcaklıkla entropi \(0{,}6110 &lt; 1{,}2511 &lt; 1{,}6128\)). Küme boyutları: sivri 3, 1, 1; orta 3, 4, 4; düz 3, 6, 6 (top-k, top-p, min-p).</li>
+    <li><strong>Bölüm 3:</strong> sonlu fark \(dH/dT_s\) ile \(\mathrm{Var}_p(z)/T_s^3\) altı basamağa kadar aynı (ör. \(T_s=1\): \(+7{,}553508\times10^{-1}\)). \(T_s=0{,}001\)'de \(p_a=1{,}000000\); \(T_s=10^6\)'da bütün \(p_i = 0{,}166667 = 1/V\). Gerçek bağlamda (V=1024): \(T_s=0{,}1\)'de entropi 0,0000, \(T_s=1\)'de 2,0890 nat, \(T_s=100\)'de 6,9311 nat (\(\ln V = 6{,}9315\)). %99 kütle için gereken token sayısı \(T_s=0{,}5\)'te 3, \(T_s=1\)'de 269, \(T_s=2\)'de 830.</li>
+    <li><strong>Bölüm 4:</strong> EOS yer tutucusu (<code>.</code> token'ı) 14 token'da, durma dizesi (<code>.\n</code>) 15 token'da durur; EOS'suz 40 token'ın sonuna kadar gider. Durma dizesi eşleşen kısmı kestiği için metin noktasız biter.</li>
+    <li><strong>Bölüm 5, oyuncak:</strong> kesin en iyi \(\alpha=0\) için \(x\$\) (0,3000), \(\alpha=1\) için \(yyyy\$\) (puan \(-0{,}2808\)). \(b=1\) her iki \(\alpha\) için \(x\$\) bulur. \(b=2\) üç dizi bitirir (\(x\$\) 0,3000; \(yyyy\$\) 0,2456; \(yyyx\$\) 0,0289) ve \(\alpha=1\) ile \(yyyy\$\)'yı seçer: elle iz ile birebir.</li>
+    <li><strong>Bölüm 5, gerçek model:</strong> ışın daha olası dizi bulur ama daha çok tekrar eder. Ortalama toplam log P: açgözlü \(-88{,}493\) (token başına \(-1{,}383\)), \(b=4\): \(-49{,}584\), \(b=16\): \(-37{,}871\) (\(-0{,}592\)). Tekrar-3gram oranı \(0{,}264 \to 0{,}373 \to 0{,}480\); distinct-2 \(0{,}661 \to 0{,}577 \to 0{,}472\). İstem 0'da \(b=16\) metni "Alas, my lord." kalıbını iki kez yineler. Işın puanı teacher forcing toplamından \(3{,}8\times10^{-6}\) sapar.</li>
+    <li><strong>Bölüm 6:</strong> gerçek metin 3,055 nat (ppl 21,2); saf örnekleme 2,748; top-p=0,9 2,355; top-k=40 2,382; \(T_s=0{,}7\) 1,984; min-p=0,05 2,081; açgözlü 1,340. Açgözlünün tekrar-3gram oranı 0,414 (gerçek metin 0,062). Saf örnekleme gerçek metnin n-gram çeşitliliğine yakın ya da üstündedir (distinct-2 0,948; gerçek 0,883) ama NLL'i düşüktür: kuyruktan seçilen token'lar tutarsız metin üretir (örnekte "sighty likeward flowers"). top-p=0,5 ve min-p=0,2 açgözlüye yaklaşır (tekrar 0,101 ve 0,074). Cezalar tekrarı açgözlüden çok aşağı çeker: tekrar cezası 1,3: 0,024; frekans 0,5: 0,047; varlık 1,0: 0,093.</li>
+    <li><strong>Bölüm 7:</strong> elle hesaplar birebir; \(\theta=1{,}5\) ile \(a\) ve \(b\) logit'i eşitlenir, softmax 0,4618 / 0,4618.</li>
+    <li><strong>Bölüm 8:</strong> 200 kısıtlı örneğin 200'ü <code>json.loads</code> ile ayrışır ve şemaya uyar; kısıtsız tabanda 200'ün 0'ı. Adım başına izinli kütle ortalama \(0{,}0771\), ilk adımda \(0{,}0000\) (model "\n"den sonra <code>{</code>'ı \(5\times10^{-5}\)'in altında görür): maske modeli güçlü biçimde zorluyor. Örnekler <code>"n":333</code> gibi tekrar eden rakamlar ve anlamsız adlar içerir: biçim güvenceli, içerik değil. Dolgu: ad en çok 8 harf, \(n\) en çok 3 rakam ve öndeki sıfır yok (JSON kuralı); ilk uygulamada rakam sıfırı serbest bıraktığımda 200'ün 197'si geçerli çıkmıştı, 3'ü <code>"n":033</code> gibi geçersizdi; DFA'ya kural eklenince 200/200 oldu.</li>
+    <li><strong>Bölüm 9:</strong> toplam log P'ye göre sıra: gerçek devamın ilk 4 token'ı (\(-14{,}323\)) &gt; açgözlü (\(-17{,}208\)) &gt; gerçek 12 token (\(-37{,}865\)) &gt; karıştırılmış (\(-113{,}330\)). Token başına: açgözlü (\(-1{,}434\)) &gt; gerçek 12 token (\(-3{,}155\)) &gt; ilk 4 token (\(-3{,}581\)). Toplam, kısa yanıtı kayırır; token başına ortalama, modelin kendi çıktısını (açgözlü) en yüksek puanlar. Adım adım toplam ile tek geçiş \(2{,}0\times10^{-6}\) sapar.</li>
+    <li><strong>Bölüm 10a:</strong> taslak 525 440 parametre (hedefin %4,8'i); en iyi doğrulama kaybı 3,3406 (hedef 3,2828), 16 saniyede eğitildi. Hedef küçük veride aşırı öğrenmişti; taslak neredeyse onun kadar iyi.</li>
+    <li><strong>Bölüm 10.1:</strong> \(\beta=0{,}75\), \(p' = (0{,}8;\ 0;\ 0{,}2;\ 0)\); kabul ve ret kütleleri elle bulunanlarla aynı, toplam \(p\)'ye eşit (\(1{,}1\times10^{-16}\)). 200 000 örnekte en büyük sapma 0,0009 (3 sigma bandı 0,0034).</li>
+    <li><strong>Bölüm 10.2:</strong> \(V=5\), \(\gamma=3\), 40 000 deneme: ilk iki token'ın ortak dağılımı için ki-kare 22,3 (serbestlik 24, \(z=-0{,}25\)). Aynı sayım taslak dağılımına karşı 26 271,2: reddedilir. Ortak dağılım \(p\)'ye uyar, \(q\)'ya uymaz.</li>
+    <li><strong>Bölüm 10.3:</strong> gerçek bağlamda \(\beta = 0{,}4856\), \(1 - \mathrm{TV} = 0{,}4856\) (Lemma 3.3 doğrulanır); ölçülen kabul oranı 0,4863. 500 000 örnekte ki-kare: spekülatif 660,5 (serbestlik 606, \(z=+1{,}57\)), hedeften doğrudan 630,4 (\(z=+0{,}70\)), yalnız taslak 2 346 593 (\(z=+67\,387\)). TV(ampirik, \(p\)): 0,00653 / 0,00574 / 0,51467. Spekülatif örnekler doğrudan örnekler kadar \(p\)'ye yakındır.</li>
+    <li><strong>Bölüm 10.4:</strong> gerçek metinde \(E[\beta] = 0{,}7206\) (std 0,196). Yineleme başına token: \(\gamma=1\): 1,712 (denklem (1): 1,712); \(\gamma=2\): 2,237 (2,252); \(\gamma=4\): 2,780 (2,789); \(\gamma=8\): 3,531 (3,540). Hedef çağrısı sayısı sade yöntemin 384 çağrısından (6 dizi x 64 token) 226, 173, 141, 113'e iner. Maliyet katsayısı \(c = 1{,}79/5{,}08 = 0{,}352\). Ölçülen duvar saati hızlanması 0,98x, 1,09x, 0,94x, 0,70x; Teorem 3.8'in verdiği 1,27x, 1,32x, 1,16x, 0,93x. <strong>Bu makinede gerçek bir hızlanma yakalanmadı</strong> (en iyisi \(\gamma=2\) ile 1,09x, 6 dizilik tek ölçüm). Sebebi ölçmedik; olası neden: teori yalnız model ileri geçişlerini sayar, kod ise her çağrıda GPU'dan CPU'ya aktarım, NumPy örnekleme ve Python döngüsü ekler; 11 milyon parametreli model zaten küçük (5 ms). Çağrı sayısı azalması ölçülmüş ve denklem (1) ile tutarlıdır; hızlanmanın gerçekleşmesi büyük hedef model ve düşük ek yük ister.</li>
+    <li><strong>Bölüm 10.5:</strong> 16 dizi \(\times\) 96 token'ın hedef altında NLL'i: hedeften doğrudan 2,777 (std hatası 0,061), spekülatif 2,535 (0,108), yalnız taslak 3,257 (0,078). Spekülatif ile doğrudan arasındaki fark 0,24 nat; iki std hatasının birleşimi \(\sqrt{0{,}061^2 + 0{,}108^2} = 0{,}124\); yani 1,9 sigma. Bu örnek küçüktür (16 dizi, her istem iki kez) ve tek başına kanıt değildir; eşitliği asıl kanıtlayanlar 10.2 ve 10.3'tür. Taslağın sapması (3,257) ise açıkça ayrışır.</li>
+  </ul>
+<figure>
+<img src="../kod/cikti/0012_kesme_ve_sicaklik.png" alt="Sıralı olasılıklar, birikimli kütle ve sıcaklığa göre entropi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Gerçek bir bağlamda (doğrulama[1000:1016], \(V=1024\)) sonraki token dağılımı. Solda sıralı olasılıklar; ortada birikimli kütle ve top-p = 0,5 ile 0,9'un kümeleri; sağda \(T_s\) ile entropi ve \(\ln V\) üst sınırı (Bölüm 3).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0012_spekulatif_histogram.png" alt="Hedef, spekülatif ve taslak dağılımların histogramı; kabul ve artık ayrışımı" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Tek bağlamda 500 000 çekilişin histogramı (\(p\)'nin en olası 30 token'ı). Yeşil spekülatif çubuklar mavi \(p\) çubuklarını izler; turuncu taslak \(q\) ayrışır. Sağda \(p = \min(p,q) + (p-q)_+\) ayrışımı (Bölüm 8.2).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0012_hizlanma.png" alt="Denklem (1) ve Teorem 3.8 eğrileri ve ölçümler" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. Solda denklem (1): yineleme başına token sayısı \(\alpha\) ve \(\gamma\)'ya göre; siyah noktalar ölçümler (eğrilerin üstünde). Sağda Teorem 3.8, \(\gamma=4\): \(c=0{,}05\) ve ölçülen \(c=0{,}35\); eğri 1,0'ın üstünde yalnız \(\alpha\) yeterince yüksekse.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Işın aramasını açık uçlu üretimde kullanmak</span>Belirti: metin "daha olası" ama tekrarlı. Neden: ışın toplam log olasılığı en büyüğe yaklaşır; insan metni model olasılığının tepesinde yaşamaz. Ölçüm: \(b=16\) açgözlüden çok daha olası bir dizi bulur (toplam log P \(-37{,}9\) karşı \(-88{,}5\)) ve tekrar-3gram oranı 0,264'ten 0,480'e çıkar. Çözüm: açık uçlu üretimde örnekleme (top-p, min-p); ışını çeviri gibi dar görevlerde kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Sıcaklığı 0 vermek ve top-p koşulunu ters kurmak</span>Belirti: sıfıra bölme (<code>inf</code>/<code>nan</code>), ya da top-p'de boş küme. Neden: \(T_s = 0\) limittir, bir değer değil; açgözlü için <code>argmax</code> kullan. top-p'de "kümülatif \(\ge p\) olanı tut" yazarsan \(p_{max} \ge p\) iken ilk token bile dışarıda kalır. Doğrusu: j. token \(c_{j-1} &lt; p\) ise kümededir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Spekülatif kod çözmede \(p\) ve \(q\)'ya farklı işlem uygulamak</span>Belirti: çıktı dağılımı hedefinkinden sapar; ki-kare patlar. Neden: ispat (Bölüm 8.2) aynı ayarlanmış dağılımları ister. Hedefe top-p, taslağa saf örnekleme uygularsan \(\min(1, p/q)\) yanlış kütleyi yansıtır. Ayrıca ret sonrası artığı normalleştirmeyi unutmak ya da ret edilince \(q\)'dan yeniden çekmek de dağılımı bozar. Ölçüm: yalnız taslak ki-kare 2 346 593; doğru algoritma 660,5 (serbestlik 606).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Spekülatif kod çözmenin her zaman hızlandırdığını sanmak</span>Belirti: çağrı sayısı düşer ama süre düşmez. Neden: Teorem 3.8, \(c\)'yi ve paralel doğrulamanın bedelsiz olduğunu varsayar; Python, CPU aktarımı ve küçük hedef model bunu bozar. Ölçüm: çağrı sayısı 384'ten 173'e (\(\gamma=2\)) indi, duvar saati 1,09x, \(\gamma=8\)'de 0,70x (yavaşlama). Bakılacak ilk sayı \(\alpha > c\) mi: burada \(0{,}725 > 0{,}352\) doğru, ama ek yük hâlâ baskın. Çözüm: ölç; \(\gamma\)'yı \(\alpha\) ve \(c\)'den seç, büyük hedef ve KV önbellekli kurulumda dene.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Maskeyi token kimliği yerine karakter düzeyinde kurmamak</span>Belirti: <code>"}</code> gibi çok karakterli token'lar biçimi bozar ya da gereksiz yere yasaklanır. Neden: DFA karakter dizileri üzerinde tanımlıdır; bir token birden fazla karakter geçirir. Doğrusu: her token için karakterlerini sırayla DFA'dan geçir, takılırsa yasakla, bitirirse yeni durumu tabloya yaz (<code>nxt[s, v]</code>). Ayrıca öndeki sıfır gibi biçim kurallarını (JSON'da <code>033</code> geçersiz) DFA'ya yaz: ilk uygulamada 200'ün 3'ü geçersizdi.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Dizi puanında uzunluğu yok saymak</span>Belirti: "en iyi yanıt" hep en kısası. Neden: her \(\ln p \le 0\), toplam uzadıkça azalır. Ölçüm: gerçek devamın ilk 4 token'ı (\(-14{,}3\)) 12 token'lık gerçek devamı (\(-37{,}9\)) toplamda yener; token başına sıra tersine döner. Çözüm: token başına ortalama ya da bayt başına normalleştir; hangisini seçtiğini göreve göre belirle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Negatif logit'e tekrar cezasını bölmeyle uygulamak</span>Belirti: ceza, tekrar eden token'ın olasılığını <em>artırır</em>. Neden: \(z&lt;0\) için \(z/\theta\) sıfıra yaklaşır, yani logit büyür. Tanım: \(z&gt;0\) ise \(z/\theta\), \(z&lt;0\) ise \(z\cdot\theta\). Kodda <code>-1,0</code> logit'i \(\theta=1{,}5\) ile \(-1{,}5\) olur (Bölüm 7 çıktısı).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Olasılıklar azalan sırada \((0{,}50;\ 0{,}30;\ 0{,}10;\ 0{,}06;\ 0{,}04)\). top-p = 0,85 uygulanır. Küme ve ilk token'ın yeni olasılığı nedir?</p>
+    <button>İlk iki token; \(0{,}50/0{,}80 = 0{,}625\)</button>
+    <button>İlk üç token; \(0{,}50/0{,}90 = 0{,}556\)</button>
+    <button>İlk dört token; \(0{,}50/0{,}96 = 0{,}521\)</button>
+    <button>İlk üç token; 0,50 (yeniden ölçekleme yapılmaz)</button>
+    <p class="aciklama">Doğru: birikimli kütle \((0{,}50;\ 0{,}80;\ 0{,}90;\ \dots)\). \(c_2 = 0{,}80 &lt; 0{,}85\) olduğundan üçüncü token da girer; \(c_3 = 0{,}90 \ge 0{,}85\) durur (Bölüm 4: j. token kümededir iff \(c_{j-1} &lt; p\)). Yeni olasılık \(0{,}50/0{,}90 = 0{,}556\). İlk şık, \(c_2\)'de "neredeyse" durmaktır: \(0{,}80\) eşiğe ulaşmadı. Üçüncü şık, eşiği aşan tokenı fazladan eklemektir. Dördüncü şık, kesmeden sonra yeniden ölçeklemeyi unutur; \(p'\) toplamı 1 olmalı.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. İki token'lı \(z = (2, 0)\) logit'inde \(T_s = 1\)'de en olası token'ın olasılığı \(0{,}881\)'dir. \(T_s = 2\) yapılırsa ne olur?</p>
+    <button>\(0{,}731\)'e düşer; entropi artar</button>
+    <button>\(0{,}982\)'ye çıkar; entropi artar</button>
+    <button>\(0{,}731\)'e düşer; entropi azalır</button>
+    <button>\(0{,}881\) kalır; sıcaklık yalnız örneklemeyi etkiler</button>
+    <p class="aciklama">Doğru: \(z/T_s = (1, 0)\), \(p = e/(e+1) = 0{,}731\). Dağılım düzleşti; entropi \(\mathrm{Var}_p(z)/T_s^3 \ge 0\) türeviyle artar (Bölüm 3, adım 6). 0,982, \(T_s = 0{,}5\) değeridir (\(z/T_s = (4,0)\)). Sıcaklık logit'i böler; dağılımın kendisini değiştirir, yalnız örneklemeyi değil: açgözlü seçim değişmez, ama örnekleme dağılımı değişir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">3. Spekülatif kod çözmede \(\alpha = 0{,}6\), \(\gamma = 3\), i.i.d. varsayımı. Yineleme başına beklenen token sayısı nedir?</p>
+    <button>\(1 + \gamma\alpha = 2{,}8\)</button>
+    <button>\(\gamma\alpha = 1{,}8\)</button>
+    <button>\((1-0{,}6^4)/(1-0{,}6) = 2{,}176\)</button>
+    <button>\(1/(1-\alpha) = 2{,}5\)</button>
+    <p class="aciklama">Doğru: Denklem (1): \(\sum_{k=0}^{3}0{,}6^k = 1 + 0{,}6 + 0{,}36 + 0{,}216 = 2{,}176\). 2,8, \(P(n\ge k)\)'yi \(\alpha\) sanıp doğrusal toplamdır; oysa kabuller zincir halinde çarpılır (\(\alpha^k\)). 1,8 ise "+1" bonus token'ı (ya da düzeltme token'ı) atlar. 2,5, \(\gamma\to\infty\) limitidir; \(\gamma=3\) bu sınırı aşamaz. (\(c=0{,}1\) ile hızlanma \(2{,}176/1{,}3 = 1{,}674\).)</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(p = (0{,}5;\ 0{,}3;\ 0{,}2)\), \(q = (0{,}2;\ 0{,}3;\ 0{,}5)\). Taslak token'ı reddedilirse yeniden çekilen token hangi dağılımdan gelir ve \(\beta\) kaçtır?</p>
+    <button>\(p\)'den; \(\beta = 0{,}7\)</button>
+    <button>\(q\)'dan; \(\beta = 0{,}3\)</button>
+    <button>\((0{,}3;\ 0;\ 0)\)'dan, normalleştirmeden; \(\beta = 0{,}7\)</button>
+    <button>\(\mathrm{norm}(\max(0, p-q)) = (1;\ 0;\ 0)\)'dan; \(\beta = 0{,}7\)</button>
+    <p class="aciklama">Doğru: \(\min(p,q) = (0{,}2;\ 0{,}3;\ 0{,}2)\), \(\beta = 0{,}7\). \((p-q)_+ = (0{,}3;\ 0;\ 0)\), toplamı \(1-\beta = 0{,}3\); normalleştirince \((1;0;0)\). \(p\)'den çekmek çıktıyı bozar: kabul edilen kütle zaten \(\min(p,q)\) kadar \(p\)'yi doldurmuştur, ret kısmı yalnız eksik kalan kütleyi tamamlamalıdır (Bölüm 8.2). \(q\)'dan çekmek aynı yanlışın başka biçimidir. Normalleştirmemek, 1'den küçük toplamlı bir dağılımla çekmek demektir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. JSON maskelemede bir adımda izinli token'ların toplam olasılığı \(Z = 0{,}6\); izinli bir token \(a\)'nın modeldeki olasılığı \(0{,}3\)'tür. Maskeden sonra \(a\)'yı çekme olasılığı nedir ve ne anlama gelir?</p>
+    <button>\(0{,}3\); maske olasılığı değiştirmez</button>
+    <button>\(0{,}5\); model 0,4 kütleyi biçime uymayan token'lara veriyordu</button>
+    <button>\(0{,}18\); olasılık \(Z\) ile çarpılır</button>
+    <button>\(0{,}7\); kalan kütle izinli token'lara eklenir</button>
+    <p class="aciklama">Doğru: \(p'(a) = 0{,}3/0{,}6 = 0{,}5\) (Bölüm 6, adım 3). \(1 - Z = 0{,}4\) kütle biçime aykırıydı; model bu adımda biçimi pek sevmiyor. \(0{,}3\), maskesiz olasılıktır. \(0{,}18\) bölme yerine çarpmadır. \(0{,}7\), kütleyi toplamak değil, <em>oranlamak</em> gerektiğini atlar. Küçük \(Z\) uyarı işaretidir: model başka bir şey yazmak istiyor, maske onu zorluyor.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle kesme.</strong> \(z = (3;\ 1;\ 0;\ -1)\), \(T_s=1\). \(p\)'yi hesapla. top-p=0,9 ve min-p=0,2 kümelerini ve yeni olasılıkları bul.
+      <details><summary>Cevap</summary>
+      <p>\(\exp z = (20{,}0855;\ 2{,}7183;\ 1;\ 0{,}3679)\), toplam \(24{,}1717\). \(p = (0{,}8310;\ 0{,}1125;\ 0{,}0414;\ 0{,}0152)\). Birikimli: \((0{,}8310;\ 0{,}9434;\ \dots)\).</p>
+      <p>top-p=0,9: \(c_1 = 0{,}8310 &lt; 0{,}9\) olduğundan 2. token girer; \(c_2 = 0{,}9434 \ge 0{,}9\), durur. Küme \(\{1,2\}\); \(p' = (0{,}8310/0{,}9434;\ 0{,}1125/0{,}9434) = (0{,}8808;\ 0{,}1192)\).</p>
+      <p>min-p=0,2: eşik \(0{,}2\times0{,}8310 = 0{,}1662\). 2. token \(0{,}1125 &lt; 0{,}1662\), atılır. Küme \(\{1\}\), \(p' = (1;0;0;0)\). Aynı dağılımda top-p iki, min-p bir token tutar: min-p daha sıkı, çünkü baskın token varken kuyruğu eşiğin altında bırakır.</p>
+<pre><code>import torch
+z = torch.tensor([3., 1., 0., -1.], dtype=torch.float64)
+print(torch.softmax(z, 0))
+# isle() için kod bölümüne bak: isle(z, top_p=0.9), isle(z, min_p=0.2)</code></pre></details></li>
+    <li><strong>\(\gamma\) seçimi.</strong> \(\alpha = 0{,}8\), \(c = 0{,}2\). Teorem 3.8 ile \(\gamma = 1..5\) için hızlanmayı hesapla. En iyi \(\gamma\) kaçtır? \(c = 0{,}05\) olsaydı?
+      <details><summary>Cevap</summary>
+      <p>Hızlanma \(S(\gamma) = \dfrac{1-0{,}8^{\gamma+1}}{0{,}2\,(1 + 0{,}2\gamma)}\).</p>
+      <p>\(\gamma=1\): \(0{,}36/0{,}24 = 1{,}500\). \(\gamma=2\): \(0{,}488/0{,}28 = 1{,}743\). \(\gamma=3\): \(0{,}5904/0{,}32 = 1{,}845\). \(\gamma=4\): \(0{,}67232/0{,}36 = 1{,}868\). \(\gamma=5\): \(0{,}737856/0{,}4 = 1{,}845\).</p>
+      <p>En iyi \(\gamma = 4\) (1,868). Sonra düşer: her ek taslak adımı \(c\) maliyet ekler, ek kabul olasılığı \(\alpha^{\gamma+1}\) ile küçülür. \(c = 0{,}05\) için \(S(\gamma) = (1-0{,}8^{\gamma+1})/(0{,}2(1+0{,}05\gamma))\): \(S(4) = 2{,}801\), \(S(6) = 3{,}040\), \(S(7) = 3{,}084\), \(S(8) = 3{,}092\), \(S(9) = 3{,}078\). Taslak ucuzlayınca en iyi \(\gamma\) 8'e çıkar. Kodla tara: <code>max(range(1,20), key=lambda g: (1-a**(g+1))/((1-a)*(1+g*c)))</code>.</p></details></li>
+    <li><strong>Maskeyle iki seçenek.</strong> Çıktı yalnız <code>evet</code> ya da <code>hayır</code> olsun. "Bugüne kadar yazılan önek" durumdur. Bir token'ın izinli olması için hangi koşul yeter? <code>evet</code> BPE'de tek token olmayabilir; bu neyi değiştirir?
+      <details><summary>Cevap</summary>
+      <p>Koşul: <code>önek + token_metni</code>, iki sözcükten birinin öneki olsun. Token karakter dizisi üzerinde çalıştığı için çok parçalı sözcük sorun olmaz: <code>ev</code> ve <code>et</code> ayrı token'sa önce <code>ev</code> izinli olur (önek), sonra yalnız <code>et</code> kalır. Biten dizi tam sözcüğe eşit olunca durulur.</p>
+<pre><code>SOZ = ("evet", "hayır")
+def izinli(onek, token_metni):
+    yeni = onek + token_metni
+    return any(s.startswith(yeni) for s in SOZ)
+
+def bitti(onek):
+    return onek in SOZ</code></pre>
+      <p>Tuzak: <code>evet</code> ile başlayan ve daha uzun bir sözcük de varsa (<code>evetle</code>) <code>bitti</code> erken durdurur; durma dizesini çıktıdan ayrı kural olarak tanımla.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Aynı model, beş ayrı dil: kod çözme stratejileri ve spekülatif örnekleme". Üç şekil: (1) Şekil 1 gibi kesme kümeleri; (2) ışın genişliği ve tekrar oranı grafiği; (3) Şekil 5 gibi \(p\), \(q\) ve spekülatif örneklerin histogramı. Ana fikir: "çıktı dağılımı aynı kalıyor, geçiş sayısı azalıyor".</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1904.09751">Holtzman, Buys, Du, Forbes, Choi — The Curious Case of Neural Text Degeneration</a> (ICLR 2020). §2 (denklem (1)), §3.1 nucleus (denklem (2), (3)), §3.2 top-k, §3.3 sıcaklık (denklem (4)); Şekil 4 (tekrarın pozitif geri beslemesi), Şekil 5 (düz ve sivri dağılım), Şekil 6 (ışın ve insan metninin perplexity'si).</li>
+    <li><a href="https://arxiv.org/abs/2211.17192">Leviathan, Kalman, Matias — Fast Inference from Transformers via Speculative Decoding</a> (ICML 2023). §2.2 standartlaştırma, §2.3 ve Algoritma 1; Tanım 3.1, 3.2, Lemma 3.3, Teorem 3.5, denklem (1), Tanım 3.7, Teorem 3.8, Corollary 3.9, Teorem 3.11; Ek A.1 doğruluk ispatı.</li>
+  </ul>
+  <p>Min-p, tekrar/frekans/varlık cezaları, ışın aramasının uzunluk normalizasyonu ve sınırlı kod çözme bu iki kaynakta yoktur; derste yaygın tanımlarıyla verildi ve her biri kodla doğrulandı.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 12, şu adımı anlamadım". Spekülatif örneklemenin ispatını (Bölüm 8.2) kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0011-on-egitimde-kararlilik.html">← Ön eğitimde kararlılık</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0013-kv-onbellek-mqa-gqa.html">KV önbellek, MQA ve GQA →</a>
+</nav>
+
+</main>
+</body>
+</html>

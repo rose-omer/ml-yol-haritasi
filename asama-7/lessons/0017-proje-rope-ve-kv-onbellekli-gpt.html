@@ -1,0 +1,671 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 17 — Proje: RoPE ve KV önbellekli GPT</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0016-vllm-ve-pagedattention.html">← vLLM ve PagedAttention ile sunum</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0018-sft-talimat-ince-ayari.html">Denetimli ince ayar (SFT) →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 17 / 33</p>
+  <h1>Proje: RoPE ve KV önbellekli GPT</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> kendi BPE tokenizer'ınla token'lanmış küçük bir metin kümesinde, dikkat, RoPE ve KV önbellekli üretimi olan bir GPT'yi sıfırdan kurar, aynı bütçeyle üç tohumda eğitir ve beş çıktıyı ölçersin: (1) doğrulama perplexity'si ve bayt başına bit; (2) aynı tohumla greedy, sıcaklık ve top-p örnekleri; (3) KV önbellekli ve önbelleksiz üretimin token/s oranı ile çıktı eşitliği; (4) öğrenilmiş mutlak konumla RoPE karşılaştırması; (5) eğitim uzunluğunun 2 katında perplexity (ölçeksiz RoPE, PI, NTK-aware). RoPE'un göreli konum özelliğini RoFormer (13)-(16)'dan türetir, KV önbelleğin neden doğru olduğunu nedensellikten çıkarır, parametre ve bellek sayılarını elle hesaplayıp kodla doğrularsın. Sonunda yeniden üretilebilirlik kaydı, sonuç tablosu ve Medium yazısı taslağı çıkarırsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0005): RoPE'ta sorgu \(m\). konumda, anahtar \(n\). konumdayken skor neye bağlıdır? Neden?</summary>
+  <p>Yalnız \(m-n\)'ye (ve \(q\), \(k\) içeriğine). Dönme matrisleri dik olduğu için \((R_m q)^\top (R_n k)=q^\top R_m^\top R_n k=q^\top R_{n-m}k\) (RoFormer (16)). Mutlak konum \(m\) ve \(n\) ayrı ayrı skora girmez.</p></details>
+  <details><summary>Soru 2 (Ders 0008): GPT'nin başlangıç kaybı neden yaklaşık \(\ln V\) olmalıdır? \(V=1024\) için değeri nedir?</summary>
+  <p>İlk ağırlıklar küçük olduğunda logit'ler birbirine yakındır; softmax yaklaşık tekdüze olur ve hedefin olasılığı \(1/V\) çıkar. Kayıp \(\ln V=\ln1024=6{,}9315\) nat. Bundan çok büyük bir ilk kayıp ilklendirme hatasıdır (Ders 0008, bölüm 4).</p></details>
+  <details><summary>Soru 3 (Ders 0013): bir token'ın fp32 KV önbellek baytı, \(M=6\), \(h=6\), \(d_h=64\) için nedir?</summary>
+  <p>\(2\cdot M\cdot h\cdot d_h\cdot4=2\cdot6\cdot6\cdot64\cdot4=18\,432\) bayt. Çarpan 2: K ve V. Bu derste önbellek baytı bu formülle ölçülür.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Önceki on altı ders parçaları tek tek verdi: BPE (0002), dikkat (0003-0004), RoPE (0005-0006), blok (0007), GPT (0008), veri ve ölçek (0009-0011), kod çözme (0012), KV önbellek (0013). Gerçek işte parçalar birlikte çalışmalı ve her birinin katkısı ölçülmeli. Bu proje o birleşimdir.</p>
+  <ul>
+    <li><strong>Doğrulama.</strong> Parçalar tek başına doğruysa bütün doğru olmayabilir: konum kaydırması, önbellekte yanlış ofset, eğitimde ve çıkarımda farklı RoPE tablosu sessiz hatalardır. Projede "önbellekli çıktı = önbelleksiz çıktı" ve "bu model = Ders 0008 GPT'si" eşitliklerini sayıyla sınarsın.</li>
+    <li><strong>Karşılaştırma.</strong> "RoPE mutlak konumdan iyidir" cümlesi tek koşuyla kanıtlanmaz. Aynı bütçe, üç tohum, ortalama ve standart sapma gerekir (Aşama 3, Ders 0030).</li>
+    <li><strong>Rapor.</strong> Proje bir sonuç tablosu ve yeniden üretilebilirlik kaydıyla biter. Okuyan başka biri aynı sayıyı çıkarabilmelidir.</li>
+  </ul>
+  <div class="kutu uyari"><span class="etiket">Ölçek sınırı</span>Model 11 milyon parametrelidir ve 1,1 MB'lık TinyShakespeare üzerinde eğitilir. Müfredattaki "birkaç saat" yerine koşu başına yaklaşık yarım dakika sürer (tek GPU, bellek 6 GB altında). Sonuçlar bu ölçeğe aittir; "RoPE her ölçekte kazanır" çıkarımı yapılamaz.</div>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Konum bilgisini vermenin iki yolu var. Mutlak konumda her sıraya bir etiket yapıştırırsın: "bu 17. kelime". Etiket tablosu 256 satırdır; 257. sıra için etiket yoktur. RoPE'ta etiket yapıştırmazsın; sorguyu ve anahtarı konumlarına göre <em>çevirirsin</em>. İki vektör arasındaki açı farkı yalnız aralarındaki mesafeye bağlıdır. Çeviri bir formüldür; tablo yoktur, 257. sıra için de çalışır, ama model o açıları hiç görmediyse sonuç bozulabilir. PI ve NTK bu açıları sıkıştırır.</p>
+  <p>KV önbellek ise bir defter tutmaktır. Yeni kelime yazarken önceki kelimelerin anahtar ve değerlerini yeniden hesaplamazsın; defterden okursun. Defterde anahtar <em>çevrilmiş</em> hâliyle durur, çünkü çeviri yalnız kendi konumuna bağlıdır, sorgunun konumuna bağlı değildir.</p>
+  <figure>
+<svg viewBox="0 0 720 330" role="img" aria-label="KV önbellekli üretim: ön doldurma bütün istemi bir geçişte işler, kod çözme her adımda tek token işler ve önbelleğe ekler">
+<text x="20" y="22">Ön doldurma (prefill): P token tek ileri geçişte</text>
+<rect class="zemin1" x="30" y="34" width="60" height="34"/><text x="60" y="55" text-anchor="middle" class="kucuk">t0</text>
+<rect class="zemin1" x="90" y="34" width="60" height="34"/><text x="120" y="55" text-anchor="middle" class="kucuk">t1</text>
+<rect class="zemin1" x="150" y="34" width="60" height="34"/><text x="180" y="55" text-anchor="middle" class="kucuk">t2</text>
+<path class="cizgi" d="M240,51 L300,51"/><polygon class="ok" points="300,46 310,51 300,56"/>
+<rect class="kutu" x="315" y="30" width="160" height="42"/><text x="395" y="48" text-anchor="middle" class="kucuk">M blok, tam dikkat</text><text x="395" y="63" text-anchor="middle" class="kucuk">K, V tampona yazılır</text>
+<path class="cizgi" d="M475,51 L535,51"/><polygon class="ok" points="535,46 545,51 535,56"/>
+<text x="552" y="55">logit (son konum)</text>
+<text x="20" y="112">Kod çözme: her adımda tek token; önbellek bir konum büyür</text>
+<text x="30" y="136" class="kucuk soluk">Önbellek (katman başına K ve V, döndürülmüş anahtar)</text>
+<rect class="zemin2" x="30" y="144" width="60" height="34"/><text x="60" y="165" text-anchor="middle" class="kucuk">k0 v0</text>
+<rect class="zemin2" x="90" y="144" width="60" height="34"/><text x="120" y="165" text-anchor="middle" class="kucuk">k1 v1</text>
+<rect class="zemin2" x="150" y="144" width="60" height="34"/><text x="180" y="165" text-anchor="middle" class="kucuk">k2 v2</text>
+<rect class="zemin3" x="210" y="144" width="60" height="34"/><text x="240" y="165" text-anchor="middle" class="kucuk">k3 v3</text>
+<rect class="ince" x="270" y="144" width="60" height="34"/><text x="300" y="165" text-anchor="middle" class="kucuk soluk">boş</text>
+<rect class="ince" x="330" y="144" width="60" height="34"/><text x="360" y="165" text-anchor="middle" class="kucuk soluk">boş</text>
+<text x="410" y="165" class="kucuk soluk">... kapasite T_max</text>
+<rect class="zemin3" x="30" y="214" width="90" height="38"/><text x="75" y="231" text-anchor="middle" class="kucuk">yeni token t3</text><text x="75" y="245" text-anchor="middle" class="kucuk">q3, k3, v3; konum 3</text>
+<path class="cizgi" d="M120,233 L205,233 L225,180"/><polygon class="ok" points="220,186 227,176 232,188"/>
+<text x="250" y="226" class="kucuk">1) k3'e R(3), q3'e R(3) uygula; k3, v3 yaz</text>
+<text x="250" y="244" class="kucuk">2) q3, k0..k3 ile dikkat; çıktı tek satır</text>
+<text x="250" y="262" class="kucuk">3) uzunluk 3 -> 4; sonraki adım konum 4</text>
+<text class="kucuk soluk" x="20" y="300">Önbelleksiz: her adımda t0..t3'ün hepsi baştan işlenir. Önbellekli: yalnız t3. Dikkat hâlâ 4 anahtara bakar; tasarruf parametre FLOP'unda.</text>
+</svg>
+  <figcaption>Şekil 1. KV önbellekli üretim. Ön doldurma bütün istemi bir ileri geçişte işler ve önbelleği doldurur. Kod çözme adımı tek token işler, onun K ve V'sini ekler (anahtar RoPE ile döndürülmüş saklanır). Sarı: önbellekteki eski konumlar; yeşil: bu adımın yazdığı.</figcaption>
+  </figure>
+  <div class="kutu ozet"><span class="etiket">Özet</span>Proje beş parçadır: <code>tokenizer</code> (Ders 0002'nin BPE'si), <code>model</code> (GPT + RoPE + önbellek), <code>train</code>, <code>generate</code>, <code>eval</code>. Hepsi tek dosyada, aynı başlıklarla.</div>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Kaynaklar: Su ve ark., RoFormer (2104.09864) §3.4, denk. (13), (15), (16), §3.4.2 (34); Chen ve ark., Position Interpolation (2306.15595) denk. (3), (4); Peng ve ark., YaRN (2309.00071) denk. (18), (19), (22); Shazeer, GLU Variants (2002.05202); Radford ve ark., GPT-2 raporu §2.2 (bayt düzeyi BPE); Jurafsky ve Martin, Böl. 3 (perplexity). Kaynakta <em>olmayanlar</em>: KV önbellek formülleri ve proje ölçütleri; bunlar derste türetilir ve kodla sınanır.</p>
+  <p><strong>Gösterim.</strong> \(V\): sözlük; \(d\): gizli boyut; \(M\): blok sayısı; \(h\): baş sayısı; \(d_h=d/h\); \(T\): bağlam uzunluğu; \(h_{ff}\): SwiGLU gizli boyutu; \(N\): parametre; \(D\): eğitim token'ı; \(L\): kayıp (nat/token); \(\kappa\): bir token'ın KV baytı. Kayıp doğal logaritmayla; taban 2 gerekirse \(\log_2\) ya da \(/\ln2\) açıkça yazılır.</p>
+
+  <h3>Bölüm 1. Proje tanımı: parametre sayısı ve token bütçesi</h3>
+  <ol class="adim">
+    <li><strong>Dikkat.</strong> \(W_{qkv}\in\mathbb{R}^{3d\times d}\) ve \(W_o\in\mathbb{R}^{d\times d}\); sapma yok. Toplam \(3d^2+d^2=4d^2\).</li>
+    <li><strong>SwiGLU.</strong> \(\mathrm{FFN}(x)=(\mathrm{Swish}(xW_1)\odot xW_3)W_2\) (Shazeer (6)): üç matris, her biri \(d\,h_{ff}\). Toplam \(3d\,h_{ff}\). Parametre sayısını klasik \(8d^2\) FFN'le eşitlemek için \(h_{ff}=\tfrac{8d}{3}\): \(d=384\) için \(h_{ff}=1024\) (tam sayı).</li>
+    <li><strong>Norm.</strong> Blok başına iki RMSNorm kazancı \(2d\); sonda bir \(d\).</li>
+    <li><strong>Gömme.</strong> \(Vd\); LM başı gömmeyle bağlı (Ders 0008), yeni parametre yok.</li>
+    <li><strong>Toplam (RoPE).</strong> \(N=Vd+M(4d^2+3d\,h_{ff}+2d)+d\). Sayılar: \(Vd=1024\cdot384=393\,216\); \(4d^2=589\,824\); \(3d\,h_{ff}=1\,179\,648\); \(2d=768\). Blok \(=1\,770\,240\); \(M=6\) blok \(=10\,621\,440\). \(N=393\,216+10\,621\,440+384=11\,015\,040\).</li>
+    <li><strong>Mutlak konum.</strong> Öğrenilmiş tablo \(P\in\mathbb{R}^{T\times d}\): \(Td=256\cdot384=98\,304\) ek parametre; \(N=11\,113\,344\). RoPE'ta konum için parametre yoktur.</li>
+    <li><strong>Token bütçesi.</strong> \(D=\text{adım}\cdot\text{mikro-batch}\cdot\text{birikim}\cdot T=450\cdot32\cdot2\cdot256=7\,372\,800\). Eğitim kümesi \(411\,158\) token: yaklaşık \(17{,}9\) epoch; \(D/N=0{,}67\). Chinchilla'nın \(D/N\approx20\) önerisinin çok altı (2203.15556); küçük kümede aynı veri tekrarlanır, dropout bu yüzden \(0{,}2\) (Ders 0008).</li>
+  </ol>
+
+  <h3>Bölüm 2. RoPE: göreli konumu dönmeden türetmek (RoFormer §3.4)</h3>
+  <ol class="adim">
+    <li><strong>İstenen özellik.</strong> Sorgu ve anahtar işlevleri \(f_q(x_m,m)\), \(f_k(x_n,n)\) öyle olsun ki iç çarpım yalnız içeriğe ve göreli konuma bağlı olsun: \(\langle f_q(x_m,m),f_k(x_n,n)\rangle=g(x_m,x_n,m-n)\) (RoFormer (11)).</li>
+    <li><strong>İki boyutlu çözüm</strong> (RoFormer (12), (13)). \(f_q(x_m,m)=R(m\theta)\,W_qx_m\), \(f_k(x_n,n)=R(n\theta)\,W_kx_n\); \(R(\phi)=\begin{pmatrix}\cos\phi&-\sin\phi\\\sin\phi&\cos\phi\end{pmatrix}\). \(q=W_qx_m\), \(k=W_kx_n\) yazılırsa iç çarpım \((R(m\theta)q)^\top R(n\theta)k=q^\top R(m\theta)^\top R(n\theta)k\).</li>
+    <li><strong>Dik matris.</strong> \(R(a)^\top=R(-a)\) ve \(R(a)R(b)=R(a+b)\); bu yüzden \(R(m\theta)^\top R(n\theta)=R((n-m)\theta)\). Sonuç: \(q^\top R((n-m)\theta)k\). Yalnız \(n-m\) kaldı (RoFormer (16)).</li>
+    <li><strong>\(d_h\) boyuta genişletme.</strong> \(d_h/2\) çift, her birine kendi frekansı: \(\theta_i=b^{-2i/d_h}\), \(b=10000\), \(i=0,\dots,d_h/2-1\) (RoFormer (15); makale \(i\)'yi 1'den sayar, burada 0'dan). Blok köşegen \(R_{\Theta,m}\) ile skor çiftlerin toplamıdır: \(\sum_i\big[q_{(i)}^\top R((n-m)\theta_i)k_{(i)}\big]\).</li>
+    <li><strong>Matris yok.</strong> \(R_{\Theta,m}x\) seyrek olduğundan eleman bazlı yazılır (§3.4.2, (34)): \(x\odot\cos(m\theta)+\mathrm{dondur}(x)\odot\sin(m\theta)\), \(\mathrm{dondur}(x)\) çiftin ikinci elemanını eksilerek yer değiştirir. Bu kodda çiftler <em>yarı bölünmüş</em> düzende \((x_j,x_{j+d_h/2})\): ilk yarı \(a\), ikinci yarı \(b\) ise \((a,b)\mapsto(a\cos-b\sin,\;b\cos+a\sin)\). Makalenin bitişik çiftleri \((x_{2j},x_{2j+1})\) ile aynı işlemdir; yalnız boyutların sırası değişir (Ders 0005).</li>
+    <li><strong>Nereye uygulanır.</strong> Yalnız \(Q\) ve \(K\). \(V\)'ye uygulanmaz: değerler çıktıya konumsuz taşınır. Her katmanda aynı \(\cos,\sin\) tablosu kullanılır; tablo bir kez kurulur.</li>
+    <li><strong>Elle sınama.</strong> \(d_h=4\), \(\theta=(1;\,0{,}01)\) ile sayısal örnek aşağıda (Elle örnek 1); kod iki konumu 5 kaydırınca skorun değişmediğini ölçer.</li>
+  </ol>
+
+  <h3>Bölüm 3. Öğrenilmiş mutlak konum</h3>
+  <ol class="adim">
+    <li>Giriş \(x_t+p_t\), \(p_t\) tablonun \(t\). satırı (GPT-2). Parametre \(Td\); tablo \(T\) satırlıdır.</li>
+    <li>Konum \(t\ge T\) için satır yoktur: indeks hatası. Eğitim uzunluğunun ötesi tanımsızdır; bu dersin uzatma deneyinde mutlak konum yer almaz, yalnız hatanın gösterimi vardır.</li>
+    <li>Skor \(m\) ve \(n\)'e ayrı ayrı bağlıdır; göreli konumu model <em>öğrenmek zorundadır</em>. RoPE bunu yapıdan verir. Karşılaştırmada aynı adım, aynı token bütçesi, aynı ilklendirme tohumu kullanılır; yalnız konum yolu değişir.</li>
+  </ol>
+
+  <h3>Bölüm 4. KV önbellek: neden doğru, ne kazandırır</h3>
+  <ol class="adim">
+    <li><strong>Nedensellik.</strong> Katman \(l\)'de \(o_t=\sum_{s\le t}a_{ts}v_s\), \(a_{ts}=\mathrm{softmax}_s(q_t^\top k_s/\sqrt{d_h})\). \(h^{(l)}_t\) yalnız \(h^{(l-1)}_{s\le t}\)'ye bağlıdır (Ders 0004, 0008'de ölçüldü: gelecek token değişince önceki logit'ler değişmez).</li>
+    <li><strong>Sonuç.</strong> Yeni token eklenince \(s<t\) için \(h^{(l)}_s\), dolayısıyla \(k_s^{(l)},v_s^{(l)}\) değişmez. Hesaplanıp saklanabilir.</li>
+    <li><strong>RoPE ile uyum.</strong> \(k_s\) üzerindeki dönme \(R_s\) yalnız \(s\)'ye bağlıdır, sorgunun konumuna bağlı değildir. Döndürülmüş \(k'_s=R_sk_s\) saklanır; her adımda yeniden döndürmek gerekmez. Sorgu \(q'_t=R_tq_t\) o adımda bir kez döndürülür. Skor \(q'^\top_tk'_s=q_t^\top R_{s-t}k_s\) yine göreli.</li>
+    <li><strong>Maliyet, önbelleksiz.</strong> Adım \(t\) (uzunluk \(t\) önek) \(t\) token'ı baştan işler. İstem \(P\), üretim \(n\) token ise işlenen token \(\sum_{t=P}^{P+n-1}t=\dfrac{n(2P+n-1)}{2}\). \(n\)'de ikinci dereceden.</li>
+    <li><strong>Maliyet, önbellekli.</strong> Ön doldurma \(P\) token, sonra \(n-1\) adımda 1'er token: \(P+n-1\). Doğrusal. \(P=2\) (istem "ROMEO:" iki token), \(n=240\): \(240\cdot243/2=29\,160\) ve \(241\); oran \(121{,}0\).</li>
+    <li><strong>Dikkatin kendisi hâlâ ikinci derecede.</strong> Adım \(t\)'de tek sorgu \(t\) anahtara bakar; toplam \(\sum t\) skor. Kazanç parametre (matris çarpımı) FLOP'undadır: \(2N\) FLOP/token \(\times\) token sayısı. Küçük modelde ve küçük \(T\)'de çekirdek başlatma süresi baskın olabilir; gerçek hızlanma ölçülür, formülden tahmin edilmez.</li>
+    <li><strong>Bellek.</strong> \(\kappa=2\,M\,h\,d_h\,s\) bayt/token, \(s\) eleman baytı. fp32: \(2\cdot6\cdot6\cdot64\cdot4=18\,432\). \(T=256\), batch 1: \(18\,432\cdot256=4\,718\,592\) bayt \(=4{,}5\) MiB. Batch \(B\) ile doğrusal büyür (Ders 0013, 0016).</li>
+  </ol>
+
+  <h3>Bölüm 5. Perplexity ve bayt başına bit</h3>
+  <ol class="adim">
+    <li>\(L=-\frac1N\sum_{i}\ln p(x_i\mid x_{<i})\) nat/token; perplexity \(=e^{L}\) (Jurafsky-Martin Böl. 3; Aşama 1, Ders 0006).</li>
+    <li>Bit/token \(=L/\ln2\).</li>
+    <li>Sözlükler farklıysa token başına sayılar karşılaştırılamaz. Bayt başına bit: \(\mathrm{bpb}=\dfrac{L}{\ln2\cdot c}\), \(c\) hedef token'ların ortalama UTF-8 bayt sayısı. Bayt düzeyi BPE'de metin bayt dizisi olduğundan (GPT-2 §2.2) bu ölçüt sözlükten bağımsızdır. Bu derste \(c\) değerlendirilen hedef token'lardan doğrudan ölçülür.</li>
+    <li>Referans: tekdüze tahmin \(L=\ln V\). \(V=1024\): \(6{,}9315\) nat \(=10\) bit/token.</li>
+    <li><strong>Seçim yanlılığı.</strong> En iyi kontrol noktası doğrulama kaybıyla seçilir ve aynı kümede raporlanır: değer hafif iyimserdir. Ayrı bir test kümesi bu projede yok (Ders 0008 ile aynı bölme); bu sınır tabloda yazılır.</li>
+  </ol>
+
+  <h3>Bölüm 6. Eğitim uzunluğunun ötesi: PI ve NTK-aware</h3>
+  <ol class="adim">
+    <li><strong>Sorun.</strong> Eğitimde konumlar \(0..T-1\); \(i\). çiftin açısı \(m\theta_i\), en çok \((T-1)\theta_i\). Test \(T'=sT\), \(s=2\): açılar \(2\times\) büyür. \(256\,\theta_i\ge2\pi\) olan çiftler tam tur atmıştır, her açıyı görmüştür (\(d_h=64\) için 13 çift); kalan 19 düşük frekanslı çiftin açısı eğitimde hiç görülmediği aralığa çıkar.</li>
+    <li><strong>PI.</strong> \(f'(x,m)=f(x,\,mL/L')\) (PI (4)): konum \(m\to m/s\). Bütün açılar eğitim aralığına sıkışır. Bedel: komşu konumlar arası açı farkı \(s\) kat küçülür; yüksek frekanslı çiftlerde yakın token'ları ayırmak zorlaşır. Makale ince ayarla birlikte kullanır; bu derste ince ayar yok, doğrudan değerlendirme var.</li>
+    <li><strong>NTK-aware.</strong> Tabanı değiştirir: \(\theta'_i=b'^{-2i/d_h}\), \(b'=b\cdot s^{d_h/(d_h-2)}\) (YaRN (18), (19), (22)). Açılım: \(\theta'_i=\theta_i\cdot s^{-\frac{d_h}{d_h-2}\cdot\frac{2i}{d_h}}=\theta_i\,s^{-2i/(d_h-2)}\). \(i=0\) için çarpan 1 (en yüksek frekans değişmez); \(i=d_h/2-1\) için \(s^{-1}\) (PI ile aynı). Arası düzgün geçiş. Kod bu çarpanları basar.</li>
+    <li><strong>Beklenti.</strong> İnce ayarsız ölçeksiz RoPE'ta düzgün bozulma yok; kayıp 256'dan sonraki konumlarda artar. Gerçek sayılar Bölüm "Bulgular"da.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: RoPE ile dikkat, \(d_h=4\), üç token (kodun 3. başlığı aynı sayıları basar)</h3>
+  <ol class="adim">
+    <li>Frekanslar: \(\theta_i=10000^{-2i/4}\): \(\theta_0=1\), \(\theta_1=0{,}01\). Çiftler (yarı bölünmüş düzen): \((x_0,x_2)\) açı \(m\cdot1\); \((x_1,x_3)\) açı \(m\cdot0{,}01\).</li>
+    <li>Girdiler: \(q=(1;\,2;\,0{,}5;\,-1)\) konum 2'de. \(k_0=(0{,}5;\,-1;\,2;\,1)\), \(k_1=(1;\,1;\,-0{,}5;\,0{,}5)\), \(k_2=(2;\,0;\,1;\,1)\); \(v_0=(1;0;0;0)\), \(v_1=(0;1;0;0)\), \(v_2=(0;0;1;1)\).</li>
+    <li>\(q\)'yu konum 2'de döndür. Birinci çift \((1;\,0{,}5)\), açı 2 rad: \(\cos2=-0{,}4161\), \(\sin2=0{,}9093\). \(x_0'=1\cdot(-0{,}4161)-0{,}5\cdot0{,}9093=-0{,}8708\); \(x_2'=0{,}5\cdot(-0{,}4161)+1\cdot0{,}9093=0{,}7012\). İkinci çift \((2;\,-1)\), açı \(0{,}02\): \(\cos=0{,}9998\), \(\sin=0{,}0200\). \(x_1'=2\cdot0{,}9998-(-1)\cdot0{,}0200=2{,}0196\); \(x_3'=-1\cdot0{,}9998+2\cdot0{,}0200=-0{,}9598\). Sonuç \(R(2)q=(-0{,}8708;\,2{,}0196;\,0{,}7012;\,-0{,}9598)\).</li>
+    <li>Anahtarlar: \(R(0)k_0=k_0\) (açı 0). \(R(1)k_1\): birinci çift \((1;\,-0{,}5)\), açı 1 (\(\cos1=0{,}5403\), \(\sin1=0{,}8415\)): \(0{,}5403+0{,}4207=0{,}9610\) ve \(-0{,}2702+0{,}8415=0{,}5713\); ikinci çift \((1;\,0{,}5)\), açı \(0{,}01\): \(0{,}9950\) ve \(0{,}5100\). \(R(1)k_1=(0{,}9610;\,0{,}9950;\,0{,}5713;\,0{,}5100)\). \(R(2)k_2=(-1{,}7416;\,-0{,}0200;\,1{,}4024;\,0{,}9998)\).</li>
+    <li>Skorlar \(s_m=q'^\top k'_m/\sqrt{d_h}\), \(\sqrt{d_h}=2\): \(s_0=(-0{,}4354-2{,}0196+1{,}4024-0{,}9598)/2=-1{,}0062\); \(s_1=0{,}5418\); \(s_2=0{,}7500\).</li>
+    <li>Softmax: en büyük \(0{,}75\) çıkarılır; \(e^{-1{,}7562}=0{,}1727\), \(e^{-0{,}2082}=0{,}8120\), \(e^0=1\); toplam \(1{,}9847\). \(a=(0{,}0870;\,0{,}4092;\,0{,}5038)\).</li>
+    <li>Çıktı \(\sum_ma_mv_m=(0{,}0870;\,0{,}4092;\,0{,}5038;\,0{,}5038)\).</li>
+    <li>Göreli konum: \(q\) konum 7'ye, \(k_0\) konum 5'e kaydırılırsa fark yine 2. Ölçeksiz skor \(-2{,}012351\) her iki durumda (fark \(4{,}4\cdot10^{-16}\)).</li>
+  </ol>
+
+  <h3>Örnek 2: aynı üç token, KV önbellekle</h3>
+  <ol class="adim">
+    <li>Adım 0: \(k_0\) konum 0'da döner (değişmez), önbelleğe yazılır; uzunluk 1. Adım 1: \(R(1)k_1\) yazılır; uzunluk 2. Adım 2: \(R(2)k_2\) yazılır; uzunluk 3.</li>
+    <li>Adım 2'de dikkat \(R(2)q\) ile önbellekteki üç döndürülmüş anahtara bakar. Skorlar \((-1{,}0062;\,0{,}5418;\,0{,}7500)\): önbelleksizle aynı (fark 0).</li>
+    <li>Dönme sayısı: önbelleksiz \(1+2+3=6\) anahtar dönmesi; önbellekli 3. \(n\) token için \(n(n+1)/2\) ve \(n\).</li>
+    <li>Genel sayım: \(P=4\), \(n=10\) olsun. Önbelleksiz işlenen token \(\sum_{t=4}^{13}t=85\); önbellekli \(4+9=13\); oran \(6{,}5\). Gerçek proje: \(P=2\), \(n=240\), oran \(121{,}0\) (kodun 8. başlığı).</li>
+  </ol>
+
+  <h3>Örnek 3: kayıptan bayt başına bite</h3>
+  <ol class="adim">
+    <li>Tohum 0 RoPE modeli: \(L=3{,}2777\) nat/token (kodun 6. başlığı). Perplexity \(e^{3{,}2777}=26{,}52\).</li>
+    <li>Bit/token: \(3{,}2777/\ln2=3{,}2777/0{,}693147=4{,}7287\).</li>
+    <li>Hedef token'ların ortalama baytı \(c=2{,}2570\). Bayt başına bit \(4{,}7287/2{,}2570=2{,}0951\).</li>
+    <li>Tekdüze tahmin: \(\ln1024=6{,}9315\) nat \(=10\) bit/token; \(10/2{,}2570=4{,}4307\) bit/bayt. Model yaklaşık \(2{,}34\) bit/bayt kazanır.</li>
+  </ol>
+
+  <h3>Örnek 4: eğitimde görülen açılar ve NTK çarpanları (\(d_h=64\), \(T=256\), \(s=2\))</h3>
+  <ol class="adim">
+    <li>\(\theta_{12}=10000^{-24/64}=0{,}03162\): \(256\,\theta_{12}=8{,}10>2\pi=6{,}28\): tam tur. \(\theta_{13}=0{,}02371\): \(256\,\theta_{13}=6{,}07<6{,}28\): tur tamamlanmaz. Tam tur atan çift sayısı \(i=0,\dots,12\): 13; kalan 19 çift.</li>
+    <li>Test konumu 511'de \(i=13\) açısı \(511\cdot0{,}02371=12{,}1\) rad: eğitimde \(\le6{,}07\) idi. Yani çiftin bir kısmı eğitimde hiç görülmeyen bir açıyı taşır. (\(i=31\) için \(511\cdot0{,}000133=0{,}068\) rad; eğitimde \(\le0{,}034\).)</li>
+    <li>NTK-aware: \(b'=10000\cdot2^{64/62}=20\,452{,}23\). Çarpan \(\theta'_i/\theta_i=2^{-2i/62}\): \(i=1\): \(0{,}9779\); \(i=16\): \(2^{-32/62}=0{,}6992\); \(i=31\): \(2^{-1}=0{,}5000\). Kod aynı sayıları basar.</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0017_rope_kv_gpt.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0017_rope_kv_gpt.py &gt; asama-7\kod\cikti\0017_cikti.txt</code>. Süre 227 s, tepe GPU belleği 1,90 GiB. Tohumlar 0, 1, 2. Proje beş parçaya bölünmüştür ve hepsi bu dosyadadır: <code>tokenizer.py</code> işi <code>veri_yukle</code> (Ders 0002'nin BPE'si, <code>0002_bpe_1024.json</code>), <code>model.py</code> işi <code>GPT17</code>, <code>train.py</code> işi <code>kos</code> (Ders 0008'in <code>egit</code> döngüsü), <code>generate.py</code> işi <code>uret</code> (Ders 0012'nin <code>isle</code> işleviyle), <code>eval.py</code> işi <code>kayip_bpb</code>, <code>konum_kaybi</code>. İçe aktarılanlar: Ders 0007 (RMSNorm, SwiGLU, <code>rope</code>), Ders 0008 (<code>egit</code>, <code>dogrulama_kaybi</code>, <code>yukle</code>), Ders 0012 (<code>isle</code>), Ders 0013 (doğrulama için <code>KVGPT</code>).</p>
+  <p><strong>Önemli sınırlar.</strong> (1) Model 11 milyon parametre; koşu 30 s; sonuçlar bu ölçeğe aittir. (2) Veri TinyShakespeare, bölme Ders 0008 ile aynı; ayrı test kümesi yok, en iyi kontrol noktası doğrulama kümesinde seçilir. (3) Hız ölçümü fp32, tek GPU, küçük model; sayılar bu makineye aittir. (4) Mutlak konum modeli aynı adım ve token bütçesiyle eğitildi, ayrıca ayarlanmadı.</p>
+  <p><strong>Konum tablosu ve önbellek</strong> (dosyadan birebir):</p>
+  <pre><code>def rope_tablosu(T, dh, b=10000.0, yontem="temel", s=1.0):
+    """cos ve sin tablosu (T, dh), yarı bölünmüş düzen. theta_i = b^(-2i/dh) (RoFormer (15)).
+    PI (2306.15595 (4)): konum m -&gt; m/s. NTK-aware (2309.00071 (19)): b' = b s^(dh/(dh-2))."""
+    i2 = torch.arange(0, dh, 2, dtype=torch.float64)
+    if yontem == "NTK":
+        b = b * s ** (dh / (dh - 2))
+    theta = b ** (-i2 / dh)
+    m = torch.arange(T, dtype=torch.float64)
+    if yontem == "PI":
+        m = m / s
+    aci = m[:, None] * theta[None, :]
+    aci = torch.cat([aci, aci], dim=-1)
+    return aci.cos().float(), aci.sin().float()</code></pre>
+  <pre><code>class KVOnbellek:
+    """Katman başına ön ayrılmış K ve V tamponu (B, h, kapasite, dh). Anahtar RoPE ile DÖNDÜRÜLMÜŞ saklanır."""
+
+    def __init__(self, M, B, h, dh, kapasite, aygit, dtype=torch.float32):
+        sek = (B, h, kapasite, dh)
+        self.K = [torch.zeros(sek, dtype=dtype, device=aygit) for _ in range(M)]
+        self.V = [torch.zeros(sek, dtype=dtype, device=aygit) for _ in range(M)]
+        self.uzunluk = 0
+
+    def bayt(self):
+        return sum(t.numel() * t.element_size() for t in self.K + self.V)
+
+    def ekle(self, l, k, v):
+        P, T = self.uzunluk, k.size(2)
+        self.K[l][:, :, P:P + T] = k
+        self.V[l][:, :, P:P + T] = v
+        return self.K[l][:, :, :P + T], self.V[l][:, :, :P + T]</code></pre>
+  <p><strong>Dikkat ve GPT</strong> (dosyadan birebir):</p>
+  <pre><code>class Dikkat(nn.Module):
+    """Nedensel çok başlı öz-dikkat; sapma yok (4 d^2 parametre). Konum bilgisi RoPE ile Q ve K'ya girer."""
+
+    def __init__(self, d, h):
+        super().__init__()
+        self.d, self.h, self.dh = d, h, d // h
+        self.W_qkv = nn.Linear(d, 3 * d, bias=False)
+        self.W_o = nn.Linear(d, d, bias=False)
+
+    def forward(self, x, cs=None, onb=None, katman=0):
+        B, T, d = x.shape
+        q, k, v = self.W_qkv(x).split(d, dim=-1)
+        q, k, v = (t.view(B, T, self.h, self.dh).transpose(1, 2) for t in (q, k, v))   # (B, h, T, dh)
+        if cs is not None:
+            q, k = d7.rope(q, *cs), d7.rope(k, *cs)
+        if onb is None:
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            P = onb.uzunluk
+            K, V = onb.ekle(katman, k, v)
+            assert T == 1 or P == 0, "ön doldurma boş önbelleğe yapılır"
+            if T == 1:
+                o = F.scaled_dot_product_attention(q, K, V)                  # tek sorgu: maske gerekmez
+            else:
+                o = F.scaled_dot_product_attention(q, K, V, is_causal=True)
+        return self.W_o(o.transpose(1, 2).reshape(B, T, d))</code></pre>
+  <pre><code>    def forward(self, idx, hedef=None, onb=None):
+        B, T = idx.shape
+        of = onb.uzunluk if onb is not None else 0            # yeni token'ların ilk konumu
+        x = self.emb(idx)
+        cs = None
+        if self.poz == "mutlak":
+            x = x + self.pos_emb(torch.arange(of, of + T, device=idx.device))
+        else:
+            cs = (self.cos[of:of + T], self.sin[of:of + T])
+        x = self._d(x)
+        for l, b in enumerate(self.bloklar):
+            x = x + self._d(b.attn(b.norm1(x), cs, onb, l))
+            x = x + self._d(b.ffn(b.norm2(x)))
+        if onb is not None:
+            onb.uzunluk += T
+        logit = self.bas(self.son_norm(x))
+        if hedef is None:
+            return logit
+        return logit, F.cross_entropy(logit.float().view(-1, logit.size(-1)), hedef.reshape(-1))</code></pre>
+  <p><strong>Üretim ve değerlendirme</strong> (dosyadan birebir):</p>
+  <pre><code>def sec(logit, mod, T, top_p, gen):
+    if mod == "greedy":
+        return logit.argmax(-1, keepdim=True)
+    p = g12.isle(logit, T=T, top_p=top_p).float()
+    return torch.multinomial(p, 1, generator=gen)
+
+
+@torch.no_grad()
+def uret(model, ids, n, mod="greedy", T=1.0, top_p=None, gen=None, onbellekli=True, logit_kaydi=None):
+    """ids (B, L) -&gt; (B, L+n). onbellekli=True: ön doldurma bir ileri geçiş, sonra adım başına tek token."""
+    model.eval()
+    if onbellekli:
+        onb = model.onbellek_kur(ids.size(0), ids.size(1) + n)
+        logit = model(ids, onb=onb)[:, -1].float()
+    for i in range(n):
+        if not onbellekli:
+            logit = model(ids)[:, -1].float()
+        if logit_kaydi is not None:
+            logit_kaydi.append(logit.clone())
+        sonraki = sec(logit, mod, T, top_p, gen)
+        ids = torch.cat([ids, sonraki], dim=1)
+        if onbellekli and i &lt; n - 1:
+            logit = model(sonraki, onb=onb)[:, -1].float()
+    return ids</code></pre>
+  <pre><code>def kos(poz, tohum, tok, egitim, dogr, sessiz=True):
+    """Bir eğitim koşusu: aynı ayar, aynı token bütçesi. Döndürür: en iyi kontrol noktası yüklü model ve kayıtlar."""
+    torch.manual_seed(tohum)
+    model = GPT17(**CFG, poz=poz, dropout=DROPOUT).to(AYGIT)
+    gen = torch.Generator().manual_seed(tohum)
+    kayit, en_iyi, durum, gecen, jeton = g.egit(model, tok, egitim, dogr, AYAR, gen, sessiz)
+    model.load_state_dict(durum)
+    model.eval()
+    with open(CIKTI / "0017_kayit.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(dict(poz=poz, tohum=tohum, en_iyi=en_iyi, gecen=round(gecen, 1), egri=kayit)) + "\n")
+    return model, kayit, en_iyi, durum, gecen, jeton</code></pre>
+  <pre><code>def bpb(kayip, bt):
+    """Bayt başına bit = (nat/token) / ln 2 / (bayt/token)."""
+    return kayip / math.log(2) / bt
+
+
+def kayip_bpb(model, tok, dogr, T):
+    k = g.dogrulama_kaybi(model, dogr, T, B=16 if T &gt; 256 else 64)
+    return k, math.exp(k), bpb(k, bayt_tok(tok, dogr, T))</code></pre>
+  <p>Çıktı (dosyadan birebir, <code>0017_cikti.txt</code>), 1-4. başlıklar: kurulum, yapılandırma, elle örnek, model doğrulamaları.</p>
+<pre class="cikti">=== 1. Kurulum, tokenizer ve veri (Ders 0002, 0008) ===
+Python 3.12.10, torch 2.15.0+cu132, CUDA 13.2, aygıt NVIDIA GeForce RTX 5070 Ti
+BPE sözlüğü 1025 (Ders 0002, 0002_bpe_1024.json)
+token sayısı: eğitim 411,158, doğrulama 49,420; en büyük id 1023
+token başına bayt: eğitim 2.442, doğrulama 2.257
+encode-decode gidiş dönüş (ilk 300 karakter): 1 = 1 GEÇTİ
+
+=== 2. Yapılandırma tablosu ===
+M (blok) = 6, h (baş) = 6, d = 384, d_h = 64, SwiGLU gizli h_ff = 1024, V = 1024, bağlam T = 256
+parametre (RoPE)   : V d + M(4d^2 + 3 d h_ff + 2d) + d = 11,015,040
+parametre (mutlak) : + T d = 256 x 384 = 98,304 -&gt; 11,113,344
+token bütçesi: 450 adım x 32 x 2 x 256 = 7,372,800 token/koşu
+eğitim kümesi 411,158 token: 17.9 epoch; D/N = 0.67 (Chinchilla önerisi ~20)
+eniyileyici AdamW, lr 0.001 -&gt; 0.0001 kosinüs, warmup 30, wd 0.1, norm kırpma 1.0, dropout 0.2, bfloat16 autocast
+
+=== 3. Elle örnek: RoPE ve KV önbellek (d_h = 4, 3 token) ===
+theta_i = 10000^(-2i/4), i = 0, 1: 1.0000, 0.0100; çiftler (x_0, x_2) ve (x_1, x_3)
+q (konum 2) = [1.0000, 2.0000, 0.5000, -1.0000]
+k_0 = [0.5000, -1.0000, 2.0000, 1.0000]  v_0 = [1.0000, 0.0000, 0.0000, 0.0000]
+k_1 = [1.0000, 1.0000, -0.5000, 0.5000]  v_1 = [0.0000, 1.0000, 0.0000, 0.0000]
+k_2 = [2.0000, 0.0000, 1.0000, 1.0000]  v_2 = [0.0000, 0.0000, 1.0000, 1.0000]
+-- önbelleksiz (3. adım: bütün anahtarlar yeniden döndürülür; 1 + 2 + 3 = 6 anahtar dönmesi)
+R(2) q = [-0.8708, 2.0196, 0.7012, -0.9598]
+R(0) k_0 = [0.5000, -1.0000, 2.0000, 1.0000]
+R(1) k_1 = [0.9610, 0.9950, 0.5713, 0.5100]
+R(2) k_2 = [-1.7416, -0.0200, 1.4024, 0.9998]
+skor = q'.k'/sqrt(d_h) = [-1.0062, 0.5418, 0.7500]
+softmax = [0.0870, 0.4092, 0.5038] (toplam 1.0000)
+çıktı = sum a_m v_m = [0.0870, 0.4092, 0.5038, 0.5038]
+-- önbellekli (anahtar yazıldığı adımda bir kez döndürülür, döndürülmüş saklanır; toplam 3 dönme)
+adım 0: önbelleğe R(0) k_0 = [0.5000, -1.0000, 2.0000, 1.0000] yazıldı; önbellek uzunluğu 1
+adım 1: önbelleğe R(1) k_1 = [0.9610, 0.9950, 0.5713, 0.5100] yazıldı; önbellek uzunluğu 2
+adım 2: önbelleğe R(2) k_2 = [-1.7416, -0.0200, 1.4024, 0.9998] yazıldı; önbellek uzunluğu 3
+skor (önbellekten) = [-1.0062, 0.5418, 0.7500]
+önbellekli skor - önbelleksiz skor: 0.00e+00 (eşik 1e-12) GEÇTİ
+-- göreli konum (RoFormer (13), (16)): q konumu 2 -&gt; 7, k_0 konumu 0 -&gt; 5, fark m - n = 2 aynı
+skor(2, 0) = -2.012351; skor(7, 5) = -2.012351
+kaydırılmış skor farkı: 4.44e-16 (eşik 1e-12) GEÇTİ
+modeldeki rope() - elle R(2) q: 4.24e-08 (eşik 1e-06) GEÇTİ
+dönme sayısı: önbelleksiz 6, önbellekli 3; n token için n(n+1)/2 ve n
+
+=== 4. Model doğrulamaları ===
+parametre sayısı, RoPE = formül: 11,015,040 = 11,015,040 GEÇTİ
+parametre sayısı, mutlak = formül + T d: 11,113,344 = 11,113,344 GEÇTİ
+bu model - Ders 0008 GPT'si (0008_gpt.pt ağırlıkları), en büyük logit farkı: 2.10e-05 (eşik 1e-03) GEÇTİ
+bu model - Ders 0013 KVGPT (G = h, yani MHA), en büyük logit farkı: 1.91e-05 (eşik 1e-03) GEÇTİ
+gelecek token değişince 0-39. konum logit farkı (RoPE): 0.00e+00 (eşik 1e-05) GEÇTİ
+gelecek token değişince 0-39. konum logit farkı (mutlak): 0.00e+00 (eşik 1e-05) GEÇTİ
+önbellekli adım logit'i - tam ileri geçiş (RoPE, 10 adım): 3.81e-06 (eşik 1e-04) GEÇTİ
+önbellekli adım logit'i - tam ileri geçiş (mutlak, 10 adım): 6.85e-07 (eşik 1e-04) GEÇTİ</pre>
+  <p>5-6. başlıklar: eğitim günlüğü (tohum 0 RoPE), koşu özeti, sonuç 1.</p>
+<pre class="cikti">=== 5. Eğitim: RoPE ve öğrenilmiş mutlak konum, aynı bütçe, 3 tohum ===
+--- koşu: poz=rope, tohum=0 (eğitim günlüğü)
+adım     0 | lr 3.33e-05 | eğitim nan | doğrulama 6.9945 (ppl 1090.66) |    0.0 bin token/s
+adım    25 | lr 8.67e-04 | eğitim 5.9601 | doğrulama 5.4104 (ppl  223.73) |  230.2 bin token/s
+adım    50 | lr 9.95e-04 | eğitim 4.9563 | doğrulama 4.4712 (ppl   87.46) |  242.3 bin token/s
+adım    75 | lr 9.75e-04 | eğitim 4.2218 | doğrulama 4.0014 (ppl   54.67) |  247.3 bin token/s
+adım   100 | lr 9.40e-04 | eğitim 3.8260 | doğrulama 3.8356 (ppl   46.32) |  254.0 bin token/s
+adım   125 | lr 8.91e-04 | eğitim 3.6103 | doğrulama 3.6869 (ppl   39.92) |  257.3 bin token/s
+adım   150 | lr 8.31e-04 | eğitim 3.4350 | doğrulama 3.5756 (ppl   35.72) |  257.6 bin token/s
+adım   175 | lr 7.60e-04 | eğitim 3.2649 | doğrulama 3.4925 (ppl   32.87) |  257.3 bin token/s
+adım   200 | lr 6.83e-04 | eğitim 3.1374 | doğrulama 3.4172 (ppl   30.48) |  259.8 bin token/s
+adım   225 | lr 6.00e-04 | eğitim 3.0123 | doğrulama 3.3908 (ppl   29.69) |  259.9 bin token/s
+adım   250 | lr 5.16e-04 | eğitim 2.9345 | doğrulama 3.3603 (ppl   28.80) |  260.2 bin token/s
+adım   275 | lr 4.34e-04 | eğitim 2.8652 | doğrulama 3.3301 (ppl   27.94) |  262.1 bin token/s
+adım   300 | lr 3.55e-04 | eğitim 2.7997 | doğrulama 3.2925 (ppl   26.91) |  263.8 bin token/s
+adım   325 | lr 2.83e-04 | eğitim 2.7417 | doğrulama 3.2780 (ppl   26.52) |  265.3 bin token/s
+adım   350 | lr 2.20e-04 | eğitim 2.7037 | doğrulama 3.2798 (ppl   26.57) |  265.9 bin token/s
+adım   375 | lr 1.69e-04 | eğitim 2.6621 | doğrulama 3.2818 (ppl   26.62) |  266.1 bin token/s
+adım   400 | lr 1.31e-04 | eğitim 2.6208 | doğrulama 3.2824 (ppl   26.64) |  267.0 bin token/s
+adım   425 | lr 1.08e-04 | eğitim 2.6038 | doğrulama 3.2784 (ppl   26.53) |  267.0 bin token/s
+adım   450 | lr 1.00e-04 | eğitim 2.5873 | doğrulama 3.2777 (ppl   26.52) |  268.2 bin token/s
+koşu poz=rope, tohum=0: en iyi doğrulama 3.2777 (adım 450), son adım eğitim 2.5873, 268 bin token/s, toplam 30 s
+koşu poz=mutlak, tohum=0: en iyi doğrulama 3.5911 (adım 450), son adım eğitim 3.2203, 311 bin token/s, toplam 25 s
+koşu poz=rope, tohum=1: en iyi doğrulama 3.2598 (adım 400), son adım eğitim 2.6010, 268 bin token/s, toplam 29 s
+koşu poz=mutlak, tohum=1: en iyi doğrulama 3.6645 (adım 450), son adım eğitim 3.3625, 309 bin token/s, toplam 25 s
+koşu poz=rope, tohum=2: en iyi doğrulama 3.2767 (adım 400), son adım eğitim 2.5902, 261 bin token/s, toplam 30 s
+koşu poz=mutlak, tohum=2: en iyi doğrulama 3.5932 (adım 450), son adım eğitim 3.2402, 305 bin token/s, toplam 26 s
+
+=== 6. Sonuç 1: doğrulama kaybı, perplexity ve bayt başına bit (T = 256) ===
+hedef token'ların ortalama baytı: 2.2570 bayt/token; doğrulama 193 pencere x 256
+rope   tohum 0: kayıp 3.2777 nat/token, ppl 26.52, bit/bayt 2.0951
+rope   tohum 1: kayıp 3.2598 nat/token, ppl 26.04, bit/bayt 2.0837
+rope   tohum 2: kayıp 3.2767 nat/token, ppl 26.49, bit/bayt 2.0945
+rope   ortalama ± std: kayıp 3.2714 ± 0.0101, ppl 26.35 ± 0.26, bit/bayt 2.0911 ± 0.0064
+mutlak tohum 0: kayıp 3.5911 nat/token, ppl 36.27, bit/bayt 2.2955
+mutlak tohum 1: kayıp 3.6645 nat/token, ppl 39.04, bit/bayt 2.3424
+mutlak tohum 2: kayıp 3.5932 nat/token, ppl 36.35, bit/bayt 2.2968
+mutlak ortalama ± std: kayıp 3.6163 ± 0.0418, ppl 37.22 ± 1.57, bit/bayt 2.3116 ± 0.0267
+elle: L = 3.2777 nat -&gt; 4.7287 bit/token -&gt; / 2.2570 bayt/token = 2.0951 bit/bayt; exp(L) = 26.52
+karşılaştırma: tekdüze tahmin kaybı ln 1024 = 6.9315 (ppl 1024), bit/bayt 4.4307; Ders 0008 (dropout 0,2) doğrulama kaybı 3.2828</pre>
+  <p>7-8. başlıklar: üretim örnekleri, önbellek eşitliği ve hız.</p>
+<pre class="cikti">=== 7. Sonuç 2: aynı tohumla greedy, sıcaklık ve top-p (KV önbellekli, RoPE, tohum 0) ===
+istem 'ROMEO:' = [813, 58]; her örnek 100 yeni token; örnekleme tohumu 1234
+--- greedy
+ROMEO: | O, I am a matter, and nothing but a man. |  | ROMEO: | O, I'll be a matter, and I'll be a wind, | And I will be a torch of a fool. |  | ROMEO: | I'll be a torch of a fellow, and I'll be a | good merry, and I will be a bawd. |  | ROMEO: | I'll be
+--- sıcaklık 0,8
+ROMEO: | That is the half of the gentleman to the Tower. |  | ROMEO: | Good night, to-day, knock-block, then we are | shalt; 'tis well born.' |  | Nurse: | Canst thou swear me? |  | Nurse: | Why, madam, a sad matter. |  | BENVOLIO: | Good den? |  | M
+--- top-p 0,9 (sıcaklık 1,0)
+ROMEO: | That is the half of the gentleman to the Tower. |  | ROMEO: | Good night, to put upon him at the way. |  | ROMEO: | He that haven, but that hath fall back in fear. |  | ROMEO: | Can in thy sword, mercy? come, down within. |  | ROMEO: | God keep it in a while! let's name again. |  | ROMEO
+aynı tohum, aynı çıktı (sıcaklık 0,8, ikinci çalıştırma): 1 = 1 GEÇTİ
+benzersiz token sayısı (100 üzerinden): greedy 39, sıcaklık 0,8 64, top-p 0,9 (sıcaklık 1,0) 63
+
+=== 8. Sonuç 3: KV önbellekli ve önbelleksiz üretim (greedy, fp32, tohum 0 modeli) ===
+istem uzunluğu P = 2, yeni token n = 240, toplam 242 &lt;= T = 256
+çıktı eşitliği: eşleşen token sayısı (önbelleksiz = önbellekli): 242 = 242 GEÇTİ
+adım logit'lerinin en büyük farkı: 3.81e-06 (eşik 1e-04) GEÇTİ
+işlenen token sayısı: önbelleksiz sum_(t=2)^(241) t = 29,160; önbellekli P + (n - 1) = 241; oran 121.0
+B =  1: önbelleksiz 1.795 s (     134 token/s); önbellekli 1.288 s (     186 token/s); hızlanma 1.4x
+B = 16: önbelleksiz 1.444 s (    2659 token/s); önbellekli 1.481 s (    2592 token/s); hızlanma 1.0x
+önbellek baytı (B = 1, T = 256, fp32) = 2 M h d_h T 4: 4,718,592 = 4,718,592 GEÇTİ
+= 4.50 MiB; token başına 18432 bayt; bf16 olsaydı 2.25 MiB</pre>
+  <p>9-11. başlıklar: RoPE ve mutlak konum, uzatma, yeniden üretilebilirlik kaydı.</p>
+<pre class="cikti">=== 9. Sonuç 4: RoPE ve öğrenilmiş mutlak konum (aynı bütçe) ===
+tohum 0: RoPE 3.2777, mutlak 3.5911, fark (mutlak - RoPE) +0.3134 nat/token (ppl oranı 1.368)
+tohum 1: RoPE 3.2598, mutlak 3.6645, fark (mutlak - RoPE) +0.4048 nat/token (ppl oranı 1.499)
+tohum 2: RoPE 3.2767, mutlak 3.5932, fark (mutlak - RoPE) +0.3165 nat/token (ppl oranı 1.372)
+fark ortalama ± std: +0.3449 ± 0.0519; RoPE 3/3 tohumda önde
+mutlak konumun fazla parametresi: 98,304 (toplamın %0.89)
+
+=== 10. Sonuç 5: eğitim uzunluğunun 2 katında (T = 512) perplexity ===
+d_h = 64: theta_0 = 1.0000, theta_12 = 0.03162, theta_13 = 0.02371, theta_31 = 0.000133
+T = 256 içinde tam tur atan çift sayısı (256 theta_i &gt;= 2 pi): 13 / 32; geri kalan 19 çiftin açısı eğitimde hiç 2 pi'ye varmadı
+NTK-aware s = 2: b' = 10000 x 2^(64/62) = 20452.23; theta'_i / theta_i = s^(-2i/(d_h-2)):
+   i =  0: 1.0000 (formül 1.0000); PI çarpanı 0,5
+   i =  1: 0.9779 (formül 0.9779); PI çarpanı 0,5
+   i = 16: 0.6992 (formül 0.6992); PI çarpanı 0,5
+   i = 31: 0.5000 (formül 0.5000); PI çarpanı 0,5
+doğrulama pencere sayısı: T = 256 için 193, T = 512 için 96
+mutlak konum, bağlam 2 katı (küçük CPU kopyası, tablo 16 satır, girdi 32): IndexError: index out of range in self
+ölçeksiz RoPE      T = 256: kayıp 3.2714 ± 0.0101, ppl    26.35, bit/bayt 2.0911   (tohumlar: 26.5, 26.0, 26.5)
+ölçeksiz RoPE      T = 512: kayıp 3.3547 ± 0.0241, ppl    28.64, bit/bayt 2.1445   (tohumlar: 28.5, 28.1, 29.4)
+PI (s = 2)         T = 256: kayıp 3.9641 ± 0.0432, ppl    52.67, bit/bayt 2.5339   (tohumlar: 54.1, 50.1, 53.9)
+PI (s = 2)         T = 512: kayıp 3.9652 ± 0.0442, ppl    52.73, bit/bayt 2.5348   (tohumlar: 54.1, 50.1, 54.1)
+NTK-aware (s = 2)  T = 256: kayıp 3.2966 ± 0.0125, ppl    27.02, bit/bayt 2.1072   (tohumlar: 27.1, 26.7, 27.3)
+NTK-aware (s = 2)  T = 512: kayıp 3.2966 ± 0.0179, ppl    27.02, bit/bayt 2.1074   (tohumlar: 27.1, 26.5, 27.5)
+ölçeksiz RoPE     : T = 512 kaybı - ölçeksiz T = 256 kaybı = +0.0833 nat/token (ppl oranı 1.087)
+PI (s = 2)        : T = 512 kaybı - ölçeksiz T = 256 kaybı = +0.6938 nat/token (ppl oranı 2.001)
+NTK-aware (s = 2) : T = 512 kaybı - ölçeksiz T = 256 kaybı = +0.0252 nat/token (ppl oranı 1.026)
+-- konuma göre kayıp, T = 512, tohum 0 (64'lük konum dilimleri)
+ölçeksiz RoPE     :  3.262  3.228  3.312  3.351  3.331  3.426  3.414  3.467   | ilk yarı 3.2881, ikinci yarı 3.4098
+PI (s = 2)        :  3.943  3.934  4.011  4.064  4.012  4.036  3.962  3.962   | ilk yarı 3.9879, ikinci yarı 3.9930
+NTK-aware (s = 2) :  3.281  3.249  3.334  3.365  3.333  3.313  3.260  3.267   | ilk yarı 3.3073, ikinci yarı 3.2931
+
+=== 11. Yeniden üretilebilirlik kaydı (Aşama 3, Ders 0030) ===
+ortam: {"python": "3.12.10", "torch": "2.15.0+cu132", "cuda": "13.2", "cudnn": 92600, "gpu": "NVIDIA GeForce RTX 5070 Ti", "os": "Windows-11-10.0.26300-SP0", "numpy": "2.5.4", "transformers": "5.23.0"}
+yapılandırma: {"model": {"V": 1024, "d": 384, "h": 6, "M": 6}, "T": 256, "dropout": 0.2, "ayar": {"adim": 450, "B": 32, "birikim": 2, "lr": 0.001, "lr_min": 0.0001, "wd": 0.1, "warm": 30, "klip": 1.0, "degerlendir": 25}, "tohumlar": [0, 1, 2]}
+veri karması (sha256 ilk 16): eğitim 6e829c96c374e8db, doğrulama f5f42104ae5f5655, tokenizer 425bb0fb7b1f88c2
+git: bu klasör git deposu değil; commit karması kaydedilemedi (kayıtta 'yok')
+deterministik algoritma bayrağı: False; cudnn.deterministic: False
+tohum 0 ikinci koşu (28 s): en iyi doğrulama 3.2777 (ilk koşu 3.2777); fark 0.00e+00
+kontrol noktaları bit düzeyinde aynı mı: evet; ağırlıkların en büyük farkı 0.00e+00
+günlük: kod/cikti/0017_kayit.jsonl (koşu başına bir satır: poz, tohum, en iyi, süre, eğri)
+
+toplam süre 227 s; tepe GPU belleği: 1.90 GiB</pre>
+</section>
+
+<section id="bulgular">
+  <h2>Bulgular: bu ölçümler neyi gösterir</h2>
+  <p><strong>Sonuç tablosu</strong> (3 tohum, ortalama ± standart sapma; doğrulama kümesi, \(T=256\) için 193 pencere):</p>
+  <table>
+    <tr><th>Model</th><th>Parametre</th><th>Kayıp (nat/token)</th><th>Perplexity</th><th>Bit/bayt</th><th>\(T=512\) perplexity</th></tr>
+    <tr><td>RoPE, ölçeksiz</td><td>11 015 040</td><td>3,2714 ± 0,0101</td><td>26,35 ± 0,26</td><td>2,0911 ± 0,0064</td><td>28,64 (kayıp 3,3547 ± 0,0241)</td></tr>
+    <tr><td>RoPE + PI (\(s=2\))</td><td>11 015 040</td><td>3,9641 ± 0,0432</td><td>52,67</td><td>2,5339</td><td>52,73 (kayıp 3,9652 ± 0,0442)</td></tr>
+    <tr><td>RoPE + NTK-aware (\(s=2\))</td><td>11 015 040</td><td>3,2966 ± 0,0125</td><td>27,02</td><td>2,1072</td><td>27,02 (kayıp 3,2966 ± 0,0179)</td></tr>
+    <tr><td>Mutlak konum (öğrenilmiş)</td><td>11 113 344</td><td>3,6163 ± 0,0418</td><td>37,22 ± 1,57</td><td>2,3116 ± 0,0267</td><td>tanımsız (tablo 256 satır)</td></tr>
+    <tr><td>Tekdüze tahmin</td><td>-</td><td>6,9315</td><td>1024</td><td>4,4307</td><td>-</td></tr>
+  </table>
+  <p>PI ve NTK satırlarının \(T=256\) sütunları, ölçek uygulanmış RoPE tablosuyla eğitim uzunluğunda ölçülmüştür (kodun 10. başlığı).</p>
+  <ol class="adim">
+    <li><strong>Doğrulama kaybı (çıktı 1).</strong> RoPE modeli 3 tohumda \(3{,}2777\), \(3{,}2598\), \(3{,}2767\) nat/token verdi: perplexity \(26{,}35\pm0{,}26\), bayt başına \(2{,}09\) bit; tekdüze tahminin \(4{,}43\) bitinin yarısından azı. Tohum 0 değeri Ders 0008'in \(3{,}2828\) değeriyle aynı büyüklükte (ilklendirme sırası farklı olduğundan birebir aynı değil). Eğitim kaybı \(2{,}59\), doğrulama \(3{,}28\): aşırı öğrenme var (17,9 epoch); dropout \(0{,}2\) bunu yönetir, ortadan kaldırmaz.</li>
+    <li><strong>Üretim (çıktı 2).</strong> Aynı tohumla (1234) greedy çıktı döngüye girer ("I'll be a ..."): 100 token'ta 39 benzersiz token. Sıcaklık \(0{,}8\) 64, top-p \(0{,}9\) 63 benzersiz token verir; metin Shakespeare biçimini (rol adı, iki nokta, satır sonu) korur ama anlam tutarlı değildir. Aynı tohumla ikinci çalıştırma bire bir aynı çıktıyı verdi.</li>
+    <li><strong>KV önbellek (çıktı 3).</strong> Çıktı eşitliği tam: 242 token'ın 242'si aynı; adım logit'lerinin en büyük farkı \(3{,}81\cdot10^{-6}\) (fp32). İşlenen token oranı \(121{,}0\). <em>Ölçülen hız oranı çok daha küçük</em>: \(B=1\) için \(186\) ve \(134\) token/s (\(1{,}4\times\)); \(B=16\) için \(2592\) ve \(2659\) token/s (\(1{,}0\times\); önbelleksiz biraz hızlı). Adım süreleri: \(B=1\) önbellekli \(1{,}288/240=5{,}4\) ms, önbelleksiz \(7{,}5\) ms; \(B=16\) \(6{,}2\) ve \(6{,}0\) ms. Adım süresi yapılan işe neredeyse bağlı değil. Olası neden: 11 milyon parametrelik modelde adım süresi çekirdek başlatma ve Python yükü ile sınırlı, GPU doymuyor. Bu açıklamayı ayrıca ölçmedim (örneğin CUDA graph ile); büyük modelde ve uzun bağlamda hızlanma beklenir (Ders 0013, 0016) ama bu projede gösterilmedi. Önbellek belleği \(4{,}5\) MiB (\(B=1\), \(T=256\), fp32), formülle birebir.</li>
+    <li><strong>RoPE ve mutlak konum (çıktı 4).</strong> Aynı 450 adım, aynı \(7\,372\,800\) token: mutlak konum her tohumda geride. Fark \(+0{,}3134\), \(+0{,}4048\), \(+0{,}3165\); ortalama \(+0{,}3449\pm0{,}0519\) nat/token (perplexity oranı yaklaşık \(1{,}4\)). Mutlak modelin eğitim kaybı da yüksek (\(3{,}22\), \(3{,}36\), \(3{,}24\) karşı \(2{,}59\), \(2{,}60\), \(2{,}59\)) ve en iyi nokta her tohumda 450. adım: model bu bütçede <em>yeterince öğrenemedi</em>. Fark, genelleme farkından çok öğrenme hızı farkıdır. Daha uzun eğitimde kapanıp kapanmayacağını denemedim; "RoPE her bütçede kazanır" sonucu çıkmaz. Mutlak konumun \(98\,304\) fazla parametresi (%0,89) işe yaramadı.</li>
+    <li><strong>Eğitim uzunluğunun 2 katı (çıktı 5).</strong> \(T=512\): ölçeksiz RoPE kaybı \(+0{,}0833\) nat (perplexity \(\times1{,}087\)); NTK-aware \(+0{,}0252\) nat (\(\times1{,}026\)); PI \(+0{,}6938\) nat (\(\times2{,}001\)). Konuma göre (tohum 0): ölçeksiz kayıp ilk 256 konumda \(3{,}2881\), sonraki 256'da \(3{,}4098\) (artar); NTK \(3{,}3073\) ve \(3{,}2931\) (ikinci yarı daha iyi, daha çok bağlam görüyor); PI \(3{,}9879\) ve \(3{,}9930\) (düz, ama baştan kötü).</li>
+    <li><strong>PI bu bağlamda bedava değil.</strong> PI, \(T=256\) uzunluğunda bile perplexity'yi \(26{,}35\)'ten \(52{,}67\)'ye çıkarır: konumları \(1/2\) ile sıkıştırmak modelin eğitimde gördüğü açı aralıklarını değiştirir. PI makalesi bu yüzden kısa bir ince ayar uygular; bu derste ince ayar yoktur. NTK-aware \(T=256\)'da \(+0{,}0252\) nat bedel öder ve \(T=512\)'de ölçeksizden \(0{,}0581\) nat iyidir.</li>
+    <li><strong>Yeniden üretilebilirlik.</strong> Aynı tohumla ikinci koşu bit düzeyinde aynı kontrol noktasını verdi (fark 0), deterministik bayrak kapalı olmasına rağmen. Bu garanti değildir; başka GPU, sürücü ya da sürümde değişebilir. Kayıt: Python, torch, CUDA, cuDNN, GPU, işletim sistemi, yapılandırma, tohumlar, veri ve tokenizer karmaları, koşu günlüğü (<code>0017_kayit.jsonl</code>). Git commit karması yok: klasör git deposu değil, kayıtta "yok" yazıldı.</li>
+  </ol>
+  <figure>
+<svg viewBox="0 0 720 330" role="img" aria-label="T = 512 pencerede 64'lük konum dilimlerine göre kayıp: ölçeksiz RoPE, PI ve NTK-aware">
+<path class="ince" d="M70,249.1 L690,249.1"/><text x="62" y="253.1" text-anchor="end" class="kucuk">3,2</text>
+<path class="ince" d="M70,165.5 L690,165.5"/><text x="62" y="169.5" text-anchor="end" class="kucuk">3,6</text>
+<path class="ince" d="M70,81.8 L690,81.8"/><text x="62" y="85.8" text-anchor="end" class="kucuk">4,0</text>
+<path class="eksen" d="M70,40 L70,270 L690,270"/>
+<text x="70.0" y="286" text-anchor="middle" class="kucuk">0</text>
+<text x="225.0" y="286" text-anchor="middle" class="kucuk">128</text>
+<text x="380.0" y="286" text-anchor="middle" class="kucuk">256</text>
+<text x="535.0" y="286" text-anchor="middle" class="kucuk">384</text>
+<text x="690.0" y="286" text-anchor="middle" class="kucuk">512</text>
+<path class="eksen" d="M380.0,40 L380.0,270" stroke-dasharray="5 4"/>
+<text x="386.0" y="50" class="kucuk soluk">eğitim uzunluğu 256</text>
+<text x="380" y="306" text-anchor="middle">konum (64 token'lık dilim ortalaması)</text>
+<text x="14" y="155" class="kucuk" transform="rotate(-90 14 155)" text-anchor="middle">kayıp (nat/token)</text>
+<polyline class="s1" points="108.8,236.1 186.2,243.2 263.8,225.7 341.2,217.5 418.8,221.7 496.2,201.8 573.8,204.3 651.2,193.3"/>
+<circle class="d1" cx="108.8" cy="236.1" r="3"/>
+<circle class="d1" cx="186.2" cy="243.2" r="3"/>
+<circle class="d1" cx="263.8" cy="225.7" r="3"/>
+<circle class="d1" cx="341.2" cy="217.5" r="3"/>
+<circle class="d1" cx="418.8" cy="221.7" r="3"/>
+<circle class="d1" cx="496.2" cy="201.8" r="3"/>
+<circle class="d1" cx="573.8" cy="204.3" r="3"/>
+<circle class="d1" cx="651.2" cy="193.3" r="3"/>
+<polyline class="s2" points="108.8,93.7 186.2,95.6 263.8,79.5 341.2,68.4 418.8,79.3 496.2,74.3 573.8,89.8 651.2,89.8"/>
+<circle class="d2" cx="108.8" cy="93.7" r="3"/>
+<circle class="d2" cx="186.2" cy="95.6" r="3"/>
+<circle class="d2" cx="263.8" cy="79.5" r="3"/>
+<circle class="d2" cx="341.2" cy="68.4" r="3"/>
+<circle class="d2" cx="418.8" cy="79.3" r="3"/>
+<circle class="d2" cx="496.2" cy="74.3" r="3"/>
+<circle class="d2" cx="573.8" cy="89.8" r="3"/>
+<circle class="d2" cx="651.2" cy="89.8" r="3"/>
+<polyline class="s3" points="108.8,232.2 186.2,238.8 263.8,221.1 341.2,214.6 418.8,221.3 496.2,225.5 573.8,236.5 651.2,235.1"/>
+<circle class="d3" cx="108.8" cy="232.2" r="3"/>
+<circle class="d3" cx="186.2" cy="238.8" r="3"/>
+<circle class="d3" cx="263.8" cy="221.1" r="3"/>
+<circle class="d3" cx="341.2" cy="214.6" r="3"/>
+<circle class="d3" cx="418.8" cy="221.3" r="3"/>
+<circle class="d3" cx="496.2" cy="225.5" r="3"/>
+<circle class="d3" cx="573.8" cy="236.5" r="3"/>
+<circle class="d3" cx="651.2" cy="235.1" r="3"/>
+<circle class="d1" cx="90" cy="296" r="4"/><text x="100" y="300" class="kucuk">ölçeksiz RoPE</text>
+<circle class="d2" cx="290" cy="296" r="4"/><text x="300" y="300" class="kucuk">PI (s = 2)</text>
+<circle class="d3" cx="490" cy="296" r="4"/><text x="500" y="300" class="kucuk">NTK-aware (s = 2)</text>
+</svg>
+  <figcaption>Şekil 2. Eğitim uzunluğunun 2 katında (\(T=512\)) konuma göre doğrulama kaybı, tohum 0, 64'lük dilimlerin ortalaması (kodun 10. başlığı). Kesik çizgi eğitim uzunluğu 256. Mavi: ölçeksiz RoPE (ikinci yarıda artar); turuncu: PI (baştan yüksek, düz); yeşil: NTK-aware (düşük kalır).</figcaption>
+  </figure>
+  <figure>
+<img src="../kod/cikti/0017_kayip_ve_uzatma.png" alt="Sol: RoPE ve mutlak konum için doğrulama kaybı eğrileri, üç tohum. Sağ: konuma göre kayıp, T = 512" style="max-width:100%;height:auto">
+  <figcaption>Şekil 3. Koddan üretilen grafik. Sol: doğrulama kaybı eğrileri, mavi RoPE, turuncu mutlak konum, üçer tohum. Sağ: Şekil 2'nin 32'lik dilimli hâli.</figcaption>
+  </figure>
+  <div class="kutu uyari"><span class="etiket">Emin olunmayanlar</span>(a) Mutlak konum farkının bütçe kaynaklı olduğu çıkarımı eğitim kayıplarından geliyor; uzun eğitimle sınanmadı. (b) KV önbellek hızının küçük çıkmasının nedeni (çekirdek başlatma yükü) ölçülmedi. (c) Ölçeksiz RoPE'un 2 katta yalnız \(\times1{,}087\) bozulması bu küçük, kısa bağlamlı modele ve bu veriye özgü olabilir; nedeni araştırılmadı. (d) Tek GPU, tek veri kümesi; seçim yanlılığı doğrulama kümesinde kaldı.</div>
+
+  <h3>Medium yazısı taslağı</h3>
+  <p><strong>Başlık:</strong> "11 milyon parametreli bir GPT'yi sıfırdan kurdum: RoPE, KV önbellek ve ölçtüğüm her şey". <strong>Alt başlık:</strong> "Beş ölçüm, üç tohum, bir yenilgi: önbellek 121 kat az iş yaptı ama 1,4 kat hızlandı."</p>
+  <ol>
+    <li><strong>Giriş (150 kelime).</strong> Amaç: parçaları birleştirmek ve her iddiayı sayıya bağlamak. Model tablosu: \(M=6\), \(h=6\), \(d=384\), \(T=256\), \(11{,}0\) milyon parametre, \(7{,}4\) milyon token.</li>
+    <li><strong>RoPE'u tek paragrafta türet.</strong> Dönme matrisi, \(R_m^\top R_n=R_{n-m}\), \(d_h=4\) örneği (Örnek 1).</li>
+    <li><strong>Sonuç 1.</strong> Perplexity \(26{,}35\), bayt başına \(2{,}09\) bit; neden bayt başına bit (sözlükten bağımsız).</li>
+    <li><strong>KV önbellek.</strong> "Çıktı bire bir aynı, işlem sayısı 121 kat az, süre 1,4 kat kısa": neden fark var (tahmin, ölçülmedi).</li>
+    <li><strong>RoPE ve mutlak konum.</strong> Üç tohumlu tablo; "bu bütçede" kaydı.</li>
+    <li><strong>Bağlamı 2 katına çıkarmak.</strong> Şekil 2; PI'nin ince ayarsız bedeli; NTK'nin bedeli.</li>
+    <li><strong>Yeniden üretilebilirlik kutusu.</strong> Ortam, tohum, karma, günlük.</li>
+    <li><strong>Sınırlar.</strong> Yukarıdaki "Emin olunmayanlar" kutusu.</li>
+  </ol>
+  <p>Şekiller: Şekil 1 (önbellek akışı), Şekil 2 (konuma göre kayıp), Şekil 3 sol (kayıp eğrileri).</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: önbellekli adımda konumu 0'dan başlatmak</span>Belirti: ilk birkaç token doğru, sonra önbellekli çıktı önbelleksizden ayrılır; hata mesajı yok. Neden: yeni token'ın konumu \(P\) (önbellek uzunluğu) olmalı; \(0\) kullanılırsa sorgu ve anahtar yanlış açıyla döner. Kodda konum <code>of = onb.uzunluk</code>'tan gelir. Sınama: önbellekli adım logit'i ile tam ileri geçiş logit'i karşılaştırılır (fark \(3{,}81\cdot10^{-6}\), eşik \(10^{-4}\)). Bu hata derste yapılmadı; testin yakalayacağı varsayımdır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: önbelleğe döndürülmemiş anahtar yazıp sonra döndürmek</span>Belirti: skorlar çift dönmüş anahtarla hesaplanır; çıktı sessizce bozulur. Neden: RoPE'ta önbellekte döndürülmüş anahtar saklanır; her adımda yeniden döndürmek açıyı \(2\times\) yapar. Çözüm: anahtarı yazıldığı adımda bir kez döndür (Örnek 2) ve aynı test.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: mutlak konum modelini eğitim uzunluğunun ötesinde çalıştırmak</span>Belirti: <code>IndexError: index out of range in self</code> (ölçüldü, kodun 10. başlığı). GPU'da aynı hata asenkron çekirdek hatası olarak görünür ve CUDA bağlamını bozar; bu yüzden gösterim CPU'daki küçük kopyada yapıldı. Çözüm: bağlam sınırını girdi uzunluğunda denetle; ya da göreli konum (RoPE) kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: PI'yi ince ayarsız "bedava uzatma" saymak</span>Belirti: uzun bağlamda perplexity kötü. Ölçüm: \(T=256\) uzunluğunda bile \(26{,}35\to52{,}67\) (\(\times2{,}0\)); \(T=512\)'de \(52{,}73\). Neden: konumlar \(1/s\) ile sıkışınca modelin görmediği ince açı farkları ortaya çıkar. Çözüm: PI'yi kısa ince ayarla kullan (PI makalesi), ince ayar yoksa NTK-aware dene (\(\times1{,}026\)).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: tek tohumla karşılaştırma</span>Belirti: "A, B'den iyi" sonucu tohuma göre değişir. Ölçüm: mutlak konum farkı tohumlara göre \(+0{,}31\) ile \(+0{,}40\) nat; RoPE perplexity \(26{,}04\) ile \(26{,}52\). Fark büyük olduğundan burada 3 tohum yetti; küçük farklarda (NTK ile ölçeksiz arası \(0{,}03\) nat gibi) tohum standart sapması (\(0{,}01\)-\(0{,}02\)) farkın büyüklüğündedir. Çözüm: en az 3 tohum, ortalama ± std.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: hız oranını işlem sayısı oranından beklemek</span>Belirti: "121 kat az işlem, o hâlde 121 kat hızlı". Ölçüm: \(1{,}4\times\) (\(B=1\)) ve \(1{,}0\times\) (\(B=16\)). Neden (olası): küçük modelde adım süresi çekirdek başlatma ile sınırlı. Çözüm: hızı her zaman o modelde, o batch'te ölç; FLOP oranıyla tahmin etme.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: en iyi kontrol noktasını doğrulama kümesinde seçip aynı kümeyi raporlamak</span>Belirti: rapordaki sayı yeni veride görülenden iyimser. Çözüm: seçim için doğrulama, rapor için ayrı test kümesi; yoksa yanlılığı tabloda yaz (bu derste yazıldı).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. RoPE'lu bir modelde sorgu konum 9'da, anahtar konum 4'tedir. İkisi birden 100 konum kaydırılırsa (109 ve 104) dikkat skoru ne olur?</p>
+    <button>Büyür, çünkü açılar büyür</button>
+    <button>Küçülür, çünkü yüksek konumda dönme etkisi azalır</button>
+    <button>Değişmez, çünkü yalnız fark \(m-n=5\) etkilidir</button>
+    <button>Tanımsız olur, çünkü 100 eğitim uzunluğunu aşar</button>
+    <p class="aciklama">Doğru: \((R_mq)^\top(R_nk)=q^\top R_{n-m}k\) (RoFormer (16)); skor yalnız farka bağlıdır. Örnek 1'de (2, 0) ve (7, 5) konum çiftleri için skor \(-2{,}012351\) iki durumda aynı çıktı. Sayısal olarak yeni konumlar eğitimde görülmediyse model yine de farklı davranabilir; ama skor formülünün kendisi kaymaya duyarsızdır. Büyüme ya da küçülme ifadesi yanlıştır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. İstem \(P=4\) token, üretim \(n=10\) token. KV önbelleksiz üretimde işlenen toplam token sayısının önbellekliye oranı yaklaşık kaçtır?</p>
+    <button>6,5</button>
+    <button>8,5</button>
+    <button>10</button>
+    <button>3,25</button>
+    <p class="aciklama">Doğru: önbelleksiz \(\sum_{t=4}^{13}t=85\); önbellekli \(P+n-1=13\); oran \(85/13=6{,}54\). 8,5 değeri \(85/10\)'dur (paydada yanlışlıkla \(n\)). 10 yalnız \(n\)'dir. 3,25 \(13/4\)'tür. Gerçek proje için oran \(121{,}0\) çıktı; ölçülen hız oranı ise \(1{,}4\) idi.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">3. \(M=12\) katman, \(h=8\) KV başı (MHA), \(d_h=64\), bf16, \(T=1024\), batch 1. KV önbellek kaç MiB tutar?</p>
+    <button>12 MiB</button>
+    <button>24 MiB</button>
+    <button>48 MiB</button>
+    <button>96 MiB</button>
+    <p class="aciklama">Doğru: \(\kappa=2\cdot12\cdot8\cdot64\cdot2=24\,576\) bayt/token; \(\times1024=25\,165\,824\) bayt \(=24\) MiB. 48 MiB fp32 olurdu. 12 MiB K ve V'den yalnız birini sayar. 96 MiB hem fp32'dir hem fazladan 2 çarpanı içerir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Bir model \(L=3{,}0\) nat/token kayıp veriyor; hedef token'ların ortalaması \(2{,}5\) bayt. Bayt başına bit kaçtır?</p>
+    <button>1,20</button>
+    <button>0,83</button>
+    <button>4,33</button>
+    <button>1,73</button>
+    <p class="aciklama">Doğru: \(3{,}0/\ln2=4{,}328\) bit/token; \(/2{,}5=1{,}731\). 1,20 \(\ln2\) bölmesi unutulmuş (\(3/2{,}5\)). 0,83 \(\ln2\) ile çarpılmış. 4,33 bayta bölünmemiş bit/token değeridir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. NTK-aware, \(s=4\), \(d_h=64\). En düşük frekanslı çiftin (\(i=31\)) frekansı ölçeksize göre kaç katıdır? En yüksek frekanslı çiftin (\(i=0\)) frekansı?</p>
+    <button>\(1/2\) ve \(1/2\)</button>
+    <button>\(1/4\) ve \(1\)</button>
+    <button>\(1/16\) ve \(1\)</button>
+    <button>\(1\) ve \(1/4\)</button>
+    <p class="aciklama">Doğru: \(\theta'_i/\theta_i=s^{-2i/(d_h-2)}\) (YaRN (19), (22) açılımı). \(i=31\): \(4^{-62/62}=1/4\) (PI ile aynı); \(i=0\): \(4^0=1\). Yüksek frekans korunur, düşük frekans tam \(s\) kat yavaşlar. Ters sıra yanlıştır; \(1/16\) üssü yanlış yorumlar.</p>
+  </div>
+  <p id="puan"></p>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Eğitim belleği.</strong> Bu projenin modelinde (\(M=6\), \(h=6\), \(d_h=64\)) batch 32, \(T=256\), bf16 KV önbellek kaç bayt tutar? Kaç MiB?
+      <details><summary>Cevap</summary>
+      <p>\(\kappa=2\cdot6\cdot6\cdot64\cdot2=9216\) bayt/token. \(9216\cdot256\cdot32=75\,497\,472\) bayt \(=72\) MiB. Aynı batch fp32 olursa \(144\) MiB.</p>
+<pre><code>kappa = 2 * 6 * 6 * 64 * 2
+toplam = kappa * 256 * 32
+print(kappa, toplam, toplam / 2**20)</code></pre>
+</details></li>
+    <li><strong>NTK tabanı.</strong> \(d_h=64\), eğitim \(T=256\), hedef \(T'=2048\) (\(s=8\)). \(b'\) kaçtır? \(i=16\) ve \(i=31\) çarpanları?
+      <details><summary>Cevap</summary>
+      <p>\(b'=10000\cdot8^{64/62}=85\,550{,}4\). \(i=16\): \(8^{-32/62}=0{,}3419\). \(i=31\): \(8^{-1}=0{,}125\). \(i=1\): \(8^{-2/62}=0{,}9351\). Ölçeksiz kaydırma bu kadar büyük bir oranda (\(8\times\)) ince ayarsız kullanılırsa bozulma bu derstekinden (\(2\times\)) çok büyük olur; bu denenmedi.</p>
+<pre><code>s, dh = 8, 64
+print(10000 * s ** (dh / (dh - 2)))
+print(s ** (-32 / 62), s ** (-2 / 62), 1 / s)</code></pre>
+</details></li>
+    <li><strong>Tokenizer'dan bağımsız karşılaştırma.</strong> A modeli \(3{,}10\) nat/token ve \(2{,}0\) bayt/token (küçük sözlük); B modeli \(2{,}80\) nat/token ve \(2{,}5\) bayt/token (büyük sözlük). Hangisi daha iyi? Neden token başına perplexity yanıltır?
+      <details><summary>Cevap</summary>
+      <p>A: \(3{,}10/\ln2/2{,}0=2{,}236\) bit/bayt. B: \(2{,}80/\ln2/2{,}5=1{,}616\) bit/bayt. B daha iyi. Perplexity A için \(e^{3{,}10}=22{,}2\), B için \(e^{2{,}80}=16{,}4\): B yine iyi görünür ama fark bayt başına bitteki farktan farklı büyüklüktedir, çünkü B her token'da daha çok bayt tahmin eder. Sözlük büyüdükçe token başına kayıp artar; ölçüt bayt başına bite çevrilmeden karşılaştırılamaz.</p>
+<pre><code>import math
+for L, c in ((3.10, 2.0), (2.80, 2.5)):
+    print(L / math.log(2) / c, math.exp(L))</code></pre>
+</details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2104.09864">Su ve ark. — RoFormer: Enhanced Transformer with Rotary Position Embedding</a> (2021). §3.4, denklem (13), (15), (16); §3.4.2 denklem (34).</li>
+    <li><a href="https://arxiv.org/abs/2306.15595">Chen ve ark. — Extending Context Window of Large Language Models via Positional Interpolation</a> (2023). §2.2-2.3, denklem (3), (4).</li>
+    <li><a href="https://arxiv.org/abs/2309.00071">Peng ve ark. — YaRN: Efficient Context Window Extension of Large Language Models</a> (2023). Ek A.2, denklem (18), (19), (22) (NTK-aware).</li>
+    <li>Radford ve ark. — Language Models are Unsupervised Multitask Learners (GPT-2 raporu, 2019). §2.2 (bayt düzeyi BPE).</li>
+    <li><a href="https://arxiv.org/abs/2002.05202">Shazeer — GLU Variants Improve Transformer</a> (2020). SwiGLU.</li>
+    <li><a href="https://arxiv.org/abs/1904.09751">Holtzman ve ark. — The Curious Case of Neural Text Degeneration</a> (2019). Top-p (nucleus) örnekleme.</li>
+    <li><a href="https://arxiv.org/abs/2203.15556">Hoffmann ve ark. — Training Compute-Optimal Large Language Models</a> (2022). \(D/N\approx20\) önerisi.</li>
+    <li>Jurafsky, Martin — Speech and Language Processing, 3. baskı taslağı, Böl. 3 (perplexity).</li>
+  </ul>
+  <p>Bu kaynaklarda <em>olmayanlar</em>: KV önbellek maliyet formülleri, bayt başına bit ölçüsünün bu projedeki hesabı, RoPE/mutlak konum karşılaştırması, hız ölçümü ve yeniden üretilebilirlik kaydı. Bunlar derste türetilip kodla sınandı.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 17, şu adımı anlamadım". Örnek 1'in beşinci adımını (\(s_1\) skoru) kâğıtta kendin yap; sonra Bölüm 4'teki işlenen token toplamını \(P=3\), \(n=5\) için hesapla (cevap \(\sum_{t=3}^{7}t=25\) ve \(3+4=7\)).</p>
+</section>
+
+<nav class="alt">
+  <a href="0016-vllm-ve-pagedattention.html">← vLLM ve PagedAttention ile sunum</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0018-sft-talimat-ince-ayari.html">Denetimli ince ayar (SFT) →</a>
+</nav>
+
+</main>
+</body>
+</html>

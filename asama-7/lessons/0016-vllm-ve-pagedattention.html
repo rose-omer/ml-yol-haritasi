@@ -1,0 +1,812 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 16 — vLLM ve PagedAttention ile sunum</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0015-llm-nicemleme-gptq-awq-gguf.html">← LLM nicemleme: GPTQ, AWQ, GGUF</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0017-proje-rope-ve-kv-onbellekli-gpt.html">Proje: RoPE ve KV önbellekli GPT →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 16 / 33</p>
+  <h1>vLLM ve PagedAttention ile sunum</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> sunum ölçütlerini (TTFT, token arası süre, verim) tanımlar ve kod çözme adımının \(t(B)=t_0+aB\) biçiminde olduğunu ölçersin; statik batch'in boşa giden slot oranını \(1-\sum o_i/(S\max o_i)\) ve sürekli batch'in neden onu kapattığını gösterirsin; bitişik KV ayırmanın üç israfını (rezerv, iç parçalanma, dış parçalanma) hesaplar, sayfalı ayırmada israfın istek başına \(B-1\) slotla sınırlı olduğunu türetirsin; PagedAttention denklem (4)'ü açar ve bitişik olmayan bloklarda sıradan dikkatle aynı sonucu verdiğini (fark \(10^{-16}\)) doğrularsın; blok tablosu, referans sayacı, yazınca kopyala, ön ek önbelleği, önleme (takas ve yeniden hesaplama) ve parçalı ön doldurmayı sıfırdan yazıp Ders 0008'in GPT'sinde bitişik üretimle token token aynı çıktı verdiğini ölçersin. vLLM bu makinede çalıştırılmaz (Windows); karşılaştırma Hugging Face <code>generate</code> ile yapılır.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0013): 40 katmanlı, gizli boyutu 5120 olan fp16 modelde (OPT-13B boyutu) bir token'ın KV önbellek baytı nedir? 2048 token'lık bir istek kaç GB tutar?</summary>
+  <p>\(\kappa = 2\cdot M\cdot H_{kv}\cdot d_k\cdot s\). Burada \(H_{kv}d_k=5120\) (her başta KV var; MHA), \(M=40\), \(s=2\) bayt. \(\kappa=2\cdot40\cdot5120\cdot2=819\,200\) bayt \(=800\) KiB. 2048 token için \(819\,200\cdot2048=1{,}678\) GB (\(1{,}56\) GiB). Makale §3 bu sayıyı "800 KB" ve "1,6 GB" diye verir. Bir kartın belleği onlarca GB'tır: yalnız KV'ye ayrılsa bile birkaç on istek sığar.</p></details>
+  <details><summary>Soru 2 (Ders 0013): batch 1 decode neden bellek bant genişliğiyle sınırlıdır? Batch'i \(B\)'ye çıkarmak adım süresini neden hemen \(B\) katına çıkarmaz?</summary>
+  <p>Her adımda ağırlıkların tamamı bellekten bir kez okunur; aritmetik yoğunluk yaklaşık 1 FLOP/bayttır. Batch'teki \(B\) istek aynı ağırlık okumasını paylaşır: ağırlık baytı \(B\)'den bağımsızdır, yalnız KV okuması ve hesap \(B\) ile büyür. Adım süresi \(t_0+aB\) olur, \(t_0\) ağırlık okumasının payıdır. Verimin (token/s) neredeyse \(B\) ile doğrusal artmasının nedeni budur. Bu ders bunu ölçer.</p></details>
+  <details><summary>Soru 3 (Ders 0014): softmax'ı bloklara bölerek hesaplarken paydayı neden bütün bloklar üzerinden almak gerekir? Her blok kendi içinde normalleşirse ne olur?</summary>
+  <p>\(a_{ij}=e^{s_{ij}}/\sum_{t}e^{s_{it}}\). Payda bütün anahtarları toplar. Blok başına ayrı softmax, her bloğa toplam 1 ağırlık verir: büyük skorlu bloğun payı küçülür, küçük skorlu bloğun payı şişer. Çevrimiçi softmax (Ders 0014) çalışan en büyük değer ve toplamla paydayı doğru taşır. PagedAttention denklem (4)'te payda açıkça tüm \(\lceil i/B\rceil\) blok üzerinden toplanır. Bu derste yanlış payda ölçülür: fark 1,405.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Eğitilmiş modeli kullanıma sunmak ayrı bir mühendislik işidir. Ders 0013'te tek isteğin KV önbelleğini gördün. Sunucuda yüzlerce istek aynı anda gelir. Hepsinin KV'si GPU belleğinde durur; bellek biter, verim düşer. vLLM makalesi (Kwon ve ark., 2309.06180) bu darboğazı bellek yönetimiyle çözer ve aynı gecikmede 2-4 kat verim bildirir (özet).</p>
+  <ul>
+    <li><strong>Üç ölçüt.</strong> TTFT (time to first token): isteğin gelişinden ilk token'a kadar süre; kullanıcı beklemeyi hisseder. Token arası süre (ITL): iki ardışık token arası; akışın akıcılığı. Verim: saniyede üretilen toplam token; maliyeti belirler. Üçü birbirini çeker: batch büyütmek verimi artırır, ITL'yi uzatır.</li>
+    <li><strong>KV önbellek bellekle sınırlı.</strong> OPT-13B'de bir token 800 KiB tutar (Soru 1). Sunucunun verimi, aynı anda kaç isteğin KV'sinin sığdığına bağlıdır (makale §3).</li>
+    <li><strong>Bitişik ayırma israf eder.</strong> Çıktı uzunluğu önceden bilinmez; eski sistemler her isteğe en uzun uzunluk kadar bitişik yer ayırır. Makale Şekil 2: eski sistemlerde KV belleğinin gerçek token durumuna giden payı %20,4'e kadar düşer; vLLM'de %96,3. Bu derste aynı ölçüm sıfırdan yazılmış benzetimde yapılır.</li>
+    <li><strong>İşletim sistemi fikri.</strong> Sanal bellek de aynı sorunu çözer: süreç bitişik adres görür, fiziksel sayfalar dağınıktır. PagedAttention KV önbelleği sabit boyutlu bloklara böler ve bir blok tablosuyla eşler.</li>
+    <li><strong>Kapsam sınırı.</strong> Genel dinamik batch ve sunucu araçları (Triton gibi) Aşama 8, Ders 0020-0021'dedir. Bu ders yalnız LLM'e özgü kısmı, yani KV bellek yönetimini ve LLM zamanlamasını işler.</li>
+  </ul>
+  <div class="kutu uyari"><span class="etiket">Ortam notu</span>vLLM Windows'ta resmî olarak desteklenmez; bu makinede kurulu değildir (kod çıktısında doğrulandı). Bu derste: (1) blok ayırıcı, blok tablosu, yazınca kopyala, ön ek önbelleği, önleme ve PagedAttention sıfırdan yazılır; Ders 0008'in GPT'si üzerinde gerçek çıktı doğrulanır. (2) vLLM kullanımı yalnız gösterilir; <strong>bu makinede çalıştırılmadı</strong>. (3) Ölçüm, Hugging Face <code>generate</code> ile eşzamanlı batch üzerinden yapılır. vLLM'in kendi sayılarını ölçmedik; makale sayıları makaleden alıntıdır ve öyle işaretlenir.</div>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Kütüphanede kitap rafı düşün. Eski sistem her okura "en kalın kitabın sığacağı" bitişik bir raf ayırır. Okur ince kitap okusa da raf boş kalır; ayrıca ardışık boş raflar parçalanır ve yeni okura bitişik yer bulunmaz. PagedAttention küçük, eşit çekmeceler kullanır. Okur kitabını çekmece çekmece büyütür; çekmeceler odanın her yerinde olabilir. Okurun elinde yalnız bir liste vardır: "1. bölüm: çekmece 7, 2. bölüm: çekmece 1, ...". Bu liste blok tablosudur.</p>
+  <figure>
+<svg viewBox="0 0 720 300" role="img" aria-label="Blok tablosu: mantıksal KV blokları fiziksel havuzdaki bitişik olmayan bloklara eşlenir">
+<text x="20" y="22">İstek A: mantıksal KV blokları (B = 4)</text>
+<rect class="zemin1" x="30" y="34" width="92" height="40"/><text x="76" y="52" text-anchor="middle" class="kucuk">blok 0</text><text x="76" y="67" text-anchor="middle" class="kucuk">4 / 4 dolu</text>
+<rect class="zemin1" x="122" y="34" width="92" height="40"/><text x="168" y="52" text-anchor="middle" class="kucuk">blok 1</text><text x="168" y="67" text-anchor="middle" class="kucuk">4 / 4 dolu</text>
+<rect class="zemin2" x="214" y="34" width="92" height="40"/><text x="260" y="52" text-anchor="middle" class="kucuk">blok 2</text><text x="260" y="67" text-anchor="middle" class="kucuk">1 / 4 dolu</text>
+<text x="20" y="108">Blok tablosu (istek başına)</text>
+<rect class="kutu" x="30" y="118" width="110" height="26"/><text x="85" y="136" text-anchor="middle" class="kucuk">0 → fiziksel 3</text>
+<rect class="kutu" x="30" y="144" width="110" height="26"/><text x="85" y="162" text-anchor="middle" class="kucuk">1 → fiziksel 6</text>
+<rect class="kutu" x="30" y="170" width="110" height="26"/><text x="85" y="188" text-anchor="middle" class="kucuk">2 → fiziksel 1</text>
+<text x="400" y="108">Fiziksel KV havuzu (8 blok, serbest liste karışık)</text>
+<rect class="ince" x="400" y="118" width="60" height="50"/><text x="430" y="148" text-anchor="middle" class="kucuk">0 boş</text>
+<rect class="zemin2" x="460" y="118" width="60" height="50"/><text x="490" y="148" text-anchor="middle" class="kucuk">1 (A,2)</text>
+<rect class="ince" x="520" y="118" width="60" height="50"/><text x="550" y="148" text-anchor="middle" class="kucuk">2 boş</text>
+<rect class="zemin1" x="580" y="118" width="60" height="50"/><text x="610" y="148" text-anchor="middle" class="kucuk">3 (A,0)</text>
+<rect class="ince" x="400" y="178" width="60" height="50"/><text x="430" y="208" text-anchor="middle" class="kucuk">4 boş</text>
+<rect class="zemin3" x="460" y="178" width="60" height="50"/><text x="490" y="208" text-anchor="middle" class="kucuk">5 (B,0)</text>
+<rect class="zemin1" x="520" y="178" width="60" height="50"/><text x="550" y="208" text-anchor="middle" class="kucuk">6 (A,1)</text>
+<rect class="zemin3" x="580" y="178" width="60" height="50"/><text x="610" y="208" text-anchor="middle" class="kucuk">7 (B,1)</text>
+<path class="ince" d="M140,131 L580,143"/><path class="ince" d="M140,157 L545,178"/><path class="ince" d="M140,183 L470,160"/>
+<text class="kucuk soluk" x="20" y="262">Yeni token'ın KV'si blok 2'nin boş slotuna yazılır. Blok 2 dolunca havuzdan herhangi bir boş blok alınır.</text>
+<text class="kucuk soluk" x="20" y="280">İsraf en çok son blokta olur: istek başına en çok B - 1 slot (Bölüm 4).</text>
+</svg>
+  <figcaption>Şekil 1. Blok tablosu (2309.06180 Şekil 6 ve 7 gibi; blok numaraları bu dersin kodundan: serbest liste karıştırılır, bloklar bitişik değildir). A isteği 9 token; B isteği (6 token) yeşil. Mavi: tam bloklar; turuncu: kısmen dolu son blok.</figcaption>
+  </figure>
+  <p>İki istek aynı istemle başlıyorsa (paralel örnekleme, ışın arama, ortak sistem istemi) tablolar aynı fiziksel blokları gösterebilir. Referans sayacı kaç tablonun bir bloğu gösterdiğini tutar. Bir istek ortak ve yarım dolu bloğa yazmak isterse önce bloğu kopyalar; buna yazınca kopyala (copy-on-write) denir.</p>
+  <figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="Yazınca kopyala: iki örnek aynı bloğu paylaşır; ilk yazan örnek bloğu kopyalar, referans sayacı 2'den 1'e düşer">
+<text x="20" y="22">1) Çatallama: iki örnek, 7 token'lık istem (B = 4)</text>
+<rect class="kutu" x="30" y="34" width="130" height="30"/><text x="95" y="54" text-anchor="middle" class="kucuk">örnek 1: [3, 6]</text>
+<rect class="kutu" x="30" y="68" width="130" height="30"/><text x="95" y="88" text-anchor="middle" class="kucuk">örnek 2: [3, 6]</text>
+<rect class="zemin1" x="300" y="34" width="110" height="64"/><text x="355" y="58" text-anchor="middle" class="kucuk">fiziksel 3</text><text x="355" y="74" text-anchor="middle" class="kucuk">4 / 4, sayaç 2</text>
+<rect class="zemin2" x="430" y="34" width="110" height="64"/><text x="485" y="58" text-anchor="middle" class="kucuk">fiziksel 6</text><text x="485" y="74" text-anchor="middle" class="kucuk">3 / 4, sayaç 2</text>
+<path class="ince" d="M160,49 L300,56"/><path class="ince" d="M160,83 L300,76"/>
+<text x="20" y="140">2) Örnek 1 sekizinci token'ı yazıyor: blok 6 ortak ve yarım dolu → önce kopyala</text>
+<rect class="kutu" x="30" y="152" width="130" height="30"/><text x="95" y="172" text-anchor="middle" class="kucuk">örnek 1: [3, 1]</text>
+<rect class="kutu" x="30" y="186" width="130" height="30"/><text x="95" y="206" text-anchor="middle" class="kucuk">örnek 2: [3, 6]</text>
+<rect class="zemin1" x="300" y="152" width="110" height="64"/><text x="355" y="176" text-anchor="middle" class="kucuk">fiziksel 3</text><text x="355" y="192" text-anchor="middle" class="kucuk">sayaç 2</text>
+<rect class="zemin2" x="430" y="152" width="110" height="64"/><text x="485" y="176" text-anchor="middle" class="kucuk">fiziksel 6</text><text x="485" y="192" text-anchor="middle" class="kucuk">sayaç 2 → 1</text>
+<rect class="zemin3" x="560" y="152" width="110" height="64"/><text x="615" y="176" text-anchor="middle" class="kucuk">fiziksel 1 (kopya)</text><text x="615" y="192" text-anchor="middle" class="kucuk">sayaç 1</text>
+<path class="ince" d="M160,167 L300,176"/><path class="ince" d="M160,167 L560,190"/><path class="ince" d="M160,201 L430,196"/>
+<path class="cizgi" d="M540,184 L554,184"/><path class="cizgi" d="M548,180 L555,184 L548,188"/>
+<text class="kucuk soluk" x="20" y="250">Örnek 2 yazınca blok 6'nın sayacı 1'dir: kopya gerekmez, doğrudan yazar. Veri kopyası bir blok kadardır.</text>
+</svg>
+  <figcaption>Şekil 2. Yazınca kopyala (2309.06180 Şekil 8). Kod çıktısındaki gerçek blok numaraları: kopya (kaynak 6, hedef 1). Prompt'un tam blokları ortak kalır; yalnız yarım dolu son blok kopyalanır.</figcaption>
+  </figure>
+  <figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="Statik batch ile sürekli batch: 4 slot, çıktı uzunlukları 10, 40, 25, 100; statik batch'te biten istekler boşta bekler">
+<text x="20" y="20">Statik batch (S = 4): grup bitene kadar slotlar boş</text>
+<rect class="zemin1" x="30" y="30" width="30" height="16"/><rect class="zemin1" x="30" y="48" width="120" height="16"/><rect class="zemin1" x="30" y="66" width="75" height="16"/><rect class="zemin1" x="30" y="84" width="300" height="16"/>
+<rect class="ince" x="60" y="30" width="270" height="16"/><rect class="ince" x="150" y="48" width="180" height="16"/><rect class="ince" x="105" y="66" width="225" height="16"/>
+<text class="kucuk" x="340" y="42">10 token, sonra boşta</text><text class="kucuk" x="340" y="60">40</text><text class="kucuk" x="340" y="78">25</text><text class="kucuk" x="340" y="96">100: grubu belirler</text>
+<text class="kucuk soluk" x="30" y="116">400 slot-adımın 175'i dolu: doluluk 0,4375 (boşa giden 0,5625)</text>
+<text x="20" y="146">Sürekli batch (4 slot): biten istek yerini hemen bekleyene verir (ilk 4 slot)</text>
+<rect class="zemin3" x="30" y="158" width="30" height="16"/><rect class="zemin2" x="60" y="158" width="90" height="16"/><rect class="zemin2" x="150" y="158" width="60" height="16"/>
+<rect class="zemin3" x="30" y="176" width="120" height="16"/>
+<rect class="zemin3" x="30" y="194" width="75" height="16"/><rect class="zemin2" x="105" y="194" width="15" height="16"/><rect class="zemin2" x="120" y="194" width="180" height="16"/>
+<rect class="zemin3" x="30" y="212" width="300" height="16"/>
+<text class="kucuk" x="215" y="170">10, 30, 20</text><text class="kucuk" x="155" y="188">40</text><text class="kucuk" x="305" y="206">25, 5, 60</text><text class="kucuk" x="335" y="224">100</text>
+<text class="kucuk soluk" x="400" y="170">Yeşil: ilk dört istem. Turuncu: kuyruktan girenler (30, 5, 60, 20).</text>
+<text class="kucuk soluk" x="400" y="188">Toplam 100 adım; 400 slot-adımın 290'ı dolu (0,725).</text>
+</svg>
+  <figcaption>Şekil 3. Statik ve sürekli batch (2309.06180 §2.3: iterasyon düzeyinde zamanlama, Orca). Üstte yalnız ilk grup (10, 40, 25, 100); ince çerçeveli kutular boşa giden slot-adımlardır. Altta aynı 8 istek sürekli batch'te: her slotun satırı soldan sağa biten isteklerin sırasıdır. Sayılar Elle örnek 4'te (statik 160 adım, sürekli 100 adım).</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Kaynak: Kwon ve ark., <em>Efficient Memory Management for Large Language Model Serving with PagedAttention</em> (2309.06180): §2.2-2.3 (üretim ve batch), §3 ve §3.1 (bellek sorunları, Şekil 2-3), §4.1 denk. (3), (4) (PagedAttention), §4.2-4.4 (KV yöneticisi, paylaşım, yazınca kopyala, ışın arama, ortak ön ek), §4.5 (zamanlama ve önleme), §6.3-6.4, §7.2-7.3 (ölçümler), Tablo 1. Makalede <em>olmayanlar</em>: \(t(B)=t_0+aB\) maliyet modeli, blok boyutu için kapalı biçimli israf ifadesi, parçalı ön doldurma (sonraki çalışma; vLLM'in sonraki sürümlerinde var) ve otomatik ön ek önbelleği (makale §4.4 yalnız önceden tanımlı ortak ön ekleri anlatır). Bunlar derste kodla sınanarak verilir.</p>
+  <p><strong>Gösterim.</strong> \(B\): blok boyutu (token); \(L_i\): isteğin o anki uzunluğu (istem + üretilen); \(p_i, o_i\): istem ve çıktı uzunluğu; \(\kappa\): bir token'ın KV baytı; \(N\): havuzdaki slot sayısı; \(S\): statik batch boyutu. Bu dizide \(M\) katman sayısıdır; makaledeki blok boyutu \(B\) ve batch boyutu için de \(B\) kullanılır: bağlamdan ayırt edilir (batch için bu derste çoğunlukla "eşzamanlı istek sayısı" \(n\) yazılır).</p>
+
+  <h3>Bölüm 1. Sunum ölçütleri ve adım süresi modeli</h3>
+  <ol class="adim">
+    <li><strong>Tanımlar.</strong> İstek \(i\), \(a_i\) anında gelir, ilk token \(f_i\) anında çıkar, \(o_i\). token \(c_i\) anında çıkar. \(\mathrm{TTFT}_i=f_i-a_i\). Token başına süre \(\mathrm{TPOT}_i=(c_i-f_i)/(o_i-1)\); iki ardışık token arası süre ITL. Verim \(=\sum_i o_i/(\max_i c_i-\min_i a_i)\) (token/s).</li>
+    <li><strong>Kod çözme adımı.</strong> Bir adımda \(n\) isteğin her biri 1 token üretir. Ağırlık okuması \(n\)'den bağımsızdır (Soru 2); KV okuması ve hesap \(n\)'le büyür: \(t(n)=t_0+a\,n\). \(t_0\) ve \(a\) ölçülür (kod çıktısının 14. başlığında doğrusal uyum).</li>
+    <li><strong>Verim.</strong> \(n\) eşzamanlı istekle verim \(V(n)=n/t(n)=\dfrac{n}{t_0+an}\). \(n\to\infty\) için \(V\to1/a\): ağırlık okuması gizlenir, KV okuması ve hesap kalır.</li>
+    <li><strong>Yarı doygunluk.</strong> \(V(n)=\tfrac12\cdot\tfrac1a\) denkleminden \(n_{1/2}=t_0/a\). \(n\ll n_{1/2}\) iken \(V\approx n/t_0\): verim batch ile doğrusal artar. Batch'i büyütmenin kazancı \(n_{1/2}\)'ye kadar sürer.</li>
+    <li><strong>Bellek bu aralığı keser.</strong> KV havuzu \(C\) bayt ise, istek başına ayrılan uzunluk \(R\) için eşzamanlı istek sayısı \(n\le\lfloor C/(\kappa R)\rfloor\). \(R\) küçüldükçe \(n\) büyür, verim artar. vLLM'in kazancı budur: \(R\)'yi gerçek uzunluğa yaklaştırmak, adım süresini değiştirmeden \(n\)'yi büyütmek.</li>
+  </ol>
+
+  <h3>Bölüm 2. Statik batch ve sürekli batch</h3>
+  <ol class="adim">
+    <li><strong>Statik batch.</strong> \(S\) istek birlikte başlar; çıktı uzunlukları \(o_1,\dots,o_S\). Grup en uzun istek bitene kadar çalışır: \(\max_i o_i\) adım. Ayrılan slot-adım \(S\max_i o_i\); kullanılan \(\sum_i o_i\).</li>
+    <li><strong>Boşa giden oran.</strong> \(w=1-\dfrac{\sum_i o_i}{S\max_i o_i}\). Elle: \(o=(10,40,25,100)\), \(S=4\): \(w=1-175/400=0{,}5625\). Çıktı uzunlukları farklıysa \(w\) büyür; \(S\) büyüdükçe \(\max\) de büyür (beklenen en büyük değer artar).</li>
+    <li><strong>Sürekli batch.</strong> Her adımdan sonra biten istek çıkar, bekleyen istek girer (iterasyon düzeyinde zamanlama, §2.3). Yer boşa gitmez; toplam adım sayısı \(\ge\lceil\sum_i o_i/S\rceil\) (alt sınır; bekleyen istek yeterince varsa ona yakın). Ön doldurma bu adımlara karışır.</li>
+    <li><strong>TTFT.</strong> Statik batch'te yeni istek, çalışan grubun bitmesini bekler: \(\mathrm{TTFT}\approx\) grubun kalan süresi. Sürekli batch'te en çok bir adım ve kendi ön doldurması.</li>
+  </ol>
+
+  <h3>Bölüm 3. Bitişik ayırmanın üç israfı (§3.1, Şekil 2-3)</h3>
+  <p>Eski sistem isteğe \(R_i\) slot ayırır (en uzun uzunluk ya da tahmin). \(t\) anında istek \(L_i(t)=p_i+g_i(t)\) slot kullanır; \(g_i\) üretilen token. Sonunda \(p_i+o_i\) slot kullanacaktır.</p>
+  <ol class="adim">
+    <li><strong>Rezerv.</strong> \((p_i+o_i)-L_i(t)\): ileride kullanılacak ama şimdi boş. Eninde sonunda dolar; o zamana dek başkasına verilemez.</li>
+    <li><strong>İç parçalanma.</strong> \(R_i-(p_i+o_i)\): hiç kullanılmayacak (aşırı ayırma). İstek bitince anlaşılır.</li>
+    <li><strong>Dış parçalanma.</strong> Boş slotların toplamı yeterli ama bitişik bir boşluk yok (ayırıcı, ör. buddy allocator). Yeni isteğe verilemez.</li>
+    <li><strong>Verim.</strong> \(\eta=\sum_iL_i/\sum_iR_i\) (iç ve dış parçalanma ayrıca havuz payı olarak ölçülür). Elle örnek 3: Max rezerv 512 için \(259/1536=0{,}169\); Pow2 \(0{,}395\); Oracle (çıktı uzunluğunu bilen) \(0{,}526\); sayfalı \(0{,}899\). Oracle bile \(0{,}526\): rezerv sorunu çıktı uzunluğunu bilmekle çözülmez, çünkü ayrılan yer bitişik ve uzun süre boş durur.</li>
+  </ol>
+
+  <h3>Bölüm 4. Sayfalı ayırma: israfın sınırı</h3>
+  <ol class="adim">
+    <li><strong>Blok sayısı.</strong> \(L\) token'lık dizi \(\lceil L/B\rceil\) blok tutar. Yeni blok yalnız son blok dolunca alınır: \(L\equiv0\pmod B\).</li>
+    <li><strong>İsraf sınırı.</strong> Ayrılan slot \(B\lceil L/B\rceil\); israf \(w=B\lceil L/B\rceil-L\in\{0,\dots,B-1\}\). Her isteğin israfı son blokla sınırlıdır (§4.3).</li>
+    <li><strong>Beklenen israf.</strong> \(L\bmod B\) düzgün dağılıyorsa \(E[w]=(B-1)/2\). Havuzdaki israf oranı \(\dfrac{(B-1)/2}{\bar L+(B-1)/2}\). Kodda 300 istek, \(\bar L=382{,}1\), \(B=16\): \(7{,}5/389{,}6=0{,}01925\); ölçülen \(0{,}0190\) (çıktı 12). \(B=256\): kuram \(0{,}2502\), ölçülen \(0{,}2462\).</li>
+    <li><strong>Dış parçalanma yok.</strong> Bütün bloklar aynı boyda. Boş her blok her isteğin sıradaki ihtiyacına uyar; bitişiklik aranmaz. Kodda sayfalı şemada dış parçalanma payı \(0\).</li>
+    <li><strong>Blok tablosunun bedeli.</strong> Blok başına bir tam sayı (4 bayt). Qwen2.5-0.5B'de blok \(16\cdot12\,288=196\,608\) bayt; tablo payı \(4/196\,608\approx2\cdot10^{-5}\). İhmal edilir.</li>
+    <li><strong>\(B\) seçimi.</strong> \(B\) küçükse çekirdek her adımda çok küçük parça okur, GPU paralelliğini kullanamaz; \(B\) büyükse israf ve paylaşım kaybı artar (§7.2). Makale varsayılanı \(B=16\); vLLM de 16 kullanır.</li>
+  </ol>
+
+  <h3>Bölüm 5. PagedAttention: denklem (4)</h3>
+  <p>Başlangıç, denklem (3): \(a_{ij}=\dfrac{\exp(q_i^\top k_j/\sqrt d)}{\sum_{t=1}^{i}\exp(q_i^\top k_t/\sqrt d)}\), \(o_i=\sum_{j=1}^{i}a_{ij}v_j\).</p>
+  <ol class="adim">
+    <li><strong>Blok tanımı.</strong> \(K_b=(k_{(b-1)B+1},\dots,k_{bB})\), \(V_b\) benzer. \(i\). sorgu \(\lceil i/B\rceil\) bloğa bakar; son blok kısmen dolu olabilir.</li>
+    <li><strong>Paydayı bloklara ayır.</strong> \(Z_i=\sum_{t=1}^{i}e^{s_{it}}=\sum_{b=1}^{\lceil i/B\rceil}\mathbf 1^\top e^{q_i^\top K_b/\sqrt d}\), \(s_{it}=q_i^\top k_t/\sqrt d\).</li>
+    <li><strong>Blok ağırlığı.</strong> \(A_{ib}=\dfrac{\exp(q_i^\top K_b/\sqrt d)}{Z_i}\in\mathbb R^{1\times B}\) (satır vektörü; makalede \(A_{ij}\)).</li>
+    <li><strong>Çıkış.</strong> \(o_i=\sum_{b=1}^{\lceil i/B\rceil}V_bA_{ib}^\top\). Bu, (3)'ün toplamını bloklara gruplamaktır; değer değişmez.</li>
+    <li><strong>Çekirdek.</strong> Çekirdek, blok tablosundan her mantıksal bloğun fiziksel adresini okur (\(K_b\) bitişik olmak zorunda değil), skorları hesaplar, \(Z_i\)'yi ortak toplar. Tek geçişte yapmak için Ders 0014'ün çevrimiçi softmax'ı kullanılır: çalışan \(m\) ve \(\ell\) ile blok blok ilerlenir; sonuç aynıdır.</li>
+    <li><strong>Hata tuzağı.</strong> Her blok kendi içinde softmax alırsa \(o_i=\sum_bV_b\,\mathrm{softmax}(\cdot)_b^\top\) olur: ağırlıklar toplamı \(\lceil i/B\rceil\) çıkar. Elle örnek 5'te \(2{,}5752\) yerine \(4{,}7311\).</li>
+    <li><strong>Okunan bayt.</strong> Sıradan dikkatle aynıdır: her token'ın \(K,V\) satırı bir kez okunur. PagedAttention ek bayt okumaz; yalnız blok tablosu (ihmal edilebilir) ve adres hesabı ekler. Kazanç dikkatte değil, bellek yönetimindedir.</li>
+  </ol>
+
+  <h3>Bölüm 6. Paylaşım: referans sayacı ve yazınca kopyala</h3>
+  <ol class="adim">
+    <li><strong>Çatallama.</strong> \(n\) örnek aynı \(p\) token'lık istemden başlar. İstemin KV'si bir kez hesaplanır; \(n\) tablo aynı fiziksel blokları gösterir; her bloğun sayacı \(n\) olur (§4.4).</li>
+    <li><strong>Yazma kuralı.</strong> Örnek bloğa yazacaksa: sayaç 1 ise doğrudan yaz. Sayaç \(>1\) ise yeni blok al, içeriği kopyala, eski bloğun sayacını 1 azalt, tabloyu güncelle, yeni bloğa yaz. Tam dolu blok hiç yazılmaz (yeni token yeni bloğa gider); kopya yalnız <em>yarım dolu</em> son istem bloğunda olur.</li>
+    <li><strong>Blok sayısı.</strong> Paylaşılan tam blok \(s=\lfloor p/B\rfloor\). Paylaşımsız toplam \(n\lceil(p+o)/B\rceil\). Paylaşımlı \(s+n\left(\lceil(p+o)/B\rceil-s\right)\): ortak \(s\) blok bir kez, geri kalanı her örnek için ayrı (kopyalanan yarım blok dahil).</li>
+    <li><strong>Tasarruf.</strong> \(\dfrac{(n-1)\,s}{n\lceil(p+o)/B\rceil}\). Elle: \(p=21\), \(o=20\), \(n=3\), \(B=16\): \(s=1\); ayrı \(3\cdot3=9\); paylaşımlı \(1+3\cdot2=7\); tasarruf \(2/9=\%22{,}2\). \(p=2000\), \(n=8\): \(s=125\); \(1032\to157\); \(\%84{,}8\).</li>
+    <li><strong>Işın arama.</strong> Adayların önekleri büyük ölçüde ortaktır; yalnız yeni tokenların bulunduğu son blok ayrılır. Eski sistemler her adımda KV'yi adaylar arasında kopyalar (§4.4). Makale §6.3: paralel örneklemede \(\%6{,}1\)-\(9{,}8\), ışın aramada \(\%37{,}6\)-\(55{,}2\) bellek tasarrufu (Alpaca); bu sayılar makaleden alıntıdır, bu derste ölçülmedi.</li>
+  </ol>
+
+  <h3>Bölüm 7. Ön ek önbelleği</h3>
+  <ol class="adim">
+    <li><strong>Fikir.</strong> Birçok istek aynı sistem istemiyle başlar. Bu ön ekin KV'si bir kez hesaplanır, bloklar saklanır, sonraki istekler tablolarını bu bloklara bağlar. Makale §4.4 "shared prefix": sağlayıcı önceden tanımlı ön ekler için blok ayırır, son blok yazınca kopyala olarak işaretlenir.</li>
+    <li><strong>Otomatik eşleme (bu derste yazılan).</strong> Tam bloğun anahtarı: \(h_j=H(h_{j-1},\,\text{blok } j\text{'nin token'ları})\), \(h_0=0\). Zincir sayesinde anahtar yalnız bloğun içeriğine değil, önündeki bütün içeriğe bağlıdır; \(K,V\) konuma ve öncekilere bağlı olduğundan bu gereklidir (aynı 16 token farklı konumda farklı KV üretir).</li>
+    <li><strong>Eşleme kuralı.</strong> İstemin bloklarını \(j=1,2,\dots\) sırayla ara; ilk kaçırmada dur. En az bir token hesaplanmalıdır (son token'ın logit'i gerekir): yalnız \((j)B\le L-1\) olan bloklar eşlenir.</li>
+    <li><strong>Kazanç.</strong> \(n\) istek, \(s\) token ortak ön ek: ilk istek hepsini hesaplar; sonrakiler \(B\lfloor s/B\rfloor\) token'ı atlar. Toplam tasarruf \((n-1)\,B\lfloor s/B\rfloor\). Kodda: \(s=48\), \(B=16\), \(n=4\): \(3\cdot48=144\); \(238\to94\) token.</li>
+    <li><strong>Serbest bloklar.</strong> İstek bitince blokları serbest listeye döner ama özetleri kalır; sonraki istek bloğu listeden "diriltir". Blok başka iş için alınınca özeti silinir. Bu bir önbellektir: yer gerektiğinde en eskisi kullanılır.</li>
+  </ol>
+
+  <h3>Bölüm 8. Önleme: takas ve yeniden hesaplama</h3>
+  <ol class="adim">
+    <li><strong>Sorun.</strong> Üretim sürerken blok biter. Yer açmak için bir ya da birkaç dizinin blokları çıkarılır (§4.5). İki soru: hangisi, ve geri nasıl gelir?</li>
+    <li><strong>Ya hep ya hiç.</strong> Bir dizinin tüm blokları birlikte erişilir; bu yüzden ya hepsi çıkarılır ya hiçbiri. Aynı isteğin dizileri (ışın adayları) grup olarak çıkarılır (gang scheduling).</li>
+    <li><strong>Takas.</strong> Bloklar CPU belleğine kopyalanır ve dönüşte yeni fiziksel bloklara yazılır. Bayt: \(n_{blok}\cdot B\cdot\kappa\) (her yön). CPU alanı GPU'daki KV havuzunu aşmaz, çünkü takas edilen blok sayısı toplam fiziksel blok sayısıyla sınırlıdır.</li>
+    <li><strong>Yeniden hesaplama.</strong> Bloklar atılır. Dönüşte üretilmiş token'lar istemin devamı sayılır ve KV'nin tamamı tek bir ön doldurma geçişinde hesaplanır. Üretilmiş token'lar bilindiği için bu geçiş tek adımdır (§4.5).</li>
+    <li><strong>Karar.</strong> Takas süresi \(\approx 2\,n_{blok}\kappa B/\mathrm{BW}_{PCIe}+n_{kopya}\,t_{ba\text{ş}}\); yeniden hesaplama süresi \(\approx t_{\text{ön doldurma}}(L)\). Küçük blokta çok sayıda küçük kopya takası yavaşlatır; yeniden hesaplamanın maliyeti blok boyutundan bağımsızdır (§7.3). çıktı 14'te ölçülür.</li>
+    <li><strong>Doğruluk.</strong> Her iki yol da aynı KV'yi üretir; devam token token aynı olmalıdır. Kodda: 30 token, 10. token'da önleme; üç yolun üçü de bitişik üretimle aynı.</li>
+  </ol>
+
+  <h3>Bölüm 9. Parçalı ön doldurma (chunked prefill)</h3>
+  <ol class="adim">
+    <li><strong>Sorun.</strong> Uzun bir istem ön doldurulurken adım süresi \(t_0+a\,n_{dec}+c_p\,p\) olur (\(c_p\): token başına ön doldurma süresi). O adımda kod çözen bütün istekler beklemek zorundadır: ITL \(c_pp\) kadar sıçrar.</li>
+    <li><strong>Çözüm.</strong> Adım başına token bütçesi \(T\). Kod çözme istekleri önce \(n_{dec}\) token yer. Kalan \(T-n_{dec}\) token ön doldurmaya gider. İstem parçalara bölünür; her parça önceki parçaların KV'sini (blok tablosundan) okur.</li>
+    <li><strong>Sınır.</strong> En kötü adım süresi \(t_0+a\,n_{dec}+c_p(T-n_{dec})\); parçasız \(t_0+a\,n_{dec}+c_p\,p_{\max}\). \(T\) küçüldükçe ITL düzelir.</li>
+    <li><strong>Bedel.</strong> İstemin TTFT'si \(\lceil p/(T-n_{dec})\rceil\) adım sürer; \(T\) çok küçükse uzun istemin ilk token'ı gecikir. Dengeyi \(T\) kurar (çıktı 15 benzetimi).</li>
+    <li><strong>Doğruluk.</strong> Parçalı geçiş, tek geçişle aynı \(K,V\)'yi ve aynı son logit'i verir (kodda fark \(1{,}43\cdot10^{-6}\)).</li>
+  </ol>
+
+  <h3>Bölüm 10. vLLM'de kullanım (bu makinede çalıştırılmadı)</h3>
+  <ol class="adim">
+    <li><strong>Havuz boyutu.</strong> \(N_{blok}=\lfloor(\text{KV'ye kalan bayt})/(B\kappa)\rfloor\). KV'ye kalan bayt: kartın belleği \(\times\) <code>gpu_memory_utilization</code> eksi ağırlık ve etkinleştirme belleği. Makale Tablo 1 (13B, A100 40 GB): parametre 26 GB, KV için 12 GB. \(12\cdot2^{30}/819\,200=15\,729\) slot (Tablo 1: 15,7K).</li>
+    <li><strong><code>max_model_len</code>.</strong> Tek isteğin en uzun uzunluğu (istem + çıktı). Havuzun tek bir isteği taşıyabilmesi için en az \(\lceil\mathtt{max\_model\_len}/B\rceil\) blok gerekir. İstem bu sınırı aşarsa istek işlenemez; sınırı yükseltmek, tek isteğin havuzdan alabileceği payı büyütür.</li>
+    <li><strong><code>LLM</code> sınıfı.</strong> Çevrimdışı toplu çıkarım: <code>llm.generate(istemler, SamplingParams(...))</code>. Sürekli batch ve sayfalı KV içeride çalışır.</li>
+    <li><strong>OpenAI uyumlu sunucu.</strong> <code>vllm serve MODEL --port N</code>. Bu makinede 8000, 1984, 8554, 8555 portları canlı kuruluma aittir; kendi sunucun için 8100 ve üstünü seç (örnekte 8100). vLLM Linux ister (Windows'ta WSL2 ya da Docker); kodda gösterilen komutlar çalıştırılmadı.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: blok tablosu, \(B=4\), 7 token'lık istem (makale Şekil 6 gibi)</h3>
+  <ol class="adim">
+    <li>İstem 7 token: \(\lceil7/4\rceil=2\) blok. Havuzun serbest listesi karışık: \([3,6,1,5,7,0,4,2]\). İlk iki blok alınır: tablo \([3,6]\); blok 6'da 3 slot dolu, 1 boş.</li>
+    <li>Birinci kod çözme adımı: yeni token'ın KV'si blok 6'nın boş slotuna yazılır. Dolu token sayısı 8; tablo hâlâ \([3,6]\).</li>
+    <li>İkinci adım: son blok dolu. Yeni blok gerekir; listeden sıradaki 1 alınır. Tablo \([3,6,1]\); dolu 9 token; blok sayısı 3.</li>
+    <li>İkinci istem 6 token: blokları 5 ve 7 (tablo \([5,7]\)). Fiziksel kimlikler hem sıralı değil hem iki istek arasında iç içe: A \([3,6,1]\), B \([5,7]\). Serbest blok: \(8-5=3\) (0, 2, 4).</li>
+  </ol>
+
+  <h3>Örnek 2: çatallama ve yazınca kopyala (7 token, iki örnek, \(B=4\))</h3>
+  <ol class="adim">
+    <li>Çatallama: iki örnek \([3,6]\) tablosunu paylaşır. Sayaçlar \([2,2]\). Fiziksel blok kullanımı 2 (paylaşımsız 4 olurdu).</li>
+    <li>Örnek 1 sekizinci token'ı yazmak ister. Hedef blok 6, sayaç 2, 3/4 dolu: kopya. Yeni blok 1 alınır; kopya işi \((6\to1)\). Sayaç 6: \(2\to1\). Örnek 1 tablosu \([3,1]\); sayaçlar \([2,1]\).</li>
+    <li>Örnek 2 yazar: blok 6'nın sayacı 1; kopya yok. Tablo \([3,6]\).</li>
+    <li>Sonuç: 8 token'dan sonra 3 fiziksel blok (3, 6, 1). Paylaşımsız 4 olurdu. Kopya sayısı 1.</li>
+  </ol>
+
+  <h3>Örnek 3: üç istekte bellek israfı (en uzun uzunluk 512, \(B=16\))</h3>
+  <ol class="adim">
+    <li>İstekler \((p,o,g)\): \((7,5,2)\), \((30,50,20)\), \((100,300,100)\). Şimdiki uzunluklar \(L=p+g=9,\,50,\,200\); toplam 259.</li>
+    <li>Max rezerv: \(3\cdot512=1536\); verim \(259/1536=0{,}169\).</li>
+    <li>Pow2 (ilk \(2^k\ge p+o\)): \(16,\,128,\,512\); toplam 656; \(259/656=0{,}395\). (12'ye 16, 80'e 128, 400'e 512.)</li>
+    <li>Oracle: \(12+80+400=492\); \(259/492=0{,}526\).</li>
+    <li>Sayfalı: \(\lceil9/16\rceil16=16\), \(\lceil50/16\rceil16=64\), \(\lceil200/16\rceil16=208\); toplam 288; \(259/288=0{,}899\). Her istekte israf \(\le15\): toplam \(29\le45\).</li>
+  </ol>
+
+  <h3>Örnek 4: statik ve sürekli batch (4 slot, 8 istek)</h3>
+  <ol class="adim">
+    <li>Çıktı uzunlukları \((10,40,25,100,30,5,60,20)\); toplam 290 token.</li>
+    <li>Statik: grup 1 \((10,40,25,100)\): 100 adım, \(4\cdot100=400\) slot-adım, kullanılan 175. Grup 2 \((30,5,60,20)\): 60 adım, 240 slot-adım, kullanılan 115. Toplam 160 adım; doluluk \(290/640=0{,}4531\).</li>
+    <li>Sürekli: aynı sırayla, biten slota sıradaki girer. Ön doldurma maliyeti yok. Adım sayısı 100. Alt sınır \(\lceil290/4\rceil=73\) (son istekler tek başına uzun sürdüğü için ulaşılamaz: 100 token'lık istek tek başına en az 100 adım).</li>
+    <li>Hız oranı \(160/100=1{,}60\). Bu örnekte ön doldurma yok; gerçekte her yeni istek bir ön doldurma geçişi ister.</li>
+  </ol>
+
+  <h3>Örnek 5: PagedAttention ile elle dikkat (\(d_k=1\), \(q=1\), \(k=(0,1,2)\), \(v=(1,2,3)\), \(B=2\))</h3>
+  <ol class="adim">
+    <li>Skorlar \(s_j=q\,k_j=(0,\,1,\,2)\); \(\sqrt d=1\). \(e^{s}=(1{,}0000;\ 2{,}7183;\ 7{,}3891)\); \(Z=11{,}1073\).</li>
+    <li>Sıradan dikkat: \(o=(1\cdot1+2\cdot2{,}7183+3\cdot7{,}3891)/11{,}1073=2{,}5752\).</li>
+    <li>Mantıksal blok 0 (j = 0, 1), fiziksel blok 3: \(z_0=1+2{,}7183=3{,}7183\); \(A_{i0}=(0{,}09003;\ 0{,}24473)\); katkı \(0{,}09003\cdot1+0{,}24473\cdot2=0{,}5795\).</li>
+    <li>Blok 1 (j = 2), fiziksel blok 0: \(z_1=7{,}3891\); \(A_{i1}=0{,}66524\); katkı \(0{,}66524\cdot3=1{,}9957\).</li>
+    <li>Toplam \(0{,}5795+1{,}9957=2{,}5752\): sıradan dikkatle aynı. Payda ortak \(Z=z_0+z_1=11{,}1073\).</li>
+    <li>Yanlış payda: blok 0 kendi içinde \(\mathrm{softmax}(0,1)\cdot(1,2)=1{,}7311\); blok 1 \(3\); toplam \(4{,}7311\). Kodla doğrulandı (çıktı 4d).</li>
+  </ol>
+</section>
+
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0016_vllm_paged.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0016_vllm_paged.py &gt; asama-7\kod\cikti\0016_cikti.txt</code>. Süre 45 s, tepe GPU belleği 1,67 GiB. Tohum sabit. Model: Ders 0008'in GPT'si (<code>0008_gpt.pt</code>), Ders 0013'teki <code>KVGPT</code> ile yüklenir (<code>import_module("0013_kv_onbellek")</code>); dikkat katmanı burada yeniden yazılır: K ve V bitişik tamponda değil, blok havuzunda durur. Ölçüm modeli: <code>Qwen/Qwen2.5-0.5B-Instruct</code>, bf16, Hugging Face <code>generate</code>.</p>
+  <p><strong>Önemli sınırlar.</strong> (1) vLLM çalıştırılmadı; yazılan ayırıcı vLLM'in KV yöneticisinin işlevini (blok tablosu, referans sayacı, yazınca kopyala, ön ek özetleri, önleme) küçük ölçekte yeniden üretir, hızını değil <em>doğruluğunu ve bellek davranışını</em> sınar. (2) Dikkat çekirdeği saf PyTorch'tur: önce bloklar toplanır (gather) ya da denk. (4)'ün blok döngüsü kullanılır; gerçek vLLM çekirdeği tek GPU çekirdeğinde bloktan okur. (3) Sürekli batch ve statik batch karşılaştırması <em>benzetimdir</em>; maliyet modeli (adım süresi \(t_0+an\), ön doldurma \(c_p\)) Hugging Face ölçümünden uydurulmuştur. (4) Sayfalı benzetimdeki "verim" yineleme sayısı oranıdır (her yineleme batch kadar token üretir); önlemenin yeniden hesaplama maliyeti ayrıca hesaplanır (çıktı 15b).</p>
+  <p><strong>Blok ayırıcı</strong> (dosyadan birebir):</p>
+  <pre><code>class BlokYoneticisi:
+    """Fiziksel blokların ayırıcısı. Serbest liste KARIŞTIRILIR: bloklar bitişik olmak zorunda değildir (Şekil 6)."""
+
+    def __init__(self, n_blok, B, tohum=0):
+        self.n, self.B = n_blok, B
+        sira = list(range(n_blok))
+        random.Random(tohum).shuffle(sira)
+        self.serbest = OrderedDict((b, None) for b in sira)
+        self.ref = [0] * n_blok
+        self.hash_blok, self.blok_hash = {}, {}      # ön ek önbelleği: zincir özeti &lt;-&gt; blok
+        self.kopyalar = []                           # bekleyen yazınca-kopyala işleri (kaynak, hedef)
+        self.stat = dict(cow=0, onek_blok=0)
+
+    def bos(self):
+        return len(self.serbest)
+
+    def _al(self):
+        if not self.serbest:
+            raise BellekDoldu
+        b, _ = self.serbest.popitem(last=False)
+        h = self.blok_hash.pop(b, None)              # blok yeniden kullanılıyor: eski özetini sil
+        if h is not None:
+            self.hash_blok.pop(h, None)
+        self.ref[b] = 1
+        return b
+
+    def _birak(self, b):
+        self.ref[b] -= 1
+        if self.ref[b] == 0:
+            self.serbest[b] = None                   # listenin sonuna; özeti (varsa) kalır: ön ek önbelleği
+
+    def gerekli_blok(self, dizi, hedef):
+        """Dizi n_onb -&gt; hedef token'a ilerlerken gereken YENİ fiziksel blok sayısı (yazınca kopyala dahil)."""
+        B = self.B
+        yeni = max(0, -(-hedef // B) - len(dizi.tablo))
+        bi = dizi.n_onb // B
+        if dizi.n_onb % B != 0 and bi &lt; len(dizi.tablo) and self.ref[dizi.tablo[bi]] &gt; 1 and dizi.n_onb &lt; hedef:
+            yeni += 1
+        return yeni
+
+    def ayir(self, dizi, hedef):
+        if self.gerekli_blok(dizi, hedef) &gt; self.bos():
+            raise BellekDoldu
+        B = self.B
+        bi = dizi.n_onb // B
+        if dizi.n_onb % B != 0 and bi &lt; len(dizi.tablo) and self.ref[dizi.tablo[bi]] &gt; 1 and dizi.n_onb &lt; hedef:
+            eski = dizi.tablo[bi]                    # paylaşılan, yarı dolu blok: yazmadan önce kopyala
+            yeni = self._al()
+            self.kopyalar.append((eski, yeni))
+            self._birak(eski)
+            dizi.tablo[bi] = yeni
+            self.stat["cow"] += 1
+        while len(dizi.tablo) &lt; -(-hedef // B):
+            dizi.tablo.append(self._al())
+
+    def catalla(self, dizi):
+        """Paralel örnekleme / ışın: tabloyu kopyala, her fiziksel blokun referans sayacını artır (veri kopyalanmaz)."""
+        c = Dizi(dizi.tok)
+        c.tablo, c.n_onb, c.istem, c.hedef = list(dizi.tablo), dizi.n_onb, dizi.istem, dizi.hedef
+        for b in c.tablo:
+            self.ref[b] += 1
+        return c
+
+    def birak(self, dizi):
+        for b in dizi.tablo:
+            self._birak(b)
+        dizi.tablo = []
+
+    # ---- ön ek önbelleği: tam bloğun özeti = hash(önceki blokların özeti, bu bloğun token'ları)
+    def _zincir(self, onceki, tokenlar):
+        return hash((onceki, tuple(tokenlar)))
+
+    def onek_esle(self, dizi):
+        B, h, n = self.B, 0, 0
+        while (n + 1) * B &lt;= len(dizi.tok) - 1:      # son token'ın logit'i gerekir: en az 1 token hesaplanmalı
+            h2 = self._zincir(h, dizi.tok[n * B:(n + 1) * B])
+            b = self.hash_blok.get(h2)
+            if b is None:
+                break
+            if self.ref[b] == 0:
+                del self.serbest[b]                  # serbest listedeki bloğu diriltir
+            self.ref[b] += 1
+            dizi.tablo.append(b)
+            h, n = h2, n + 1
+        dizi.n_onb = n * B
+        self.stat["onek_blok"] += n
+        return n * B
+
+    def kaydet(self, dizi):
+        B, h = self.B, 0
+        for n in range(dizi.n_onb // B):
+            h = self._zincir(h, dizi.tok[n * B:(n + 1) * B])
+            b = dizi.tablo[n]
+            if h not in self.hash_blok:
+                self.hash_blok[h] = b
+                self.blok_hash[b] = h</code></pre>
+  <p><strong>PagedAttention, denk. (4)</strong> ve sayfalı ileri geçiş (tek geçişte ön doldurma ve kod çözme karışık; blok tablosundan okur):</p>
+  <pre><code>def paged_dikkat_blok(q, Kh, Vh, tablo, L, B):
+    """Denk. (4): tek sorgu için blok blok skor, tüm bloklar üzerinde softmax, blok blok değer toplamı.
+    q: (h, dh); Kh, Vh: (N_blok, h, B, dh) fiziksel havuz; tablo: fiziksel blok kimlikleri; L: önbellekteki token sayısı."""
+    dh = q.size(-1)
+    skor = []
+    for j, b in enumerate(tablo):
+        n = min(B, L - j * B)
+        skor.append(torch.einsum("hd,hbd-&gt;hb", q, Kh[b][:, :n]) / math.sqrt(dh))
+    a = torch.cat(skor, 1).softmax(-1)               # (h, L): payda TÜM bloklar üzerinden
+    o = torch.zeros_like(q)
+    for j, b in enumerate(tablo):
+        n = min(B, L - j * B)
+        o = o + torch.einsum("hb,hbd-&gt;hd", a[:, j * B:j * B + n], Vh[b][:, :n])
+    return o</code></pre>
+  <pre><code>def ileri(self, isler, blok_dongusu=False):
+    """isler: [(dizi, n_yeni)]. Her dizi için tok[n_onb : n_onb + n_yeni] işlenir, K ve V bloklara yazılır.
+    Döner: her işin son token logiti (V,). Tek ileri geçişte ön doldurma ve kod çözme karışık olabilir."""
+    m, B = self.m, self.B
+    ids, pos, blk, ofs, kes = [], [], [], [], []
+    for dizi, n in isler:
+        self.yon.ayir(dizi, dizi.n_onb + n)
+        for t in range(dizi.n_onb, dizi.n_onb + n):
+            ids.append(dizi.tok[t]); pos.append(t)
+            blk.append(dizi.tablo[t // B]); ofs.append(t % B)
+        kes.append(len(ids))
+    self._kopyalari_uygula()
+    ids, pos, blk, ofs = (torch.tensor(a, device=AYGIT) for a in (ids, pos, blk, ofs))
+    x = m.emb(ids)                                # (N, d)
+    for l, b in enumerate(m.bloklar):
+        a = b.attn
+        hh = b.norm1(x)
+        cos, sin = a.cos[pos][:, None, :], a.sin[pos][:, None, :]
+        q = a.W_q(hh).view(-1, self.h, self.dh)
+        k = a.W_k(hh).view(-1, self.G, self.dh)
+        v = a.W_v(hh).view(-1, self.G, self.dh)
+        q = q * cos + d7.dondur_yari(q) * sin
+        k = k * cos + d7.dondur_yari(k) * sin     # anahtar RoPE ile döndürülmüş saklanır (Ders 0013)
+        self.K[l][blk, :, ofs] = k
+        self.V[l][blk, :, ofs] = v
+        o = torch.empty_like(q)
+        bas = 0
+        for (dizi, n), son in zip(isler, kes):
+            P = dizi.n_onb
+            L = P + n
+            tablo = dizi.tablo[:-(-L // B)]
+            qs = q[bas:son]                       # (n, h, dh)
+            if blok_dongusu and n == 1:
+                o[bas] = paged_dikkat_blok(qs[0], self.K[l], self.V[l], tablo, L, B)
+            else:
+                Kg = self.K[l][tablo].permute(1, 0, 2, 3).reshape(self.G, -1, self.dh)[:, :L]
+                Vg = self.V[l][tablo].permute(1, 0, 2, 3).reshape(self.G, -1, self.dh)[:, :L]
+                maske = torch.arange(L, device=AYGIT)[None, :] &lt;= (P + torch.arange(n, device=AYGIT))[:, None]
+                og = F.scaled_dot_product_attention(qs.transpose(0, 1)[None], Kg[None], Vg[None], attn_mask=maske)
+                o[bas:son] = og[0].transpose(0, 1)
+            bas = son
+        x = x + a.W_o(o.reshape(-1, self.h * self.dh))
+        x = x + b.ffn(b.norm2(x))
+    son_idx = torch.tensor([s - 1 for s in kes], device=AYGIT)
+    logit = m.bas(m.son_norm(x[son_idx]))
+    for dizi, n in isler:
+        dizi.n_onb += n
+        self.yon.kaydet(dizi)
+    self.islenen += len(ids)
+    return logit</code></pre>
+  <p><strong>Önleme</strong> (takas ve yeniden hesaplama):</p>
+  <pre><code>def takas_cik(self, dizi):
+    veri = [(self.K[l][dizi.tablo].cpu(), self.V[l][dizi.tablo].cpu()) for l in range(self.M)]
+    nb = len(dizi.tablo)
+    self.yon.birak(dizi)
+    return veri, nb</code></pre>
+  <pre><code>def takas_gir(self, dizi, veri, nb):
+    for _ in range(nb):
+        dizi.tablo.append(self.yon._al())
+    for l, (k, v) in enumerate(veri):
+        self.K[l][dizi.tablo] = k.to(AYGIT)
+        self.V[l][dizi.tablo] = v.to(AYGIT)</code></pre>
+  <pre><code>def yeniden_hesaplamaya_at(self, dizi):
+    self.yon.birak(dizi)
+    dizi.n_onb = 0</code></pre>
+  <p><strong>Bellek benzetimi</strong> (doymuş kuyruk; bitişik ayırıcı ilk uyan boşluğu arar, sayfalı ayırıcı blok sayar ve havuz dolunca en son kabul edileni önler):</p>
+  <pre><code>def simule_sayfali(p, o, N, B):
+    n_blok = N // B
+    serbest = n_blok
+    kuy = deque((int(i), int(p[i])) for i in range(len(p)))   # (kimlik, KV'si gereken token sayısı); önlenen başa döner
+    cal = []                                                   # [kimlik, uzunluk, blok sayısı, üretilen]
+    it, onleme, yeniden = 0, 0, 0
+    top = dict(kul=0.0, bos_ic=0.0, serbest=0.0)
+    batch, n_ol = 0, 0
+    while kuy or cal:
+        for r in list(cal):                                    # her çalışanın sıradaki token'ı için yer
+            if r not in cal:
+                continue
+            gerek = -(-(r[1] + 1) // B)
+            while gerek &gt; r[2]:
+                if serbest == 0:
+                    v = cal[-1]                                # en son kabul edilen önlenir (FCFS'in tersi)
+                    cal.remove(v)
+                    serbest += v[2]
+                    kuy.appendleft((v[0], v[1]))
+                    onleme += 1
+                    yeniden += v[1]
+                    if v is r:
+                        break
+                    continue
+                serbest -= 1
+                r[2] += 1
+        while kuy:
+            i, L = kuy[0]
+            gerek = -(-(L + 1) // B)
+            if gerek &gt; serbest:
+                break
+            kuy.popleft()
+            serbest -= gerek
+            uretilen = int(L - p[i]) if L &gt;= p[i] else 0
+            cal.append([i, L, gerek, uretilen])
+        if kuy:
+            kul = sum(r[1] for r in cal)
+            blok = sum(r[2] for r in cal) * B
+            top["kul"] += kul / N
+            top["bos_ic"] += (blok - kul) / N
+            top["serbest"] += serbest * B / N
+            batch += len(cal)
+            n_ol += 1
+        it += 1
+        for r in list(cal):
+            r[1] += 1
+            r[3] += 1
+            if r[3] &gt;= o[r[0]]:
+                serbest += r[2]
+                cal.remove(r)
+    pay = {k: v / max(n_ol, 1) for k, v in top.items()}
+    return it, batch / max(n_ol, 1), pay, onleme, yeniden</code></pre>
+  <p><strong>vLLM kullanımı</strong> (dosyada sabit olarak durur; <strong>bu makinede çalıştırılmadı</strong>, Linux ya da WSL2 gerekir; son satır kabuk komutudur, Python değildir):</p>
+  <pre><code>VLLM_KULLANIM = """from vllm import LLM, SamplingParams
+llm = LLM(model="Qwen/Qwen2.5-0.5B-Instruct", gpu_memory_utilization=0.5, max_model_len=2048)
+cikti = llm.generate(["Merhaba"], SamplingParams(temperature=0.0, max_tokens=64))
+print(cikti[0].outputs[0].text)
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8100 --gpu-memory-utilization 0.5 --max-model-len 2048
+"""</code></pre>
+  <p>Çıktı (dosyadan birebir, <code>0016_cikti.txt</code>):</p>
+<pre class="cikti">
+
+=== 1. Kurulum ===
+Python 3.12.10, torch 2.15.0+cu132, aygıt NVIDIA GeForce RTX 5070 Ti, işletim sistemi Windows
+vLLM kurulu mu: hayır (Windows'ta resmî destek yok; bu derste vLLM ÇALIŞTIRILMADI)
+Ders 0008 GPT'si: V=1024, d=384, h=6, d_k=64, M=6; fp32 KV = 2*M*h*d_k*4 = 18432 bayt/token
+
+=== 2. KV önbellek bayt hesabı (§3) ===
+OPT-13B: 2 (K,V) * 5120 * 40 katman * 2 bayt (fp16) = 819200 bayt = 800 KiB/token; 2048 token: 1.562 GiB = 1.678 GB
+Qwen2.5-0.5B: M=24, H_kv=2, H=14, d_k=64, bf16: 2*24*2*64*2 = 12288 bayt/token = 12 KiB; blok (B=16) = 192 KiB; 2048 token = 24 MiB
+
+=== 3. Elle örnek: blok tablosu (Şekil 6) ve yazınca kopyala (Şekil 8); B=4, havuz 8 blok ===
+serbest liste (karışık): [3, 6, 1, 5, 7, 0, 4, 2]
+istem 7 token: ceil(7/4) = 2 blok. dizi 1: tablo [3, 6], dolu 7; son blokta 3 dolu, 1 boş
+kod çözme adımı 1: dizi 1: tablo [3, 6], dolu 8; blok sayısı 2
+kod çözme adımı 2: dizi 1: tablo [3, 6, 1], dolu 9; blok sayısı 3
+7 token -&gt; 2 blok; 8. token blok 2'de değil; 9. token yeni blok GEÇTİ
+ikinci istem 6 token: dizi 2: tablo [5, 7], dolu 6; serbest blok 3; fiziksel kimlikler bitişik değil: A=[3, 6, 1], B=[5, 7]
+çatallama: iki örnek aynı tabloyu paylaşır: [3, 6] ve [3, 6]; referans sayaçları [2, 2]; kullanılan fiziksel blok 2
+örnek 1 8. token'ı yazıyor: kopya (kaynak, hedef) = [(6, 1)]; s1 tablo [3, 1]; sayaçlar [2, 1]; s2 tablo [3, 6], sayaçlar [2, 1]
+örnek 2 yazıyor: kopya yok mu? True; s2 tablo [3, 6]; sayaç [2, 1]
+yazınca kopyala: 8 token'dan sonra 3 fiziksel blok (paylaşılmasa 4): kullanılan 3, kopya 1 GEÇTİ
+
+=== 4. Elle örnek: bitişik ayırma ve sayfalı ayırma israfı (3 istem, en uzun uzunluk 512, B=16) ===
+istem p, çıktı o, üretilen g -&gt; kullanılan p+g | Max rezerv | Pow2 rezerv | Oracle rezerv | sayfalı (ceil((p+g)/16)*16)
+  p=  7 o=  5 g=  2 -&gt;    9 |  512 |   16 |   12 |   16
+  p= 30 o= 50 g= 20 -&gt;   50 |  512 |  128 |   80 |   64
+  p=100 o=300 g=100 -&gt;  200 |  512 |  512 |  400 |  208
+toplam kullanılan 259; verim: Max 0.169, Pow2 0.395, Oracle 0.526, sayfalı 0.899
+sayfalı israf &lt;= istem başına B-1 slot: 29 &lt;= 45 GEÇTİ
+
+=== 4b. Elle örnek: statik batch ve sürekli batch (4 slot, 8 istek, çıktı uzunlukları verili, ön doldurma maliyeti yok) ===
+  statik grup [10, 40, 25, 100]: 100 adım, 400 slot-adım, kullanılan 175
+  statik grup [30, 5, 60, 20]: 60 adım, 240 slot-adım, kullanılan 115
+toplam token 290; statik: 160 adım, slot doluluğu 0.4531; sürekli: 100 adım, alt sınır ceil(290/4) = 73; sürekli/statik hız 1.60x
+sürekli batch adım sayısı &lt;= statik GEÇTİ
+
+=== 4c. vLLM KV havuzu boyutu: blok sayısı = KV'ye kalan bayt / blok baytı ===
+makale Tablo 1 (13B, A100 40 GB): parametre 26 GB, KV için 12 GB; 12 GiB / 819200 bayt = 15729 slot (makale 15.7K); B=16 ile 983 blok
+Qwen2.5-0.5B, 16 GiB kart, gpu_memory_utilization=0.3: (16*0.3 - 1 - 1) GiB = 2.80 GiB / 196608 bayt/blok = 15291 blok = 244656 token
+Qwen2.5-0.5B, 16 GiB kart, gpu_memory_utilization=0.5: (16*0.5 - 1 - 1) GiB = 6.00 GiB / 196608 bayt/blok = 32768 blok = 524288 token
+Qwen2.5-0.5B, 16 GiB kart, gpu_memory_utilization=0.9: (16*0.9 - 1 - 1) GiB = 12.40 GiB / 196608 bayt/blok = 67720 blok = 1083520 token
+
+=== 4d. Elle örnek: PagedAttention, d_k=1, q=1, k=(0,1,2), v=(1,2,3), B=2 (bloklar fiziksel 3 ve 0) ===
+skor s_j = q k_j = [0.0, 1.0, 2.0]; exp = [1.0, 2.7183, 7.3891]; Z = 11.1073; sıradan dikkat çıkışı = 2.5752
+  blok 0: üstel toplamı z = 3.7183; ağırlıklar A = [0.09003, 0.24473]; katkı = 0.5795
+  blok 1: üstel toplamı z = 7.3891; ağırlıklar A = [0.66524]; katkı = 1.9957
+blok katkılarının toplamı = 2.5752 (payda ortak Z)
+yanlış: her blok kendi payda ile = 4.7311
+paged_dikkat_blok (tablo [3, 0], L=3) = 2.5752
+blok toplamı = sıradan dikkat = kod GEÇTİ
+
+=== 5. PagedAttention = sıradan dikkat (denk. (4)); bitişik olmayan bloklarda ===
+L=10, B=4, blok tablosu [7, 2, 9] (son blokta 2 dolu slot); en büyük fark 1.67e-16 (float64)
+PagedAttention (blok blok) = sıradan dikkat GEÇTİ
+yanlış (her blok kendi içinde softmax, payda ortak değil): fark 1.405
+başka blokların içeriği sonucu değiştirmez: fark 1.7e-16 GEÇTİ
+
+=== 6. Gerçek model: sürekli batch + sayfalı KV önbellek; çıktı bitişik önbellekli üretimle aynı mı ===
+[gather] 5 istemin üretimi bitişik KV önbellekli üretimle token token aynı: 5/5; 50 yineleme; tepe 8 blok GEÇTİ
+  yineleme 0: (dizi, bu adımda işlenen token) [(5, 5), (6, 12), (7, 20)]; kullanılan blok 4
+  yineleme 1: (dizi, bu adımda işlenen token) [(5, 1), (6, 1), (7, 1)]; kullanılan blok 4
+  yineleme 2: (dizi, bu adımda işlenen token) [(5, 1), (6, 1), (7, 1)]; kullanılan blok 4
+  yineleme 10: (dizi, bu adımda işlenen token) [(5, 1), (7, 1), (8, 33)]; kullanılan blok 6
+  hesaplanan toplam token 194; bitişik ayırma toplamı 194
+[denk.(4) blok döngüsü] 5 istemin üretimi bitişik KV önbellekli üretimle token token aynı: 5/5; 50 yineleme; tepe 8 blok GEÇTİ
+33 token'lık istemin blok tablosu (fiziksel): [29, 1, 5] (karışık serbest liste; sıralı değil)
+
+=== 7. Parçalı ön doldurma (chunked prefill): 150 token'lık istem, parça 32 ===
+tek geçiş ve 5 parça: son token logit farkı 1.43e-06; hesaplanan token 150 ve 150
+parçalı ön doldurma = tek geçiş (eşik 1e-4) GEÇTİ
+  sonraki 20 token bitişik üretimle aynı GEÇTİ
+  sonraki 20 token bitişik üretimle aynı GEÇTİ
+
+=== 8. Ön ek önbelleği: 48 token'lık ortak sistem istemi, B=16 (3 tam blok), 4 istek ===
+önbellek kapalı: ön doldurmada hesaplanan token 238; eşleşen blok 0
+önbellek açık: ön doldurmada hesaplanan token 94; eşleşen blok 9
+toplam istem token'ı 238; açıkken hesaplanan 94 (= 238 - 3 istek * 48); tasarruf 60.5%
+ön ek önbelleği logit'i değiştirmez (eşik 1e-4): fark 2.86e-06 GEÇTİ
+tasarruf = 3 * 48 token GEÇTİ
+
+=== 9. Paralel örnekleme: 21 token'lık istem, 3 örnek, sıcaklık 1.0; yazınca kopyala ve blok tasarrufu ===
+çatallama sonrası: tablo [4, 12], sayaçlar [3, 3], kullanılan blok 2
+ilk kod çözme adımı: yazınca kopyala sayısı 2; kullanılan blok 4; tablolar [[4, 24], [4, 2], [4, 12]]
+3 örneğin token'ları bağımsız bitişik üretimle aynı (aynı rastgele sayılar): 3/3 GEÇTİ
+fiziksel blok: sayfalı paylaşımlı 7; paylaşımsız 9 (3 * ceil(41/16) = 3 * 3); tasarruf 22.2%
+yazınca kopyala toplamı 2; tüm örneklerde hesaplanan token 81 (istem yalnız 1 kez: 21 + 3*20 = 81)
+istem KV'si bir kez hesaplandı GEÇTİ
+
+=== 10. Önleme (preemption): takas ve yeniden hesaplama; devamın aynı olduğu ===
+kesintisiz: 30 token bitişik üretimle aynı GEÇTİ
+takas: 30 token bitişik üretimle aynı: 1179648 bayt takas (1152 KiB), 0 token yeniden hesaplandı GEÇTİ
+yeniden hesaplama: 30 token bitişik üretimle aynı: 50 token tek ileri geçişte yeniden hesaplandı GEÇTİ
+
+=== 11. Benzetim: sabit KV havuzunda bitişik ayırma ve sayfalı ayırma (doymuş kuyruk, 300 istek, havuz 15 700 slot) ===
+istem uzunluğu: ortanca 150, ortalama 213, en çok 1024; çıktı: ortanca 118, ortalama 169, en çok 808; toplam üretilen token 50844
+havuz: 15700 slot (OPT-13B, Tablo 1: 15.7K slot); bitişik Max rezervi 2048 slot/istek -&gt; en çok 7 eşzamanlı istek
+şema                   yineleme ort.batch | kullanılan rezerv(gelecek) kullanılmayan iç dış parçalanma  boş artık (havuz payı)
+Max (2048 rezerv)          7326       7.0 |      0.162           0.068            0.683          0.000      0.087
+Pow2 (2^k &gt;= p+o)          3005      18.1 |      0.418           0.180            0.249          0.148      0.005
+Oracle (tam p+o)           2129      26.0 |      0.587           0.260            0.000          0.152      0.001
+Sayfalı (B=16)             1410      43.3 |      0.965           0.000            0.023          0.000      0.011
+  Max (2048 rezerv)     : Max'a göre verim 1.00x (yineleme sayısı oranı; her yineleme batch kadar token üretir)
+  Pow2 (2^k &gt;= p+o)     : Max'a göre verim 2.44x (yineleme sayısı oranı; her yineleme batch kadar token üretir)
+  Oracle (tam p+o)      : Max'a göre verim 3.44x (yineleme sayısı oranı; her yineleme batch kadar token üretir)
+  Sayfalı (B=16)        : Max'a göre verim 5.20x (yineleme sayısı oranı; her yineleme batch kadar token üretir)
+sayfalı: önleme 173 kez, yeniden hesaplanan token 34203
+sayfalı ortalama batch &gt; Max ortalama batch GEÇTİ
+
+=== 12. Blok boyutu ve iç parçalanma (aynı 300 istek, son uzunluk L = p+o) ===
+   B  ölçülen israf        kuram (B-1)/2/(L+(B-1)/2)  ortalama blok
+   1         0.0000                           0.0000          382.1
+   2         0.0012                           0.0013          191.3
+   4         0.0039                           0.0039           95.9
+   8         0.0090                           0.0091           48.2
+  16         0.0190                           0.0193           24.3
+  32         0.0399                           0.0390           12.4
+  64         0.0749                           0.0762            6.5
+ 128         0.1406                           0.1425            3.5
+ 256         0.2462                           0.2502            2.0
+
+=== 13. Paylaşım ile blok tasarrufu (paralel örnekleme, n çıktı; B=16) ===
+ istem  çıktı   n  paylaşımsız blok  paylaşımlı blok  tasarruf
+    21     20   3                 9                7     22.2%
+   500    100   4               152               59     61.2%
+   100    300   4               100               82     18.0%
+  2000     50   8              1032              157     84.8%
+
+=== 14. Ölçüm: Hugging Face generate, Qwen2.5-0.5B-Instruct, bf16, eşzamanlı istek sayısı (vLLM çalıştırılmadı) ===
+parametre 494,032,768; istem 64 token, üretim 64 token (EOS kapalı: min_new_tokens), açgözlü
+eşzamanlı  TTFT (ms)  adım (ms)  verim token/s  verim/eşz.=1  tepe bellek MiB
+        1       42.5      35.77           27.9          1.00             1093
+        2       51.6      28.62           69.0          2.48             1096
+        4       33.6      28.97          137.7          4.94             1102
+        8       28.1      29.61          270.4          9.70             1114
+       16       46.0      34.39          462.8         16.60             1137
+       32       43.9      36.45          875.0         31.39             1209
+       64       66.5      33.06         1905.9         68.37             1365
+kod çözme adımı ~ 31.48 ms + 0.051 ms * B (doğrusal uyum); B=64'te adım B=1'in 0.92 katı, verim 68.4 katı
+ön doldurma (tek istem, bir ileri geçiş): 128 token 25.4 ms, 512 token 29.0 ms, 1024 token 41.5 ms, 2048 token 47.3 ms; ~ 24.8 ms + 11.84 us/token
+512 token'lık KV (6.0 MiB, 32 blok, 48 tensör) GPU-&gt;CPU: blok blok 1536 kopya 26.5 ms; katman başına tek toplu kopya 48 kopya 17.83 ms
+aynı 512 token'ı yeniden hesaplamak (ön doldurma): 25.0 ms
+tepe GPU belleği (bu bölüm): 1.67 GiB
+
+=== 15. Benzetim: statik batch, sürekli batch, parçalı ön doldurma (maliyet modeli HF ölçümünden) ===
+maliyet modeli: adım = 31.48 + 0.051*n_kod_çözme + 0.0118*n_ön_doldurma_token  (ms)
+120 istek, varış ~ Poisson (ortalama aralık 400 ms); istem ortanca 124 (11 uzun istem 3000-6000); çıktı ortanca 92, ortalama 123, en çok 400
+şema                              TTFT ort  TTFT p95  ITL p50  ITL p99  ITL maks  verim tok/s  dolgu israfı
+statik S=8                           45087     91421     31.9     31.9      31.9           95         57.9%
+statik S=32                          10485     19260     33.1     33.1      33.1          188         68.1%
+sürekli (ön doldurma bütün)             56       104     31.9     35.2     104.7          236          0.0%
+sürekli + parçalı (bütçe 512)           96       371     32.0     38.0      38.1          235          0.0%
+sürekli + parçalı (bütçe 128)          431      1573     32.0     33.6      33.7          228          0.0%
+(süreler ms; ITL = iki ardışık token arası süre = adım süresi)
+
+=== 15b. Benzetimdeki önlemenin süre maliyeti (ölçülen ön doldurma maliyetiyle) ===
+yeniden hesaplanan 34203 token * 11.84 us/token = 0.40 s; kod çözme süresi 1410 yineleme * (31.48 + 0.051*43.3) ms = 47.5 s; önleme eki 0.9%
+
+=== 16. Şekiller ===
+kaydedildi: 0016_bellek_israfi.png, 0016_esli_istek.png
+
+toplam süre 45 s; tepe GPU belleği: 1.67 GiB
+</pre>
+  <figure>
+    <img src="../kod/cikti/0016_bellek_israfi.png" alt="Sol: KV havuzunun kime gittiği, Max, Pow2, Oracle ve sayfalı şemada. Sağ: blok boyutuna göre iç parçalanma." style="max-width:100%">
+    <figcaption>Şekil 4. Sol: KV havuzu payları (doymuş dönem ortalaması; yeşil kullanılan, turuncu ileride kullanılacak rezerv, kırmızı hiç kullanılmayacak iç parçalanma, mor dış parçalanma, gri bir isteğe yetmeyen artık). Sağ: blok boyutuna göre iç parçalanma (çıktı 12).</figcaption>
+  </figure>
+  <figure>
+    <img src="../kod/cikti/0016_esli_istek.png" alt="Hugging Face generate: eşzamanlı istek sayısına göre verim, TTFT ve kod çözme adımı; benzetimde token arası süre." style="max-width:100%">
+    <figcaption>Şekil 5. Sol ve orta: Qwen2.5-0.5B, Hugging Face <code>generate</code>, eşzamanlı istek sayısına göre verim, TTFT ve adım süresi (çıktı 14). Sağ: benzetimde token arası süre (çıktı 15).</figcaption>
+  </figure>
+</section>
+
+<section id="bulgular">
+  <h2>Bulgular: bu ölçümler neyi gösterir</h2>
+  <ol class="adim">
+    <li><strong>Sayfalı dikkat sıradan dikkattir.</strong> Float64'te fark \(1{,}7\cdot10^{-16}\) (bitişik olmayan bloklar \([7,2,9]\); havuzdaki başka blokların içeriği sonucu değiştirmez). Gerçek GPT'de 5 istemin üretimi (uzunluklar 5-33, çıktılar 10-40 token) bitişik KV önbellekli üretimle token token aynı: her iki çekirdek biçiminde de 5/5.</li>
+    <li><strong>Sürekli batch.</strong> En çok 3 eşzamanlı istekle 5 istem 50 yinelemede bitti; her yinelemede hesaplanan token'lar karışık (yeni istemin tüm token'ları + diğerlerinin 1'er token'ı). Toplam hesaplanan token 194, bitişik üretimin 194'üyle aynı: sürekli batch fazladan iş yapmaz.</li>
+    <li><strong>Parçalı ön doldurma</strong> 150 token'lık istemi 5 parçada işledi; son logit farkı \(1{,}43\cdot10^{-6}\). Devam 20 token aynı.</li>
+    <li><strong>Ön ek önbelleği</strong> 4 isteklik ortak 48 token'lık sistem isteminde 238 yerine 94 token hesapladı (%60,5 tasarruf); logit farkı \(2{,}86\cdot10^{-6}\).</li>
+    <li><strong>Paralel örnekleme.</strong> 3 örnek, aynı rastgele sayılarla bağımsız üretimle aynı token'ları verdi (3/3); fiziksel blok 7 (paylaşımsız 9; %22,2). İstem KV'si tek kez hesaplandı (81 token = 21 + 3·20).</li>
+    <li><strong>Önleme.</strong> Takas (1152 KiB; blok yuvarlaması dahil) ve yeniden hesaplama (50 token tek geçişte) devamı kesintisiz üretimle aynı bıraktı.</li>
+    <li><strong>Bellek benzetimi (300 istek, havuz 15 700 slot).</strong> Max rezervle ortalama 7,0 eşzamanlı istek, 7326 yineleme; havuzun yalnız \(0{,}162\)'si gerçek token durumu, \(0{,}683\)'ü hiç kullanılmayacak iç parçalanma. Pow2: 18,1 istek; Oracle: 26,0 istek, ama havuzun \(0{,}152\)'si dış parçalanma yüzünden boşta. Sayfalı: 43,3 istek, 1410 yineleme, kullanılan pay \(0{,}965\), dış parçalanma 0. Yineleme sayısı oranı: sayfalı Max'ın 5,20 katı. Makale bildirimi 2-4 kat (gerçek sistem, farklı iş yükü); buradaki oran bir benzetim sonucudur. Sayfalı şemada 173 önleme oldu ve 34 203 token yeniden hesaplandı; ölçülen ön doldurma maliyetiyle (11,84 µs/token) bu 0,40 s eder, kod çözme süresi 47,5 s: önleme eki %0,9 (çıktı 15b).</li>
+    <li><strong>Hugging Face <code>generate</code> ölçümü.</strong> Qwen2.5-0.5B, bf16, istem 64 ve üretim 64 token, açgözlü (çıktı 14). Eşzamanlı istek 1'den 64'e çıkarken kod çözme adımı 28,6 ile 36,5 ms arasında kaldı; doğrusal uyum \(t_0=31{,}48\) ms, \(a=0{,}051\) ms/istek. Verim 27,9'dan 1905,9 token/s'ye çıktı (68,4 kat; 64'ten büyük çıkması ölçüm gürültüsüdür: \(n=1\) satırının adım süresi 35,8 ms gibi yüksek, makine paylaşımlı ve her satır iki denemenin en iyisi). Yarı doygunluk \(n_{1/2}=t_0/a=31{,}48/0{,}051=617\) istek: bu küçük modelde adım süresi çekirdek başlatma ve ağırlık okumasıyla belirlenir, 64 istek doygunluktan çok uzaktır. Verim batch ile neredeyse doğrusal artar: bu, sürekli batch'in hedefidir. Tepe GPU belleği \(n=64\) için 1365 MiB; KV payı küçük. TTFT 28-67 ms; ön doldurma tek istemde \(\approx24{,}8\) ms \(+\) 11,84 µs/token (128 token 25,4 ms; 2048 token 47,3 ms). Bu 0,5B modelde ağırlık okuması ve çekirdek yükü hâkim olduğundan sonuçlar 7B model için nicel değil, nitel kanıttır (Ders 0015'te 7B için \(14/646=21{,}7\) ms).</li>
+    <li><strong>Önleme: takas mı, yeniden hesaplama mı.</strong> 512 token'lık KV (6,0 MiB, 32 blok, 48 tensör) GPU'dan CPU'ya tek yönde: blok blok 1536 küçük kopya 26,5 ms; katman başına tek toplu kopya (48 kopya) 17,83 ms. Aynı 512 token'ı yeniden hesaplamak 25,0 ms. Takas dönüşte aynı kopyaları ters yönde tekrar eder; çift yön hesabında takas bu modelde yeniden hesaplamadan yavaştır (toplu \(2\cdot17{,}83=35{,}7\) ms; blok blok \(53{,}0\) ms). Küçük blokta çok sayıda küçük kopya takası pahalılaştırır; makale §7.3 de aynı yönde (küçük blokta takas yavaş, yeniden hesaplama blok boyutundan bağımsız). Büyük modelde ön doldurma pahalıdır ve KV daha büyüktür; kesişim noktası kayar. Bu satırlar yalnız Qwen-0.5B ve bu kartta geçerlidir.</li>
+    <li><strong>Zamanlama benzetimi.</strong> Maliyet modeli \(31{,}48+0{,}051\,n_{dec}+0{,}0118\,n_{pref}\) ms (çıktı 15). 120 istek, ortalama varış aralığı 400 ms, 11 uzun istem (3000-6000 token). Statik batch (\(S=8\)) yük altında yetişemez: TTFT ortalaması 45 087 ms (kuyruk büyür; her grup en uzun çıktıya kadar çalışır), dolgu israfı %57,9. \(S=32\): TTFT 10 485 ms, dolgu israfı %68,1 (daha büyük grupta en uzun çıktı daha uzun). Sürekli batch: TTFT ortalaması 56 ms, p95 104 ms; ama uzun bir istemin ön doldurması adımı 104,7 ms'ye çıkarır, ITL p99 35,2 ms (p50 31,9). Parçalı ön doldurma bütçe 512: en büyük ITL 38,1 ms, TTFT ortalaması 96 ms, p95 371 ms (uzun istemlerin ilk token'ı gecikir). Bütçe 128: en büyük ITL 33,7 ms; TTFT ortalaması 431 ms, p95 1573 ms. Bütçe küçüldükçe ITL düzelir ve uzun istemin TTFT'si kötüleşir: Bölüm 9'daki denge. Verim sütunu (token/s) varış hızıyla sınırlı olduğundan sürekli şemalarda 228-236 aralığında kalır; statik batch yetişemediği için 95 ve 188'de.</li>
+  </ol>
+  <div class="kutu uyari"><span class="etiket">Sınırlar</span>vLLM'in kendi çekirdeği, CUDA graph'ı ve zamanlayıcısı çalıştırılmadı; hızlar Hugging Face <code>generate</code> ile ölçüldü. Benzetimdeki iş yükü (lognormal uzunluklar) gerçek trafik değildir; sayılar yön gösterir. Makalenin 2-4 kat verim sayısı bu derste yeniden üretilmedi.</div>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: her isteğe en uzun uzunluk kadar bitişik yer ayırmak</span>Belirti: GPU belleği dolu görünür, eşzamanlı istek sayısı çok düşük, verim düşük. Neden: çıktı uzunluğu bilinmez; rezerv ve iç parçalanma havuzu yer (Bölüm 3). Ölçüm (benzetim, 15 700 slot, rezerv 2048): ortalama 7,0 eşzamanlı istek; havuzun yalnız \(0{,}162\)'si kullanılan token, \(0{,}683\)'ü iç parçalanma. Çözüm: sayfalı ayırma (43,3 istek) ya da en azından gerçek uzunluğa yakın rezerv.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: blok başına ayrı softmax almak</span>Belirti: çıktı bozuk, hata mesajı yok. Neden: payda bütün bloklar üzerinden alınmalıdır (denk. (4)); blok içi normalleştirme ağırlıkların toplamını blok sayısına çıkarır. Ölçüm: elle örnekte \(4{,}7311\) (doğrusu \(2{,}5752\)); \(B=4\), \(L=10\) rastgele örnekte fark \(1{,}405\). Çözüm: önce bütün skorlar (ya da çalışan \(m,\ell\)), sonra ortak payda; birim testle sıradan dikkatle karşılaştır (fark \(10^{-16}\) olmalı).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: ortak bloğa kopyalamadan yazmak</span>Belirti: paralel örneklemede bir örneğin token'ı öbürünün bağlamında görünür; çıktılar birbirine karışır. Neden: yarım dolu son istem bloğu iki tablodan gösterilir; ikisi de aynı slotlara farklı token'ın KV'sini yazar. Çözüm: yazmadan önce sayaca bak; sayaç \(>1\) ise bloğu kopyala (Bölüm 6). Kodda sayaçlar \([2,1]\) olunca ikinci örnek kopyasız yazar ve üç örneğin de çıktısı bağımsız üretimle aynı çıktı (3/3).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: ön ek özetini yalnız bloğun token'larından üretmek</span>Belirti: ön ek önbelleği isabet eder ama çıktı farklı olur. Neden: bir bloğun K ve V'si yalnız kendi token'larına değil konumuna (RoPE) ve önündeki bütün bağlama bağlıdır. Aynı 16 token farklı konumda ya da farklı öncülden sonra farklı KV üretir. Çözüm: zincir özeti \(h_j=H(h_{j-1},\text{token'lar})\) (Bölüm 7). Kodda zincirli eşleme logit'i değiştirmedi (fark \(2{,}86\cdot10^{-6}\)). İkinci tuzak: istemin tamamı önbellekteyse hiç token hesaplanmaz ve son logit'i yoktur; en az 1 token hesapla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: önlemede dizinin yalnız bazı bloklarını atmak</span>Belirti: dizi geri dönünce KV'nin ortası boş; dikkat çöp okur. Neden: bir dizinin bütün blokları her adımda birlikte okunur. Çözüm: ya hep ya hiç; aynı isteğin dizileri birlikte (§4.5). Geri getirirken ya bütün blokları yaz (takas) ya da bütün token'ları yeniden hesapla. Kodda ikisi de 30 token'ı kesintisiz üretimle aynı verdi.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: benzetim sayısını gerçek hız diye sunmak</span>Belirti: "5,2 kat hızlanma" cümlesi. Neden: benzetimde her yineleme aynı süredir, ön doldurma ve önleme maliyeti sayılmaz. Ölçüm: çıktı 15b önlemenin yeniden hesaplama ekini ayrı hesaplar; yine de gerçek vLLM çekirdeği, CUDA graph ve zamanlayıcı ek yükü yoktur. Çözüm: benzetimi "yön gösterir" diye işaretle; sayıyı gerçek sistemde ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: sunucuyu varsayılan portta başlatmak</span>Belirti: "address already in use", ya da bağlandığın servis başka bir hizmettir. Neden: 8000 gibi yaygın portlar çoğu makinede başka hizmetle çakışır; bu makinede 8000, 1984, 8554, 8555 canlı kuruluma aittir. Çözüm: <code>--port 8100</code> gibi boş bir port seç ve önce dinleyen var mı bak.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Statik batch'te 4 istek var; çıktı uzunlukları 10, 40, 25 ve 100 token. Boşa giden slot-adım oranı nedir?</p>
+    <button>0,4375</button>
+    <button>0,5625</button>
+    <button>0,25</button>
+    <button>0,175</button>
+    <p class="aciklama">Doğru: grup 100 adım sürer, ayrılan \(4\cdot100=400\) slot-adım, kullanılan \(10+40+25+100=175\). Boşa giden \(1-175/400=0{,}5625\). 0,4375 doluluktur (tersi). 0,25 ve 0,175 uydurma oranlardır: 175 toplamı 400'e bölünmeden okunmuş.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Blok boyutu \(B=16\). 50 token'lık bir dizi kaç fiziksel blok tutar ve kaç slot boşa gider?</p>
+    <button>3 blok, 14 slot</button>
+    <button>4 blok, 2 slot</button>
+    <button>4 blok, 14 slot</button>
+    <button>4 blok, 64 slot</button>
+    <p class="aciklama">Doğru: \(\lceil50/16\rceil=4\) blok, \(4\cdot16-50=14\) slot. 3 blok yalnız 48 token alır. 2 slot yanlış çıkarımdır (50 mod 16 = 2 son bloktaki dolu slot sayısıdır, boş değil). 64 ayrılan toplam slottur, israf değil. İsraf her zaman \(\le B-1=15\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. İki örnek, referans sayacı 2 olan, yarım dolu bir bloğu paylaşıyor. Örnek 1 bloğa yeni token yazmak istiyor. Ne olur?</p>
+    <button>Yeni blok alınır, içerik kopyalanır, eski bloğun sayacı 1'e düşer, örnek 1 tablosunu yeni bloğa çevirir ve oraya yazar</button>
+    <button>Örnek 1 doğrudan yazar; örnek 2 de yeni token'ı görür</button>
+    <button>Her iki örneğin tablosu da yeni bloğa taşınır</button>
+    <button>Sayaç 3'e çıkar ve örnek 1 yazar</button>
+    <p class="aciklama">Doğru: yazınca kopyala (Şekil 2). Doğrudan yazmak diğer örneği bozar. İki tabloyu da taşımak gereksiz kopya ve veri hareketi demektir; ikinci örnek sayaç 1 olduktan sonra yerinde yazar. Sayacı artırmak paylaşımı artırır, yazma sorununu çözmez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. B=16, 48 token'lık ortak sistem istemi, 4 istek, ön ek önbelleği açık, ilk istek önbelleği doldurdu. Ön doldurmada kaç token hesaplanmaz (atlanır)?</p>
+    <button>48</button>
+    <button>96</button>
+    <button>192</button>
+    <button>144</button>
+    <p class="aciklama">Doğru: sonraki 3 istek 48'er token atlar: \(3\cdot48=144\) (kodda \(238\to94\)). 48 yalnız bir isteğin kazancıdır. 192 ilk isteğin de atladığını varsayar; ilk istek hesaplar. 96 iki isteği sayar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. PagedAttention çekirdeği her bloğun skorlarına ayrı ayrı softmax uygular ve çıktıları toplarsa ne olur?</p>
+    <button>Sonuç aynı kalır; yalnız bellek erişimi değişir</button>
+    <button>Ağırlıkların toplamı blok sayısına çıkar; çıktı yanlış olur</button>
+    <button>Sonuç aynı kalır, çünkü softmax bloklara bağımsızdır</button>
+    <button>Çıktı NaN olur</button>
+    <p class="aciklama">Doğru: payda bütün anahtarları kapsamalıdır (denk. (4)). Blok başına normalleştirme her bloğa 1 toplam ağırlık verir. Elle örnekte \(4{,}7311\) çıktı, doğrusu \(2{,}5752\). Softmax bloklara bağımsız değildir: payda toplamdır. NaN çıkmaz; hata sessizdir.</p>
+  </div>
+  <p id="puan"></p>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>KV havuzu boyutu.</strong> 32 katmanlı, \(H_{kv}=8\), \(d_k=128\), fp16 bir model. KV'ye 24 GiB kaldı. (a) \(\kappa\) kaç bayt? (b) \(B=16\) ile kaç blok ve kaç token? (c) Max rezerv 4096 ile kaç eşzamanlı istek? (d) Ortalama uzunluğu 600 token olan istekle sayfalı ayırmada yaklaşık kaç istek (istek başına \((B-1)/2\) israf ekle)?
+      <details><summary>Cevap</summary>
+      <p>(a) \(\kappa=2\cdot32\cdot8\cdot128\cdot2=131\,072\) bayt \(=128\) KiB. (b) Blok \(=16\cdot128\) KiB \(=2\) MiB; \(24\cdot1024/2=12\,288\) blok \(=196\,608\) token. (c) \(\lfloor196\,608/4096\rfloor=48\) istek. (d) \(196\,608/(600+7{,}5)=323{,}6\), yani yaklaşık 323 istek; Max rezervin 6,7 katı.</p>
+<pre><code>kappa = 2 * 32 * 8 * 128 * 2
+blok = 16 * kappa
+n_blok = 24 * 2**30 // blok
+print(kappa, blok, n_blok, n_blok * 16, n_blok * 16 // 4096, (n_blok * 16) / (600 + 7.5))</code></pre></details></li>
+    <li><strong>Paylaşım.</strong> İstem \(p=1000\), çıktı \(o=200\), \(n=5\) örnek, \(B=16\). Paylaşımsız ve paylaşımlı blok sayısını ve tasarruf oranını hesapla.
+      <details><summary>Cevap</summary>
+      <p>\(s=\lfloor1000/16\rfloor=62\); \(\lceil1200/16\rceil=75\). Paylaşımsız \(5\cdot75=375\). Paylaşımlı \(62+5\cdot(75-62)=127\). Tasarruf \(1-127/375=0{,}661\); formülle \((n-1)s/(n\cdot75)=4\cdot62/375=0{,}661\).</p>
+<pre><code>B, p, o, n = 16, 1000, 200, 5
+s, tum = p // B, -(-(p + o) // B)
+ayri, pay = n * tum, s + n * (tum - s)
+print(ayri, pay, 1 - pay / ayri, (n - 1) * s / (n * tum))</code></pre></details></li>
+    <li><strong>Parçalı ön doldurma bütçesi.</strong> Maliyet modeli \(t=31{,}48+0{,}051\,n_{dec}+0{,}0118\,n_{pref}\) ms. Çalışan 20 kod çözme isteği var; yeni istem 4000 token. (a) Parçasız o adımın süresi? (b) Adım bütçesi \(T=256\) iken adım süresi, parça sayısı ve istemin TTFT'si (yalnız bu istemin adımları)?
+      <details><summary>Cevap</summary>
+      <p>(a) Parçasız: \(31{,}48+0{,}051\cdot20+0{,}0118\cdot4000=79{,}70\) ms. Kod çözen 20 istek bir adımda 79,70 ms bekler (normal adım 32,50 ms). (b) \(T=256\): kod çözme 20 token yer, ön doldurmaya \(256-20=236\) token kalır. Adım \(31{,}48+1{,}02+0{,}0118\cdot236=35{,}28\) ms. Parça sayısı \(\lceil4000/236\rceil=17\) (son parça 224 token). İstemin TTFT'si \(\approx599{,}7\) ms. Kazanç: kod çözenlerin en kötü adımı 79,70'ten 35,28 ms'ye iner; bedel: bu istemin ilk token'ı 79,7 ms yerine \(\approx600\) ms'de gelir.</p>
+<pre><code>import math
+t0, a, cp = 31.48, 0.051, 0.0118
+nd, p, T = 20, 4000, 256
+print(t0 + a * nd + cp * p)
+kalan, toplam = T - nd, 0.0
+while p > 0:
+    k = min(kalan, p)
+    toplam += t0 + a * nd + cp * k
+    p -= k
+print(t0 + a * nd + cp * kalan, toplam)</code></pre>
+</details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "KV önbellek neden bitişik olmak zorunda değil: sıfırdan PagedAttention". Üç şekil: (1) Şekil 1 gibi blok tablosu ve 9 token'lık isteğin üç fiziksel bloğu; (2) Şekil 4 sol: Max, Pow2, Oracle ve sayfalı ayırmada KV havuzunun paylaşımı; (3) Şekil 2: yazınca kopyala ve sayaçlar.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2309.06180">Kwon ve ark. — Efficient Memory Management for Large Language Model Serving with PagedAttention</a> (2023). §2.2-2.3 (üretim, iterasyon düzeyinde zamanlama); §3 ve §3.1, Şekil 2-3 (bellek israfı); §4.1 denklem (3), (4); §4.2-4.4 (KV yöneticisi, blok tablosu, paylaşım, yazınca kopyala, ışın arama, ortak ön ek); §4.5 (ya hep ya hiç, takas, yeniden hesaplama); Tablo 1; §6.3-6.4; §7.2-7.3.</li>
+  </ul>
+  <p>Bu makalede yoktur ya da farklı biçimde vardır: \(t(B)=t_0+aB\) maliyet modeli, \(\frac{(B-1)/2}{\bar L+(B-1)/2}\) israf ifadesi, ön ek önbelleğinin zincir özeti, parçalı ön doldurma, bellek benzetiminin iş yükü ve Hugging Face ölçümü. Bunlar derste türetilip kodla sınandı. vLLM'in <code>LLM</code> sınıfı ve <code>vllm serve</code> komutu yaygın kullanımdır; bu makinede çalıştırılmadı.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 16, şu adımı anlamadım". Bölüm 5'teki denk. (4) açılımını (adım 2-4) Elle örnek 5'in sayılarıyla bir kez kâğıtta kendin yap; sonra Bölüm 6, adım 3'teki blok sayısı formülünü \(p=21\), \(n=3\) için doğrula.</p>
+</section>
+
+<nav class="alt">
+  <a href="0015-llm-nicemleme-gptq-awq-gguf.html">← LLM nicemleme: GPTQ, AWQ, GGUF</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0017-proje-rope-ve-kv-onbellekli-gpt.html">Proje: RoPE ve KV önbellekli GPT →</a>
+</nav>
+
+</main>
+</body>
+</html>

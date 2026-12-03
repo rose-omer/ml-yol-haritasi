@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 14 — FlashAttention: çevrimiçi softmax ve döşeme</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0013-kv-onbellek-mqa-gqa.html">← KV önbellek, MQA ve GQA</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0015-llm-nicemleme-gptq-awq-gguf.html">LLM nicemleme: GPTQ, AWQ, GGUF →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 14 / 33</p>
+  <h1>FlashAttention: çevrimiçi softmax ve döşeme</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> standart dikkatin neden bellek sınırlı olduğunu HBM erişimini sayarak gösterir; çevrimiçi softmax'ı (koşan \(m\) ve \(\ell\)) tümevarımla ispatlar; çıkış birikimini \(e^{m_{\text{eski}}-m_{\text{yeni}}}\) ile yeniden ölçeklemeyi türetir; bloklu FlashAttention'ı NumPy'de yazıp standart dikkatle \(10^{-6}\) toleransla (ölçülen: \(10^{-16}\)) eşitler; IO karmaşıklığını \(\Theta(Td+T^2)\) ve \(\Theta(T^2d^2/S)\) olarak karşılaştırır; geri geçişte \(P\) yerine yalnız logsumexp saklayıp yeniden hesaplar; nedensel maskede blok atlamayı sayar; FlashAttention-2'nin neyi değiştirdiğini söyler; PyTorch <code>scaled_dot_product_attention</code> arka uçlarını RTX 5070 Ti'de ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0003): Tek başlıkta dizi uzunluğu \(T=4096\) için skor matrisi \(QK^\top\) kaç elemandır? fp16'da kaç MiB tutar?</summary>
+  <p>\(T\times T = 16\,777\,216\) eleman \(\times\) 2 bayt \(= 32\) MiB. Softmax sonrası \(P\) için bir 32 MiB daha. 8 başlık ve 32 katman olsa, geri geçiş için saklanan \(P\) tek başına \(8\cdot32\cdot32\) MiB \(= 8\) GiB eder. Bu derste bu matrisi hiç saklamayacağız.</p></details>
+  <details><summary>Soru 2 (Ders 0013): Aritmetik yoğunluk nedir ve köşe noktasının altındaki işlem neden bellek sınırlıdır?</summary>
+  <p>Aritmetik yoğunluk \(I\) = FLOP / bellekten taşınan bayt. GPU'nun köşe noktası \(I^\ast=\) tepe FLOP/s \(\div\) bant genişliği (Ders 0013'te yaklaşık 123 FLOP/bayt). \(I<I^\ast\) ise süre bayt sayısıyla belirlenir, çünkü hesap birimleri veri beklerken boşta kalır. Bu derste standart dikkatin \(I\)'sını hesaplayıp 123'ün çok altında kaldığını göreceğiz.</p></details>
+  <details><summary>Soru 3 (Ders 0003): \(y=\mathrm{softmax}(x)\) için Jacobian nedir? \(\partial L/\partial x\) için hangi vektör çarpımı yeter?</summary>
+  <p>\(\partial y/\partial x = \mathrm{diag}(y) - yy^\top\). Böylece \(g_x = y\circ g_y - (y^\top g_y)\,y\): \(T\times T\) Jacobian kurmak gerekmez; bir iç çarpım yeter. Bu derste aynı iç çarpım \(D_i = P_{i:}^\top dP_{i:} = dO_i\cdot O_i\) olarak geri geçişi \(P\)'siz kılacak.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0003'ün dikkati \(S=QK^\top\) ve \(P=\mathrm{softmax}(S)\) matrislerini \(T\times T\) boyutunda bellekte kurar. Üç sonuç doğar:</p>
+  <ul>
+    <li><strong>Bellek duvarı.</strong> Tek başlık, \(T=8192\), fp16: \(S\) ve \(P\) 128 MiB'er. Bu derste ölçüldü: 8 başlık, \(T=8192\), ileri geçişte girdilerin ötesinde ayrılan tepe bellek standart dikkatte 2112 MB, SDPA flash arka ucunda 8,3 MB. Standart yol \(T\) iki katına çıkınca 4 kat bellek ister (ölçüm: \(T=4096\)'da 548 MB, \(T=8192\)'de 2112 MB); flash yol \(T=32768\)'de 33 MB'ta kaldı (\(T\) ile doğrusal).</li>
+    <li><strong>Hız.</strong> \(T\times T\) matrislerin HBM'e yazılıp geri okunması süreyi belirler; FLOP değil. FlashAttention makalesinin Şekil 2'sinde (GPT-2 medium, A100) FLOP'lar 66,6'dan 75,2 GFLOP'a <em>artar</em>, HBM trafiği 40,3'ten 4,4 GB'a iner, süre 41,7'den 7,3 ms'ye düşer.</li>
+    <li><strong>Eşdeğerlik.</strong> Bu kazanç yaklaşıklıkla gelmez. Sonuç aynı sayılardır (bu derste farklar \(10^{-16}\), float64). Uzun bağlam (Ders 0005-0006 ve 0013) ancak \(T^2\) belleği kalktığı için mümkün olur.</li>
+  </ul>
+  <p>Bu ders algoritmayı NumPy'de sıfırdan yazar ve doğrular. Gerçek hızı veren birleştirilmiş CUDA çekirdeğini yazmayız (Triton bu ortamda yok); hızı PyTorch'un hazır arka uçlarında ölçeriz. Ders 0015 nicemlemeyi, Ders 0016 PagedAttention'ı anlatır; ikisi de bu dersin kazandığı belleğin üstüne kurulur.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Tezgâh benzetmesi: HBM büyük ama uzaktaki depo, SRAM tezgâhın üstü. Standart dikkat her ara sonucu depoya yazıp geri alır. FlashAttention \(Q\), \(K\), \(V\)'yi bloklar hâlinde tezgâha taşır, bütün işi orada bitirir, depoya yalnız son çıkışı yazar. Güçlük softmax'tadır: satırın tamamını görmeden normalleştirilemez. Çevrimiçi softmax bu engeli kaldırır: her satır için "şimdiye kadarki en büyük skor" ve "şimdiye kadarki toplam" tutulur; yeni blok gelince eski toplam ve eski çıkış düzeltilir.</p>
+  <figure>
+<svg viewBox="0 0 720 300" role="img" aria-label="HBM ve SRAM arasında döşeme: K ve V blokları dışta, Q blokları içte">
+<text x="20" y="22">HBM (büyük, yavaş)</text>
+<rect class="zemin2" x="20" y="34" width="60" height="200"/><text x="50" y="140" text-anchor="middle">Q</text>
+<rect class="zemin2" x="100" y="34" width="60" height="200"/><text x="130" y="140" text-anchor="middle">K</text>
+<rect class="zemin2" x="180" y="34" width="60" height="200"/><text x="210" y="140" text-anchor="middle">V</text>
+<rect class="zemin2" x="260" y="34" width="60" height="200"/><text x="290" y="140" text-anchor="middle">O</text>
+<rect class="zemin1" x="20" y="90" width="60" height="30"/><text x="50" y="110" text-anchor="middle">Q_i</text>
+<rect class="zemin1" x="100" y="150" width="60" height="30"/><text x="130" y="170" text-anchor="middle">K_j</text>
+<rect class="zemin1" x="180" y="150" width="60" height="30"/><text x="210" y="170" text-anchor="middle">V_j</text>
+<rect class="zemin1" x="260" y="90" width="60" height="30"/><text x="290" y="110" text-anchor="middle">O_i</text>
+<path class="ince" d="M80,105 L430,105 M160,165 L430,165 M240,165 L430,165 M430,125 L320,105"/>
+<text class="kucuk soluk" x="340" y="96">blokları yükle</text>
+<text class="kucuk soluk" x="340" y="146">O_i, lse_i'yi yaz</text>
+<text x="440" y="22">SRAM (küçük, hızlı)</text>
+<rect class="kutu" x="440" y="34" width="260" height="200"/>
+<text x="460" y="62">S_ij = tau Q_i K_j^T   (Br x Bc)</text>
+<text x="460" y="90">m~ = satır en büyüğü</text>
+<text x="460" y="118">P~ = exp(S_ij - m~)</text>
+<text x="460" y="146">m, l güncelle</text>
+<text x="460" y="174">O_i = (eski O ölçekli + P~ V_j) / l</text>
+<text x="460" y="214" class="kucuk soluk">T x T matris hiç HBM'e yazılmaz</text>
+<text class="kucuk soluk" x="20" y="262">Dış döngü: K_j, V_j (j = 1..Tc). İç döngü: Q_i, O_i (i = 1..Tr). FlashAttention-2 bu sırayı tersine çevirir.</text>
+<text class="kucuk soluk" x="20" y="282">Her (i, j) çifti için S_ij yalnız SRAM'de yaşar.</text>
+</svg>
+  <figcaption>Şekil 1. Döşeme. Mavi: SRAM'e alınan bloklar. Skor bloğu \(A_{ij}\) (şekilde S_ij) yalnız SRAM'de kurulur ve atılır. HBM'e yalnız \(O_i\) ve satır istatistikleri geri yazılır (FlashAttention Algoritma 1).</figcaption>
+  </figure>
+  <figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="Çevrimiçi softmax: iki blokta koşan m ve l ile çıkışın yeniden ölçeklenmesi">
+<text x="20" y="22">Bir satır, dört skor, iki blok (elle örnek)</text>
+<rect class="zemin2" x="30" y="34" width="70" height="30"/><text x="65" y="54" text-anchor="middle">s1 = 2</text>
+<rect class="zemin2" x="110" y="34" width="70" height="30"/><text x="145" y="54" text-anchor="middle">s2 = 1</text>
+<rect class="zemin3" x="230" y="34" width="70" height="30"/><text x="265" y="54" text-anchor="middle">s3 = 3</text>
+<rect class="zemin3" x="310" y="34" width="70" height="30"/><text x="345" y="54" text-anchor="middle">s4 = 0</text>
+<text class="kucuk soluk" x="60" y="82">blok 1</text><text class="kucuk soluk" x="260" y="82">blok 2</text>
+<path class="ince" d="M105,66 L105,120 M305,66 L305,120"/>
+<rect class="kutu" x="30" y="120" width="160" height="70"/>
+<text x="40" y="142">m = 2,0000</text><text x="40" y="162">l = 1,3679</text><text x="40" y="182">O = (0,7311; 0,5379)</text>
+<path class="ince" d="M190,155 L230,155"/>
+<text class="kucuk soluk" x="196" y="148">x e^(2-3)</text>
+<text class="kucuk soluk" x="196" y="172">= 0,3679</text>
+<rect class="kutu" x="230" y="120" width="170" height="70"/>
+<text x="240" y="142">m = 3,0000</text><text x="240" y="162">l = 1,5530</text><text x="240" y="182">O = (2,2327; 0,9464)</text>
+<text x="440" y="142">Standart softmax(s) V:</text>
+<text x="440" y="164">O = (2,2327; 0,9464)</text>
+<text class="kucuk soluk" x="440" y="190">Aynı sayı: tek geçişte, T x T tutmadan.</text>
+<text class="kucuk soluk" x="30" y="226">Yeni en büyük skor (3) gelince eski toplam ve eski çıkış e^(m_eski - m_yeni) ile küçülür;</text>
+<text class="kucuk soluk" x="30" y="246">çünkü eskiler artık yeni tabana göre (e^(s-3)) ölçülmelidir.</text>
+</svg>
+  <figcaption>Şekil 2. İki bloklu çevrimiçi softmax. Blok 1'den sonra \((m,\ell,O)\) = \((2;\ 1{,}3679;\ (0{,}7311;\ 0{,}5379))\). Blok 2 en büyüğü 3'e çıkarır; eski \(\ell\) ve eski \(O\), \(e^{2-3}=0{,}3679\) ile ölçeklenip yeni bloğun katkısı eklenir. Sayılar Bölüm "Elle örnek"te tek tek türetilir ve kodla doğrulanır.</figcaption>
+  </figure>
+  <figure>
+<svg viewBox="0 0 720 280" role="img" aria-label="Nedensel maskede 4x4 blok ızgarasında hesaplanan ve atlanan bloklar">
+<text x="20" y="22">Nedensel maske, Tr = Tc = 4 blok</text>
+<g>
+<rect class="zemin1" x="40" y="40" width="50" height="50"/><rect class="ince" x="90" y="40" width="50" height="50"/><rect class="ince" x="140" y="40" width="50" height="50"/><rect class="ince" x="190" y="40" width="50" height="50"/>
+<rect class="zemin3" x="40" y="90" width="50" height="50"/><rect class="zemin1" x="90" y="90" width="50" height="50"/><rect class="ince" x="140" y="90" width="50" height="50"/><rect class="ince" x="190" y="90" width="50" height="50"/>
+<rect class="zemin3" x="40" y="140" width="50" height="50"/><rect class="zemin3" x="90" y="140" width="50" height="50"/><rect class="zemin1" x="140" y="140" width="50" height="50"/><rect class="ince" x="190" y="140" width="50" height="50"/>
+<rect class="zemin3" x="40" y="190" width="50" height="50"/><rect class="zemin3" x="90" y="190" width="50" height="50"/><rect class="zemin3" x="140" y="190" width="50" height="50"/><rect class="zemin1" x="190" y="190" width="50" height="50"/>
+</g>
+<text class="kucuk" x="65" y="70" text-anchor="middle">kısmi</text><text class="kucuk" x="115" y="120" text-anchor="middle">kısmi</text><text class="kucuk" x="165" y="170" text-anchor="middle">kısmi</text><text class="kucuk" x="215" y="220" text-anchor="middle">kısmi</text>
+<text class="kucuk soluk" x="115" y="64" text-anchor="middle">atla</text><text class="kucuk soluk" x="165" y="64" text-anchor="middle">atla</text><text class="kucuk soluk" x="215" y="64" text-anchor="middle">atla</text><text class="kucuk soluk" x="165" y="114" text-anchor="middle">atla</text><text class="kucuk soluk" x="215" y="114" text-anchor="middle">atla</text><text class="kucuk soluk" x="215" y="164" text-anchor="middle">atla</text>
+<text class="kucuk soluk" x="40" y="258">satır blokları i (aşağı), sütun blokları j (sağa)</text>
+<text x="300" y="70">Mavi: köşegen blok. İçinde j &gt; i olan</text>
+<text x="300" y="90">girdiler -inf'e çekilir (kısmi maske).</text>
+<text x="300" y="130">Yeşil: tümüyle görünür blok. Maske gerekmez.</text>
+<text x="300" y="170">Boş: tümüyle maskeli blok. Hiç hesaplanmaz.</text>
+<text x="300" y="210">Hesaplanan: Tr(Tr+1)/2 = 10 / 16 blok.</text>
+<text class="kucuk soluk" x="300" y="232">Tr büyüdükçe oran (Tr+1)/(2Tr) -> 1/2.</text>
+</svg>
+  <figcaption>Şekil 3. Nedensel maskede blok atlama. Köşegenin üstündeki bloklar \(j_{\min}>i_{\max}\) olduğundan hiç hesaplanmaz; her satırda maske yalnız köşegen blokta uygulanır (FlashAttention-2 §3.1.1).</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Kaynaklar: Milakov, Gimelshein, <em>Online normalizer calculation for softmax</em> (1805.02867: denklem (1), (2), Algoritma 1-3, Teorem 1); Dao ve ark., <em>FlashAttention</em> (2205.14135: §2.1, §3.1, Algoritma 0, 1, 2, Teorem 2, Ek B.2 denklem (1)-(6), Ek B.3, Ek C); Dao, <em>FlashAttention-2</em> (2307.08691: §2.3, §3.1.1, §3.2, §3.3). Aritmetik yoğunluk, IO sayımı örnekleri, sabitler ve PyTorch arka ucu kısmı bu makalelerde yok ya da farklı sabitlerle var; bu derste türetilir ve her biri kodla doğrulanır.</p>
+  <p><strong>Gösterim.</strong> Dizi uzunluğu \(T\) (makalelerde \(N\)), başlık boyutu \(d\), ölçek \(\tau=1/\sqrt d\). Skor matrisi \(A=\tau QK^\top\) (makalelerde \(S\)); SRAM boyutu \(S\) eleman (makalelerde \(M\); bu dersin dizisinde \(M\) katman sayısıdır). Logsumexp \(\mathrm{lse}_i\) (makalelerde \(L\); bu dizide \(L\) kayıptır). Blok boyutları \(B_r\) (sorgu), \(B_c\) (anahtar); bu derste batch yok. Birim: "eleman"; bayt için fp16'da 2 ile çarp.</p>
+
+  <h3>Bölüm 1. GPU bellek hiyerarşisi (tek paragraf)</h3>
+  <p>FlashAttention §2.1: A100'de 40-80 GB HBM var, bant genişliği 1,5-2,0 TB/s; SM başına 192 KB çip üstü SRAM var (108 SM), bant genişliği yaklaşık 19 TB/s. SRAM HBM'den bir mertebe hızlı, birkaç mertebe küçüktür. Bir çekirdek girdiyi HBM'den yazmaç ve SRAM'e yükler, hesaplar, çıktıyı HBM'e yazar. İşlem, hesaba göre bellek erişimi baskınsa <em>bellek sınırlı</em>dır. Ayrıntı (önbellek satırları, birleşik erişim, doluluk) Aşama 8, Ders 0001 ve 0003'te; bu ders ona dayanmaz.</p>
+
+  <h3>Bölüm 2. Standart dikkatin IO maliyeti (Algoritma 0)</h3>
+  <ol class="adim">
+    <li>Algoritma 0: (1) \(Q,K\)'yı oku, \(A=QK^\top\)'ı HBM'e yaz; (2) \(A\)'yı oku, \(P=\mathrm{softmax}(A)\)'yı HBM'e yaz; (3) \(P\) ve \(V\)'yi oku, \(O=PV\)'yi yaz.</li>
+    <li>Eleman sayımı. (1) okuma \(2Td\), yazma \(T^2\). (2) okuma \(T^2\), yazma \(T^2\). (3) okuma \(T^2+Td\), yazma \(Td\). Toplam \(4T^2+4Td\) eleman. Makalenin Teorem 2'si bunu \(\Theta(Td+T^2)\) yazar; bizim sayım sabiti de verir.</li>
+    <li>FLOP: iki matris çarpımı, her biri \(2T^2d\): \(4T^2d\). Softmax \(O(T^2)\) ek işlem.</li>
+    <li>Aritmetik yoğunluk (fp16, 2 bayt): \(I=\dfrac{4T^2d}{2(4T^2+4Td)} \approx \dfrac d2\) (\(T\gg d\)). \(d=64\) için \(\approx 32\) FLOP/bayt; kod ölçümü: \(T=4096\) için 31,5. Ders 0013'ün köşe noktası 123'ün çok altında: standart dikkat bellek sınırlıdır. \(d\) büyütmek yoğunluğu doğrusal artırır, \(T\) ise etkilemez.</li>
+    <li>Sonuç: süre FLOP'a değil \(T^2\) terimine bağlıdır. Hesabı azaltmak değil, \(A\) ve \(P\)'yi HBM'den kaldırmak gerekir.</li>
+  </ol>
+
+  <h3>Bölüm 3. Saf, güvenli ve çevrimiçi softmax</h3>
+  <ol class="adim">
+    <li>Saf softmax (1805.02867, denklem (1)): \(y_i = e^{x_i}/\sum_{j=1}^V e^{x_j}\). Algoritma 1: \(d_V=\sum_j e^{x_j}\) için bir geçiş, \(y_i\) için ikinci geçiş.</li>
+    <li>Taşma: fp16'nın en büyüğü 65504; \(\ln 65504 = 11{,}09\). \(x>11{,}09\) olan her girdide \(e^x\) \(\infty\) olur. Kod: \(x=(10,11,12)\) için \(e^x\) = \((22032;\ 59872;\ \infty)\). float64'te sınır \(\ln(1{,}8\times10^{308})\approx 709{,}8\); \(V=1000\), ortalaması 900 olan vektörde saf softmax'ın 1000 çıkışının hepsi nan oldu.</li>
+    <li>Güvenli softmax (denklem (2)): \(y_i = e^{x_i-m_V}/\sum_j e^{x_j-m_V}\), \(m_V=\max_k x_k\). Her üs \(\le 0\): \(e^{x_j-m_V}\in(0,1]\); toplam \(\ge 1\) (en büyük eleman 1 verir); taşma yok. Tam değer değişmez: pay ve payda aynı \(e^{-m_V}\) ile çarpıldı. Algoritma 2 üç geçiş yapar: \(m_V\), \(d_V\), \(y\). Makale eleman başına 4 bellek erişimi sayar.</li>
+    <li>Çevrimiçi normalleştirici (Algoritma 3, satır 3-6): \(m_j=\max(m_{j-1},x_j)\), \(d_j = d_{j-1}\,e^{m_{j-1}-m_j}+e^{x_j-m_j}\), \(m_0=-\infty\), \(d_0=0\). \(m\) ve \(d\) tek geçişte hesaplanır; erişim 4'ten 3'e iner.</li>
+    <li><strong>Teorem 1</strong> (makale): \(m_V=\max_k x_k\) ve \(d_V=\sum_{j=1}^V e^{x_j-m_V}\). İspat, \(V\) üzerinden tümevarım.
+      <ol class="adim">
+        <li>Taban \(V=1\): \(m_1=\max(-\infty,x_1)=x_1\); \(d_1=0\cdot e^{-\infty}+e^{x_1-m_1}=1=e^{x_1-m_1}\). (\(0\cdot e^{-\infty}\) için kural: \(d_0=0\) olduğundan terim 0.)</li>
+        <li>Varsayım \(V=S-1\) için: \(m_{S-1}=\max_{k<S}x_k\), \(d_{S-1}=\sum_{j<S}e^{x_j-m_{S-1}}\).</li>
+        <li>Adım \(V=S\): \(m_S=\max(m_{S-1},x_S)=\max_{k\le S}x_k\).</li>
+        <li>\(d_S = d_{S-1}e^{m_{S-1}-m_S}+e^{x_S-m_S} = \Big(\sum_{j<S}e^{x_j-m_{S-1}}\Big)e^{m_{S-1}-m_S}+e^{x_S-m_S}\).</li>
+        <li>Üsler birleşir: \(e^{x_j-m_{S-1}}\,e^{m_{S-1}-m_S}=e^{x_j-m_S}\). Dolayısıyla \(d_S=\sum_{j<S}e^{x_j-m_S}+e^{x_S-m_S}=\sum_{j\le S}e^{x_j-m_S}\). \(\square\)</li>
+      </ol></li>
+    <li>Sınırlar: \(m_j\) kendi dizisinin en küçük ve en büyüğü arasında kalır, taşmaz; \(1\le d_j\le j\) (her terim \((0,1]\), en büyük eleman 1 verir). Kod: \(m_V=961{,}320735\) = \(\max x\), \(d_V=1{,}002075\).</li>
+  </ol>
+
+  <h3>Bölüm 4. Blok birleştirme: softmax'ın cebirsel toplaması</h3>
+  <p>FlashAttention §3.1, \(x\in\mathbb R^B\) için: \(m(x)=\max_i x_i\), \(f(x)=\big(e^{x_1-m(x)},\dots,e^{x_B-m(x)}\big)\), \(\ell(x)=\sum_i f(x)_i\), \(\mathrm{softmax}(x)=f(x)/\ell(x)\).</p>
+  <ol class="adim">
+    <li>\(x=[x^{(1)}\ x^{(2)}]\) iki bloğun birleşimi olsun. En büyük: \(m(x)=\max\big(m(x^{(1)}),m(x^{(2)})\big)\).</li>
+    <li>Üs: her \(x_i\) kendi bloğunun \(m\)'siyle ölçülmüştü. \(e^{x_i-m(x)} = e^{x_i-m(x^{(b)})}\,e^{m(x^{(b)})-m(x)}\). Yani \(f(x)=\big[e^{m(x^{(1)})-m(x)}f(x^{(1)})\ \ e^{m(x^{(2)})-m(x)}f(x^{(2)})\big]\).</li>
+    <li>Toplam: \(\ell(x)=e^{m(x^{(1)})-m(x)}\ell(x^{(1)})+e^{m(x^{(2)})-m(x)}\ell(x^{(2)})\).</li>
+    <li>Sonuç: her blok için yalnız \((m,\ell)\) iki sayı tutulur. Bloklar sırayla eklenir; bu "cebirsel toplama"dır (makale dipnot 2). İşlem birleşmelidir (sırayla ya da ağaç gibi toplanabilir); FlashAttention-2'nin farklı döngü sırası bu yüzden aynı sonucu verir.</li>
+  </ol>
+
+  <h3>Bölüm 5. Çıkış birikimi: \(e^{m_{\text{eski}}-m_{\text{yeni}}}\) ile yeniden ölçekleme</h3>
+  <p>Hedef: bir sorgu satırı \(i\) için \(O_i=\sum_j P_{ij}v_j\), \(P_{ij}=e^{A_{ij}-m}/\ell\). Bloklar \(j=1,2,\dots,T_c\) sırayla gelir. \(O^{(j)}\), ilk \(j\) bloğa göre normalleşmiş çıkıştır.</p>
+  <ol class="adim">
+    <li>Değişmez (Ek C, Teorem 1 ispatı; tümevarım): \(j\). bloktan sonra \(m^{(j)}=\mathrm{rowmax}(A_{:,:j})\), \(\ell^{(j)}=\mathrm{rowsum}\,e^{A_{:,:j}-m^{(j)}}\), \(O^{(j)}=\mathrm{softmax}(A_{:,:j})V_{:j}\). \(j=0\) için \(m=-\infty\), \(\ell=0\), \(O=0\): doğru (boş toplam).</li>
+    <li>Yeni blok için SRAM'de: \(\tilde m=\mathrm{rowmax}(A_{\text{blok}})\), \(\tilde P=e^{A_{\text{blok}}-\tilde m}\), \(\tilde\ell=\mathrm{rowsum}(\tilde P)\) (Alg. 1 satır 10).</li>
+    <li>\(m^{\text{yeni}}=\max(m,\tilde m)\); \(\ell^{\text{yeni}}=e^{m-m^{\text{yeni}}}\ell+e^{\tilde m-m^{\text{yeni}}}\tilde\ell\) (satır 11; Bölüm 4, adım 3).</li>
+    <li>Eski çıkışın payı: \(O^{(j)}\) normalleşmişti, yani \(O^{(j)}=\frac1{\ell}\sum_{k\le j\text{ blok}}e^{A_{ik}-m}v_k\). Pay (normalleşmemiş) kısım: \(\ell\,O^{(j)}=\sum e^{A_{ik}-m}v_k\).</li>
+    <li>Yeni tabana geçiş: \(\sum e^{A_{ik}-m^{\text{yeni}}}v_k=e^{m-m^{\text{yeni}}}\,\ell\,O^{(j)}\). Yeni bloğun payı: \(\sum e^{A_{ik}-m^{\text{yeni}}}v_k = e^{\tilde m-m^{\text{yeni}}}\,\tilde P V_{\text{blok}}\).</li>
+    <li>İkisini topla ve yeni toplama böl (Alg. 1 satır 12):
+      \[ O^{\text{yeni}}=\frac{1}{\ell^{\text{yeni}}}\Big(\ell\,e^{m-m^{\text{yeni}}}\,O + e^{\tilde m-m^{\text{yeni}}}\,\tilde P V_{\text{blok}}\Big). \]
+      Bu, \(\mathrm{softmax}(A_{:,:j+1})V_{:j+1}\)'in tanımıdır; değişmez \(j+1\) için sağlandı. \(j=T_c\) için \(O=\mathrm{softmax}(A)V\). \(\square\)</li>
+    <li>Ölçekleyici \(e^{m-m^{\text{yeni}}}\le 1\) olduğundan hiçbir adımda taşma olmaz. Çarpanı unutmak yanlış sonuç verir (Hata 1).</li>
+  </ol>
+
+  <h3>Bölüm 6. Döşeme ve döngü düzeni</h3>
+  <ol class="adim">
+    <li>Algoritma 1, blok boyutları: \(B_c=\lceil S/4d\rceil\), \(B_r=\min(B_c,d)\). \(Q\)'yu \(T_r=\lceil T/B_r\rceil\), \(K,V\)'yi \(T_c=\lceil T/B_c\rceil\) bloğa böl.</li>
+    <li>SRAM'e aynı anda şunlar sığmalı: \(K_j,V_j\) (\(2B_cd\)), \(Q_i,O_i\) (\(2B_rd\)), \(A_{ij}\) (\(B_rB_c\)) ve \(\ell_i,m_i\). Kodda \(d=64\), \(S=51\,200\) eleman (\(\approx100\) KB fp16; varsayım, A100 SM'inde 192 KB var) için: \(B_c=200\), \(B_r=64\); \(2\cdot200\cdot64+2\cdot64\cdot64+64\cdot200+4\cdot64=25\,600+8192+12\,800+256=46\,848\le51\,200\): sığar.</li>
+    <li>Döngü (Alg. 1): dış \(j=1..T_c\): \(K_j,V_j\) yükle. İç \(i=1..T_r\): \(Q_i,O_i,\ell_i,m_i\) yükle; \(A_{ij}=\tau Q_iK_j^\top\); \(\tilde m,\tilde P,\tilde\ell\); yeni \(m,\ell\); \(O_i\) güncelle (Bölüm 5); \(O_i,\ell_i,m_i\)'yi yaz.</li>
+    <li>HBM trafiği: \(K,V\) bir kez okunur (\(2Td\)). Her \(j\) için bütün \(Q\) ve \(O\) okunur, \(O\) yazılır (her biri \(Td\)), ayrıca \(\ell,m\) okunur ve yazılır (\(4T\)). Toplam \(2Td+T_c(3Td+4T)\). Kod, döngüde sayılan okuma+yazmanın bu formüle eşit olduğunu doğrular.</li>
+    <li>FlashAttention-2 sırayı çevirir (Alg. 1, 2307.08691): dış döngü \(i\) (\(Q_i\) SRAM'de kalır), iç döngü \(j\). Çıkış her adımda bölünmez: ölçeksiz \(\tilde O\) tutulur, \(\tilde O\leftarrow e^{m-m^{\text{yeni}}}\tilde O+\tilde PV_j\); bölme \(\ell\)'e son adımda yapılır. Bölüm 5'in sonucuyla aynıdır: \(O=\tilde O/\ell\).</li>
+  </ol>
+
+  <h3>Bölüm 7. IO karmaşıklığı (Teorem 2)</h3>
+  <ol class="adim">
+    <li>Standart: Bölüm 2'ye göre \(\Theta(Td+T^2)\).</li>
+    <li>FlashAttention: \(K,V\) bir kez; \(Q,O\) her dış turda bir kez: \(\Theta(Td+Td\,T_c)=\Theta(Td\,T_c)\).</li>
+    <li>\(B_c=\Theta(S/d)\) olduğundan \(T_c=\lceil T/B_c\rceil=\Theta(Td/S)\).</li>
+    <li>Birleştir: \(\Theta(Td\cdot Td/S)=\Theta(T^2d^2/S)\) (koşul \(d\le S\le Td\)). Makale bunun için alt sınır da verir (Önerme 3): \(S\in[d,Td]\) aralığındaki bütün \(S\) değerleri için birden \(o(T^2d^2/S)\) erişen tam dikkat algoritması yoktur (\(S=\Theta(Td)\) için erişim \(\Omega(Td)\)).</li>
+    <li>Oran tahmini (sabitlerle): \(T\gg d\) için standart \(\approx4T^2\), FlashAttention \(\approx T_c\cdot3Td=3T^2d\cdot4d/S=12T^2d^2/S\). Oran \(\approx S/(3d^2)\). \(d=64\), \(S=51\,200\): 4,17. Kod ölçümü (\(T=16384\)): 4,06.</li>
+    <li>Yorum: kazanç \(S/d^2\) ile büyür. SRAM büyürse (\(S\uparrow\)) erişim \(\approx1/S\) iner; \(d\) büyürse kazanç \(d^2\) ile küçülür. \(d=128\), \(S=65\,536\) için oran yalnız 1,35 (Alıştırma 2).</li>
+  </ol>
+
+  <h3>Bölüm 8. Geri geçiş: \(P\) saklanmaz, yeniden hesaplanır</h3>
+  <ol class="adim">
+    <li>Standart geri geçiş \(P\in\mathbb R^{T\times T}\)'yi saklar. FlashAttention yalnız \(O\) ve satır başına \(\mathrm{lse}_i=m_i+\ln\ell_i\) saklar (\(O(T)\); FlashAttention-2 §3.1.1 ikinci iyileştirme).</li>
+    <li>Neden yeter: \(P_{ij}=e^{A_{ij}-m_i}/\ell_i=e^{A_{ij}-m_i-\ln\ell_i}=e^{A_{ij}-\mathrm{lse}_i}\). Makale (Ek B.2, denklem (1)-(2)) toplamı \(L_i=\sum_je^{q_i^\top k_j}\) olarak saklar; bu derste (ve FlashAttention-2'de) \(\mathrm{lse}_i=\ln L_i\) saklanır. Blok \(A_{ij}=\tau Q_iK_j^\top\) SRAM'de yeniden kurulur; \(P\) buradan çıkar.</li>
+    <li>Gradyanlar (Ek B.2). \(dV=P^\top dO\): \(dv_j=\sum_i P_{ij}\,dO_i\) (denklem (3)).</li>
+    <li>\(dP_{ij}=dO_i^\top v_j\) (çünkü \(O=PV\)).</li>
+    <li>Softmax Jacobian'ı \(\mathrm{diag}(P_{i:})-P_{i:}P_{i:}^\top\) (Ders 0003): \(dA_{i:}=P_{i:}\circ dP_{i:}-(P_{i:}^\top dP_{i:})\,P_{i:}\).</li>
+    <li>Skaler terim: \(D_i=P_{i:}^\top dP_{i:}=\sum_jP_{ij}\,dO_i^\top v_j=dO_i^\top\sum_jP_{ij}v_j=dO_i^\top O_i\) (denklem (4)). \(T\times T\) toplam yerine \(d\) boyutlu bir iç çarpım.</li>
+    <li>Sonuç: \(dA_{ij}=P_{ij}(dP_{ij}-D_i)\). \(A_{ij}=\tau q_i^\top k_j\) olduğundan \(dq_i=\tau\sum_jdA_{ij}k_j\) ve \(dk_j=\tau\sum_idA_{ij}q_i\) (denklem (5), (6); makalede \(\tau\) açık yazılmaz, \(S_{ij}=q_i^\top k_j\) alınır). Hepsi bloklar hâlinde SRAM'de.</li>
+    <li>Maliyet: yeniden hesap \(QK^\top\)'ı bir kez daha ekler. İleri \(4T^2d\); standart geri \(8T^2d\) (\(P^\top dO\), \(dO\,V^\top\), \(dA\,K\), \(dA^\top Q\)); FlashAttention geri \(10T^2d\). Toplam 12'ye karşı 14: oran 1,17. Makale (Şekil 2) 66,6'ya karşı 75,2 GFLOP, oran 1,13 ölçer. Daha fazla FLOP, çok daha az HBM trafiği: net kazanç.</li>
+  </ol>
+
+  <h3>Bölüm 9. Nedensel maske ve blok atlama</h3>
+  <ol class="adim">
+    <li>Nedensel maske: \(j>i\) için \(A_{ij}=-\infty\). \(B_r=B_c\) kare bloklarda blok \((i,j)\), \(j>i\) ise tümüyle maskelidir: en küçük sütun \(j B_c\) en büyük satırı aşar.</li>
+    <li>Atlanan blok her sorgu bloğunda: \(T_c-i\) tane. Hesaplanan toplam: \(\sum_{i=1}^{T_r}i=T_r(T_r+1)/2\) (kare ızgarada). Oran \((T_r+1)/(2T_r)\to1/2\).</li>
+    <li>Maske yalnız köşegen blokta uygulanır; köşegenin altındaki bloklarda maske gerekmez (FlashAttention-2 §3.1.1). Kod: \(T=256\), blok 32: 36 hesaplanan, 28 atlanan (\(8\cdot9/2=36\)).</li>
+    <li>FlashAttention-2 bu atlamayla nedensel durumda maskesiz duruma göre yaklaşık 1,7-1,8× hızlanma bildirir. Bu makinede (\(T=4096\)) süre oranı 0,71 (nedensel/nedensiz), yani 1,4×; küçük \(T\) ve çekirdek yüküyle 2'den uzak kalır.</li>
+    <li>Tümüyle maskeli bir <em>satır</em> ayrı sorundur: \(\tilde m=-\infty\) ise \(e^{-\infty-(-\infty)}\) nan verir. Düzeltme: \(m=-\infty\) iken çıkarılan değeri 0 al (Hata 3).</li>
+  </ol>
+
+  <h3>Bölüm 10. FlashAttention-2: iş bölümü</h3>
+  <ol class="adim">
+    <li>Matmul dışı FLOP pahalıdır: A100'de FP16 matmul 312 TFLOP/s, matmul dışı FP32 19,5 TFLOP/s; bir matmul dışı FLOP 16 kat pahalı (§3.1). Bu yüzden Bölüm 6, adım 5'teki "ölçeksiz \(\tilde O\), tek son bölme" ve yalnız \(\mathrm{lse}\) saklama değişiklikleri.</li>
+    <li>Paralellik (§3.2): FlashAttention-1 bir iş parçacığı bloğunu bir (batch, başlık) çiftine verir. Uzun dizi ve küçük batch'te blok sayısı SM sayısından (A100'de 108) azdır, GPU boş kalır. FlashAttention-2 ayrıca dizi ekseninde paralelleştirir: dış döngü (sorgu blokları) birbirinden bağımsızdır, ayrı iş parçacığı bloklarına gider. Bu yüzden döngü sırası değişti.</li>
+    <li>Warp bölüşümü (§3.3): FlashAttention-1 \(K,V\)'yi 4 warp'a böler; her warp \(QK^\top\)'ın bir dilimini hesaplar ve sonra dilimleri paylaşılan bellek üstünden toplamak gerekir. FlashAttention-2 \(Q\)'yu böler, \(K,V\)'yi herkese açık tutar; warp'lar arası iletişim kalmaz.</li>
+    <li>Bu sezgi FLOP sayısını değil, GPU'nun ne kadarını meşgul ettiğini değiştirir. Algoritmik IO sınıfı aynıdır (\(\Theta(T^2d^2/S)\)), ama sabit blok boyutuna bağlıdır. Kod çıktısı (\(T=1024\), \(d=64\)): \(B_r=64\), \(B_c=200\) için FA1 sırası 1\,335\,296, FA2 sırası 2\,229\,248 eleman; \(B_r=B_c=128\) için FA1 sırası 1\,736\,704, FA2 sırası 1\,180\,672. FA2 sırası \(K,V\)'yi \(T_r\) kez, FA1 sırası \(Q,O\)'yu \(T_c\) kez okur. FA2'nin kazancı bu yüzden IO sayısından değil paralellikten ve matmul dışı işten gelir.</li>
+  </ol>
+
+  <h3>Bölüm 11. Tam dikkat: yaklaşık yöntemlerden farkı</h3>
+  <ol class="adim">
+    <li>Linformer, Performer ya da seyrek dikkat gibi yöntemler \(P\)'yi yaklaşık ya da kısmen hesaplar; FLOP'ı \(T^2\)'den düşürür ama sonuç değişir. FlashAttention \(O(T^2d)\) FLOP'u aynen yapar (FlashAttention Teorem 1) ve \(\mathrm{softmax}(QK^\top)V\)'yi tam verir.</li>
+    <li>Kazanılan şey bellek erişimi ve bellek miktarı: ek bellek \(O(T)\) (yalnız \(\ell,m\)).</li>
+    <li>Yuvarlama farkları olur (toplama sırası değişir), ama bu yaklaşıklık değil, kayan nokta davranışıdır. Kod: float64'te \(4\times10^{-16}\); fp16'da çıktı yuvarlamasıyla \(10^{-3}\), standart fp16 yoldan (\(1{,}45\times10^{-3}\)) daha iyi.</li>
+  </ol>
+
+  <h3>Bölüm 12. PyTorch: <code>scaled_dot_product_attention</code> arka uç seçimi</h3>
+  <ol class="adim">
+    <li><code>F.scaled_dot_product_attention(q, k, v, is_causal=True)</code> girdiye bakıp bir arka uç seçer: <code>FLASH_ATTENTION</code>, <code>EFFICIENT_ATTENTION</code>, <code>CUDNN_ATTENTION</code> ya da <code>MATH</code> (açık \(T\times T\) kuran referans).</li>
+    <li>Zorlamak için: <code>with torch.nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION):</code>. Kullanılamazsa hata verir, sessizce başka arka ucu seçmez.</li>
+    <li>Bu kurulumda (torch 2.15, RTX 5070 Ti) dördü de fp16, nedensel girdiyle çalıştı. Çıktıdaki kısıt denemeleri: <code>FLASH_ATTENTION</code> açık bool <code>attn_mask</code> ile ve fp32 girdiyle RuntimeError verdi; <code>EFFICIENT_ATTENTION</code> aynı bool maskeyle çalıştı. Kısıt listesinin tamamı sürüme bağlıdır; derste yalnız çıktıdaki satırlar doğrulanmış sayılır.</li>
+    <li>Kod yazarken yapılacak: elle \(T\times T\) kurma; <code>is_causal=True</code> kullan; eğitimde arka ucu <code>sdpa_kernel</code> ile sabitleyip hangi çekirdeğin çalıştığını kontrol et.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+
+  <h3>Örnek 1: iki bloklu, dört skorluk dizide çevrimiçi softmax (\(d=2\))</h3>
+  <p>Skorlar \(s=(2,1,3,0)\) (ölçek zaten uygulanmış); \(v_1=(1,0)\), \(v_2=(0,2)\), \(v_3=(3,1)\), \(v_4=(2,4)\). Bloklar: \(\{1,2\}\) ve \(\{3,4\}\).</p>
+  <ol class="adim">
+    <li>Başlangıç: \(m=-\infty\), \(\ell=0\), \(O=(0,0)\).</li>
+    <li>Blok 1: \(\tilde m=2\). \(\tilde P=(e^0,e^{-1})=(1;\ 0{,}3679)\). \(\tilde\ell=1{,}3679\). \(\tilde PV=1\cdot(1,0)+0{,}3679\cdot(0,2)=(1;\ 0{,}7358)\).</li>
+    <li>Birleştir: \(m^{\text{yeni}}=\max(-\infty,2)=2\). Eski için çarpan \(e^{-\infty-2}=0\); yeni için \(e^{2-2}=1\). \(\ell^{\text{yeni}}=0+1{,}3679=1{,}3679\). \(O=(1;\ 0{,}7358)/1{,}3679=(0{,}7311;\ 0{,}5379)\).</li>
+    <li>Blok 2: \(\tilde m=3\). \(\tilde P=(e^0,e^{-3})=(1;\ 0{,}0498)\). \(\tilde\ell=1{,}0498\). \(\tilde PV=1\cdot(3,1)+0{,}0498\cdot(2,4)=(3{,}0996;\ 1{,}1991)\).</li>
+    <li>Birleştir: \(m^{\text{yeni}}=\max(2,3)=3\). Eski çarpan \(e^{2-3}=0{,}3679\); yeni çarpan \(e^{3-3}=1\). \(\ell^{\text{yeni}}=0{,}3679\cdot1{,}3679+1\cdot1{,}0498=0{,}5032+1{,}0498=1{,}5530\).</li>
+    <li>Çıkış: \(\ell\,e^{m-m^{\text{yeni}}}O=1{,}3679\cdot0{,}3679\cdot(0{,}7311;\ 0{,}5379)=0{,}5032\cdot(0{,}7311;\ 0{,}5379)=(0{,}3679;\ 0{,}2707)\). Toplam pay \((0{,}3679+3{,}0996;\ 0{,}2707+1{,}1991)=(3{,}4675;\ 1{,}4698)\). \(O=(3{,}4675;\ 1{,}4698)/1{,}5530=(2{,}2327;\ 0{,}9464)\).</li>
+    <li>Doğrulama, standart yol: \(\sum e^{s}=7{,}3891+2{,}7183+20{,}0855+1=31{,}1929\); \(\ln31{,}1929=3{,}4402=3+\ln1{,}5530=m+\ln\ell\) (logsumexp iki yoldan aynı). \(P=(0{,}2369;\ 0{,}0871;\ 0{,}6439;\ 0{,}0321)\). \(O=0{,}2369(1,0)+0{,}0871(0,2)+0{,}6439(3,1)+0{,}0321(2,4)=(2{,}2327;\ 0{,}9464)\). Aynı. Kod bu her ara sayıyı yazdırır (çıktı Bölüm 2) ve fark \(2{,}2\times10^{-16}\).</li>
+    <li>Geri geçişte yeniden hesap: \(P_{ij}=e^{s_j-\mathrm{lse}}\): \(e^{2-3{,}4402}=e^{-1{,}4402}=0{,}2369\). Saklanan tek sayı lse'dir.</li>
+  </ol>
+
+  <h3>Örnek 2: HBM erişim sayımı, \(T=1024\), \(d=64\), \(S=51\,200\)</h3>
+  <ol class="adim">
+    <li>Standart: \(4T^2+4Td=4\cdot1\,048\,576+4\cdot65\,536=4\,194\,304+262\,144=4\,456\,448\) eleman.</li>
+    <li>FlashAttention: \(B_c=\lceil51\,200/256\rceil=200\); \(B_r=\min(200,64)=64\); \(T_c=\lceil1024/200\rceil=6\).</li>
+    <li>\(2Td=131\,072\). Her tur: \(2Td+2T+Td+2T=131\,072+2048+65\,536+2048=200\,704\). Altı tur: \(1\,204\,224\). Toplam \(1\,335\,296\).</li>
+    <li>Oran \(4\,456\,448/1\,335\,296=3{,}34\). Çıktıdaki tabloyla birebir.</li>
+  </ol>
+
+  <h3>Örnek 3: nedensel blok sayımı, \(T_r=4\)</h3>
+  <p>Izgara \(4\times4=16\) blok. \(i=1\): 1 blok, \(i=2\): 2, \(i=3\): 3, \(i=4\): 4. Toplam 10 hesaplanır, 6 atlanır; oran \(10/16=0{,}625\) (Şekil 3). \(T_r=8\) için \(36/64=0{,}5625\); \(T_r=16\) için \(136/256=0{,}5312\). Kod çıktıları aynı.</p>
+
+  <h3>Örnek 4: fp16 taşması</h3>
+  <p>\(\ln 65504=11{,}0899\). \(x=12\) için \(e^{12}=162\,754{,}8>65\,504\): \(\infty\). Güvenli softmax'ta en büyük girdi \(e^0=1\) olur: taşma yok. Çevrimiçi softmax'ta \(e^{m-m^{\text{yeni}}}\le1\): ölçekleyici de taşmaz.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0014_flashattention.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0014_flashattention.py &gt; asama-7\kod\cikti\0014_cikti.txt</code>. Tek GPU, tohum sabit; çalışma süresi yaklaşık 15 saniye (kapıda kuyruk beklemesi hariç); tepe GPU belleği 2,10 GiB.</p>
+  <p><strong>Önemli sınırlar.</strong> (1) FlashAttention'ın gerçek hızı tek bir birleştirilmiş CUDA/Triton çekirdeğinden gelir; bu derste çekirdek yazılmaz. NumPy ve PyTorch "döşeme" sürümleri algoritmayı ve belleği gösterir, hızı göstermez. (2) HBM sayımı bir <em>model</em>dir (eleman sayar); ölçülen GPU trafiği değildir. \(S=51\,200\) eleman, A100'ün SM başına SRAM'inden küçük bir varsayımdır. (3) GPU canlı uygulamayla paylaşıldığı için süreler çalıştırmadan çalıştırmaya değişir; küçük \(T\) süreleri çekirdek başlatma gürültüsündedir. (4) Bu ders Ders 0008'in GPT'sini kullanmaz: dikkat tek başına, rastgele \(Q,K,V\) ile sınanır; model içi kullanımı Ders 0013'ün katmanına <code>F.scaled_dot_product_attention</code> çağrısı koymaktır.</p>
+  <p><strong>Çevrimiçi softmax döngüsü</strong> (1805.02867 Algoritma 3, satır 3-6):</p>
+<pre><code>m, d_ = -np.inf, 0.0
+for xj in x:
+    m_y = max(m, xj)
+    d_ = d_ * (0.0 if m == -np.inf else math.exp(m - m_y)) + math.exp(xj - m_y)
+    m = m_y
+cev = np.exp(x - m) / d_</code></pre>
+  <p><strong>Bloklu ileri geçiş, FlashAttention-2 sırası</strong> (dosyadan birebir; <code>ist</code> sözlüğü blok ve HBM eleman sayacıdır; <code>sira="fa1"</code> Algoritma 1 sırasıdır):</p>
+<pre><code>lse = np.zeros(T)
+for i in range(Tr):
+    ri = slice(i * Br, min((i + 1) * Br, T))
+    n = ri.stop - ri.start
+    ist["okunan"] += n * d                                         # Q_i bir kez
+    Ot = np.zeros((n, d))
+    li = np.zeros(n)
+    mi = np.full(n, -np.inf)
+    for j in range(Tc):
+        if engelle(i, j):
+            ist["atlanan"] += 1
+            continue
+        ist["hesaplanan"] += 1
+        _, ci, S = blok_skor(i, j)
+        ist["okunan"] += 2 * (ci.stop - ci.start) * d              # K_j, V_j
+        mt = S.max(axis=1)
+        m_yeni = np.maximum(mi, mt)
+        m_k = np.where(np.isfinite(m_yeni), m_yeni, 0.0) if guvenli else m_yeni
+        a = np.exp(mi - m_k)
+        Pt = np.exp(S - m_k[:, None])
+        li = a * li + Pt.sum(axis=1)
+        Ot = a[:, None] * Ot + Pt @ V[ci]
+        mi = m_yeni
+    O[ri] = Ot / np.where(li == 0, 1, li)[:, None]                 # son bölme
+    with np.errstate(divide="ignore"):
+        lse[ri] = mi + np.log(li)                                  # yalnız logsumexp saklanır
+    ist["yazilan"] += n * d + n</code></pre>
+  <p><strong>Geri geçiş, \(P\) yeniden hesaplanır</strong> (Ek B.2, denklem (3)-(6)):</p>
+<pre><code>D = (dO * O).sum(axis=1)                                           # D_i = dO_i . O_i  (denklem (4))
+for j in range(math.ceil(T / Bc)):
+    cj = slice(j * Bc, min((j + 1) * Bc, T))
+    for i in range(math.ceil(T / Br)):
+        ri = slice(i * Br, min((i + 1) * Br, T))
+        if nedensel and cj.start &gt; ri.stop - 1:
+            continue
+        S = tau * Q[ri] @ K[cj].T
+        if nedensel:
+            S = np.where(np.arange(cj.start, cj.stop)[None, :] &lt;= np.arange(ri.start, ri.stop)[:, None], S, -np.inf)
+        P = np.exp(S - lse[ri, None])                              # yeniden hesap
+        dV[cj] += P.T @ dO[ri]                                     # (3)
+        dP = dO[ri] @ V[cj].T
+        dS = P * (dP - D[ri, None])                                # dS_ij = P_ij (dP_ij - D_i)
+        dQ[ri] += tau * dS @ K[cj]                                 # (5)
+        dK[cj] += tau * dS.T @ Q[ri]                               # (6)
+return dQ, dK, dV</code></pre>
+  <p><strong>SDPA arka ucunu zorlama ve ölçüm:</strong></p>
+<pre><code>from torch.nn.attention import SDPBackend, sdpa_kernel
+with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=True)</code></pre>
+  <p>Tam çıktı (<code>asama-7/kod/cikti/0014_cikti.txt</code>; GPU süreleri paylaşımlı GPU'da çalıştırmadan çalıştırmaya değişir, diğer satırlar sabittir):</p>
+<pre class="cikti"><code>
+=== 1. Kurulum ===
+Python 3.12.10, torch 2.15.0+cu132, NumPy 2.5.4, aygıt NVIDIA GeForce RTX 5070 Ti
+
+=== 2. Elle örnek: iki blok, dört skor, d=2 (float64) ===
+skorlar s = [2. 1. 3. 0.]; V =
+[[1. 0.]
+ [0. 2.]
+ [3. 1.]
+ [2. 4.]]
+standart: softmax(s) = [0.2369 0.0871 0.6439 0.0321]; O = [2.2327 0.9464]
+blok 1: s=[2. 1.], m~=2.0000, P~=[1.     0.3679], l~=1.3679, P~V=[1.     0.7358]
+        m_yeni=2.0000, a=e^(m_eski-m_yeni)=0.0000, b=e^(m~-m_yeni)=1.0000, l_yeni=1.3679, O=[0.7311 0.5379]
+blok 2: s=[3. 0.], m~=3.0000, P~=[1.     0.0498], l~=1.0498, P~V=[3.0996 1.1991]
+        m_yeni=3.0000, a=e^(m_eski-m_yeni)=0.3679, b=e^(m~-m_yeni)=1.0000, l_yeni=1.5530, O=[2.2327 0.9464]
+logsumexp = m + ln l = 3.4402; doğrudan ln(sum e^s) = 3.4402
+elle örnek: blok blok O = standart O: fark 2.22e-16 GEÇTİ
+
+=== 3. Saf, güvenli ve çevrimiçi softmax; taşma ===
+V=1000, x ortalama 900: saf softmax nan sayısı 1000; güvenli toplam 1.000000000000
+çevrimiçi softmax = güvenli softmax: fark 1.33e-15 GEÇTİ
+m_V = 961.320735 = max x = 961.320735; d_V = 1.002075; 1 &lt;= d_V &lt;= V: True
+fp16 e^x: x=(10,11,12) -&gt; [22032.0, 59872.0, inf] (fp16 en büyük 65504; e^11,09 aşar)
+
+=== 4. FlashAttention (NumPy) = standart dikkat, tolerans 1e-6 ===
+fa1 Br= 16 Bc= 32 (Tr=7, Tc=4) O: en büyük fark 3.89e-16; lse farkı 8.88e-16 GEÇTİ
+fa1 Br=  7 Bc= 13 (Tr=15, Tc=8) O: en büyük fark 3.89e-16; lse farkı 8.88e-16 GEÇTİ
+fa1 Br=100 Bc=100 (Tr=1, Tc=1) O: en büyük fark 3.33e-16; lse farkı 0.00e+00 GEÇTİ
+fa1 Br=  1 Bc=  1 (Tr=100, Tc=100) O: en büyük fark 6.66e-16; lse farkı 1.78e-15 GEÇTİ
+fa2 Br= 16 Bc= 32 (Tr=7, Tc=4) O: en büyük fark 3.33e-16; lse farkı 8.88e-16 GEÇTİ
+fa2 Br=  7 Bc= 13 (Tr=15, Tc=8) O: en büyük fark 3.33e-16; lse farkı 8.88e-16 GEÇTİ
+fa2 Br=100 Bc=100 (Tr=1, Tc=1) O: en büyük fark 3.33e-16; lse farkı 0.00e+00 GEÇTİ
+fa2 Br=  1 Bc=  1 (Tr=100, Tc=100) O: en büyük fark 6.66e-16; lse farkı 1.78e-15 GEÇTİ
+nedensel fa1 Br=Bc=16: fark 4.44e-16; blok hesaplanan 28, atlanan 21 GEÇTİ
+nedensel fa2 Br=Bc=16: fark 4.44e-16; blok hesaplanan 28, atlanan 21 GEÇTİ
+büyük skorlar (q,k x12): fark 6.66e-16 GEÇTİ
+
+=== 5. Nedensel maskede blok atlama (T=256) ===
+blok  16: 16x16=256 blok; nedensel hesaplanan 136 (beklenen 136), atlanan 120; oran 0.5312; K,V okuma 0.5455
+blok  32: 8x8=64 blok; nedensel hesaplanan 36 (beklenen 36), atlanan 28; oran 0.5625; K,V okuma 0.5882
+blok  64: 4x4=16 blok; nedensel hesaplanan 10 (beklenen 10), atlanan 6; oran 0.6250; K,V okuma 0.6667
+sınır: Tr büyüdükçe oran (Tr+1)/(2Tr) -&gt; 1/2 (FlashAttention-2 §3.1.1: ~yarı blok atlanır)
+
+=== 6. Geri geçiş: P saklanmaz, lse ile yeniden hesaplanır (float64) ===
+geri geçiş nedensel=False (dQ, dK, dV) = otomatik türev: farklar 4.4e-16, 7.2e-16, 5.0e-16 GEÇTİ
+geri geçiş nedensel=True (dQ, dK, dV) = otomatik türev: farklar 8.9e-16, 6.7e-16, 1.1e-15 GEÇTİ
+geri geçiş için saklanan: standart P 4900 eleman (T^2); FlashAttention lse 70 eleman (T). T=8192: 67,108,864 ve 8,192
+
+=== 7. HBM erişim modeli: standart Theta(Nd+N^2) ve FlashAttention Theta(N^2 d^2 / M) ===
+d=64, SRAM M=51200 eleman (~100 KB, fp16)
+     N       standart          flash    oran   Br    Bc   Tc
+   256        327,680        133,120    2.46   64   200    2
+   512      1,179,648        366,592    3.22   64   200    3
+  1024      4,456,448      1,335,296    3.34   64   200    6
+  2048     17,301,504      4,677,632    3.70   64   200   11
+  4096     68,157,440     17,383,424    3.92   64   200   21
+  8192    270,532,608     66,879,488    4.05   64   200   41
+ 16384  1,077,936,128    265,420,800    4.06   64   200   82
+N=512: döngüde sayılan okuma+yazma = formül: 366,592 ve 366,592 GEÇTİ
+SRAM'e sığma (N=1024, d=64): K_j+V_j 25600 + Q_i+O_i 8192 + S_ij 12800 + (l,m) 256 = 46848 &lt;= M=51200: True
+tahmin M/(3 d^2) = 4.17; N=16384 ölçülen oran 4.06
+N=1024, Br=64, Bc=200: HBM eleman (okunan+yazılan) FA1 sırası 1,335,296; FA2 sırası 2,229,248
+N=1024, Br=128, Bc=128: HBM eleman (okunan+yazılan) FA1 sırası 1,736,704; FA2 sırası 1,180,672
+SRAM büyüklüğüne bağımlılık (N=4096, d=64): M büyüdükçe Tc küçülür, erişim ~1/M iner
+  M=  12800: Bc=  50, Tc= 82, erişim   66,355,200, standart/flash   1.03
+  M=  51200: Bc= 200, Tc= 21, erişim   17,383,424, standart/flash   3.92
+  M= 204800: Bc= 800, Tc=  6, erişim    5,341,184, standart/flash  12.76
+  M= 819200: Bc=3200, Tc=  2, erişim    2,129,920, standart/flash  32.00
+
+=== 8. Aritmetik yoğunluk: standart dikkat bellek sınırlı ===
+T=1024, d=64: FLOP 2.684e+08; standart 8.913e+06 bayt -&gt;  30.1 FLOP/bayt; flash 2.671e+06 bayt -&gt; 100.5 FLOP/bayt
+T=4096, d=64: FLOP 4.295e+09; standart 1.363e+08 bayt -&gt;  31.5 FLOP/bayt; flash 3.477e+07 bayt -&gt; 123.5 FLOP/bayt
+T=4096, d=128: FLOP 8.590e+09; standart 1.384e+08 bayt -&gt;  62.1 FLOP/bayt; flash 1.324e+08 bayt -&gt;  64.9 FLOP/bayt
+
+=== 9. Hata gösterimleri (float64, T=100, d=16, blok 16) ===
+Hata 1: e^(m_eski-m_yeni) çarpanı unutuldu: en büyük fark 0.778 (doğru 3.3e-16)
+Hata 2: her bloğun softmax'ı ayrı alınıp ortalandı: en büyük fark 0.252
+Hata 3: satır ilk blokta tümüyle maskeli: guvenli=False nan sayısı 128; guvenli=True nan 0, fark 3.3e-16
+Hata 4: 'FlashAttention FLOP azaltır' yanlış. İleri FLOP matmul: 4.295e+09 her ikisinde; geri geçişte yeniden hesap QK^T'yi bir kez daha ekler: standart ileri+geri 4+8=12 T^2 d, flash 4+10=14 T^2 d (2205.14135 Şekil 2: 66,6 -&gt; 75,2 GFLOP)
+        oran 14/12 = 1.17; kâğıttaki 75,2/66,6 = 1.13
+
+=== 10. GPU: RTX 5070 Ti, fp16, B=1, H=8, d=64 ===
+SDPA FLASH_ATTENTION     : çalıştı; fp32 standarda fark 9.66e-04
+SDPA EFFICIENT_ATTENTION : çalıştı; fp32 standarda fark 9.66e-04
+SDPA MATH                : çalıştı; fp32 standarda fark 9.66e-04
+SDPA CUDNN_ATTENTION     : çalıştı; fp32 standarda fark 9.66e-04
+SDPA FLASH + bool attn_mask: çalışmadı (RuntimeError)
+SDPA EFFICIENT + bool attn_mask: çalıştı
+SDPA FLASH + fp32 girdi: çalışmadı (RuntimeError)
+PyTorch döşeme (Br=Bc=128): fp32 standarda fark 9.66e-04 (fp16 çıktı yuvarlaması dahil)
+fp16 standart (S, P fp16): fp32 standarda fark 1.45e-03
+
+     T | standart ms       MB | SDPA-flash ms      MB | SDPA-verimli ms      MB | döşeme ms      MB
+   512 |        0.16     40.5 |          0.05     2.5 |            0.03     0.5 |      3.91    34.8
+  1024 |        0.18     65.0 |          0.03     1.0 |            0.07     1.0 |     13.98    35.3
+  2048 |        1.01    162.0 |          0.10     2.1 |            0.19     2.0 |     51.20    36.3
+  4096 |        4.31    548.0 |          0.28     4.1 |            0.56     4.0 |    210.63    38.3
+  8192 |       20.29   2112.0 |          0.92     8.3 |            1.89     8.0 |    856.09    42.3
+ 16384 |           -      nan |          3.27    16.5 |            6.95    16.0 |         -     nan
+ 32768 |           -      nan |         13.01    33.0 |           30.08    32.0 |         -     nan
+("-": bu T için çalıştırılmadı; standart ve döşeme T&lt;=8192. Bellek: ileri geçişte girdilerin ötesinde ayrılan tepe bellek, MB.)
+
+nedensel / nedensiz süre (SDPA-flash, T=4096): 0.283 ms / 0.401 ms; oran 0.71 (blok atlama FLOP'u yarıya indirir; süre oranı bu T'de 0,5'ten büyük)
+ileri+geri T=2048: standart 2.472 ms, tepe 262.0 MB; SDPA-flash 0.409 ms, tepe 16.1 MB; hızlanma 6.04
+toplam GPU tepe belleği (ölçüm boyunca): 2.10 GiB
+
+=== 11. Şekiller ===
+şekiller: 0014_hbm_erisim.png, 0014_gpu_olcum.png
+
+toplam süre 14 s
+</code></pre>
+<figure>
+<img src="../kod/cikti/0014_hbm_erisim.png" alt="HBM erişim sayısı: standart ve FlashAttention" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Solda \(d=64\), \(S=51\,200\) için HBM erişimi (eleman): ikisi de \(T^2\) ile büyür, ama FlashAttention'ın sabiti \(\approx S/(3d^2)\) kat küçüktür. Sağda \(T=4096\), \(d=64\) için oran SRAM boyutuyla artar; \(S\) küçükken (\(B_c\) küçük) kazanç yok.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0014_gpu_olcum.png" alt="GPU süre ve bellek ölçümü" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. RTX 5070 Ti, fp16, nedensel, 8 başlık, \(d=64\). Solda süre: standart yol \(T^2\) ile hızla büyür; SDPA flash ve verimli arka uçları çok altında; PyTorch döşeme sürümü (Python döngüsü, çekirdek birleştirmesi yok) daha yavaştır. Sağda ek tepe bellek: standart \(T^2\), diğerleri \(T\) ile; döşeme sürümü \(T\)'den neredeyse bağımsız ve küçük.</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Eski çıkışı \(e^{m_{\text{eski}}-m_{\text{yeni}}}\) ile ölçeklemeyi unutmak</span>Belirti: sonuç yaklaşık doğru görünür, ama bazı satırlarda büyük sapma. Neden: eski çıkış eski tabana göre ölçülmüştü; yeni en büyük gelince taban değişir (Bölüm 5, adım 5). Ölçüm (\(T=100\), \(d=16\), blok 16): en büyük fark 0,778; doğru kodda \(3{,}3\times10^{-16}\). Çözüm: her çıktı güncellemesinde \(\ell\) ve \(O\)'yu aynı çarpanla ölçekle; blok sayısı 1 olan küçük bir testle (sorun yok) ve çok bloklu testle karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Her bloğun softmax'ını ayrı alıp ortalamak</span>Belirti: çıkış "makul" ama yanlış. Neden: blok içi normalleştirme her bloğa eşit ağırlık verir; gerçek ağırlık \(\ell\) ile orantılıdır (Bölüm 4, adım 3). Ölçüm (4 blok, her biri 25 anahtar): en büyük fark 0,252. Çözüm: normalleştirmeyi ertele; \((m,\ell)\) ile birleştir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Tümüyle maskeli satırda \(-\infty-(-\infty)\)</span>Belirti: çıkışta nan. Neden: ilk blokta satırın bütün girdileri \(-\infty\) ise \(\tilde m=-\infty\) ve \(e^{\tilde m-m^{\text{yeni}}}=e^{-\infty+\infty}\) tanımsızdır. Ölçüm (ilk 8 satır ilk anahtar bloğunu göremiyor): korumasız kodda 128 nan eleman (\(8\times16\)); korumalı kodda 0 nan, fark \(3{,}3\times10^{-16}\). Çözüm: \(m\) sonlu değilse çıkarılan değeri 0 al; \(\ell=0\) kalan satırda bölmeyi koru. Sol dolgulu batch'te bu satırlar gerçekten oluşur (Ders 0013).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: "FlashAttention FLOP azaltır" sanmak</span>Belirti: FLOP sayacı artıyor, şaşırırsın. Neden: yeniden hesap \(QK^\top\)'ı geri geçişte bir kez daha yapar; toplam \(12T^2d\)'den \(14T^2d\)'ye (oran 1,17); makalede 66,6'dan 75,2 GFLOP'a (1,13). Kazanç HBM trafiğindedir (40,3'ten 4,4 GB). Çözüm: dikkat çekirdeklerini FLOP'la değil bayt ve süreyle karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Python döngüsüyle yazılmış döşemeden hız beklemek</span>Belirti: bellek düştü, süre fırladı. Neden: her blok için ayrı çekirdek başlar ve ara sonuçlar yine HBM'e gider; birleştirme (kernel fusion) yok (Algoritma 1, "Kernel fusion"). Ölçüm (\(T=8192\), 8 başlık): PyTorch döşeme 42,3 MB, 856,1 ms; standart 2112 MB, 20,3 ms; SDPA flash 8,3 MB, 0,92 ms. Çözüm: üretimde hazır arka uç kullan; kendi sürümünü yalnız algoritmayı öğrenmek ve doğrulamak için yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Kazancın her başlık boyutunda aynı olduğunu varsaymak</span>Belirti: \(d=128\) modelde beklenen hızlanma gelmiyor. Neden: kazanç \(\approx S/(3d^2)\) (Bölüm 7, adım 5); \(d\) iki katına çıkınca dörtte birine iner. Ölçüm (model): \(d=64\) için standart/flash yoğunluk 31,5 ve 123,5 FLOP/bayt; \(d=128\) için 62,1 ve 64,9. Gerçek çekirdekler bloğu yazmaçlarda ve paylaşılan bellekte ayrı seçer; bu sayı yalnız eleman modelinin sonucudur. Çözüm: \(d\) büyükken hesabı sabit modelle değil çekirdeği ölçerek yap.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Elle örnekte blok 2'de eski \(\ell\) ve eski \(O\) hangi çarpanla ölçeklenir? (\(m_{\text{eski}}=2\), \(m_{\text{yeni}}=3\))</p>
+    <button>\(e^{3-2}=2{,}718\)</button>
+    <button>\(e^{2-3}=0{,}3679\)</button>
+    <button>\(1/\ell^{\text{yeni}}=0{,}644\)</button>
+    <button>\(e^{-3}=0{,}0498\)</button>
+    <p class="aciklama">Doğru: eski toplam \(e^{s-2}\) tabanındaydı; yeni taban \(e^{s-3}\). Geçiş \(e^{2-3}\). \(e^{3-2}>1\) ölçekler büyütür ve taşmaya yol açabilir; yönü ters. \(1/\ell^{\text{yeni}}\) son bölmedir, ölçekleme değil. \(e^{-3}\), blok 2'deki ikinci skorun \(\tilde P\) değeridir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. \(T=1024\), \(d=64\), \(S=51\,200\) eleman. Algoritma 1'e göre \(T_c\) kaçtır?</p>
+    <button>16</button>
+    <button>21</button>
+    <button>6</button>
+    <button>200</button>
+    <p class="aciklama">Doğru: \(B_c=\lceil51\,200/(4\cdot64)\rceil=200\); \(T_c=\lceil1024/200\rceil=6\). 16, \(T_r=1024/64\)'tür (sorgu blokları). 21, \(T=4096\) için \(T_c\)'dir. 200, \(B_c\)'nin kendisidir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. FlashAttention standart dikkatten neden hızlıdır?</p>
+    <button>HBM okuma ve yazmasını azaltır; FLOP'lar aynı ya da biraz fazladır</button>
+    <button>FLOP'u \(O(T^2d)\)'den \(O(Td)\)'ye indirir</button>
+    <button>Softmax'ı yaklaşık hesaplar</button>
+    <button>Skor matrisini fp8'e nicemler</button>
+    <p class="aciklama">Doğru: algoritma tam dikkattir ve FLOP'u \(O(T^2d)\) kalır (FlashAttention Teorem 1); geri geçişte yeniden hesapla 66,6'dan 75,2 GFLOP'a bile çıkar. Süre \(T^2\) HBM trafiğine bağlıydı; o 40,3'ten 4,4 GB'a indi. Yaklaşık hesap ve nicemleme yoktur; sonuç \(10^{-16}\) farkla aynıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Geri geçişte \(P\) yeniden hesaplanabilsin diye ileri geçişten HBM'de ne saklanır?</p>
+    <button>\(S\) ve \(P\) (her biri \(T\times T\))</button>
+    <button>Yalnız \(Q\), \(K\), \(V\); \(O\) bile yok</button>
+    <button>Yalnız her bloğun \(m\)'si</button>
+    <button>\(O\) ve satır başına \(\mathrm{lse}_i=m_i+\ln\ell_i\) (\(O(T)\))</button>
+    <p class="aciklama">Doğru: \(P_{ij}=e^{A_{ij}-\mathrm{lse}_i}\) ve \(D_i=dO_i\cdot O_i\) için \(O\) gerekir. \(S,P\) saklamak \(T^2\) bellek demektir (standart yol). \(Q,K,V\) girdidir ve zaten vardır, ama \(D_i\) için \(O\) şart. Yalnız \(m\) yetmez, \(\ell\) de gerekir; \(\mathrm{lse}\) ikisini tek sayıda toplar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Nedensel maskede \(T_r=T_c=8\) kare blok. Kaç blok hesaplanır?</p>
+    <button>64</button>
+    <button>28</button>
+    <button>36</button>
+    <button>32</button>
+    <p class="aciklama">Doğru: köşegen dahil alt üçgen \(8\cdot9/2=36\) (kod: \(T=256\), blok 32: 36 hesaplanan, 28 atlanan). 64 maskesiz toplamdır. 28 atlanan blok sayısıdır, hesaplanan değil. 32 tam yarıdır; köşegen bloklar da hesaplandığı için yarıdan fazla.</p>
+  </div>
+  <p id="puan"></p>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle çevrimiçi softmax.</strong> \(s=(1,0,2,-1)\), \(v=(1,2,3,4)\) (\(d=1\)), bloklar \(\{1,0\}\) ve \(\{2,-1\}\). Her adımda \(m,\ell,O\)'yu yaz; standart sonuçla karşılaştır. Elle örnekteki \(s\) ile ilişkisi nedir?
+      <details><summary>Cevap</summary>
+      <p>Blok 1: \(\tilde m=1\), \(\tilde P=(1;\ 0{,}3679)\), \(\tilde\ell=1{,}3679\), \(\tilde PV=1+0{,}3679\cdot2=1{,}7358\). \(m=1\), \(\ell=1{,}3679\), \(O=1{,}7358/1{,}3679=1{,}2690\).</p>
+      <p>Blok 2: \(\tilde m=2\), \(\tilde P=(1;\ e^{-3}=0{,}0498)\), \(\tilde\ell=1{,}0498\), \(\tilde PV=3+0{,}0498\cdot4=3{,}1991\). \(m^{\text{yeni}}=2\); eski çarpan \(e^{1-2}=0{,}3679\); \(\ell^{\text{yeni}}=0{,}3679\cdot1{,}3679+1{,}0498=1{,}5530\). \(O=(0{,}5032\cdot1{,}2690+3{,}1991)/1{,}5530=(0{,}6386+3{,}1991)/1{,}5530=2{,}4712\) (yuvarlama payı 0,0001).</p>
+      <p>Standart: \(P=(0{,}2369;\ 0{,}0871;\ 0{,}6439;\ 0{,}0321)\), \(O=0{,}2369+0{,}1742+1{,}9317+0{,}1283=2{,}4711\). Bu \(s\), elle örnekteki \(s\)'nin her elemanından 1 çıkarılmış hâlidir: softmax kaymaya değişmez, \(P\) aynı çıkar. \(m\) 1 kayar, \(\ell\) aynı kalır (1,5530), lse 1 kayar.</p>
+<pre><code>import numpy as np
+s = np.array([1, 0, 2, -1.]); v = np.array([1, 2, 3, 4.])
+p = np.exp(s - s.max()); p /= p.sum()
+print(p, p @ v)   # 2.4711</code></pre></details></li>
+    <li><strong>IO sayımı, \(d=128\).</strong> \(T=2048\), \(d=128\), \(S=65\,536\) eleman. \(B_c\), \(B_r\), \(T_c\) ve standart ile FlashAttention'ın HBM eleman sayısını hesapla. Oran nedir? Neden \(d=64\)'ten çok küçük?
+      <details><summary>Cevap</summary>
+      <p>\(B_c=\lceil65\,536/512\rceil=128\); \(B_r=\min(128,128)=128\); \(T_c=2048/128=16\).</p>
+      <p>Standart: \(4T^2+4Td=16\,777\,216+1\,048\,576=17\,825\,792\). FlashAttention: \(2Td+T_c(3Td+4T)=524\,288+16\cdot(786\,432+8192)=13\,238\,272\).</p>
+      <p>Oran 1,35. Tahmin \(S/(3d^2)=65\,536/49\,152=1{,}33\). \(d\) iki katına çıkınca \(B_c=S/(4d)\) yarıya iner, \(T_c\) iki katına çıkar ve her tur iki kat veri taşır: erişim 4 kat artar (sabit \(S\)'de). Kazanç \(d^2\) ile düşer.</p>
+<pre><code>import math
+N, d, M = 2048, 128, 65536
+Bc = math.ceil(M / (4 * d)); Tc = math.ceil(N / Bc)
+fl = 2*N*d + Tc*(3*N*d + 4*N); st = 4*N*N + 4*N*d
+print(Bc, Tc, fl, st, st / fl)</code></pre></details></li>
+    <li><strong>Nedensel blok sayısı.</strong> \(T=1000\), blok 128. Kaç sorgu bloğu, kaç blok çifti var? Nedensel maskede kaçı hesaplanır ve hangi oranda iş kalır? Son blok neden özel?
+      <details><summary>Cevap</summary>
+      <p>\(T_r=T_c=\lceil1000/128\rceil=8\) (7 tam blok \(=896\) satır, son blok 104 satır). Toplam 64 çift. Nedensel: \(8\cdot9/2=36\) hesaplanır, 28 atlanır; oran \(36/64=0{,}5625\).</p>
+      <p>Son blok 104 satır ve 104 sütun içerir (\(8\times8\) ızgara tam kare değil); atlama ölçütü yine \(j_{\min}>i_{\max}\) ile sütun ve satır indeksleriyle yapılır, \(T\)'nin blok katı olması gerekmez. Kod bunu \(T=100\), blok 16 ve 7/13 gibi bölünmeyen boyutlarda sınadı (farklar \(10^{-16}\)).</p>
+<pre><code>Tr = -(-1000 // 128)
+print(Tr, Tr * Tr, Tr * (Tr + 1) // 2, Tr * (Tr + 1) / 2 / Tr**2)</code></pre></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "FlashAttention yaklaşık değil: aynı sayılar, 250 kat az bellek". Üç şekil: (1) Şekil 2 gibi iki blokta \((m,\ell,O)\) ve \(e^{-1}\) ölçeği; (2) Şekil 5 sağ panel: \(T\) ile bellek; (3) Şekil 3: nedensel blok ızgarası.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/1805.02867">Milakov, Gimelshein — Online normalizer calculation for softmax</a> (2018). Denklem (1), (2); Algoritma 1, 2, 3; Teorem 1 ve ispatı; erişim sayısı 4'ten 3'e.</li>
+    <li><a href="https://arxiv.org/abs/2205.14135">Dao ve ark. — FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> (2022). §2.1 (bellek hiyerarşisi), Algoritma 0, §3.1 (döşeme, yeniden hesaplama), Algoritma 1, Teorem 1 ve 2, Önerme 3, Şekil 2, Ek B.2 (denklem (1)-(6)), Ek B.3 (Algoritma 2: ayrıntılı ileri geçiş), Ek C (Teorem 1 ve 2 ispatları; çıkış güncellemesinin doğruluğu).</li>
+    <li><a href="https://arxiv.org/abs/2307.08691">Dao — FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning</a> (2023). §2.3, §3.1.1 (ölçeksiz çıkış, logsumexp, nedensel atlama), §3.2 (dizi ekseni paralelliği), §3.3 (warp bölüşümü).</li>
+  </ul>
+  <p>Aritmetik yoğunluk türetmesi, HBM eleman sayımı ve oran tahmini \(S/(3d^2)\), \(S=51\,200\) varsayımı, blok atlama sayımı ve PyTorch arka uç davranışı bu makalelerde yoktur; derste yaygın tanımlarıyla verildi ve kodla doğrulandı. Birleştirilmiş çekirdek yazılmadı. Ölçülen süreler GPU paylaşımı yüzünden gürültülüdür.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 14, şu adımı anlamadım". Bölüm 5'teki çıkış güncellemesini (adım 6) iki blokluk küçük bir örnekle kâğıtta bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0013-kv-onbellek-mqa-gqa.html">← KV önbellek, MQA ve GQA</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0015-llm-nicemleme-gptq-awq-gguf.html">LLM nicemleme: GPTQ, AWQ, GGUF →</a>
+</nav>
+
+</main>
+</body>
+</html>
