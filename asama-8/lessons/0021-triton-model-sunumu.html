@@ -1,0 +1,1429 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 21 — Triton Inference Server ile model sunumu</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0020-dinamik-batch-gecikme-verim.html">← Toplu çıkarım ve dinamik batch</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0022-proje-triton-dinamik-batch.html">Proje: Triton'da dinamik batch ölçümü →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 4 · Ders 21 / 31</p>
+  <h1>Triton Inference Server ile model sunumu</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> model deposunu ve <code>config.pbtxt</code> alanlarını (girdi, çıktı, <code>max_batch_size</code>, arka uç, dinamik batch, örnek grubu) tek tek yazar ve ONNX ya da TensorRT modeliyle tutarlılığını denetlersin; kapalı döngüde (<code>perf_analyzer</code> mantığı) eşzamanlılık, batch boyutu, bekleme süresi ve verim ilişkisini Little yasasıyla türetir ve GPU'da ölçersin; örnek grubunun neden bazen verimi ikiye katlayıp bazen hiç artırmadığını bir modelle açıklarsın; topluluk (ensemble) ile iş mantığı betiğini (BLS) ayırt eder, ön ve son işlemeyi DAG olarak çalıştırırsın; Prometheus sayaçlarından kuyruk ve hesap süresini okur, LitServe, BentoML, Ray Serve ve Triton'u karşılaştırırsın. Triton sunucusu bu makinede çalıştırılmadı; neyin ölçüldüğü, neyin yalnız metin olduğu her yerde işaretli.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0020): Dinamik batch kuralında en büyük batch boyutu \(B_{max}\) ve bekleme penceresi \(D\) ne yapar?</summary>
+  <p>Sunucu serbestken kuyruktaki en eski istek \(D\)'den fazla bekletilmez. Kuyruk \(B_{max}\) istek tutarsa batch hemen gider; \(D\) dolarsa batch olduğu gibi gider. Triton'daki karşılıkları <code>max_batch_size</code> ve <code>max_queue_delay_microseconds</code>'tır. Bu ders bu iki ayarı gerçek bir yapılandırma dosyasına yazar.</p></details>
+  <details><summary>Soru 2 (Ders 0014): TensorRT'de optimizasyon profili (min, opt, max) neden gerekir?</summary>
+  <p>Motor dinamik şekil için derlenirken en küçük, en sık ve en büyük şekli bilmek zorundadır. Çalışma zamanında bu aralığın dışındaki batch reddedilir. Bu derste plan \(B\in[1,16]\) için derlenir ve <code>max_batch_size</code> bu üst sınırı aşamaz.</p></details>
+  <details><summary>Soru 3: Little yasası nedir?</summary>
+  <p>Kararlı bir sistemde sistemdeki ortalama istek sayısı \(L\), varış hızı \(\lambda\) ve bir isteğin sistemde geçirdiği ortalama süre \(W\) için \(L = \lambda W\). Ders 0020'de M/M/1 için sınadık. Bu derste \(L\) = eşzamanlılık \(C\), \(\lambda\) = verim \(X\) olur: \(C = X\cdot R\).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0020'de dinamik batch planlayıcısını kendimiz yazdık. Üretimde bu planlayıcıyı, HTTP ve gRPC uç noktalarını, model sürümlerini, ölçüm uç noktasını ve birden çok modelin ardışık çalışmasını her projede yeniden yazmak istemezsin. Triton Inference Server bunları hazır verir. Sen yalnız bir model deposu ve her model için bir <code>config.pbtxt</code> yazarsın.</p>
+  <ul>
+    <li><strong>Hazır planlayıcı:</strong> dinamik batch, örnek grupları, kuyruk ilkeleri.</li>
+    <li><strong>Çok arka uç:</strong> TensorRT, ONNX Runtime, PyTorch, Python. Aynı sunucuda karışık modeller.</li>
+    <li><strong>Ölçülebilirlik:</strong> Prometheus ölçüm uç noktası ve <code>perf_analyzer</code> ile hazır yük aracı.</li>
+  </ul>
+  <p>Ad uyarısı: NVIDIA bu ürünü sonradan NVIDIA Dynamo-Triton adıyla da anıyor (müfredat notu: Mart 2025). Okuduğum belge sayfalarında (batcher, model_configuration, metrics, ensemble_models) bu ad geçmiyor; yeniden adlandırmayı doğrulamadım. Triton Inference Server, OpenAI'ın "Triton" GPU çekirdek diliyle (<code>triton.jit</code>) ilgisizdir. Bu derste her "Triton" sunucuyu ifade eder. LLM sunumu Aşama 7, Ders 0016'dadır.</p>
+  <div class="kutu uyari"><span class="etiket">Bu makinede ne var</span>Docker ve Triton sunucusu yok; <code>tritonclient</code> kurulu değil. Bu yüzden: (1) model deposunu betik kurar ve <code>config.pbtxt</code> dosyalarını küçük bir çözücüyle ONNX ve TensorRT planına karşı <strong>denetler</strong>; (2) planlayıcı Python'da (Ders 0020) ve GPU'da ONNX Runtime ile ölçülür; (3) <code>config.pbtxt</code>, <code>model.py</code>, gRPC istemcisi, <code>perf_analyzer</code> komutu ve LitServe kodu <strong>yalnız metindir, çalıştırılmadı</strong> (Python sözdizimi dışında). Sunucu açılsaydı port 8100 ve üstü kullanılırdı; 8000, 1984, 8554, 8555 bu makinede yasak.</div>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Triton'u bir <em>posta merkezi</em> gibi düşün. Ön kapı (HTTP, gRPC) paketi alır. Sıralama bandı (kuyruk ve dinamik batcher) paketleri koliye doldurur: ya koli dolunca ya da ilk paket \(D\) süre bekleyince. İşçi (örnek) kolinin tamamını makineye (GPU) verir. Makine tek ise işçi sayısını artırmak yalnız makinenin <em>boşta kaldığı</em> aralıkları doldurur. Topluluk ise paketin birden çok makineden art arda geçmesini tarif eden bir güzergâh kâğıdıdır.</p>
+<figure>
+<svg viewBox="0 0 720 330" role="img" aria-label="Model deposu ve bir isteğin Triton içindeki yolu">
+<defs><marker id="ok21a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="10" y="20">model deposu (dizin)</text>
+<rect class="zemin1" x="10" y="30" width="200" height="285" rx="6"/>
+<text class="kucuk" x="22" y="52">model_repo/</text>
+<text class="kucuk" x="34" y="72">yolo11n/</text>
+<text class="kucuk" x="48" y="90">config.pbtxt</text>
+<text class="kucuk" x="48" y="108">1/model.onnx</text>
+<text class="kucuk" x="34" y="132">yolo11n_trt/</text>
+<text class="kucuk" x="48" y="150">config.pbtxt</text>
+<text class="kucuk" x="48" y="168">1/model.plan</text>
+<text class="kucuk" x="34" y="192">yolo_on/  (python)</text>
+<text class="kucuk" x="48" y="210">config.pbtxt  1/model.py</text>
+<text class="kucuk" x="34" y="234">yolo_son/ (python)</text>
+<text class="kucuk" x="48" y="252">config.pbtxt  1/model.py</text>
+<text class="kucuk" x="34" y="276">yolo_hat/ (ensemble)</text>
+<text class="kucuk" x="48" y="294">config.pbtxt  1/ (boş)</text>
+<text x="240" y="20">bir isteğin yolu</text>
+<rect class="kutu" x="240" y="130" width="90" height="56" rx="6"/>
+<text x="285" y="154" text-anchor="middle">istemci</text><text class="kucuk soluk" x="285" y="172" text-anchor="middle">HTTP / gRPC</text>
+<path class="cizgi" d="M330,158 L368,158" marker-end="url(#ok21a)"/>
+<rect class="zemin2" x="370" y="100" width="130" height="116" rx="6"/>
+<text x="435" y="122" text-anchor="middle">kuyruk +</text><text x="435" y="140" text-anchor="middle">dinamik batcher</text>
+<text class="kucuk" x="435" y="166" text-anchor="middle">max_batch_size = B_max</text>
+<text class="kucuk" x="435" y="184" text-anchor="middle">max_queue_delay = D</text>
+<text class="kucuk soluk" x="435" y="204" text-anchor="middle">kuyruk süresi sayılır</text>
+<path class="cizgi" d="M500,130 L548,100" marker-end="url(#ok21a)"/>
+<path class="cizgi" d="M500,186 L548,216" marker-end="url(#ok21a)"/>
+<rect class="zemin3" x="550" y="70" width="150" height="56" rx="6"/>
+<text x="625" y="94" text-anchor="middle">örnek 1</text><text class="kucuk" x="625" y="112" text-anchor="middle">arka uç + GPU bağlamı</text>
+<rect class="zemin3" x="550" y="190" width="150" height="56" rx="6"/>
+<text x="625" y="214" text-anchor="middle">örnek 2</text><text class="kucuk" x="625" y="232" text-anchor="middle">instance_group count: 2</text>
+<text class="kucuk soluk" x="625" y="272" text-anchor="middle">hesap süresi sayılır</text>
+<text class="kucuk soluk" x="240" y="300">ölçüm uç noktası: kuyruk ve hesap süresi toplamları (Prometheus)</text>
+</svg>
+<figcaption>Şekil 1. Model deposu düzeni (sol) ve bir isteğin yolu (sağ). Her model bir dizindir; sürüm klasörü sayıdır (<code>1/</code>). Dinamik batcher kuyruğun başında durur; <code>instance_group</code> aynı modelin kaç kopyasının GPU'da çalıştığını belirler.</figcaption>
+</figure>
+  <p>Kapalı döngü sezgisi (<code>perf_analyzer</code> böyle çalışır): \(C\) istemci var; her biri yanıtı alınca hemen yeni istek yollar. Sistemdeki istek sayısı sabit \(C\)'dir. Bu yüzden \(C\) küçükken sunucu kuyruğu hiçbir zaman \(B_{max}\)'a ulaşamaz ve batch boyutu \(C\)'nin kendisi olur. Bekleme penceresi \(D\) bu durumda yalnız gecikme ekler; çünkü başka kimse gelemez. Bunu Bölüm 3'te türetip Şekil 3'te ölçeceğiz.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(B\): batch boyutu; \(B_{max}\): <code>max_batch_size</code>; \(t(B)\): \(B\) istekli batch'in hesap süresi; \(D\): <code>max_queue_delay_microseconds</code> (saniyeye çevrilmiş); \(C\): eşzamanlılık (kapalı döngüde istemci sayısı); \(X\): verim (istek/s); \(R\): bir isteğin ortalama uçtan uca süresi; \(n\): örnek sayısı (<code>instance_group</code> <code>count</code>).</p>
+
+  <h3>Bölüm 1. Model deposu ve <code>config.pbtxt</code> kuralları</h3>
+  <ol class="adim">
+    <li>Depo bir dizindir. Her alt dizin bir modeldir: <code>&lt;model_adı&gt;/config.pbtxt</code> ve sayı adlı sürüm dizinleri (<code>1/</code>, <code>2/</code>). Model dosyası sürüm dizininin içindedir (<code>1/model.onnx</code>, <code>1/model.plan</code>, <code>1/model.py</code>). Model deposu sayfasını bu derste okumadım; düzen yapılandırma ve topluluk sayfalarındaki örneklerden ve genel bilgiden alındı (topluluk için boş sürüm dizini genel bilgidir, doğrulanmadı). Betik bu düzeni kurar (Şekil 1, çıktı 2. bölüm).</li>
+    <li><strong>Batch ekseni kuralı.</strong> Model yapılandırma belgesine göre <code>max_batch_size</code> 1 ya da daha büyükse <code>dims</code> batch eksenini <em>içermez</em> ve tam şekil \([-1]+\texttt{dims}\) olur. Batch yapmayan modelde <code>max_batch_size: 0</code> yazılır ve <code>dims</code> tam şekildir. Örnek: YOLO11n girdisi ONNX'te \((\text{batch}, 3, h, w)\); yapılandırmada <code>dims: [ 3, 640, 640 ]</code>, <code>max_batch_size: 16</code> → tam şekil \([-1,3,640,640]\). Hata: <code>dims: [ 1, 3, 640, 640 ]</code> yazarsan tam şekil \([-1,1,3,640,640]\) olur ve modelle uyuşmaz.</li>
+    <li><strong>Arka uç alanı.</strong> ONNX Runtime için <code>backend: "onnxruntime"</code>, Python için <code>backend: "python"</code>; TensorRT planı için <code>platform: "tensorrt_plan"</code> (belgede yalnız bu dize görülüyor). ONNX Runtime ve PyTorch için tam dizeleri model yapılandırma sayfası vermiyor; arka uç sayfalarına gönderiyor, ben <code>onnxruntime</code> ve <code>python</code> dizelerini genel bilgiyle yazdım ve doğrulamadım.</li>
+    <li><strong>Örnek grubu.</strong> <code>instance_group [ { count: 2  kind: KIND_GPU  gpus: [ 0 ] } ]</code>: <code>count</code> örnek sayısı, <code>kind</code> GPU ya da CPU, <code>gpus</code> aygıt numaraları. Yazılmazsa varsayılan, GPU başına bir örnektir.</li>
+    <li><strong>Dinamik batch.</strong> <code>dynamic_batching { max_queue_delay_microseconds: 2000 }</code> yazarsan \(D = 2000\,\mu\text{s} = 2\) ms. Belge: gecikme yalnız en büyük ya da tercih edilen boyutta batch kurulamıyorsa uygulanır; yeni gelen istek böyle bir batch'i tamamlarsa batch hemen gider; süre dolarsa batch olduğu gibi gider; boş blok <code>dynamic_batching { }</code> varsayılanlarla etkinleştirir ve belge bunu başlangıç olarak önerir. <code>preferred_batch_size</code> yalnız belirli bir boyut açıkça daha iyiyse önerilir (Ders 0020'de ölçüldü: zarar verdi).</li>
+    <li><strong>Denetim kuralları</strong> (betiğin yaptığı): (a) girdi ve çıktı adları modeldeki adlarla aynı; (b) veri tipi aynı; (c) <code>max_batch_size</code> > 0 ise modelin batch ekseni dinamik; (d) TensorRT planında <code>max_batch_size</code> \(\le\) profilin üst sınırı.</li>
+  </ol>
+
+  <h3>Bölüm 2. Dinamik batcher kuralı (Ders 0020'den)</h3>
+  <ol class="adim">
+    <li>Sunucu serbest, kuyruğun başındaki isteğin varışı \(a_0\). Başlama zamanı (Ders 0020, Bölüm 3): \(s = \max(f,\ \min(t_{dolu},\ a_0 + D))\); \(f\) sunucunun boşalma zamanı, \(t_{dolu}\) kuyruğun \(B_{max}\)'a ulaştığı an.</li>
+    <li>Batch boyutu \(k = \min(B_{max}, \#\{a_i \le s\})\); bitiş \(s + t(k)\).</li>
+    <li>Triton ve LitServe bu kuralda ayrılır. Triton \(D\)'yi <em>en eski isteğin varışından</em> sayar. LitServe 0.2.19 kaynak kodunda (<code>litserve/loops/base.py</code>, <code>collate_requests</code>) <code>end_time = entered_at + batch_timeout</code>: pencere, toplama döngüsüne <em>girildiği</em> andan sayılır; <code>batch_timeout == 0</code> ise kuyrukta o an ne varsa (en çok <code>max_batch_size</code>) alınır. Bölüm 8 ikisini benzetimle karşılaştırır.</li>
+  </ol>
+
+  <h3>Bölüm 3. Kapalı döngü: Little yasası ve kararlı hâl</h3>
+  <ol class="adim">
+    <li><strong>Model.</strong> \(C\) istemci. Her istemci yanıt alınca hemen yeni istek yollar (düşünme süresi sıfır). Tek örnek, FIFO kuyruk. Sistemde hep tam \(C\) istek vardır.</li>
+    <li><strong>Little yasası.</strong> \(L = X R\) ile \(L = C\): \[ C = X\,R \quad\Longrightarrow\quad R = \frac{C}{X}. \] Bu bir kimliktir; kararlı hâl varsa her kapalı döngüde geçerlidir. Kod bunu her satırda sınar (çıktı 1. bölüm, "Little" sütunu).</li>
+    <li><strong>Durum 1: \(C \le B_{max}\).</strong> Sunucu boşaldığı anda, az önce biten batch'in istemcileri yeni istek yollamıştır; kuyrukta tam \(C\) istek vardır. Başka istek gelemez (hepsi kuyrukta). Kuyruk \(B_{max}\)'a ulaşmadığından sunucu \(D\) bekler, sonra \(k = C\) istekli batch'i çalıştırır. Bir döngü \(D + t(C)\) sürer ve her istek bir döngü bekler: \[ R = D + t(C), \qquad X = \frac{C}{D + t(C)}. \] \(D = 0\) için \(X = C/t(C)\): verim, Ders 0020'deki \(B/t(B)\) eğrisinin kendisidir ve \(B\) yerine \(C\) vardır.</li>
+    <li><strong>Durum 2: \(C \ge B_{max}\).</strong> Sunucu boşaldığında kuyrukta \(C \ge B_{max}\) istek vardır; \(D\) uygulanmaz. Her batch \(B_{max}\) istek taşır: \[ X = \frac{B_{max}}{t(B_{max})}, \qquad R = \frac{C}{X} = \frac{C\,t(B_{max})}{B_{max}}. \] Verim tavana ulaşır ve \(C\)'yi artırmak yalnız gecikmeyi artırır. Kuyruğun toplam süredeki payı: \(1 - B_{max}/C\) (bir istek bir batch'in hesabını bekler: \(R = \text{kuyruk} + t\)). \(C = 32, 64\) için \(1/2\) ve \(3/4\).</li>
+    <li><strong>Sonuç.</strong> Bekleme penceresi kapalı döngüde yalnız \(C < B_{max}\) iken gecikmeyi \(D\) artırır ve verimi \(C/t(C)\)'den \(C/(D+t(C))\)'ye düşürür. \(C \ge B_{max}\) iken etkisizdir. Açık döngüde (Poisson varış) pencere işe yarar: yük batch kurduracak kadar sıkışık değilse bile ardışık gelenleri toplar (Ders 0020).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: eşzamanlılık taraması</span>\(C \le B_{max}\): \(R = D + t(C)\), \(X = C/(D+t(C))\). \(C \ge B_{max}\): \(X = B_{max}/t(B_{max})\), \(R = C/X\). Bütçe \(R \le R_{max}\) ise \(R = C/X\) olduğundan \(C \le R_{max}\,X\) olan en büyük \(C\) seçilir.</div>
+
+  <h3>Bölüm 4. Örnek grubu: neden bazen ×2, bazen ×1</h3>
+  <ol class="adim">
+    <li>Bir batch'in bir örnekte süresini iki parçaya ayır: GPU'nun <em>boşta</em> olduğu CPU tarafı \(a\) (çağrı hazırlığı, çekirdek başlatma, çıktı ayırma) ve GPU'nun meşgul olduğu \(g\). Bir örnek: döngü \(a + g\).</li>
+    <li>Tek örnekte verim \(X_1 = B/(a+g)\).</li>
+    <li>\(n\) örnek, aynı GPU. Örneklerin \(a\) parçaları birbiriyle çakışabilir; \(g\) parçaları GPU'yu paylaşır ve toplamı en çok \(g\)'nin sıralı toplamı kadar hızlı olabilir: \[ X_n = \min\!\left(\frac{nB}{a+g},\ \frac{B}{g}\right). \] Birinci terim örneklerin kendi döngüsü, ikincisi GPU'nun tavanıdır.</li>
+    <li>Kazanç tavanı \(X_n/X_1 \le (a+g)/g = 1 + a/g\). \(a \ll g\) ise (büyük batch, GPU'da hesap uzun) ikinci örnek neredeyse hiçbir şey kazandırmaz. \(a \approx g\) ise (küçük batch, çağrı yükü baskın) kazanç \(\approx 2\)'dir.</li>
+    <li>\(a\) ve \(g\) bu derste ayrı ölçülmedi; modeli ölçülen oranlarla (çıktı 4. bölüm) yalnız <em>tutarlılık</em> için kullanıyoruz: oran \(B=1\)'de yüksek, \(B=16\)'da 1'e yakın.</li>
+  </ol>
+
+  <h3>Bölüm 5. Topluluk, iş mantığı betiği ve ön/son işleme</h3>
+  <ol class="adim">
+    <li><strong>Topluluk (ensemble)</strong> bir model değil, bir veri akışı tanımıdır (ensemble belgesi): <code>platform: "ensemble"</code> ve <code>ensemble_scheduling { step [ ... ] }</code>. Her adımda <code>model_name</code>, <code>model_version</code> (\(-1\): en yeni), <code>input_map</code> ve <code>output_map</code> vardır. Her eşlemede <code>key</code> bileşen modelin tensör adı, <code>value</code> topluluktaki tensör adıdır; adımlar bu adlarla bağlanır. Toplulukta <code>instance_group</code> yazılmaz; her bileşen kendi örnek grubunu taşır.</li>
+    <li><strong>DAG denetimi.</strong> \(H\): hazır tensör kümesi, başta topluluk girdileri. Hazır \(H\)'nin içinden beslenebilen adımı çalıştır, çıktılarını \(H\)'ye ekle; tüm adımlar bitene kadar tekrarla. İlerleme yoksa döngü ya da bağlanmamış tensör vardır. Bitişte topluluk çıktıları \(H\)'de olmalı. Kod bunu yapar (çıktı 5. bölüm: sıra <code>yolo_on → yolo11n → yolo_son</code>).</li>
+    <li><strong>İş mantığı betiği (BLS)</strong> Python arka uçta çalışan koddur; koddan <code>pb_utils.InferenceRequest(...).exec()</code> ile başka bir modeli çağırır. Fark: topluluk <em>sabit</em> bir DAG'dır; BLS'de çağrı koşula, döngüye, önceki sonuca bağlı olabilir. (BLS sayfasını bu derste okumadım; <code>pb_utils</code> kullanımı genel bilgiyle yazıldı, <strong>çalıştırılmadı</strong>.)</li>
+    <li><strong>Süre toplamı.</strong> Uçtan uca süre aşama sürelerinin toplamıdır (tek istek, tek batch): \(T = \sum_i T_i\). Ön ve son işleme payı \(1 - T_{model}/T\). Bu pay büyükse GPU'yu hızlandırmak uçtan uca süreyi az düşürür (Amdahl); ön işlemeyi GPU'ya almak ya da paralel örneklerle çoğaltmak gerekir.</li>
+  </ol>
+
+  <h3>Bölüm 6. İstemci: yük boyutu ve kopya</h3>
+  <ol class="adim">
+    <li>Bir görüntü tensörü: \(3\times640\times640\times4\) bayt \(= 4\,915\,200\) bayt \(\approx 4{,}7\) MiB.</li>
+    <li>Metin (JSON) kodlaması her sayıyı ondalık metne çevirir; ortalama uzunluk \(\approx 20\) bayt/sayı. \(1\,228\,800\) sayı \(\times\) yaklaşık \(20{,}6\) bayt \(\approx 25\) MB: ikili yükün \(\approx 5\) katı. Kod bunu ölçer (çıktı 6. bölüm).</li>
+    <li>Triton'da ikili gönderim için <code>tritonclient</code>'ın <code>set_data_from_numpy</code> çağrısı kullanılır (gRPC'de tensör ham bayt olarak yollanır). Paylaşımlı bellek (aynı makinede istemci ile sunucu arasında bellek bölgesi) bu kopyayı da kaldırır. Aynı makinede sistem paylaşımlı belleği için tritonclient'ta create_shared_memory_region, set_shared_memory_region, register_system_shared_memory ve InferInput.set_shared_memory çağrıları vardır (adlar genel bilgidir, doğrulanmadı); tensör soket üzerinden gitmez, yalnız bölge adı ve bayt boyu gider. Bu derste ikisini de çalıştırmadım; <code>np.copy</code> ölçümü, bir kopyanın alt sınırını verir (\(\approx 0{,}8\) ms/4,7 MiB).</li>
+  </ol>
+
+  <h3>Bölüm 7. Ölçüm: <code>perf_analyzer</code>, <code>model_analyzer</code>, Prometheus</h3>
+  <ol class="adim">
+    <li><code>perf_analyzer</code> kapalı döngü yükü üretir: <code>--concurrency-range 1:64:2</code> (başlangıç:bitiş:adım) \(C\)'yi tarar; her \(C\) için p50/p95 gecikme ve istek/s verir. Bölüm 3, bu tarama için beklenen şekli verir: \(X(C)\) önce \(C/t(C)\) ile artar, \(C \approx B_{max}\)'da tavana oturur; \(R(C)\) tavandan sonra doğrusal artar. Komut ve bayraklar genel bilgiyle yazıldı, çalıştırılmadı; Ders 0022 gerçek sunucuda çalıştırır.</li>
+    <li><code>model_analyzer</code> <code>config.pbtxt</code> alanlarını (örnek sayısı, \(B_{max}\), \(D\)) ızgarada tarar ve bütçeyi sağlayan en iyi yapılandırmayı seçer. Bu derste çalıştırmadım; elle yaptığımız tarama onun mantığıdır.</li>
+    <li><strong>Prometheus</strong> (metrics belgesi): varsayılan adres <code>http://localhost:8002/metrics</code>. Sayaçlar: <code>nv_inference_count</code>, <code>nv_inference_exec_count</code>, <code>nv_inference_request_duration_us</code>, <code>nv_inference_queue_duration_us</code>, <code>nv_inference_compute_infer_duration_us</code>. Gecikme sayaçları birikimli toplam (Counter) ve mikrosaniyedir. Türetilenler: \(\overline{B} = \) <code>inference_count</code> / <code>exec_count</code>; istek başına kuyruk \(= \Delta\text{queue}/\Delta\text{count}\); kuyruk payı \(= \text{queue}/(\text{queue}+\text{compute})\). Birikimli sayaçta oran için iki okuma farkı alınır.</li>
+  </ol>
+
+  <h3>Bölüm 8. Python sunum çatıları</h3>
+  <ol class="adim">
+    <li>Triton ağır, ayrı bir süreçtir; modeli sunucuya <em>koyarsın</em>. LitServe, BentoML, Ray Serve ise Python kodunun içinde modeli <em>çağıran</em> çatılardır.</li>
+    <li>LitServe 0.2.19 paketini indirip kaynağını okudum (sunucuyu çalıştırmadım: <code>zmq</code> kurulu değil ve yerel sunucu açmak yasak kapsamında). Doğrulanan: <code>LitAPI</code> yöntemleri <code>setup</code>, <code>decode_request</code>, <code>batch</code>, <code>predict</code>, <code>unbatch</code>, <code>encode_response</code>; <code>LitAPI(max_batch_size=..., batch_timeout=...)</code>; <code>LitServer(..., accelerator="cuda", workers_per_device=...)</code>; <code>batch_timeout</code> saniye cinsinden, varsayılan 0.0.</li>
+    <li>BentoML ve Ray Serve için belge okumadım; tablodaki hücreler genel bilgidir ve işaretlidir.</li>
+  </ol>
+<table>
+  <tr><th>Özellik</th><th>Triton</th><th>LitServe (kaynaktan)</th><th>BentoML (belge okunmadı)</th><th>Ray Serve (belge okunmadı)</th></tr>
+  <tr><td>batch</td><td><code>dynamic_batching</code>: \(B_{max}\), \(D\) (en eski istekten), tercih edilen boyut</td><td><code>max_batch_size</code>, <code>batch_timeout</code> (döngüye girişten)</td><td>API düzeyinde toplu çağrı (genel bilgi)</td><td><code>@serve.batch</code> (genel bilgi)</td></tr>
+  <tr><td>ölçekleme</td><td><code>instance_group</code>: örnek sayısı, GPU seçimi</td><td><code>workers_per_device</code></td><td>servis işçi sayısı (genel bilgi)</td><td>çoğaltma ve otomatik ölçekleme (genel bilgi)</td></tr>
+  <tr><td>dağıtım</td><td>kapsayıcı imajı + model deposu</td><td>Python paketi, tek komut</td><td>paketleme ve imaj üretimi (genel bilgi)</td><td>küme (Ray) üzerinde (genel bilgi)</td></tr>
+  <tr><td>çok model / DAG</td><td>topluluk, BLS</td><td>çoklu <code>LitAPI</code> (kaynakta örnek var)</td><td>servis bileşimi (genel bilgi)</td><td>dağıtım grafı (genel bilgi)</td></tr>
+  <tr><td>ölçüm</td><td>Prometheus uç noktası, <code>perf_analyzer</code></td><td>bu derste incelenmedi</td><td>bu derste incelenmedi</td><td>bu derste incelenmedi</td></tr>
+</table>
+  <p>Karar kuralı: tek model, hızlı prototip, Python içi ön işleme → hafif çatı. Birden çok model ve arka uç, hazır ölçüm uç noktası, tek GPU'da çok örnek → Triton. Bu kural ölçüme değil okumaya dayanır.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Model: \(t(B) = 2 + 0{,}5B\) ms (öğretmek için seçildi; ölçüm değil), \(B_{max} = 16\). Kod aynı sayıları üretir (çıktı 1. bölüm).</p>
+
+  <h3>Adım 1: \(C = 4\), \(D = 0\)</h3>
+  <p>\(C \le B_{max}\): \(k = 4\), \(t(4) = 2 + 2 = 4\) ms. \(R = 0 + 4 = 4\) ms. \(X = 4/4\text{ ms} = 1\) istek/ms \(= 1000\) istek/s. Little: \(C/X = 4/1000\) s \(= 4\) ms. ✓.</p>
+
+  <h3>Adım 2: \(C = 4\), \(D = 2\) ms</h3>
+  <p>Kuyruk 4 istek, \(B_{max} = 16\)'ya ulaşmaz; sunucu 2 ms bekler. \(R = 2 + 4 = 6\) ms. \(X = 4/6\) istek/ms \(= 666{,}7\) istek/s. Pencere verimi \(1000\)'den \(666{,}7\)'ye indirdi (\(-\%33{,}3\)).</p>
+
+  <h3>Adım 3: \(C = 16\), \(D = 0\)</h3>
+  <p>\(t(16) = 2 + 8 = 10\) ms. \(R = 10\) ms, \(X = 16/10 = 1{,}6\) istek/ms \(= 1600\) istek/s. Kuyruk payı \(1 - 16/16 = 0\).</p>
+
+  <h3>Adım 4: \(C = 32\), \(D\) fark etmez</h3>
+  <p>Kuyrukta 32 istek; \(k = 16\), \(t = 10\) ms. \(X = 1600\) istek/s. Little: \(R = 32/1600 = 0{,}02\) s \(= 20\) ms. Bölüm 3'ün formülü: \(C\,t/B_{max} = 32\cdot10/16 = 20\) ms ✓. İstek önce bir batch'in bitmesini (10 ms) bekler, sonra kendi batch'i 10 ms çalışır: \(10 + 10 = 20\) ms; kuyruk payı \(1/2\). \(D = 2\) ms yazsan da sonuç aynı (kod: \(C = 32\), \(D = 2\): 20,00 ms).</p>
+
+  <h3>Adım 5: \(\texttt{dims}\) kuralı</h3>
+  <p>ONNX girdisi \((\text{batch}, 3, h, w)\), yapılandırma \(\texttt{max\_batch\_size} = 16\), \(\texttt{dims} = [3, 640, 640]\). Tam şekil \([-1] + [3, 640, 640] = [-1, 3, 640, 640]\): ONNX'in \((\text{batch}, 3, h, w)\) şekline uyar (\(h, w\) dinamik, 640 ile çakışır). Bir istek \(3\cdot640\cdot640\cdot4 = 4\,915\,200\) bayt.</p>
+
+  <h3>Adım 6: örnek grubu</h3>
+  <p>\(B = 4\), \(a = 2\) ms, \(g = 2\) ms (varsayım). \(X_1 = 4/4\text{ ms} = 1000\) istek/s. \(n = 2\): \(\min(2\cdot1000,\ 4/2\text{ ms}) = \min(2000, 2000) = 2000\) (\(\times 2\)). \(n = 3\): \(\min(3000, 2000) = 2000\): üçüncü örnek GPU tavanına çarpar, kazandırmaz. \(g = 8\) ms olsaydı (\(a = 2\)): \(X_1 = 4/10 = 400\); \(X_2 = \min(800, 500) = 500\) (\(\times1{,}25\)).</p>
+
+  <h3>Adım 7: sayaçlardan okuma</h3>
+  <p><code>inference_count</code> 960, <code>exec_count</code> 120 → ortalama batch \(960/120 = 8\). Kuyruk toplamı \(1\,924\,067\,\mu\)s \(/ 960 = 2004\,\mu\)s \(= 2{,}00\) ms: \(D = 2\) ms'ye eşit; Bölüm 3, Durum 1 (\(C = 8 < 16\)) bunu öngörür (çıktı 7. bölüm).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-8/kod/0021_triton_model_sunumu.py</code>. Çalıştırma: <code>asama-8\.venv-gpu\Scripts\python.exe -X utf8 araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0021_triton_model_sunumu.py &gt; asama-8\kod\cikti\0021_cikti.txt</code>. GPU kullanır (kilit ve bellek kapısı <code>gpu_calistir.py</code>'de); tek çalıştırma 10 dakikanın altında (GPU kuyruğunda beklemek hariç; TensorRT planı derlemesi 43 s). Tohum sabit. Ortam: Python 3.12, torch 2.15.0+cu132, onnx 1.23.2, onnxruntime-gpu 1.32.0, TensorRT 11.5.0.63, OpenCV (bus.jpg için), RTX 5070 Ti. ONNX modeli Ders 0020'nin dışa aktardığı <code>0020_yolo11n.onnx</code> (YOLO11n; \(B\), \(h\), \(w\) dinamik); betik onu model deposuna kopyalar. Geçici dosyalar <code>asama-8/.denetim/0021_yap/</code> altında. Ders 0020 kodu bir betiktir ve içe aktarılınca baştan sona koşar (dakikalar sürer), bu yüzden içe aktarılamadı; aynı <code>IOBinding</code> ölçüm yöntemi ve aynı kural yeniden yazıldı. Kapalı döngü benzetimi (<code>simule_kapali</code>) ve iki kurallı açık döngü benzetimi (<code>simule_acik</code>) bu derste yeni.</p>
+  <ul>
+    <li><code>pbtxt_oku</code>: protobuf metin biçiminin alt kümesini (alan, iç ileti, liste) çözen 40 satırlık çözücü. Her alan liste döner.</li>
+    <li><code>letterbox</code>, <code>sonisleme</code>: gerçek ön işleme (kenar rengi 114, RGB, 0-1) ve son işleme (güven eşiği 0,25, NMS 0,45; özgün koordinata geri dönüş). <code>model.py</code> metni <code>letterbox</code>'ı <code>inspect.getsource</code> ile alır: ders metni ile çalıştırılan kod aynıdır.</li>
+    <li><code>simule_kapali(C, bmax, D, tfn)</code>: Bölüm 3'ün benzetimi.</li>
+    <li><code>canli_kapali</code>: GPU'da gerçek kapalı döngü: \(C\) istemci eş yordamı, \(n\) örnek işçisi (her biri kendi ONNX Runtime oturumu), Triton kuralı.</li>
+    <li><code>simule_acik(..., kural)</code>: Triton ve LitServe bekleme kuralları (Bölüm 2, adım 3).</li>
+  </ul>
+<pre><code>"""Ders 0021 — Triton Inference Server ile model sunumu.
+
+Triton sunucusu bu makinede yok (Docker yok). Bu betik:
+  1. Elle örnek: kapalı döngü (eşzamanlılık C) için dinamik batch sayıları.
+  2. Model deposu kurar (ONNX Runtime modeli, TensorRT planı, Python arka uçlu ön/son işleme, topluluk),
+     config.pbtxt dosyalarını okuyup ONNX/TensorRT ile tutarlılığını denetler (küçük pbtxt çözücü).
+  3. t(B): ONNX Runtime CUDA ve TensorRT planı, aynı YOLO11n.
+  4. Örnek grubu (instance_group): 1 ve 2 ONNX Runtime oturumu aynı GPU'da eşzamanlı.
+  5. Topluluk DAG'ı (ön işleme -&gt; YOLO -&gt; son işleme) süreç içinde çalıştırılır; aşama süreleri.
+  6. İstemci yükü: JSON ile ikili gönderim boyutu ve süresi; gRPC istemci metni (çalıştırılmadı).
+  7. perf_analyzer eşdeğeri: kapalı döngü eşzamanlılık taraması, canlı (GPU) ve benzetim; Prometheus sayaçları.
+  8. LitServe kuralı (kaynak koddan) ile Triton kuralının açık döngüde benzetimle karşılaştırması.
+  9. Şekiller.
+Triton ve LitServe sunucusu çalıştırılmadı; çalıştırılmayan her şey çıktıda öyle işaretlidir.
+Çalıştırma (cwd = ml-yol-haritasi):
+  asama-8/.venv-gpu/Scripts/python.exe -X utf8 araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe -X utf8 asama-8/kod/0021_triton_model_sunumu.py &gt; asama-8/kod/cikti/0021_cikti.txt
+"""
+import asyncio
+import inspect
+import json
+import re
+import shutil
+import sys
+import threading
+import time
+import warnings
+from collections import deque
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+warnings.filterwarnings("ignore")
+torch.manual_seed(0)
+rng = np.random.default_rng(0)
+
+KOD = Path(__file__).resolve().parent
+KOK = KOD.parent                                   # asama-8
+CIKTI = KOD / "cikti"
+GECICI = KOK / ".denetim" / "0021_yap"
+DEPO = GECICI / "model_repo"
+ONNX_KAYNAK = KOK / ".denetim" / "0020_yolo11n.onnx"      # Ders 0020 dışa aktarması (B, H, W dinamik)
+RESIM = KOK / ".venv-gpu/Lib/site-packages/ultralytics/assets/bus.jpg"
+GECICI.mkdir(parents=True, exist_ok=True)
+CIKTI.mkdir(exist_ok=True)
+BMAX = 16
+YAZ = print
+
+
+def pct(x, q):
+    return float(np.percentile(x, q))
+
+
+# ------------------------------------------------------------------ pbtxt çözücü (protobuf metin biçiminin alt kümesi)
+def pbtxt_oku(metin):
+    """config.pbtxt -&gt; {alan: [değer, ...]}; her alan liste; iç ileti sözlüktür; sıralı sayılar sayıya çevrilir."""
+    tok = re.findall(r'"[^"]*"|-?\d+(?:\.\d+)?|[A-Za-z_][A-Za-z_0-9]*|[{}\[\]:,]', re.sub(r"#.*", "", metin))
+    konum = [0]
+
+    def deger():
+        t = tok[konum[0]]
+        if t == "{":
+            konum[0] += 1
+            m = mesaj("}")
+            konum[0] += 1
+            return [m]
+        if t == "[":
+            konum[0] += 1
+            cikis = []
+            while tok[konum[0]] != "]":
+                if tok[konum[0]] == ",":
+                    konum[0] += 1
+                    continue
+                cikis.extend(deger())
+            konum[0] += 1
+            return cikis
+        konum[0] += 1
+        if t.startswith('"'):
+            return [t[1:-1]]
+        if re.fullmatch(r"-?\d+", t):
+            return [int(t)]
+        return [t]
+
+    def mesaj(bitis):
+        d = {}
+        while konum[0] &lt; len(tok) and tok[konum[0]] != bitis:
+            ad = tok[konum[0]]
+            konum[0] += 1
+            if tok[konum[0]] == ":":
+                konum[0] += 1
+            d.setdefault(ad, []).extend(deger())
+        return d
+
+    return mesaj(None)
+
+
+def ilk(d, ad, varsayilan=None):
+    return d[ad][0] if ad in d else varsayilan
+
+
+# ------------------------------------------------------------------ yapılandırma ve ön/son işleme metinleri
+CONFIG_ORT = """name: "yolo11n"
+backend: "onnxruntime"
+max_batch_size: 16
+input [ { name: "goruntu"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] } ]
+output [ { name: "cikti"   data_type: TYPE_FP32  dims: [ 84, 8400 ] } ]
+instance_group [ { count: 2  kind: KIND_GPU  gpus: [ 0 ] } ]
+dynamic_batching { max_queue_delay_microseconds: 2000 }
+"""
+CONFIG_TRT = """name: "yolo11n_trt"
+platform: "tensorrt_plan"
+max_batch_size: 16
+input [ { name: "goruntu"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] } ]
+output [ { name: "cikti"   data_type: TYPE_FP32  dims: [ 84, 8400 ] } ]
+instance_group [ { count: 1  kind: KIND_GPU } ]
+dynamic_batching { max_queue_delay_microseconds: 2000 }
+"""
+CONFIG_ON = """name: "yolo_on"
+backend: "python"
+max_batch_size: 8
+input [ { name: "HAM_JPEG"  data_type: TYPE_UINT8  dims: [ -1 ] } ]
+output [
+  { name: "GORUNTU_ON"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] },
+  { name: "OLCEK_PAD"   data_type: TYPE_FP32  dims: [ 4 ] }
+]
+instance_group [ { count: 2  kind: KIND_CPU } ]
+"""
+CONFIG_SON = """name: "yolo_son"
+backend: "python"
+max_batch_size: 8
+input [
+  { name: "CIKTI_HAM"  data_type: TYPE_FP32  dims: [ 84, 8400 ] },
+  { name: "OLCEK_PAD"  data_type: TYPE_FP32  dims: [ 4 ] }
+]
+output [ { name: "TESPIT"  data_type: TYPE_FP32  dims: [ -1, 6 ] } ]
+instance_group [ { count: 2  kind: KIND_CPU } ]
+"""
+CONFIG_HAT = """name: "yolo_hat"
+platform: "ensemble"
+max_batch_size: 8
+input [ { name: "JPEG"  data_type: TYPE_UINT8  dims: [ -1 ] } ]
+output [ { name: "TESPIT"  data_type: TYPE_FP32  dims: [ -1, 6 ] } ]
+ensemble_scheduling {
+  step [
+    { model_name: "yolo_on"  model_version: -1
+      input_map  { key: "HAM_JPEG"   value: "JPEG" }
+      output_map { key: "GORUNTU_ON" value: "goruntu_tensor" }
+      output_map { key: "OLCEK_PAD"  value: "olcek_pad" } },
+    { model_name: "yolo11n"  model_version: -1
+      input_map  { key: "goruntu"    value: "goruntu_tensor" }
+      output_map { key: "cikti"      value: "cikti_ham" } },
+    { model_name: "yolo_son"  model_version: -1
+      input_map  { key: "CIKTI_HAM"  value: "cikti_ham" }
+      input_map  { key: "OLCEK_PAD"  value: "olcek_pad" }
+      output_map { key: "TESPIT"     value: "TESPIT" } }
+  ]
+}
+"""
+
+
+def letterbox(img, boy=640):
+    """BGR görüntü -&gt; (1x3xboy x boy FP32 RGB 0-1, [oran, pad_x, pad_y, 0]); kenar rengi 114."""
+    h, w = img.shape[:2]
+    oran = boy / max(h, w)
+    nh, nw = round(h * oran), round(w * oran)
+    kucuk = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    tuval = np.full((boy, boy, 3), 114, np.uint8)
+    py, px = (boy - nh) // 2, (boy - nw) // 2
+    tuval[py:py + nh, px:px + nw] = kucuk
+    x = tuval[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0
+    return np.ascontiguousarray(x), np.array([oran, px, py, 0], np.float32)
+
+
+def sonisleme(cikti, olcek_pad, guven=0.25, iou=0.45):
+    """(84, 8400) ham çıktı -&gt; (n, 6) [x1, y1, x2, y2, skor, sınıf] özgün görüntü koordinatlarında."""
+    kutu = cikti[:4].T
+    skor = cikti[4:].max(0)
+    sinif = cikti[4:].argmax(0)
+    ok = skor &gt; guven
+    kutu, skor, sinif = kutu[ok], skor[ok], sinif[ok]
+    xy = np.stack([kutu[:, 0] - kutu[:, 2] / 2, kutu[:, 1] - kutu[:, 3] / 2, kutu[:, 2], kutu[:, 3]], 1)
+    sec = cv2.dnn.NMSBoxes(xy.tolist(), skor.tolist(), guven, iou)
+    sec = np.array(sec, int).reshape(-1)
+    oran, px, py = olcek_pad[:3]
+    x1 = (xy[sec, 0] - px) / oran
+    y1 = (xy[sec, 1] - py) / oran
+    x2 = (xy[sec, 0] + xy[sec, 2] - px) / oran
+    y2 = (xy[sec, 1] + xy[sec, 3] - py) / oran
+    return np.stack([x1, y1, x2, y2, skor[sec], sinif[sec]], 1).astype(np.float32)
+
+
+MODEL_PY_ON = '''import json
+import cv2
+import numpy as np
+import triton_python_backend_utils as pb_utils
+
+''' + inspect.getsource(letterbox) + '''
+
+class TritonPythonModel:
+    def initialize(self, args):
+        self.cfg = json.loads(args["model_config"])
+
+    def execute(self, requests):
+        yanitlar = []
+        for istek in requests:
+            jpeg = pb_utils.get_input_tensor_by_name(istek, "HAM_JPEG").as_numpy()   # (n, bayt)
+            xs, ops = zip(*[letterbox(cv2.imdecode(j.astype(np.uint8), cv2.IMREAD_COLOR)) for j in jpeg])
+            yanitlar.append(pb_utils.InferenceResponse(output_tensors=[
+                pb_utils.Tensor("GORUNTU_ON", np.stack(xs)),
+                pb_utils.Tensor("OLCEK_PAD", np.stack(ops))]))
+        return yanitlar
+
+    def finalize(self):
+        pass
+'''
+
+MODEL_PY_BLS = '''import numpy as np
+import triton_python_backend_utils as pb_utils
+
+class TritonPythonModel:
+    def execute(self, requests):
+        yanitlar = []
+        for istek in requests:
+            x = pb_utils.get_input_tensor_by_name(istek, "GORUNTU_ON")
+            alt = pb_utils.InferenceRequest(model_name="yolo11n", requested_output_names=["cikti"], inputs=[
+                pb_utils.Tensor("goruntu", x.as_numpy())])
+            yanit = alt.exec()                                   # iş mantığı betiği: koşula göre başka model çağrılabilir
+            if yanit.has_error():
+                raise pb_utils.TritonModelException(yanit.error().message())
+            cikti = pb_utils.get_output_tensor_by_name(yanit, "cikti")
+            yanitlar.append(pb_utils.InferenceResponse(output_tensors=[pb_utils.Tensor("cikti", cikti.as_numpy())]))
+        return yanitlar
+'''
+
+ISTEMCI_GRPC = '''import numpy as np
+import tritonclient.grpc as grpcclient
+
+istemci = grpcclient.InferenceServerClient(url="localhost:8101")           # sunucu --grpc-port 8101 ile açılmış olmalı
+x = np.zeros((1, 3, 640, 640), np.float32)
+girdi = grpcclient.InferInput("goruntu", list(x.shape), "FP32")
+girdi.set_data_from_numpy(x)
+sonuc = istemci.infer("yolo11n", [girdi], outputs=[grpcclient.InferRequestedOutput("cikti")])
+print(sonuc.as_numpy("cikti").shape)
+'''
+
+LITSERVE_METIN = '''import litserve as ls
+import numpy as np
+import onnxruntime as ort
+
+class YoloAPI(ls.LitAPI):
+    def setup(self, device):
+        self.sess = ort.InferenceSession("yolo11n.onnx", providers=["CUDAExecutionProvider"])
+
+    def decode_request(self, request):
+        return np.asarray(request["goruntu"], np.float32)               # (3, 640, 640)
+
+    def batch(self, inputs):
+        return np.stack(inputs)
+
+    def predict(self, x):
+        return self.sess.run(None, {"goruntu": x})[0]
+
+    def unbatch(self, output):
+        return list(output)
+
+    def encode_response(self, output):
+        return {"cikti_sekil": list(output.shape)}
+
+sunucu = ls.LitServer(YoloAPI(max_batch_size=16, batch_timeout=0.002), accelerator="cuda", workers_per_device=2)
+sunucu.run(port=8103)
+'''
+
+PERF_KOMUT = ("perf_analyzer -m yolo11n -u localhost:8100 -i http --shape goruntu:3,640,640 "
+              "--concurrency-range 1:64:2 --percentile=95 -f yolo11n_tarama.csv")
+DOCKER_KOMUT = ("docker run --gpus all -p 8100:8000 -p 8101:8001 -p 8102:8002 -v MODEL_DEPO:/models "
+                "nvcr.io/nvidia/tritonserver:SURUM-py3 tritonserver --model-repository=/models")
+
+
+# ------------------------------------------------------------------ 1. elle örnek: kapalı döngü
+def simule_kapali(C, bmax, D, tfn, parti=4000):
+    """Kapalı döngü, tek örnek: C istemci, her biri yanıtı alınca hemen yeni istek yollar.
+    Sunucu boşalınca kuyruk bmax'tan azsa en eski istek D kadar bekletilir (başka varış olamaz:
+    bütün istemciler kuyrukta ya da yeni biten batch'te). Döner: (gecikme dizisi, batch boyutları, bitiş)."""
+    q = deque([0.0] * C)
+    f = 0.0
+    gec, boyut = [], []
+    for _ in range(parti):
+        s = f if len(q) &gt;= bmax else max(f, q[0] + D)
+        k = min(bmax, len(q))
+        d = s + tfn(k)
+        gec.extend(d - q.popleft() for _ in range(k))
+        q.extend([d] * k)
+        boyut.append(k)
+        f = d
+    return np.array(gec), np.array(boyut), f
+
+
+YAZ("=== 1. Elle örnek: kapalı döngü, t(B) = 2 + 0,5 B ms, B_max = 16 ===")
+te = lambda k: (2.0 + 0.5 * k) / 1000
+YAZ(" C    D ms   batch   gecikme ms   verim istek/s   C/verim (Little) ms")
+for C, D in [(4, 0.0), (4, 2.0), (16, 0.0), (32, 0.0), (32, 2.0)]:
+    g, b, f = simule_kapali(C, 16, D / 1000, te)
+    X = len(g) / f
+    YAZ(f"{C:2d}   {D:4.1f}   {b[-1]:5d}   {1000 * g[-1]:10.2f}   {X:13.1f}   {1000 * C / X:19.2f}")
+YAZ("elle: C=4, D=0: batch 4, t=4 ms, verim 1000; D=2: döngü 6 ms, verim 666,7; C=32: batch 16, t=10 ms, verim 1600, gecikme C/X = 20 ms")
+
+# ------------------------------------------------------------------ 2. model deposu
+YAZ("\n=== 2. Model deposu ve config.pbtxt denetimi ===")
+if DEPO.exists():
+    shutil.rmtree(DEPO)
+for ad, cfg in [("yolo11n", CONFIG_ORT), ("yolo11n_trt", CONFIG_TRT), ("yolo_on", CONFIG_ON),
+                ("yolo_son", CONFIG_SON), ("yolo_hat", CONFIG_HAT)]:
+    (DEPO / ad / "1").mkdir(parents=True)
+    (DEPO / ad / "config.pbtxt").write_text(cfg, encoding="utf-8")
+shutil.copy(ONNX_KAYNAK, DEPO / "yolo11n/1/model.onnx")
+(DEPO / "yolo_on/1/model.py").write_text(MODEL_PY_ON, encoding="utf-8")
+(DEPO / "yolo_son/1/model.py").write_text("# sonisleme() işlevi betikte: kod/0021_triton_model_sunumu.py\n", encoding="utf-8")
+(DEPO / "yolo11n/bls_ornek_model.py.txt").write_text(MODEL_PY_BLS, encoding="utf-8")
+for ad, metin in [("MODEL_PY_ON", MODEL_PY_ON), ("MODEL_PY_BLS", MODEL_PY_BLS), ("ISTEMCI_GRPC", ISTEMCI_GRPC),
+                  ("LITSERVE_METIN", LITSERVE_METIN)]:
+    compile(metin, ad, "exec")                     # yalnız sözdizimi; içe aktarma ve çalıştırma yok
+YAZ("model_py_on, model_py_bls, istemci_grpc, litserve_metin: sözdizimi geçerli (derlendi; ÇALIŞTIRILMADI)")
+YAZ("depo düzeni:")
+for p in sorted(DEPO.rglob("*")):
+    if p.is_file() or p.name == "1":
+        YAZ("  " + str(p.relative_to(DEPO)).replace("\\", "/") + ("/" if p.is_dir() else f"  ({p.stat().st_size} bayt)"))
+
+TIP = {"TYPE_FP32": 1, "TYPE_UINT8": 2}                       # onnx TensorProto kodları
+m = onnx.load(str(DEPO / "yolo11n/1/model.onnx"))
+g_in, g_out = m.graph.input[0], m.graph.output[0]
+
+
+def onnx_sekil(vi):
+    return [d.dim_value if d.dim_value else (d.dim_param or "?") for d in vi.type.tensor_type.shape.dim]
+
+
+YAZ(f"ONNX girdi {g_in.name} {onnx_sekil(g_in)} tip {g_in.type.tensor_type.elem_type}; çıktı {g_out.name} {onnx_sekil(g_out)}")
+cfg = pbtxt_oku(CONFIG_ORT)
+mb = ilk(cfg, "max_batch_size")
+gi, go = cfg["input"][0], cfg["output"][0]
+tam_girdi = [-1] + gi["dims"] if mb &gt; 0 else gi["dims"]
+YAZ(f"config: max_batch_size={mb}, girdi {ilk(gi, 'name')} dims={gi['dims']} -&gt; tam şekil {tam_girdi}")
+hatalar = []
+if ilk(gi, "name") != g_in.name or ilk(go, "name") != g_out.name:
+    hatalar.append("ad uyuşmuyor")
+if TIP[ilk(gi, "data_type")] != g_in.type.tensor_type.elem_type:
+    hatalar.append("girdi veri tipi uyuşmuyor")
+og = onnx_sekil(g_in)
+if len(og) != len(tam_girdi) or any(isinstance(o, int) and o != c for o, c in zip(og, tam_girdi) if c != -1):
+    hatalar.append(f"girdi şekli uyuşmuyor {og} / {tam_girdi}")
+if mb &gt; 0 and isinstance(og[0], int):
+    hatalar.append("max_batch_size &gt; 0 ama ONNX batch ekseni sabit")
+YAZ("config.pbtxt - ONNX tutarlılığı:", "TAMAM" if not hatalar else hatalar)
+ig = cfg["instance_group"][0]
+dyn = cfg["dynamic_batching"][0]
+YAZ(f"örnek grubu: count={ilk(ig, 'count')} kind={ilk(ig, 'kind')}; dynamic_batching: max_queue_delay_microseconds={ilk(dyn, 'max_queue_delay_microseconds')} "
+    f"-&gt; D = {ilk(dyn, 'max_queue_delay_microseconds') / 1000:.1f} ms; preferred_batch_size yok")
+bozuk = CONFIG_ORT.replace("dims: [ 3, 640, 640 ]", "dims: [ 1, 3, 640, 640 ]", 1)
+og2 = pbtxt_oku(bozuk)["input"][0]["dims"]
+YAZ(f"sınama: dims'e batch ekseni de yazılırsa tam şekil {[-1] + og2}, ONNX {og}: uyuşmaz (betiğin denetimi yakalar; Triton'un tepkisi denenmedi)")
+
+# ------------------------------------------------------------------ ONNX Runtime ve TensorRT yardımcıları
+GIRDI = torch.randn(32, 3, 640, 640, device="cuda")
+ADI, CADI = g_in.name, g_out.name
+
+
+def yeni_oturum():
+    return ort.InferenceSession(str(DEPO / "yolo11n/1/model.onnx"), providers=[("CUDAExecutionProvider", {
+        "gpu_mem_limit": 2 * 2**30, "cudnn_conv_algo_search": "HEURISTIC"})])
+
+
+def calistir(sess, x):
+    io_ = sess.io_binding()
+    io_.bind_input(ADI, "cuda", 0, np.float32, tuple(x.shape), x.data_ptr())
+    io_.bind_output(CADI, "cuda", 0)
+    sess.run_with_iobinding(io_)
+
+
+def olc(fn, B, n=60):
+    for _ in range(5):
+        fn(B)
+    s = []
+    for _ in range(n):
+        a = time.perf_counter()
+        fn(B)
+        s.append(time.perf_counter() - a)
+    return np.array(s)
+
+
+SESS = yeni_oturum()
+for k_ in range(1, BMAX + 1):                       # her batch boyutunu ısıt
+    for _ in range(2):
+        calistir(SESS, GIRDI[:k_])
+
+# ------------------------------------------------------------------ 3. t(B): ONNX Runtime ve TensorRT
+YAZ("\n=== 3. t(B): ONNX Runtime CUDA ve TensorRT planı (YOLO11n, 640x640, FP32) ===")
+YAZ("ort", ort.__version__, "| torch", torch.__version__, "| GPU:", torch.cuda.get_device_name(0))
+BLER = [1, 2, 4, 8, 12, 16]
+t_ort = {B: olc(lambda b: calistir(SESS, GIRDI[:b].contiguous()), B) for B in BLER}
+t_trt, trt_not = {}, ""
+try:
+    import tensorrt as trt
+
+    class G(trt.ILogger):
+        def __init__(self):
+            trt.ILogger.__init__(self)
+
+        def log(self, severity, msg):
+            pass
+
+    L = G()
+    bld = trt.Builder(L)
+    net = bld.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    assert pr.parse_from_file(str(DEPO / "yolo11n/1/model.onnx")), [pr.get_error(i).desc() for i in range(pr.num_errors)]
+    c = bld.create_builder_config()
+    c.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 &lt;&lt; 30)
+    p = bld.create_optimization_profile()
+    p.set_shape(ADI, (1, 3, 640, 640), (8, 3, 640, 640), (BMAX, 3, 640, 640))
+    c.add_optimization_profile(p)
+    a = time.perf_counter()
+    plan = bld.build_serialized_network(net, c)
+    sure_derle = time.perf_counter() - a
+    (DEPO / "yolo11n_trt/1/model.plan").write_bytes(bytes(plan))
+    eng = trt.Runtime(L).deserialize_cuda_engine(bytes(plan))
+    ctx = eng.create_execution_context()
+    akis = torch.cuda.Stream()
+    ad_in = [eng.get_tensor_name(i) for i in range(eng.num_io_tensors) if eng.get_tensor_mode(eng.get_tensor_name(i)) == trt.TensorIOMode.INPUT][0]
+    ad_out = [eng.get_tensor_name(i) for i in range(eng.num_io_tensors) if eng.get_tensor_mode(eng.get_tensor_name(i)) == trt.TensorIOMode.OUTPUT][0]
+    pmin, popt, pmax = eng.get_tensor_profile_shape(ad_in, 0)
+    YAZ(f"TensorRT {trt.__version__}: plan {len(bytes(plan)) / 2**20:.1f} MiB, derleme {sure_derle:.0f} s, girdi {ad_in}, çıktı {ad_out}, profil min/opt/max = {tuple(pmin)} / {tuple(popt)} / {tuple(pmax)}")
+    Y = {B: torch.empty((B, 84, 8400), device="cuda") for B in BLER}
+
+    def trt_calistir(B):
+        ctx.set_input_shape(ad_in, (B, 3, 640, 640))
+        ctx.set_tensor_address(ad_in, GIRDI.data_ptr())
+        ctx.set_tensor_address(ad_out, Y[B].data_ptr())
+        assert ctx.execute_async_v3(akis.cuda_stream)
+        akis.synchronize()
+
+    t_trt = {B: olc(trt_calistir, B) for B in BLER}
+    # config.pbtxt - plan tutarlılığı
+    cfg_t = pbtxt_oku(CONFIG_TRT)
+    ok_t = (ilk(cfg_t["input"][0], "name") == ad_in and ilk(cfg_t["output"][0], "name") == ad_out
+            and ilk(cfg_t, "max_batch_size") &lt;= pmax[0] and ilk(cfg_t, "platform") == "tensorrt_plan")
+    YAZ("config.pbtxt (tensorrt_plan) - plan tutarlılığı (ad, max_batch_size &lt;= profil üst sınırı):", "TAMAM" if ok_t else "UYUŞMUYOR")
+except Exception as e:
+    trt_not = f"{type(e).__name__}: {str(e)[:200]}"
+    YAZ("TensorRT adımı başarısız:", trt_not)
+YAZ(" B   ORT medyan ms   ORT p95 ms   ORT verim   TRT medyan ms   TRT p95 ms   TRT verim   TRT/ORT süre")
+for B in BLER:
+    o = t_ort[B]
+    if t_trt:
+        r = t_trt[B]
+        YAZ(f"{B:2d}   {1000 * np.median(o):12.3f}   {1000 * pct(o, 95):10.3f}   {B / np.median(o):9.1f}   "
+            f"{1000 * np.median(r):13.3f}   {1000 * pct(r, 95):10.3f}   {B / np.median(r):9.1f}   {np.median(r) / np.median(o):12.2f}")
+    else:
+        YAZ(f"{B:2d}   {1000 * np.median(o):12.3f}   {1000 * pct(o, 95):10.3f}   {B / np.median(o):9.1f}")
+Bs = np.array(BLER, float)
+Ts = np.array([np.median(t_ort[b]) for b in BLER])
+
+
+def tfn(k):
+    return float(np.interp(k, Bs, Ts))
+
+
+# ------------------------------------------------------------------ 4. örnek grubu
+YAZ("\n=== 4. Örnek grubu: aynı GPU'da 1 ve 2 ONNX Runtime oturumu (Triton instance_group count) ===")
+
+
+def esz_verim(B, n_ornek, sure=2.0):
+    oturum = [yeni_oturum() for _ in range(n_ornek)]
+    x = GIRDI[:B].contiguous()
+    for s in oturum:
+        for _ in range(5):
+            calistir(s, x)
+    sayac = [0] * n_ornek
+    dur = threading.Event()
+
+    def is_(j):
+        while not dur.is_set():
+            calistir(oturum[j], x)
+            sayac[j] += 1
+
+    ipler = [threading.Thread(target=is_, args=(j,)) for j in range(n_ornek)]
+    a = time.perf_counter()
+    for t in ipler:
+        t.start()
+    time.sleep(sure)
+    dur.set()
+    for t in ipler:
+        t.join()
+    gecen = time.perf_counter() - a
+    return sum(sayac) * B / gecen, [1000 * gecen / max(s, 1) for s in sayac]
+
+
+YAZ(" B   1 örnek istek/s   2 örnek istek/s   oran   2 örnekte örnek başına batch süresi ms")
+inst_sonuc = {}
+for B in (1, 4, 8, 16):
+    v1, _ = esz_verim(B, 1)
+    v2, ms2 = esz_verim(B, 2)
+    inst_sonuc[B] = (v1, v2)
+    YAZ(f"{B:2d}   {v1:15.1f}   {v2:16.1f}   {v2 / v1:4.2f}   {ms2[0]:.2f} ve {ms2[1]:.2f}")
+
+# ------------------------------------------------------------------ 5. topluluk DAG'ı (süreç içi)
+YAZ("\n=== 5. Topluluk (ensemble): DAG denetimi ve süreç içi çalıştırma ===")
+hat = pbtxt_oku(CONFIG_HAT)
+adimlar = hat["ensemble_scheduling"][0]["step"]
+modeller = {ad: pbtxt_oku((DEPO / ad / "config.pbtxt").read_text(encoding="utf-8")) for ad in ("yolo_on", "yolo11n", "yolo_son")}
+hat_girdi = {ilk(g, "name") for g in hat["input"]}
+hat_cikti = {ilk(g, "name") for g in hat["output"]}
+hatalar2 = []
+for a_ in adimlar:
+    cfg_m = modeller[ilk(a_, "model_name")]
+    m_in = {ilk(g, "name") for g in cfg_m["input"]}
+    m_out = {ilk(g, "name") for g in cfg_m["output"]}
+    if {ilk(i, "key") for i in a_.get("input_map", [])} != m_in:
+        hatalar2.append(f"{ilk(a_, 'model_name')}: girdi anahtarları model girdileriyle uyuşmuyor")
+    if not {ilk(i, "key") for i in a_.get("output_map", [])} &lt;= m_out:
+        hatalar2.append(f"{ilk(a_, 'model_name')}: çıktı anahtarı modelde yok")
+hazir = set(hat_girdi)
+sira, kalan = [], list(adimlar)
+while kalan:
+    uygun = [a_ for a_ in kalan if {ilk(i, "value") for i in a_["input_map"]} &lt;= hazir]
+    if not uygun:
+        hatalar2.append("döngü ya da bağlanmamış tensör")
+        break
+    for a_ in uygun:
+        sira.append(ilk(a_, "model_name"))
+        hazir |= {ilk(i, "value") for i in a_["output_map"]}
+        kalan.remove(a_)
+if not hat_cikti &lt;= hazir:
+    hatalar2.append("topluluk çıktısı üretilmiyor")
+YAZ("topluluk adımları, topolojik sıra:", " -&gt; ".join(sira), "| denetim:", "TAMAM" if not hatalar2 else hatalar2)
+
+jpeg = np.frombuffer(RESIM.read_bytes(), np.uint8)
+SESS2 = SESS
+
+
+def f_on(d):
+    x, op = letterbox(cv2.imdecode(d["HAM_JPEG"], cv2.IMREAD_COLOR))
+    return {"GORUNTU_ON": x[None], "OLCEK_PAD": op}
+
+
+def f_yolo(d):
+    x = torch.from_numpy(d["goruntu"]).cuda()
+    return {"cikti": ort_cikti(SESS2, x)}
+
+
+def ort_cikti(sess, x):
+    return sess.run([CADI], {ADI: x.cpu().numpy()})[0]
+
+
+def f_son(d):
+    return {"TESPIT": sonisleme(d["CIKTI_HAM"][0], d["OLCEK_PAD"])}
+
+
+KAYIT = {"yolo_on": f_on, "yolo11n": f_yolo, "yolo_son": f_son}
+
+
+def hat_calistir(jpeg_bayt, sure=None):
+    tens = {"JPEG": jpeg_bayt}
+    for ad in sira:
+        a_ = next(s for s in adimlar if ilk(s, "model_name") == ad)
+        girdi = {ilk(i, "key"): tens[ilk(i, "value")] for i in a_["input_map"]}
+        t = time.perf_counter()
+        cikis = KAYIT[ad](girdi)
+        if sure is not None:
+            sure[ad] = sure.get(ad, []) + [time.perf_counter() - t]
+        for i in a_["output_map"]:
+            tens[ilk(i, "value")] = cikis[ilk(i, "key")]
+    return tens["TESPIT"]
+
+
+for _ in range(3):
+    hat_calistir(jpeg)
+sureler = {}
+for _ in range(30):
+    det = hat_calistir(jpeg, sureler)
+x_dogrudan, op = letterbox(cv2.imdecode(jpeg, cv2.IMREAD_COLOR))
+ham = ort_cikti(SESS, torch.from_numpy(x_dogrudan[None]).cuda())
+det2 = sonisleme(ham[0], op)
+YAZ(f"bus.jpg: topluluk çıktısı {det.shape}, doğrudan çağrı {det2.shape}, aynı mı: {np.array_equal(det, det2)}")
+sinif_say = {int(c): int((det[:, 5] == c).sum()) for c in np.unique(det[:, 5])}
+YAZ(f"algılanan sınıf kimlikleri ve sayıları (COCO: 0 kişi, 5 otobüs): {sinif_say}; en yüksek skor {det[:, 4].max():.3f}")
+for ad in sira:
+    YAZ(f"  aşama {ad:9s}: medyan {1000 * np.median(sureler[ad]):7.3f} ms   p95 {1000 * pct(sureler[ad], 95):7.3f} ms")
+tum = np.sum([sureler[a_] for a_ in sira], 0)
+YAZ(f"  toplam (aşamalar toplamı): medyan {1000 * np.median(tum):.3f} ms, p95 {1000 * pct(tum, 95):.3f} ms; ön + son işleme payı {100 * (1 - np.median(sureler['yolo11n']) / np.median(tum)):.1f} %")
+YAZ("not: ölçüm süreç içi, B=1; Triton'da her aşama arasında tensör aktarımı ve zamanlayıcı ek süre koyar (ölçülmedi).")
+
+# ------------------------------------------------------------------ 6. istemci yükü
+YAZ("\n=== 6. İstemci: yük boyutu ve kopya maliyeti (B=1, 3x640x640 FP32) ===")
+x1 = GIRDI[:1].cpu().numpy()
+bayt = x1.nbytes
+YAZ(f"ikili yük: {bayt} bayt = 3 x 640 x 640 x 4 = {3 * 640 * 640 * 4}")
+ts, js = [], []
+for _ in range(3):
+    a = time.perf_counter()
+    s = json.dumps(x1.tolist())
+    ts.append(time.perf_counter() - a)
+YAZ(f"JSON metni: {len(s)} bayt ({len(s) / bayt:.2f} kat); json.dumps(tolist) medyan {1000 * np.median(ts):.1f} ms")
+tb, tk = [], []
+for _ in range(50):
+    a = time.perf_counter()
+    b_ = x1.tobytes()
+    tb.append(time.perf_counter() - a)
+    a = time.perf_counter()
+    y_ = np.copy(x1)
+    tk.append(time.perf_counter() - a)
+YAZ(f"ikili: tobytes medyan {1000 * np.median(tb):.3f} ms; bellekte kopya (np.copy) medyan {1000 * np.median(tk):.3f} ms")
+YAZ(f"istemci tarafı JSON/ikili süre oranı: {np.median(ts) / np.median(tb):.0f}")
+YAZ("gRPC istemcisi (tritonclient.grpc) ve sunucu başlatma komutu metin olarak derste; Triton ve tritonclient bu makinede yok: ÇALIŞTIRILMADI.")
+
+# ------------------------------------------------------------------ 7. kapalı döngü tarama
+YAZ("\n=== 7. Eşzamanlılık taraması (perf_analyzer eşdeğeri): kapalı döngü, B_max = 16 ===")
+YAZ("perf_analyzer komutu (ÇALIŞTIRILMADI):", PERF_KOMUT)
+sys.setswitchinterval(1e-4)
+
+
+async def canli_kapali(C, bmax, D, n_ornek, sure=2.0, atla=0.4):
+    oturum = [SESS] + [yeni_oturum() for _ in range(n_ornek - 1)]
+    for s in oturum[1:]:
+        for k_ in (1, 4, 8, 16):
+            calistir(s, GIRDI[:k_])
+    yur = asyncio.get_running_loop()
+    bekleyen = []
+    kayit = []                                     # (gelis, batch_basi, bitis, k, hesap)
+    bas = time.perf_counter()
+    bitis = bas + sure
+    aktif = [C]
+
+    async def istemci():
+        while time.perf_counter() &lt; bitis:
+            f = yur.create_future()
+            bekleyen.append((time.perf_counter(), f))
+            await f
+        aktif[0] -= 1
+
+    def hesapla(s, k):
+        a = time.perf_counter()
+        calistir(s, GIRDI[:k])
+        return time.perf_counter() - a
+
+    async def isci(j):
+        while True:
+            while True:
+                n = len(bekleyen)
+                if aktif[0] == 0 and n == 0:
+                    return
+                if n &gt;= bmax or (n &gt; 0 and time.perf_counter() &gt;= bekleyen[0][0] + D):
+                    break
+                await asyncio.sleep(0)
+            grup = bekleyen[:bmax]
+            del bekleyen[:bmax]
+            ta = time.perf_counter()
+            ic = await yur.run_in_executor(None, hesapla, oturum[j], len(grup))
+            tb_ = time.perf_counter()
+            for t_g, f in grup:
+                kayit.append((t_g, ta, tb_, len(grup), ic))
+                f.set_result(None)
+
+    await asyncio.gather(*[istemci() for _ in range(C)], *[isci(j) for j in range(n_ornek)])
+    k = np.array(kayit)
+    k = k[k[:, 0] &gt;= bas + atla]
+    pencere = bitis - (bas + atla)
+    return k, pencere
+
+
+def ozet(k, pencere):
+    gec = k[:, 2] - k[:, 0]
+    return dict(p50=1000 * pct(gec, 50), p95=1000 * pct(gec, 95), verim=len(k) / pencere,
+                ort_batch=float(np.mean(k[:, 3])), kuyruk=float(np.mean(k[:, 1] - k[:, 0])),
+                hesap=float(np.mean(k[:, 4])), n=len(k), batch_say=len(set(k[:, 1])))
+
+
+CS = [1, 2, 4, 8, 16, 32, 64]
+AYAR = [("Triton kuralı, D=0, 1 örnek", 0.0, 1), ("Triton kuralı, D=2 ms, 1 örnek", 2e-3, 1), ("Triton kuralı, D=0, 2 örnek", 0.0, 2)]
+canli = {}
+sim = {}
+ornek_k = None
+YAZ("                              C |  canlı p50  p95 ms  istek/s  ort.batch  kuyruk/toplam |  benzetim p50  p95 ms  istek/s  ort.batch")
+for ad, D, ni in AYAR:
+    YAZ(f"-- {ad}")
+    for C in CS:
+        k, pen = asyncio.run(canli_kapali(C, BMAX, D, ni))
+        o = ozet(k, pen)
+        canli[(ad, C)] = o
+        if ni == 1:
+            gs, bs, f = simule_kapali(C, BMAX, D, tfn, 6000)
+            sim[(ad, C)] = dict(p50=1000 * pct(gs, 50), p95=1000 * pct(gs, 95), verim=len(gs) / f, ort_batch=float(np.mean(bs)))
+            s_ = sim[(ad, C)]
+            ss = f"{s_['p50']:13.2f}  {s_['p95']:6.2f}  {s_['verim']:7.1f}  {s_['ort_batch']:9.2f}"
+        else:
+            ss = "      (benzetim yalnız 1 örnek)"
+        YAZ(f"{'':28s}{C:3d} | {o['p50']:10.2f}  {o['p95']:6.2f}  {o['verim']:7.1f}  {o['ort_batch']:9.2f}  {o['kuyruk'] / (o['kuyruk'] + o['hesap']):13.3f} | {ss}")
+        if ni == 1 and D == 2e-3 and C == 8:
+            ornek_k = (k, pen)
+
+k, pen = ornek_k
+YAZ("\nPrometheus metin biçimi, canlı koşunun (D=2 ms, C=8) sayaçlarından üretildi; adlar Triton belgesindeki adlardır, değerler bu betiğin sayaçlarıdır (Triton ÇALIŞTIRILMADI):")
+YAZ(f'nv_inference_count{{model="yolo11n",version="1"}} {len(k)}')
+YAZ(f'nv_inference_exec_count{{model="yolo11n",version="1"}} {len(set(k[:, 1]))}')
+YAZ(f'nv_inference_queue_duration_us{{model="yolo11n",version="1"}} {int(1e6 * np.sum(k[:, 1] - k[:, 0]))}')
+YAZ(f'nv_inference_compute_infer_duration_us{{model="yolo11n",version="1"}} {int(1e6 * np.sum(k[:, 4]))}')
+YAZ(f"türetilen: istek başına kuyruk {1000 * np.mean(k[:, 1] - k[:, 0]):.2f} ms, hesap {1000 * np.mean(k[:, 4]):.2f} ms; ortalama batch = inference_count / exec_count = {len(k) / len(set(k[:, 1])):.2f}")
+
+# ------------------------------------------------------------------ 8. LitServe kuralı ve Triton kuralı (açık döngü, benzetim)
+YAZ("\n=== 8. Bekleme kuralı: Triton ve LitServe 0.2.19 (açık döngü, Poisson, benzetim) ===")
+YAZ("LitServe 0.2.19 paketi indirildi, kaynak okundu (litserve/loops/base.py, collate_requests); sunucu ÇALIŞTIRILMADI (zmq yok, yerel sunucu açılmadı).")
+YAZ("kural farkı: Triton, bekleme süresini EN ESKİ İSTEĞİN varışından sayar; LitServe, toplama döngüsüne GİRİŞTEN sayar ve süre dolana dek (ya da batch dolana dek) toplar.")
+
+
+def simule_acik(arr, bmax, D, tfn, kural):
+    n = len(arr)
+    bitis = np.empty(n)
+    bas, f = 0, 0.0
+    while bas &lt; n:
+        a0 = arr[bas]
+        dolu = arr[bas + bmax - 1] if bas + bmax - 1 &lt; n else np.inf
+        if kural == "triton":
+            s = max(f, a0) if D == 0 else max(f, min(dolu, a0 + D))
+            s = max(s, a0)
+        else:                                          # litserve: pencere f'de açılır, D'lik dilimlerle ilerler
+            if D == 0:
+                s = max(f, a0)
+            else:
+                kapan = f + D * max(1, int(np.ceil((a0 - f) / D - 1e-12)))
+                s = max(f, min(dolu, kapan))
+        k = min(bmax, np.searchsorted(arr, s, side="right") - bas)
+        d = s + tfn(k)
+        bitis[bas:bas + k] = d
+        bas += k
+        f = d
+    return bitis - arr
+
+
+t1 = tfn(1)
+YAZ(f"t(1) = {1000 * t1:.2f} ms; lambda = kat x 1/t(1); D = 2 ms; B_max = 16; 40000 istek")
+YAZ("kat   kural      p50 ms   p95 ms   ortalama ms")
+acik = {}
+for kat in (0.1, 0.3, 0.6, 1.2):
+    arr = np.cumsum(rng.exponential(t1 / kat, 40000))
+    for kural, D in (("triton", 0.0), ("triton", 2e-3), ("litserve", 2e-3)):
+        gg = 1000 * simule_acik(arr, BMAX, D, tfn, kural)
+        acik[(kat, kural, D)] = (pct(gg, 50), pct(gg, 95), gg.mean())
+        YAZ(f"{kat:3.1f}   {kural:8s} D={1000 * D:.0f}  {pct(gg, 50):7.2f}  {pct(gg, 95):7.2f}  {gg.mean():10.2f}")
+YAZ("not: yalnız benzetim; iki kuralın canlı ölçümü yok (LitServe sunucusu çalıştırılmadı).")
+
+# ------------------------------------------------------------------ 9. şekiller
+fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))
+for (ad, D, ni), ren in zip(AYAR, ("C0", "C1", "C2")):
+    ax[0].plot(CS, [canli[(ad, C)]["p95"] for C in CS], "o-", color=ren, label=ad)
+    ax[1].plot(CS, [canli[(ad, C)]["verim"] for C in CS], "o-", color=ren, label=ad)
+    if ni == 1:
+        ax[0].plot(CS, [sim[(ad, C)]["p95"] for C in CS], "--", color=ren, alpha=.6)
+        ax[1].plot(CS, [sim[(ad, C)]["verim"] for C in CS], "--", color=ren, alpha=.6)
+for a in ax[:2]:
+    a.set_xscale("log", base=2)
+    a.set_xlabel("eşzamanlılık C")
+    a.grid(alpha=.3)
+ax[0].set_yscale("log")
+ax[0].set_ylabel("p95 gecikme (ms)")
+ax[1].set_ylabel("verim (istek/s)")
+ax[0].set_title("çizgi: canlı, kesikli: benzetim")
+ax[0].legend(fontsize=7)
+ax[2].plot(BLER, [1000 * np.median(t_ort[b]) for b in BLER], "o-", label="ONNX Runtime CUDA")
+if t_trt:
+    ax[2].plot(BLER, [1000 * np.median(t_trt[b]) for b in BLER], "s-", label="TensorRT planı")
+ax[2].set_xlabel("batch B")
+ax[2].set_ylabel("medyan t(B) (ms)")
+ax[2].grid(alpha=.3)
+ax[2].legend()
+fig.tight_layout()
+fig.savefig(CIKTI / "0021_es_zamanli.png", dpi=110)
+plt.close(fig)
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+bb = list(inst_sonuc)
+x = np.arange(len(bb))
+ax[0].bar(x - .2, [inst_sonuc[b][0] for b in bb], .4, label="1 örnek")
+ax[0].bar(x + .2, [inst_sonuc[b][1] for b in bb], .4, label="2 örnek")
+ax[0].set_xticks(x, [f"B={b}" for b in bb])
+ax[0].set_ylabel("istek/s")
+ax[0].legend()
+ax[0].set_title("örnek grubu")
+adlar = [a_ for a_ in sira]
+ax[1].bar(adlar, [1000 * np.median(sureler[a_]) for a_ in adlar])
+ax[1].set_ylabel("medyan süre (ms)")
+ax[1].set_title("topluluk aşamaları (B=1)")
+fig.tight_layout()
+fig.savefig(CIKTI / "0021_ornek_grubu.png", dpi=110)
+plt.close(fig)
+YAZ("\nPNG: 0021_es_zamanli.png 0021_ornek_grubu.png")
+YAZ(f"GPU bellek: torch tepe {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB (ORT ve TensorRT kendi havuzlarını ayrıca kullanır)")</code></pre>
+  <p><strong>Çalıştırılmadı olarak işaretli metinler.</strong> Aşağıdaki dosyalar betik tarafından yazıldı ve yalnız Python sözdizimi <code>compile</code> ile denendi (<code>config.pbtxt</code> dosyaları ayrıca <code>pbtxt_oku</code> ile okunup modele karşı denetlendi; Triton onları yüklemedi).</p>
+  <p><code>yolo11n/config.pbtxt</code> (ONNX Runtime, iki örnek, \(D = 2\) ms):</p>
+<pre><code>name: "yolo11n"
+backend: "onnxruntime"
+max_batch_size: 16
+input [ { name: "goruntu"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] } ]
+output [ { name: "cikti"   data_type: TYPE_FP32  dims: [ 84, 8400 ] } ]
+instance_group [ { count: 2  kind: KIND_GPU  gpus: [ 0 ] } ]
+dynamic_batching { max_queue_delay_microseconds: 2000 }</code></pre>
+  <p><code>yolo11n_trt/config.pbtxt</code> (TensorRT planı; plan <code>1/model.plan</code>, betik derledi):</p>
+<pre><code>name: "yolo11n_trt"
+platform: "tensorrt_plan"
+max_batch_size: 16
+input [ { name: "goruntu"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] } ]
+output [ { name: "cikti"   data_type: TYPE_FP32  dims: [ 84, 8400 ] } ]
+instance_group [ { count: 1  kind: KIND_GPU } ]
+dynamic_batching { max_queue_delay_microseconds: 2000 }</code></pre>
+  <p><code>yolo_on/config.pbtxt</code> ve <code>yolo_son/config.pbtxt</code> (Python arka uç; CPU örnekleri):</p>
+<pre><code>name: "yolo_on"
+backend: "python"
+max_batch_size: 8
+input [ { name: "HAM_JPEG"  data_type: TYPE_UINT8  dims: [ -1 ] } ]
+output [
+  { name: "GORUNTU_ON"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] },
+  { name: "OLCEK_PAD"   data_type: TYPE_FP32  dims: [ 4 ] }
+]
+instance_group [ { count: 2  kind: KIND_CPU } ]</code></pre>
+<pre><code>name: "yolo_son"
+backend: "python"
+max_batch_size: 8
+input [
+  { name: "CIKTI_HAM"  data_type: TYPE_FP32  dims: [ 84, 8400 ] },
+  { name: "OLCEK_PAD"  data_type: TYPE_FP32  dims: [ 4 ] }
+]
+output [ { name: "TESPIT"  data_type: TYPE_FP32  dims: [ -1, 6 ] } ]
+instance_group [ { count: 2  kind: KIND_CPU } ]</code></pre>
+  <p><code>yolo_hat/config.pbtxt</code> (topluluk):</p>
+<pre><code>name: "yolo_hat"
+platform: "ensemble"
+max_batch_size: 8
+input [ { name: "JPEG"  data_type: TYPE_UINT8  dims: [ -1 ] } ]
+output [ { name: "TESPIT"  data_type: TYPE_FP32  dims: [ -1, 6 ] } ]
+ensemble_scheduling {
+  step [
+    { model_name: "yolo_on"  model_version: -1
+      input_map  { key: "HAM_JPEG"   value: "JPEG" }
+      output_map { key: "GORUNTU_ON" value: "goruntu_tensor" }
+      output_map { key: "OLCEK_PAD"  value: "olcek_pad" } },
+    { model_name: "yolo11n"  model_version: -1
+      input_map  { key: "goruntu"    value: "goruntu_tensor" }
+      output_map { key: "cikti"      value: "cikti_ham" } },
+    { model_name: "yolo_son"  model_version: -1
+      input_map  { key: "CIKTI_HAM"  value: "cikti_ham" }
+      input_map  { key: "OLCEK_PAD"  value: "olcek_pad" }
+      output_map { key: "TESPIT"     value: "TESPIT" } }
+  ]
+}</code></pre>
+  <p><code>yolo_on/1/model.py</code> (Python arka uç; <code>triton_python_backend_utils</code> bu makinede yok):</p>
+<pre><code>import json
+import cv2
+import numpy as np
+import triton_python_backend_utils as pb_utils
+
+def letterbox(img, boy=640):
+    """BGR görüntü -&gt; (1x3xboy x boy FP32 RGB 0-1, [oran, pad_x, pad_y, 0]); kenar rengi 114."""
+    h, w = img.shape[:2]
+    oran = boy / max(h, w)
+    nh, nw = round(h * oran), round(w * oran)
+    kucuk = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    tuval = np.full((boy, boy, 3), 114, np.uint8)
+    py, px = (boy - nh) // 2, (boy - nw) // 2
+    tuval[py:py + nh, px:px + nw] = kucuk
+    x = tuval[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0
+    return np.ascontiguousarray(x), np.array([oran, px, py, 0], np.float32)
+
+
+class TritonPythonModel:
+    def initialize(self, args):
+        self.cfg = json.loads(args["model_config"])
+
+    def execute(self, requests):
+        yanitlar = []
+        for istek in requests:
+            jpeg = pb_utils.get_input_tensor_by_name(istek, "HAM_JPEG").as_numpy()   # (n, bayt)
+            xs, ops = zip(*[letterbox(cv2.imdecode(j.astype(np.uint8), cv2.IMREAD_COLOR)) for j in jpeg])
+            yanitlar.append(pb_utils.InferenceResponse(output_tensors=[
+                pb_utils.Tensor("GORUNTU_ON", np.stack(xs)),
+                pb_utils.Tensor("OLCEK_PAD", np.stack(ops))]))
+        return yanitlar
+
+    def finalize(self):
+        pass</code></pre>
+  <p>İş mantığı betiği örneği (BLS; yalnız metin):</p>
+<pre><code>import numpy as np
+import triton_python_backend_utils as pb_utils
+
+class TritonPythonModel:
+    def execute(self, requests):
+        yanitlar = []
+        for istek in requests:
+            x = pb_utils.get_input_tensor_by_name(istek, "GORUNTU_ON")
+            alt = pb_utils.InferenceRequest(model_name="yolo11n", requested_output_names=["cikti"], inputs=[
+                pb_utils.Tensor("goruntu", x.as_numpy())])
+            yanit = alt.exec()                                   # iş mantığı betiği: koşula göre başka model çağrılabilir
+            if yanit.has_error():
+                raise pb_utils.TritonModelException(yanit.error().message())
+            cikti = pb_utils.get_output_tensor_by_name(yanit, "cikti")
+            yanitlar.append(pb_utils.InferenceResponse(output_tensors=[pb_utils.Tensor("cikti", cikti.as_numpy())]))
+        return yanitlar</code></pre>
+  <p>gRPC istemcisi (yalnız metin; sunucu <code>--grpc-port 8101</code> ile açılırsa):</p>
+<pre><code>import numpy as np
+import tritonclient.grpc as grpcclient
+
+istemci = grpcclient.InferenceServerClient(url="localhost:8101")           # sunucu --grpc-port 8101 ile açılmış olmalı
+x = np.zeros((1, 3, 640, 640), np.float32)
+girdi = grpcclient.InferInput("goruntu", list(x.shape), "FP32")
+girdi.set_data_from_numpy(x)
+sonuc = istemci.infer("yolo11n", [girdi], outputs=[grpcclient.InferRequestedOutput("cikti")])
+print(sonuc.as_numpy("cikti").shape)</code></pre>
+  <p>Aynı modelin LitServe ile sunumu (yalnız metin; parametre adları 0.2.19 kaynağından doğrulandı, sunucu çalıştırılmadı):</p>
+<pre><code>import litserve as ls
+import numpy as np
+import onnxruntime as ort
+
+class YoloAPI(ls.LitAPI):
+    def setup(self, device):
+        self.sess = ort.InferenceSession("yolo11n.onnx", providers=["CUDAExecutionProvider"])
+
+    def decode_request(self, request):
+        return np.asarray(request["goruntu"], np.float32)               # (3, 640, 640)
+
+    def batch(self, inputs):
+        return np.stack(inputs)
+
+    def predict(self, x):
+        return self.sess.run(None, {"goruntu": x})[0]
+
+    def unbatch(self, output):
+        return list(output)
+
+    def encode_response(self, output):
+        return {"cikti_sekil": list(output.shape)}
+
+sunucu = ls.LitServer(YoloAPI(max_batch_size=16, batch_timeout=0.002), accelerator="cuda", workers_per_device=2)
+sunucu.run(port=8103)</code></pre>
+  <p>Sunucu başlatma ve yük komutları (çalıştırılmadı; <code>MODEL_DEPO</code> ve <code>SURUM</code> yer tutucudur, doldurmadım):</p>
+<pre><code>docker run --gpus all -p 8100:8000 -p 8101:8001 -p 8102:8002 -v MODEL_DEPO:/models nvcr.io/nvidia/tritonserver:SURUM-py3 tritonserver --model-repository=/models
+perf_analyzer -m yolo11n -u localhost:8100 -i http --shape goruntu:3,640,640 --concurrency-range 1:64:2 --percentile=95 -f yolo11n_tarama.csv</code></pre>
+
+  <p><strong>Çıktı</strong> (<code>kod/cikti/0021_cikti.txt</code>, birebir):</p>
+<pre class="cikti"><code>=== 1. Elle örnek: kapalı döngü, t(B) = 2 + 0,5 B ms, B_max = 16 ===
+ C    D ms   batch   gecikme ms   verim istek/s   C/verim (Little) ms
+ 4    0.0       4         4.00          1000.0                  4.00
+ 4    2.0       4         6.00           666.7                  6.00
+16    0.0      16        10.00          1600.0                 10.00
+32    0.0      16        20.00          1600.0                 20.00
+32    2.0      16        20.00          1600.0                 20.00
+elle: C=4, D=0: batch 4, t=4 ms, verim 1000; D=2: döngü 6 ms, verim 666,7; C=32: batch 16, t=10 ms, verim 1600, gecikme C/X = 20 ms
+
+=== 2. Model deposu ve config.pbtxt denetimi ===
+model_py_on, model_py_bls, istemci_grpc, litserve_metin: sözdizimi geçerli (derlendi; ÇALIŞTIRILMADI)
+depo düzeni:
+  yolo11n/1/
+  yolo11n/1/model.onnx  (10574532 bayt)
+  yolo11n/bls_ornek_model.py.txt  (890 bayt)
+  yolo11n/config.pbtxt  (329 bayt)
+  yolo11n_trt/1/
+  yolo11n_trt/config.pbtxt  (323 bayt)
+  yolo_hat/1/
+  yolo_hat/config.pbtxt  (862 bayt)
+  yolo_on/1/
+  yolo_on/1/model.py  (1366 bayt)
+  yolo_on/config.pbtxt  (319 bayt)
+  yolo_son/1/
+  yolo_son/1/model.py  (64 bayt)
+  yolo_son/config.pbtxt  (315 bayt)
+ONNX girdi goruntu ['batch', 3, 'h', 'w'] tip 1; çıktı cikti ['batch', 'Concatcikti_dim_1', 'Concatcikti_dim_2']
+config: max_batch_size=16, girdi goruntu dims=[3, 640, 640] -&gt; tam şekil [-1, 3, 640, 640]
+config.pbtxt - ONNX tutarlılığı: TAMAM
+örnek grubu: count=2 kind=KIND_GPU; dynamic_batching: max_queue_delay_microseconds=2000 -&gt; D = 2.0 ms; preferred_batch_size yok
+sınama: dims'e batch ekseni de yazılırsa tam şekil [-1, 1, 3, 640, 640], ONNX ['batch', 3, 'h', 'w']: uyuşmaz (betiğin denetimi yakalar; Triton'un tepkisi denenmedi)
+
+=== 3. t(B): ONNX Runtime CUDA ve TensorRT planı (YOLO11n, 640x640, FP32) ===
+ort 1.32.0 | torch 2.15.0+cu132 | GPU: NVIDIA GeForce RTX 5070 Ti
+TensorRT 11.5.0.63: plan 11.8 MiB, derleme 43 s, girdi goruntu, çıktı cikti, profil min/opt/max = (1, 3, 640, 640) / (8, 3, 640, 640) / (16, 3, 640, 640)
+config.pbtxt (tensorrt_plan) - plan tutarlılığı (ad, max_batch_size &lt;= profil üst sınırı): TAMAM
+ B   ORT medyan ms   ORT p95 ms   ORT verim   TRT medyan ms   TRT p95 ms   TRT verim   TRT/ORT süre
+ 1          9.185       17.167       108.9           5.226        7.350       191.4           0.57
+ 2         11.211       21.448       178.4           5.179        9.539       386.1           0.46
+ 4         15.515       21.044       257.8           4.723        7.056       846.9           0.30
+ 8         15.535       19.369       515.0           6.378        8.500      1254.2           0.41
+12         19.046       24.427       630.0           8.118        9.638      1478.2           0.43
+16         22.768       28.320       702.7          10.426       11.918      1534.7           0.46
+
+=== 4. Örnek grubu: aynı GPU'da 1 ve 2 ONNX Runtime oturumu (Triton instance_group count) ===
+ B   1 örnek istek/s   2 örnek istek/s   oran   2 örnekte örnek başına batch süresi ms
+ 1              61.1              113.8   1.86   17.49 ve 17.65
+ 4             263.7              584.2   2.22   13.46 ve 13.93
+ 8             682.8              870.7   1.28   18.98 ve 17.81
+16             886.2              954.9   1.08   34.36 ve 32.70
+
+=== 5. Topluluk (ensemble): DAG denetimi ve süreç içi çalıştırma ===
+topluluk adımları, topolojik sıra: yolo_on -&gt; yolo11n -&gt; yolo_son | denetim: TAMAM
+bus.jpg: topluluk çıktısı (5, 6), doğrudan çağrı (5, 6), aynı mı: True
+algılanan sınıf kimlikleri ve sayıları (COCO: 0 kişi, 5 otobüs): {0: 4, 5: 1}; en yüksek skor 0.939
+  aşama yolo_on  : medyan   9.424 ms   p95  12.021 ms
+  aşama yolo11n  : medyan  13.114 ms   p95  20.729 ms
+  aşama yolo_son : medyan   1.686 ms   p95   2.419 ms
+  toplam (aşamalar toplamı): medyan 24.329 ms, p95 31.794 ms; ön + son işleme payı 46.1 %
+not: ölçüm süreç içi, B=1; Triton'da her aşama arasında tensör aktarımı ve zamanlayıcı ek süre koyar (ölçülmedi).
+
+=== 6. İstemci: yük boyutu ve kopya maliyeti (B=1, 3x640x640 FP32) ===
+ikili yük: 4915200 bayt = 3 x 640 x 640 x 4 = 4915200
+JSON metni: 25355680 bayt (5.16 kat); json.dumps(tolist) medyan 445.2 ms
+ikili: tobytes medyan 0.773 ms; bellekte kopya (np.copy) medyan 0.760 ms
+istemci tarafı JSON/ikili süre oranı: 576
+gRPC istemcisi (tritonclient.grpc) ve sunucu başlatma komutu metin olarak derste; Triton ve tritonclient bu makinede yok: ÇALIŞTIRILMADI.
+
+=== 7. Eşzamanlılık taraması (perf_analyzer eşdeğeri): kapalı döngü, B_max = 16 ===
+perf_analyzer komutu (ÇALIŞTIRILMADI): perf_analyzer -m yolo11n -u localhost:8100 -i http --shape goruntu:3,640,640 --concurrency-range 1:64:2 --percentile=95 -f yolo11n_tarama.csv
+                              C |  canlı p50  p95 ms  istek/s  ort.batch  kuyruk/toplam |  benzetim p50  p95 ms  istek/s  ort.batch
+-- Triton kuralı, D=0, 1 örnek
+                              1 |       9.04   13.42    106.2       1.00          0.001 |          9.19    9.19    108.9       1.00
+                              2 |       8.41   12.77    227.5       2.00          0.001 |         11.21   11.21    178.4       2.00
+                              4 |       8.57   15.31    437.5       4.00          0.001 |         15.52   15.52    257.8       4.00
+                              8 |      11.58   15.93    670.0       8.00          0.002 |         15.53   15.53    515.0       8.00
+                             16 |      17.83   21.64    880.0      16.00          0.001 |         22.77   22.77    702.7      16.00
+                             32 |      34.74   38.04    920.0      16.00          0.501 |         45.54   45.54    702.7      16.00
+                             64 |      69.95   76.30    900.0      16.00          0.754 |         91.07   91.07    702.7      16.00
+-- Triton kuralı, D=2 ms, 1 örnek
+                              1 |      10.93   16.19     87.5       1.00          0.182 |         11.19   11.19     89.4       1.00
+                              2 |      11.31   18.77    168.7       2.00          0.176 |         13.21   13.21    151.4       2.00
+                              4 |      11.47   16.02    335.0       4.00          0.175 |         17.52   17.52    228.4       4.00
+                              8 |      12.95   16.15    600.0       8.00          0.154 |         17.53   17.53    456.2       8.00
+                             16 |      17.51   21.76    910.0      16.00          0.002 |         22.77   22.77    702.7      16.00
+                             32 |      34.77   39.42    900.0      16.00          0.501 |         45.54   45.54    702.7      16.00
+                             64 |      69.51   73.86    930.0      16.00          0.754 |         91.07   91.07    702.7      16.00
+-- Triton kuralı, D=0, 2 örnek
+                              1 |      17.79   24.45     55.6       1.00          0.000 |       (benzetim yalnız 1 örnek)
+                              2 |      14.70   25.94    128.7       2.00          0.000 |       (benzetim yalnız 1 örnek)
+                              4 |      14.08   20.55    282.5       4.00          0.001 |       (benzetim yalnız 1 örnek)
+                              8 |      17.46   21.15    465.0       8.00          0.001 |       (benzetim yalnız 1 örnek)
+                             16 |      22.96   26.48    690.0      16.00          0.001 |       (benzetim yalnız 1 örnek)
+                             32 |      40.02   45.57    800.0      16.00          0.001 |       (benzetim yalnız 1 örnek)
+                             64 |      76.70   85.04    840.0      16.00          0.499 |       (benzetim yalnız 1 örnek)
+
+Prometheus metin biçimi, canlı koşunun (D=2 ms, C=8) sayaçlarından üretildi; adlar Triton belgesindeki adlardır, değerler bu betiğin sayaçlarıdır (Triton ÇALIŞTIRILMADI):
+nv_inference_count{model="yolo11n",version="1"} 960
+nv_inference_exec_count{model="yolo11n",version="1"} 120
+nv_inference_queue_duration_us{model="yolo11n",version="1"} 1924067
+nv_inference_compute_infer_duration_us{model="yolo11n",version="1"} 10541458
+türetilen: istek başına kuyruk 2.00 ms, hesap 10.98 ms; ortalama batch = inference_count / exec_count = 8.00
+
+=== 8. Bekleme kuralı: Triton ve LitServe 0.2.19 (açık döngü, Poisson, benzetim) ===
+LitServe 0.2.19 paketi indirildi, kaynak okundu (litserve/loops/base.py, collate_requests); sunucu ÇALIŞTIRILMADI (zmq yok, yerel sunucu açılmadı).
+kural farkı: Triton, bekleme süresini EN ESKİ İSTEĞİN varışından sayar; LitServe, toplama döngüsüne GİRİŞTEN sayar ve süre dolana dek (ya da batch dolana dek) toplar.
+t(1) = 9.19 ms; lambda = kat x 1/t(1); D = 2 ms; B_max = 16; 40000 istek
+kat   kural      p50 ms   p95 ms   ortalama ms
+0.1   triton   D=0     9.19    13.91        9.66
+0.1   triton   D=2    11.19    13.82       11.53
+0.1   litserve D=2    10.33    15.97       10.81
+0.3   triton   D=0     9.19    17.46       10.73
+0.3   triton   D=2    11.19    17.48       12.32
+0.3   litserve D=2    10.70    19.66       12.16
+0.6   triton   D=0    10.47    19.78       12.49
+0.6   triton   D=2    12.25    19.89       13.60
+0.6   litserve D=2    12.85    22.25       14.25
+1.2   triton   D=0    16.09    24.14       16.01
+1.2   triton   D=2    15.99    24.21       16.47
+1.2   litserve D=2    18.11    27.05       18.21
+not: yalnız benzetim; iki kuralın canlı ölçümü yok (LitServe sunucusu çalıştırılmadı).
+
+PNG: 0021_es_zamanli.png 0021_ornek_grubu.png
+GPU bellek: torch tepe 272 MiB (ORT ve TensorRT kendi havuzlarını ayrıca kullanır)</code></pre>
+
+  <h3>Çıktıyı oku</h3>
+  <ul>
+    <li><strong>1. bölüm:</strong> elle örnekle birebir: \(C=4\): 4,00 ms ve 1000,0 istek/s; \(D=2\): 6,00 ms, 666,7; \(C=16\): 10,00 ms, 1600,0; \(C=32\): 20,00 ms, her iki \(D\) için aynı. "Little" sütunu \(C/X\) her satırda \(R\)'ye eşit.</li>
+    <li><strong>2. bölüm:</strong> depo düzeni Şekil 1'dekiyle aynı. ONNX girdisi \((\text{batch}, 3, h, w)\); <code>dims: [3, 640, 640]</code> ile tam şekil \([-1,3,640,640]\): denetim TAMAM. Bilerek bozulmuş <code>dims</code> (batch ekseni fazladan yazılmış) betiğin denetiminde uyuşmazlık verdi; Triton'un buna tepkisini denemedim.</li>
+    <li><strong>3. bölüm:</strong> TensorRT planı 11,8 MiB, 43 s'de derlendi; <code>max_batch_size = 16</code> profil üst sınırına eşit: TAMAM. \(B=16\)'da ONNX Runtime 22,77 ms (702,7 istek/s), TensorRT 10,43 ms (1534,7 istek/s); süre oranı 0,30-0,57. TensorRT'nin küçük batch'te 4,7-5,2 ms'de düz kalması küçük \(B\)'de süreyi çağrı yükünün (CPU) belirlediğini gösterir. ONNX Runtime ölçümü gürültülü: \(B=4\) (15,5 ms) \(B=1\)'den (9,2 ms) yavaş görünüyor; Ders 0020'de aynı makine \(\pm\%40\) oynadı. Bu yüzden benzetim, bu tabloyu \(t(B)\) olarak kullandığında canlı koşudan sapıyor (aşağıda).</li>
+    <li><strong>4. bölüm (örnek grubu):</strong> iki oturumun verimi tek oturuma göre \(B=1\): \(\times1{,}86\); \(B=4\): \(\times2{,}22\); \(B=8\): \(\times1{,}28\); \(B=16\): \(\times1{,}08\). Eğilim Bölüm 4 modeliyle uyumlu: küçük batch'te ikinci örnek boşlukları doldurur, \(B=16\)'da GPU'ya çarpar. \(\times2{,}22\) ise \(n=2\) için \(\times2\) üst sınırını aşıyor; tek örnek ölçümü (263,7 istek/s) düşük kalmış olabilir (makine paylaşımlı, ölçüm tek tekrar). Bu satırı eğilim olarak oku, tek bir oran olarak değil.</li>
+    <li><strong>5. bölüm (topluluk):</strong> DAG denetimi TAMAM, sıra <code>yolo_on → yolo11n → yolo_son</code>. Topluluk çıktısı ile doğrudan çağrının çıktısı aynı (5 tespit; 4 kişi ve 1 otobüs; en yüksek skor 0,939). Aşama süreleri (B=1, süreç içi): ön işleme 9,42 ms (JPEG çözme + letterbox), model 13,11 ms (CPU'dan GPU'ya girdi ve çıktıyı CPU'ya alma dahil), son işleme 1,69 ms; toplam 24,33 ms; ön ve son işleme payı \(\%46{,}1\). Yani bu hatta model süresi sıfıra insese bile uçtan uca süre en çok \(\%53{,}9\) azalır (en çok 2,17 kat; Amdahl).</li>
+    <li><strong>6. bölüm:</strong> ikili yük 4 915 200 bayt. JSON metni 25 355 680 bayt (5,16 kat) ve kodlaması 445 ms; ikili <code>tobytes</code> 0,77 ms (oran \(\approx 576\)). Bir bellek kopyası 0,76 ms. Tek istek için JSON kodlaması modelden (13 ms) kat kat pahalı.</li>
+    <li><strong>7. bölüm (kapalı döngü, \(D=0\)):</strong> ortalama batch \(C\)'ye eşit (\(C \le 16\)) ve \(16\)'da sabit; Bölüm 3 Durum 1 ve 2 doğru. Kuyruk/toplam payı \(C=32\)'de 0,501 ve \(C=64\)'te 0,754: kuramın \(1/2\) ve \(3/4\) değerleri. Verim \(C=16\)'da 880, \(C=32\)'de 920, \(C=64\)'te 900 istek/s: tavan \(\approx 900\) (ölçüm gürültüsü \(\pm\%3\)); p95 gecikme \(C\) ile doğrusal artıyor (21,6; 38,0; 76,3 ms).</li>
+    <li><strong>\(D=2\) ms:</strong> \(C\le 8\) iken kuyruk payı 0,15-0,18 (süre 2 ms'lik pencere); \(C=1\)'de verim 106,2'den 87,5 istek/s'ye düştü; \(C\ge16\)'da fark yok (910, 900, 930 istek/s). Bölüm 3'ün sonucu: pencere kapalı döngüde \(C&lt;B_{max}\) iken yalnız gecikme ekler.</li>
+    <li><strong>Benzetim ile canlı fark:</strong> benzetim \(t(B)\)'yi 3. bölümün (gürültülü) tablosundan alır. \(C=16\)'da benzetim 702,7 istek/s ve p50 22,77 ms; canlı 880 istek/s ve 17,83 ms. \(C=4\)'te benzetim 15,52 ms, canlı 8,57 ms. Fark, tablodaki \(t(B)\)'nin canlı koşudaki ısınmış oturumdan yüksek ölçülmesinden; şeklin (doğrusal \(C\)-gecikme, tavan) benzetimle canlıda aynı olduğunu söyleyebilirim, mutlak sayıların aynı olduğunu söyleyemem.</li>
+    <li><strong>İki örnek (\(D=0\)):</strong> \(C=32\)'de 800, \(C=64\)'te 840 istek/s; tek örnekte 920 ve 900. İki örnek burada verimi artırmadı (GPU tavanı; Bölüm 4). \(C=1\)'de 55,6 istek/s tek örneğin 106,2'sinden düşük: iki işçi aynı olay döngüsünde yoklama yaptığı ve ölçüm gürültülü olduğu için bunu bir ürün davranışı olarak yorumlamıyorum; nedenini ayırt etmedim.</li>
+    <li><strong>Prometheus metni:</strong> \(D=2\) ms, \(C=8\) koşusundan: 960 istek, 120 batch, ortalama batch 8,00; istek başına kuyruk 2,00 ms, hesap 10,98 ms. Adlar Triton belgesindekilerle aynı; değerleri betiğin sayaçları üretti. Triton'un <code>compute_infer_duration</code> sayacının istek mi batch mi başına topladığını belgeden doğrulamadım; burada istek başına topladım.</li>
+    <li><strong>8. bölüm (kural karşılaştırması, benzetim):</strong> \(\lambda = 0{,}1/t(1)\)'de \(D=2\) ms: Triton p50 11,19 ms, LitServe kuralı 10,33 ms (pencere ortalama yarıya yakın bekletiyor); p95 ise Triton 13,82, LitServe 15,97 ms. \(\lambda = 1{,}2/t(1)\)'de Triton \(D=2\) neredeyse \(D=0\) ile aynı (p95 24,21 ve 24,14), LitServe kuralı 27,05 ms. Bu yalnız benzetimdir; LitServe sunucusunu çalıştırmadım ve toplama döngüsünün sistem gecikmelerini (iş parçacığı, kuyruk iletişimi) modellemedim.</li>
+    <li><strong>Bellek:</strong> torch tepe 272 MiB; ONNX Runtime oturumları 2 GiB sınırlı, TensorRT çalışma alanı 2 GiB. Süreç başına tepe GPU belleğini ayrıca ölçmedim.</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 720 200" role="img" aria-label="Topluluk DAG'ı: ön işleme, model, son işleme ve olcek_pad tensörü">
+<defs><marker id="ok21b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="10" y="70" width="70" height="40" rx="6"/><text x="45" y="94" text-anchor="middle">JPEG</text>
+<path class="cizgi" d="M80,90 L118,90" marker-end="url(#ok21b)"/>
+<rect class="zemin1" x="120" y="60" width="130" height="60" rx="6"/><text x="185" y="84" text-anchor="middle">yolo_on</text><text class="kucuk" x="185" y="102" text-anchor="middle">python · 9,42 ms</text>
+<path class="cizgi" d="M250,90 L288,90" marker-end="url(#ok21b)"/>
+<text class="kucuk soluk" x="269" y="82" text-anchor="middle">goruntu_</text><text class="kucuk soluk" x="269" y="132" text-anchor="middle">tensor</text>
+<rect class="zemin3" x="290" y="60" width="130" height="60" rx="6"/><text x="355" y="84" text-anchor="middle">yolo11n</text><text class="kucuk" x="355" y="102" text-anchor="middle">GPU · 13,11 ms</text>
+<path class="cizgi" d="M420,90 L458,90" marker-end="url(#ok21b)"/>
+<text class="kucuk soluk" x="439" y="82" text-anchor="middle">cikti_</text><text class="kucuk soluk" x="439" y="132" text-anchor="middle">ham</text>
+<rect class="zemin1" x="460" y="60" width="130" height="60" rx="6"/><text x="525" y="84" text-anchor="middle">yolo_son</text><text class="kucuk" x="525" y="102" text-anchor="middle">python · 1,69 ms</text>
+<path class="cizgi" d="M590,90 L628,90" marker-end="url(#ok21b)"/>
+<rect class="kutu" x="630" y="70" width="80" height="40" rx="6"/><text x="670" y="94" text-anchor="middle">TESPIT</text>
+<path class="ince" d="M185,60 L185,28 L525,28 L525,58" marker-end="url(#ok21b)"/>
+<text class="kucuk soluk" x="355" y="22" text-anchor="middle">olcek_pad (ölçek ve kenar boşluğu; modelin yanından geçer)</text>
+<text class="kucuk soluk" x="10" y="176">her ok ensemble_scheduling içindeki bir input_map / output_map eşlemesidir</text>
+</svg>
+<figcaption>Şekil 2. Topluluk DAG'ı. Tensör adları <code>value</code> alanlarıdır; ön işlemenin <code>olcek_pad</code> çıktısı modeli atlayıp son işlemeye gider. Süreler çıktı 5. bölümdendir (B=1, süreç içi).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0021_es_zamanli.png" alt="Eşzamanlılık taraması: p95 gecikme, verim, ve t(B) ONNX Runtime ile TensorRT" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Sol: p95 gecikme (log) \(C\)'ye göre; çizgi canlı, kesikli benzetim (\(D=0\) mavi, \(D=2\) ms turuncu, iki örnek yeşil yalnız canlı). Orta: verim; \(C\ge16\)'da tavan. Sağ: ONNX Runtime ve TensorRT planının \(t(B)\) eğrisi.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0021_ornek_grubu.png" alt="Örnek grubu ve topluluk aşama süreleri" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Sol: 1 ve 2 örnekle verim (\(B=1,4,8,16\)); kazanç \(B\) büyüdükçe 1'e iner. Sağ: topluluk aşamalarının medyan süresi (B=1).</figcaption>
+</figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: <code>dims</code>'e batch eksenini yazmak</span>Belirti: model yüklenmez ya da şekil uyuşmazlığı. Neden: <code>max_batch_size &gt; 0</code> iken tam şekil \([-1]+\texttt{dims}\) (model yapılandırma belgesi). <code>dims: [ 1, 3, 640, 640 ]</code> yazarsan tam şekil \([-1,1,3,640,640]\). Düzeltme: batch eksenini yazma; çözücü ile modele karşı denetle (çıktı 2. bölüm).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Kapalı döngüde <code>max_queue_delay</code> koymak ve düşük eşzamanlılık taramak</span>Belirti: \(C=1\)'de verim düşük, istek başına kuyruk 2 ms. Neden: \(C &lt; B_{max}\) iken kuyruk dolamaz, pencere her döngüde \(D\) ekler (Bölüm 3). Ölçüldü: \(C=1\), \(D=2\) ms'de 87,5 istek/s (\(D=0\): 106,2); kuyruk payı 0,18. Düzeltme: \(D=0\) ile başla; \(D\)'yi açık döngü yükünde (Poisson) ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Tensörü JSON ile göndermek</span>Belirti: istemci CPU'su ve ağ doluyor, model boşta. Neden: 4,7 MiB'lık tensör JSON'da 24,2 MiB (5,16 kat) ve yalnız kodlama 445 ms (ölçüldü); ikili 0,77 ms. Düzeltme: ikili gönderim (gRPC ya da ikili HTTP uzantısı), aynı makinede paylaşımlı bellek.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Örnek sayısını artırarak GPU'yu hızlandırmayı beklemek</span>Belirti: <code>count: 2</code> yazdın, verim artmadı, gecikme arttı. Neden: GPU tek batch'te zaten doluysa ikinci örnek kuyrukta bekler (Bölüm 4). Ölçüldü: \(B=16\)'da \(\times1{,}08\); \(B=1\)'de \(\times1{,}86\). Canlı kapalı döngüde \(D=0\), \(C=32\): 800 istek/s (tek örnek 920). Düzeltme: örnek sayısını \(B_{max}\) ve yük ile birlikte tara.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Gürültülü tek bir <code>t(B)</code> ölçümüyle kapasite planlamak</span>Belirti: benzetim 703 istek/s der, canlı 880 ölçer. Neden: \(t(B)\) tablosu paylaşımlı makinede tek koşuda alındı (\(B=4\), \(B=1\)'den yavaş görünüyor). Düzeltme: kapasite kararını canlı taramayla (Ders 0022) ver; benzetimi şekil kontrolü için kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Yalnız model süresini hızlandırmak</span>Belirti: TensorRT'ye geçtin, uçtan uca süre az düştü. Neden: ön ve son işleme topluluk süresinin \(\%46{,}1\)'ini aldı (ölçüldü, B=1); Amdahl. Düzeltme: aşama sürelerini ayrı ölç; ön işlemeyi ayrı CPU örnekleriyle çoğalt ya da GPU'ya taşı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Topluluk ile iş mantığı betiğini karıştırmak</span>Belirti: koşullu çağrı ya da döngü gerekti, topluluğa yazamadın. Neden: topluluk sabit DAG'dır (<code>input_map</code>, <code>output_map</code>); koşul koyamazsın. Düzeltme: koşul gerekiyorsa Python arka uçta BLS yaz; sabit güzergâh yetiyorsa topluluk. Bu derste BLS metni çalıştırılmadı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Varsayılan portlarla sunucuyu açmak</span>Belirti: bu makinede canlı uygulama çöker ya da sunucu başlamaz. Neden: Triton'un varsayılan ölçüm portu 8002 (metrics belgesi); HTTP 8000 ve gRPC 8001 varsayılanları genel bilgidir, doğrulanmadı; 8000 bu makinede canlı API'nindir. Düzeltme: sunucuyu kapsayıcıda yönlendirilmiş portlarla (8100, 8101, 8102) aç; açmadan önce portun boş olduğunu denetle. Komut metni derstedir, çalıştırılmadı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 9: TensorRT planını başka sürümde yüklemek</span>Belirti: plan yüklenmez. Neden: plan, derlendiği TensorRT sürümüne ve GPU ailesine bağlıdır (TensorRT genel kuralı; Triton imajıyla denenmedi). Düzeltme: planı sunucu imajındaki TensorRT ile üret ya da ONNX'i koyup ONNX Runtime'ın TensorRT sağlayıcısını kullan.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Kapalı döngü, tek örnek: \(t(B) = 2 + 0{,}5B\) ms, \(B_{max} = 16\), \(D = 1\) ms, \(C = 6\). Ortalama gecikme \(R\) nedir?</p>
+    <button>5 ms</button>
+    <button>6 ms</button>
+    <button>8 ms</button>
+    <button>10 ms</button>
+    <p class="aciklama">Doğru: \(C &lt; B_{max}\), kuyruk dolmaz, pencere \(D = 1\) ms beklenir; \(t(6) = 2 + 3 = 5\) ms. \(R = D + t(C) = 6\) ms (Bölüm 3, Durum 1). 5 ms pencereyi unutur. \(X = 6/6 = 1\) istek/ms.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. ONNX girdisi \((\text{batch}, 3, 224, 224)\), <code>max_batch_size: 8</code>. <code>config.pbtxt</code> girdisinin <code>dims</code> değeri ne olmalı?</p>
+    <button><code>[ 8, 3, 224, 224 ]</code></button>
+    <button><code>[ -1, 3, 224, 224 ]</code></button>
+    <button><code>[ 3, 224, 224 ]</code></button>
+    <button><code>[ 1, 3, 224, 224 ]</code></button>
+    <p class="aciklama">Doğru: <code>max_batch_size &gt; 0</code> iken batch ekseni <code>dims</code>'te yazılmaz; tam şekil \([-1]+\texttt{dims}\) olur (Bölüm 1, adım 2). Diğer seçenekler batch eksenini ikinci kez ekler.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Kapalı döngü: \(C = 48\), \(B_{max} = 16\), \(t(16) = 10\) ms. Ortalama gecikme nedir?</p>
+    <button>30 ms</button>
+    <button>10 ms</button>
+    <button>20 ms</button>
+    <button>48 ms</button>
+    <p class="aciklama">Doğru: \(C \ge B_{max}\): \(X = 16/10\text{ ms} = 1600\) istek/s; \(R = C/X = 48/1600 = 30\) ms (Bölüm 3, Durum 2). 10 ms yalnız hesap süresidir; kuyruk payı \(1 - 16/48 = 2/3\) (20 ms).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(B = 4\) için \(a = 2\) ms (GPU boşta), \(g = 2\) ms (GPU meşgul). 3 örnekle verim (istek/s) kaçtır?</p>
+    <button>3000</button>
+    <button>1000</button>
+    <button>4000</button>
+    <button>2000</button>
+    <p class="aciklama">Doğru: \(X_3 = \min(3B/(a+g),\ B/g) = \min(3000, 2000) = 2000\) istek/s. 3000 GPU tavanını unutur; 1000 tek örnektir (Bölüm 4).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Sayaçlar: <code>nv_inference_count</code> 1200, <code>nv_inference_exec_count</code> 100, <code>nv_inference_queue_duration_us</code> 3 000 000. Ortalama batch ve istek başına kuyruk süresi?</p>
+    <button>8 ve 3 ms</button>
+    <button>12 ve 2,5 ms</button>
+    <button>12 ve 30 ms</button>
+    <button>100 ve 2,5 ms</button>
+    <p class="aciklama">Doğru: \(\overline B = 1200/100 = 12\); kuyruk \(3\,000\,000\,\mu\text{s}/1200 = 2500\,\mu\text{s} = 2{,}5\) ms (Bölüm 7). 30 ms kuyruğu batch sayısına böler; 100 yürütme sayısıdır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Kapalı döngü hesabı.</strong> \(t(B) = 3 + 0{,}4B\) ms, \(B_{max} = 16\), \(D = 1{,}5\) ms, \(C = 10\). \(R\) ve \(X\) nedir?
+      <details><summary>Cevap</summary>
+      <p>\(C &lt; B_{max}\), pencere bekler. \(t(10) = 3 + 4 = 7\) ms. \(R = 1{,}5 + 7 = 8{,}5\) ms. \(X = 10/8{,}5\) istek/ms \(= 1176{,}5\) istek/s. Little: \(C/X = 10/1176{,}5 = 8{,}5\) ms ✓. \(D = 0\) olsaydı \(X = 10/7 = 1428{,}6\) istek/s.</p></details></li>
+    <li><strong>Bütçeden eşzamanlılık.</strong> Aynı model, \(D = 0\), ortalama gecikme \(\le 40\) ms olsun. Verimi tavanda tutarak en büyük \(C\) kaçtır?
+      <details><summary>Cevap</summary>
+      <p>\(C \ge 16\) için \(t(16) = 3 + 6{,}4 = 9{,}4\) ms, \(X = 16/9{,}4 = 1{,}702\) istek/ms. \(R = C/X \le 40\) ms \(\Rightarrow C \le 40\cdot1{,}702 = 68{,}09\) \(\Rightarrow C = 68\). \(C = 16\)'da \(R = 9{,}4\) ms ve verim zaten tavanda: \(C\)'yi 16'nın ötesine büyütmek yalnız gecikme getirir. Bu, ortalama için; p95 için ölçüm gerekir (Ders 0022).</p></details></li>
+    <li><strong>Topluluk hatası bul.</strong> Üç adım: A (girdi <code>IMG</code> ↔ topluluk <code>RESIM</code>, çıktı <code>t1</code>); B (girdi <code>t2</code>, çıktı <code>t3</code>); C (girdi <code>t3</code>, çıktı topluluk <code>SONUC</code>). Betiğin DAG denetimi ne bulur?
+      <details><summary>Cevap</summary>
+      <p>Başta \(H = \{\text{RESIM}\}\). A beslenebilir, çalışır: \(H = \{\text{RESIM}, t1\}\). B girdisi \(t2\): hiçbir adım üretmiyor, B beslenemez; C girdisi \(t3\)'ü B üretir, C de beslenemez. İlerleme yok: "döngü ya da bağlanmamış tensör". Düzeltme: B'nin girdisini \(t1\) yap. Çözücü ve denetim kodu (<code>hatalar2</code>) bu durumu yakalar.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "perf_analyzer neden iki ayarda tavana çarpar? Kapalı döngü ve Little yasası". Üç şekil: (1) \(R(C)\) ve \(X(C)\); (2) \(D\)'nin \(C&lt;B_{max}\)'da yalnız gecikme eklemesi; (3) örnek grubu kazancının \(B\) ile düşmesi.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/deeplearning/triton-inference-server/">NVIDIA Triton Inference Server belgesi</a>. Bu derste okunan sayfalar (2026-12-03): <code>user-guide/docs/user_guide/batcher.html</code> (dinamik batcher: <code>preferred_batch_size</code>, <code>max_queue_delay_microseconds</code>), <code>model_configuration.html</code> (<code>max_batch_size</code> ve <code>dims</code>, <code>instance_group</code>, <code>platform: "tensorrt_plan"</code>), <code>ensemble_models.html</code> (<code>ensemble_scheduling</code>, <code>input_map</code>, <code>output_map</code>), <code>metrics.html</code> (sayaç adları, <code>8002/metrics</code>). Triton bu makinede çalıştırılmadı; sayfaların söylemediği her şey (BLS, <code>perf_analyzer</code> bayrakları, arka uç dizeleri <code>onnxruntime</code> ve <code>python</code>, port bayrakları) genel bilgidir ve metinde işaretlidir. Ders 0022 gerçek sunucuda ölçer.</li>
+    <li>ONNX Runtime belgesi (<a href="https://onnxruntime.ai/docs">onnxruntime.ai/docs</a>): CUDA yürütme sağlayıcısı, <code>IOBinding</code>. Sürüm kurulu paketten okundu: onnxruntime-gpu 1.32.0.</li>
+    <li>TensorRT Developer Guide ve Python API (<a href="https://docs.nvidia.com/deeplearning/tensorrt/">docs.nvidia.com/deeplearning/tensorrt</a>): optimizasyon profili ve plan derleme (Ders 0014). Sürüm kurulu paketten: TensorRT 11.5.0.63.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 21, şu adımı anlamadım". Bölüm 3'ü (kapalı döngü) kâğıtta, \(C\) ve \(B_{max}\) için iki durumu ayrı ayrı bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0020-dinamik-batch-gecikme-verim.html">← Toplu çıkarım ve dinamik batch</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0022-proje-triton-dinamik-batch.html">Proje: Triton'da dinamik batch ölçümü →</a>
+</nav>
+
+</main>
+</body>
+</html>

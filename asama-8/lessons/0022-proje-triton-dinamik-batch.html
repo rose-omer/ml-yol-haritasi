@@ -1,0 +1,1108 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 22 — Proje: Triton'da dinamik batch ölçümü</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0021-triton-model-sunumu.html">← Triton Inference Server ile model sunumu</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0023-rtsp-ffmpeg-donanim-kod-cozme.html">RTSP, FFmpeg ve donanım kod çözme →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 4 · Ders 22 / 31</p>
+  <h1>Proje: Triton'da dinamik batch ölçümü</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> dinamik batch kapalı ve açık, üç <code>max_queue_delay</code> değeri ve 1 ile 2 örnek için sekiz yapılandırmayı eşzamanlılık 1-64 taramasında ölçer; p50 ve p95 gecikmeyi, istek/s değerini, GPU kullanımını ve kuyruk süresinin toplam süreye oranını tablolar; kuyruk oranını \(1 - nB_{max}/C\) ve \(C/X = W + t + \text{yük}\) kimlikleriyle açıklar; ölçümü Ders 0020 benzetimcisiyle karşılaştırır, gürültüyü tekrar koşularıyla tartar ve p95 ≤ 50 ms bütçesinde yapılandırmayı gerekçeyle seçer.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0021): Kapalı döngüde \(C \ge B_{max}\) iken tek örneğin verimi \(X\) ve ortalama gecikmesi \(R\) nedir?</summary>
+  <p>Kuyruk hep dolu; her batch \(B_{max}\) istek taşır. \(X = B_{max}/t(B_{max})\). Little yasası \(C = X R\) olduğundan \(R = C/X\). Bu derste bu iki satırı ölçümle sınayacağız.</p></details>
+  <details><summary>Soru 2 (Ders 0021): Kapalı döngüde \(C < B_{max}\) iken \(D = \) <code>max_queue_delay</code> ne yapar?</summary>
+  <p>Kuyruk \(B_{max}\)'a ulaşamaz; her döngüde en eski istek \(D\) bekler. \(R = D + t(C)\), \(X = C/(D + t(C))\). Pencere yalnız gecikme ve verim kaybı getirir.</p></details>
+  <details><summary>Soru 3 (Ders 0020): Benzetimci hizmet süresini nereden alır ve bunun sonucu ne olur?</summary>
+  <p>Ölçülen \(t(B)\) tablosundan (doğrusal ara değer). Süre her batch'te aynıdır; süre değişkenliği yoktur. Kapalı döngüde p95 bu yüzden p50'ye çok yakın çıkar ve benzetim kuyruktaki dalgalanmayı göremez. Bu derste farkı sayıyla göreceğiz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0020 dinamik batch'i kuramla, Ders 0021 Triton'un yapılandırma alanlarıyla anlattı. Bir sunucuyu üretime koymadan önce şu soruya ölçümle cevap vermen gerekir: <em>p95 gecikme 50 ms'yi aşmadan en çok kaç istek/s işlerim ve bunun için hangi ayarları seçerim?</em> Bu ders o ölçümün projesidir.</p>
+  <ul>
+    <li>Ayar sayısı çok: dinamik batch açık mı, \(D\) kaç, kaç örnek, istemci eşzamanlılığı kaç. Sezgiyle seçilmez; tarama yazılır.</li>
+    <li>Tek ölçüm yanıltır. Paylaşımlı makinede aynı kural iki koşuda 2 kat farklı sayı verebilir (bu derste ölçüldü). Karar, tekrar koşularıyla tartılmalıdır.</li>
+    <li>Triton sunucusu bu makinede yok (Docker yok). Planlayıcı Ders 0020 ve 0021'de yazdığımız kural; ölçülen sayılar <em>bu planlayıcının</em> sayılarıdır. Triton'un HTTP/gRPC ve serileştirme ek yükü ölçüye girmez. <code>config.pbtxt</code>, <code>tritonserver</code> ve <code>perf_analyzer</code> komutları yalnız metindir ve "ÇALIŞTIRILMADI" diye işaretlidir.</li>
+  </ul>
+  <div class="kutu"><span class="etiket">Donanım ve sürüm satırı (sonuç tablosunun parçası)</span>NVIDIA GeForce RTX 5070 Ti, sürücü 621.14, Windows 11, Python 3.12.10, torch 2.15.0+cu132, onnx 1.23.2, onnxruntime-gpu 1.32.0 (CUDAExecutionProvider), model YOLO11n FP32, girdi \(3\times640\times640\), \(B_{max} = 16\). GPU, çalışan canlı bir uygulamayla paylaşılıyor: bizim yük yokken NVML kullanımı ortalama %42,1. Triton: yok. perf_analyzer: yok.</div>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Sunucuyu bir <em>asansör</em> gibi düşün. Katta \(C\) kişi var; asansör (örnek) çıkınca herkes hemen yeniden bineceği için yine \(C\) kişi sıra bekler. Kapı süresi \(D\): asansör dolmasa da ilk gelen \(D\) kadar bekledikten sonra kalkar. Asansör 16 kişilik (\(B_{max}\)). Kapasite sabit olduğundan sıra uzadıkça herkesin toplam süresi artar, ama saatteki yolcu sayısı artmaz.</p>
+  <p>Ölçmeden önce dört beklenti yaz (hipotez):</p>
+  <ol>
+    <li><strong>Batch kapalı:</strong> \(X\) sabit kalır, \(\approx n/t(1)\); \(C\) arttıkça sıra uzar, p95 doğrusal artar.</li>
+    <li><strong>Batch açık:</strong> \(X\), \(C \approx n B_{max}\) noktasına kadar artar, sonra düzleşir; p95 o noktadan sonra yine doğrusal artar.</li>
+    <li><strong>\(D > 0\):</strong> \(C < B_{max}\) iken zarar verir; \(C \ge B_{max}\) iken etkisizdir, çünkü kuyruk zaten doludur.</li>
+    <li><strong>İkinci örnek:</strong> yalnız kuyrukta iki dolu batch yetecek kadar istek varsa iş bulur; GPU zaten dolu ise kazanç küçüktür. Kazanç ölçümle sınanır.</li>
+  </ol>
+<figure>
+<svg viewBox="0 0 740 300" role="img" aria-label="Deney düzeneği: istemciler, kuyruk, dinamik batcher, örnekler ve üç zaman damgası">
+<defs><marker id="ok22a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<text x="10" y="20">deney düzeneği (kapalı döngü, perf_analyzer'ın eşzamanlılık kipi)</text>
+<rect class="kutu" x="10" y="110" width="110" height="70" rx="6"/>
+<text x="65" y="136" text-anchor="middle">C istemci</text><text class="kucuk soluk" x="65" y="154" text-anchor="middle">yanıt gelince</text><text class="kucuk soluk" x="65" y="168" text-anchor="middle">hemen yeni istek</text>
+<path class="cizgi" d="M120,145 L168,145" marker-end="url(#ok22a)"/>
+<text class="kucuk" x="144" y="136" text-anchor="middle">t_g</text>
+<rect class="zemin2" x="170" y="95" width="150" height="100" rx="6"/>
+<text x="245" y="120" text-anchor="middle">kuyruk +</text><text x="245" y="138" text-anchor="middle">dinamik batcher</text>
+<text class="kucuk" x="245" y="160" text-anchor="middle">B_max = 1 (kapalı) ya da 16</text>
+<text class="kucuk" x="245" y="178" text-anchor="middle">D = 0, 2, 8 ms</text>
+<path class="cizgi" d="M320,125 L378,95" marker-end="url(#ok22a)"/>
+<path class="cizgi" d="M320,165 L378,195" marker-end="url(#ok22a)"/>
+<text class="kucuk" x="350" y="146" text-anchor="middle">t_a</text>
+<rect class="zemin3" x="380" y="60" width="170" height="60" rx="6"/>
+<text x="465" y="85" text-anchor="middle">örnek 1</text><text class="kucuk" x="465" y="103" text-anchor="middle">ONNX Runtime oturumu</text>
+<rect class="zemin3" x="380" y="170" width="170" height="60" rx="6"/>
+<text x="465" y="195" text-anchor="middle">örnek 2 (yalnız n = 2)</text><text class="kucuk" x="465" y="213" text-anchor="middle">aynı GPU</text>
+<path class="cizgi" d="M550,90 L640,130" marker-end="url(#ok22a)"/>
+<path class="cizgi" d="M550,200 L640,160" marker-end="url(#ok22a)"/>
+<text class="kucuk" x="605" y="146" text-anchor="middle">t_b</text>
+<rect class="kutu" x="642" y="110" width="88" height="70" rx="6"/>
+<text x="686" y="140" text-anchor="middle">ölçüm</text><text class="kucuk soluk" x="686" y="158" text-anchor="middle">R = t_b - t_g</text>
+<text class="kucuk soluk" x="10" y="262">kuyruk süresi W = t_a - t_g;  hesap süresi t = batch'in ONNX Runtime çağrısı;  X = istek sayısı / pencere;  q = W / R</text>
+<text class="kucuk soluk" x="10" y="282">yanıt alınan istemci t_b anında yeni bir t_g üretir: sistemdeki istek sayısı hep C</text>
+</svg>
+<figcaption>Şekil 1. Deney düzeneği. Üç zaman damgası (\(t_g\) varış, \(t_a\) batch başlangıcı, \(t_b\) bitiş) bütün çıktıları verir: gecikme \(R\), kuyruk süresi \(W\), verim \(X\) ve kuyruk oranı \(q\). \(n\) örnek aynı kuyruğu paylaşır.</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 660 250" role="img" aria-label="C=3 istemci için D=0 ve D=2 ms zaman çizelgesi">
+<text x="10" y="20">C = 3, B_max = 4, t(3) = 3,5 ms: bekleme penceresi her döngüye D ekler</text>
+<path class="eksen" d="M70,205 L640,205"/>
+<text class="kucuk" x="70" y="222" text-anchor="middle">0</text>
+<text class="kucuk" x="160" y="222" text-anchor="middle">2</text>
+<text class="kucuk" x="250" y="222" text-anchor="middle">4</text>
+<text class="kucuk" x="340" y="222" text-anchor="middle">6</text>
+<text class="kucuk" x="430" y="222" text-anchor="middle">8</text>
+<text class="kucuk" x="520" y="222" text-anchor="middle">10</text>
+<text class="kucuk" x="610" y="222" text-anchor="middle">12 ms</text>
+<text x="10" y="58">D = 0</text>
+<rect class="zemin3" x="70" y="40" width="157" height="30" rx="3"/><text class="kucuk" x="148" y="60" text-anchor="middle">hesap 3,5</text>
+<rect class="zemin3" x="227" y="40" width="157" height="30" rx="3"/><text class="kucuk" x="305" y="60" text-anchor="middle">hesap 3,5</text>
+<rect class="zemin3" x="384" y="40" width="157" height="30" rx="3"/><text class="kucuk" x="462" y="60" text-anchor="middle">hesap 3,5</text>
+<text class="kucuk soluk" x="70" y="92">döngü 3,5 ms: X = 3/3,5 ms = 857,1 istek/s; q = 0</text>
+<text x="10" y="148">D = 2 ms</text>
+<rect class="zemin2" x="70" y="130" width="90" height="30" rx="3"/><text class="kucuk" x="115" y="150" text-anchor="middle">bekle 2</text>
+<rect class="zemin3" x="160" y="130" width="157" height="30" rx="3"/><text class="kucuk" x="238" y="150" text-anchor="middle">hesap 3,5</text>
+<rect class="zemin2" x="317" y="130" width="90" height="30" rx="3"/><text class="kucuk" x="362" y="150" text-anchor="middle">bekle 2</text>
+<rect class="zemin3" x="407" y="130" width="157" height="30" rx="3"/><text class="kucuk" x="485" y="150" text-anchor="middle">hesap 3,5</text>
+<text class="kucuk soluk" x="70" y="182">döngü 5,5 ms: X = 3/5,5 ms = 545,5 istek/s; q = 2/5,5 = 0,364</text>
+</svg>
+<figcaption>Şekil 2. Aynı üç istemci, iki ayar. Sarı bloklar kuyrukta geçen süredir (\(W = D\)), yeşil bloklar hesaptır. Kuyruk \(B_{max} = 4\)'e hiç ulaşmadığından pencere her döngüde dolar. Ölçüm tablosunda \(C < 16\) satırlarında aynı etkiyi göreceğiz.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(C\): istemci sayısı (eşzamanlılık); \(n\): örnek sayısı (<code>instance_group</code> <code>count</code>); \(B_{max}\): en büyük batch (batch kapalı iken 1); \(D\): <code>max_queue_delay_microseconds</code> (saniyeye çevrilmiş); \(t_n(B)\): \(n\) örnek aynı anda çalışırken \(B\) istekli batch'in hesap süresi; \(X\): istek/s; \(R\): bir isteğin varıştan bitişe süresi; \(W\): kuyruk süresi; \(q = \bar W/\bar R\): kuyruk oranı; \(\rho_g\): hesap doluluğu.</p>
+
+  <h3>Bölüm 1. Deney tasarımı ve ölçüt tanımları</h3>
+  <ol class="adim">
+    <li><strong>Faktörler.</strong> Dinamik batch: kapalı (\(B_{max} = 1\); yapılandırmada <code>dynamic_batching</code> bloğu yok) ve açık (\(B_{max} = 16\)). Açıkta \(D \in \{0,\ 2,\ 8\}\) ms (<code>max_queue_delay_microseconds</code>: 0, 2000, 8000). Örnek sayısı \(n \in \{1, 2\}\). Eşzamanlılık \(C \in \{1, 2, 4, 8, 16, 32, 64\}\). Yapılandırma sayısı \(2 + 3\cdot2 = 8\); nokta sayısı \(8\cdot7 = 56\).</li>
+    <li><strong>Kapalı döngü.</strong> <code>perf_analyzer</code>'ın eşzamanlılık kipi gibi: her istemci yanıtı alınca hemen yeni istek yollar. Sistemde hep \(C\) istek vardır. Açık döngü (sabit varış hızı) bu derste ölçülmedi; Ders 0020 onu benzetimle ele aldı.</li>
+    <li><strong>Zaman damgaları.</strong> Her istek için \(t_g\) (kuyruğa giriş), \(t_a\) (batch'in hesaplamaya başlaması), \(t_b\) (bitiş). \(R_i = t_b - t_g\), \(W_i = t_a - t_g\).</li>
+    <li><strong>Ölçütler.</strong> Pencere \(T\) (2,0 s; ilk 0,6 s ısınma olarak atılır), \(N\) istek: \(X = N/T\). p50 ve p95: \(R_i\) değerlerinin yüzdelikleri (doğrusal ara değerli). \(q = \overline W/\overline R\). Ortalama batch \(= N/(\text{batch sayısı})\): Triton'daki <code>inference_count / exec_count</code> ile aynı tanım. Hesap doluluğu \(\rho_g = \sum_j t_j/(T\,n)\): batch hesap sürelerinin toplamı. GPU kullanımı: NVML'nin tüm cihaz için verdiği yüzde (0,1 s aralıklı örnek, pencere ortalaması).</li>
+    <li><strong>GPU kullanımı neden ayrı ölçüt.</strong> NVML, son örnekleme döneminde <em>en az bir çekirdeğin</em> çalıştığı sürenin yüzdesini verir; çekirdeğin ne kadar iş yaptığını söylemez ve bu makinede canlı uygulamanın yükünü de içerir. Tek istekli batch'lerle GPU "meşgul" görünür ama verim düşüktür (Bölüm 5, hata 2).</li>
+  </ol>
+
+  <h3>Bölüm 2. Kapalı döngüde iki kimlik: Little iki kez</h3>
+  <ol class="adim">
+    <li><strong>Sistem.</strong> Sistemde hep \(C\) istek var: \(L = C\). Little yasası \(L = XR\) (Ders 0021, Bölüm 3): \[ C = X\,\bar R \quad\Longrightarrow\quad \bar R = \frac{C}{X}. \tag{1} \]</li>
+    <li><strong>Kuyruk.</strong> Little yasası alt sisteme de uygulanır. Kuyrukta ortalama \(L_q\) istek varsa \[ L_q = X\,\bar W. \tag{2} \]</li>
+    <li><strong>Oran.</strong> (2)'yi (1)'e böl: \[ q = \frac{\bar W}{\bar R} = \frac{L_q}{C}. \tag{3} \] Kuyruk oranı, isteklerin kuyrukta bekleyen payıdır.</li>
+    <li><strong>Doymuş durum.</strong> \(C \ge nB_{max}\) ve \(D\) önemsiz iken her örnek hep dolu batch çalıştırır. Hizmette \(nB_{max}\) istek vardır, kalanı kuyrukta: \(L_q = C - nB_{max}\). (3)'ten \[ q = 1 - \frac{nB_{max}}{C}. \tag{4} \] Batch kapalıyken \(B_{max} = 1\): \(q = 1 - n/C\).</li>
+    <li><strong>Verim ve gecikme.</strong> Her örnek her \(t_n(B_{max})\) sürede \(B_{max}\) istek bitirir: \[ X = \frac{nB_{max}}{t_n(B_{max})},\qquad \bar R = \frac{C}{X} = \frac{C\,t_n(B_{max})}{nB_{max}}. \tag{5} \] \(C\) büyüdükçe \(X\) değişmez, \(R\) doğrusal artar.</li>
+    <li><strong>\(C < nB_{max}\) ve \(D = 0\).</strong> Bizim planlayıcıda boşalan işçi kuyruktaki <em>bütün</em> bekleyenleri alır (en çok \(B_{max}\)); \(D = 0\) iken bekleme yoktur. Kapalı döngüde \(C \le B_{max}\) iken bir batch'in bütün istekleri aynı anda döner, bu yüzden bir işçi hepsini alır: ortalama batch \(\approx C\), ikinci örnek boşta kalır ve \(\rho_g \approx 1/n\). İkinci örnek yalnız kuyrukta iki dolu batch'lik istek olduğunda iş bulur: \(C > B_{max}\).</li>
+    <li><strong>Sayısal sınama</strong> (çıktı 6. bölüm): 1 örnek, açık, \(C = 64\): \(q = 1 - 16/64 = 0{,}75\) (ölçülen 0,749); \(C = 32\): 0,5 (0,497). Batch kapalı, 1 örnek, \(C = 16\): \(1 - 1/16 = 0{,}9375\) (0,938). Batch kapalı, 2 örnek, \(C = 16\): \(1 - 2/16 = 0{,}875\) (0,875). 2 örnek, açık, \(C = 64\): \(1 - 32/64 = 0{,}5\) (0,499); \(C = 32\): 0 (0,001).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: kuyruk oranı ölçümden tahmin edilir</span>\(C \ge nB_{max}\) iken \(q = 1 - nB_{max}/C\) ve \(X = nB_{max}/t_n(B_{max})\). Eşzamanlılığı \(nB_{max}\)'ın ötesine çıkarmak yalnız kuyruk uzatır. Gecikme payı önemliyse eşzamanlılığın en iyi noktası \(C^\ast \approx nB_{max}\)'dır (Bölüm 4).</div>
+
+  <h3>Bölüm 3. Bekleme penceresi ve \(C/X\) ayrışımı</h3>
+  <ol class="adim">
+    <li><strong>\(C < B_{max}\), tek örnek.</strong> Her döngüde en eski istek \(D\) bekler, sonra \(k = C\) istekli batch çalışır: \(\bar R = D + t(C)\), \(X = C/(D + t(C))\), \(q = D/(D + t(C)) \approx D/\bar R\) (Ders 0021, Bölüm 3).</li>
+    <li><strong>Gerçek sistemde üçüncü terim.</strong> Planlayıcı döngüsü ve iş parçacığına geçiş süre ekler: \[ \frac{C}{X} = \bar W + \bar t + \bar o. \tag{6} \] \(\bar o\): planlayıcı yükü. Çıktıdaki "C/X ms", "kuyruk ms" ve "hesap ms" sütunlarından \(\bar o\) çıkarılır (Elle örnek, adım 7: yaklaşık 0,4-0,5 ms).</li>
+    <li><strong>\(C \ge B_{max}\).</strong> Batch hep dolu; kuyruk \(B_{max}\)'a ulaşınca \(D\) hiç dolmaz. \(D\) bu bölgede etkisizdir: \(X\) ve \(R\) yalnız \(t_n(B_{max})\)'a bağlıdır. Aynı kural üç \(D\) değeriyle çalışır; ölçülen farklar kuram açısından gürültüdür (Bölüm 5).</li>
+  </ol>
+
+  <h3>Bölüm 4. Bütçe ve eşzamanlılık seçimi</h3>
+  <ol class="adim">
+    <li><strong>Hedef.</strong> p95 \(\le b = 50\) ms iken \(X\)'i en büyük yap. Karar değişkeni \(C\) ve yapılandırmadır.</li>
+    <li><strong>p95 ve ortalama.</strong> Doymuş bölgede \(\text{p95} \approx k\bar R\), \(k\) ölçülür. Çıktıdan: açık, 1 örnek, \(C = 32\): \(48{,}70/43{,}89 = 1{,}11\); açık, 2 örnek, \(C = 32\): \(43{,}30/38{,}33 = 1{,}13\); \(C = 64\): 1,10 ve 1,11. Yani \(k \approx 1{,}1\).</li>
+    <li><strong>En büyük \(C\).</strong> (1) ve p95 \(\le b\): \(C \le X b/k\). \(X = 720\) istek/s ile \(C \le 720\cdot0{,}05/1{,}11 = 32{,}4\). Tarama değerleri \(2\)'nin kuvvetleri olduğundan \(C = 32\) (p95 48,70 ms), \(C = 64\) bütçeyi aşar (98,72 ms).</li>
+    <li><strong>En iyi nokta.</strong> \(X\), \(C \approx nB_{max}\)'da düzleşir; sonrası kuyruk ekler (4). Gecikme payı gerekiyorsa \(C^\ast = nB_{max}\)'ı seç: \(n = 1\) için 16, \(n = 2\) için 32.</li>
+    <li><strong>Batch kapalı.</strong> \(X = n/t(1)\) sabit; \(R = C/X\). p95 \(\le 50\) ms için \(C \le X b/k\): \(n = 1\) için \(C \le 115\cdot0{,}05/1{,}1 = 5{,}2\). Ölçülen: \(C = 4\)'te p95 48,72 ms (bütçe altı), \(C = 8\)'de 87,09 ms (aşar). Bütçe altında \(X\) 111,5-115 istek/s'te kalır: bütçe sağlanır, ama verim düşüktür.</li>
+  </ol>
+
+  <h3>Bölüm 5. Gürültü, tekrar ve standart hata</h3>
+  <ol class="adim">
+    <li><strong>Sorun.</strong> GPU paylaşımlıdır; CPU'da başka süreçler vardır. Aynı kural iki koşuda farklı sayı verir.</li>
+    <li><strong>Tekrar.</strong> Bir nokta \(m\) kez ölçülür. Örnek ortalaması \(\bar x\), örnek standart sapması \(s\) (\(m-1\) paydalı). Ortalamanın standart hatası \(\mathrm{SE} = s/\sqrt m\).</li>
+    <li><strong>İki ortalamanın farkı.</strong> \(\mathrm{SE}_{\text{fark}} = \sqrt{\mathrm{SE}_1^2 + \mathrm{SE}_2^2}\); \(z = (\bar x_1 - \bar x_2)/\mathrm{SE}_{\text{fark}}\). \(m = 4\) iken \(|z| < 2\) fark güvenilir sayılmaz.</li>
+    <li><strong>Kural.</strong> Kuramın "etkisiz" dediği bir ayarın (\(C \ge B_{max}\) iken \(D\)) ölçülen farkı, tekrar koşularının yayılımı kadarsa gürültüdür; karar ayarlara değil kurama ve geniş marja dayanır.</li>
+  </ol>
+
+  <h3>Bölüm 6. Ölçümün benzetimle karşılaştırılması</h3>
+  <ol class="adim">
+    <li><strong>Benzetimci.</strong> Ders 0020 kuralı: sunucu serbest ve kuyruk dolu ise batch \(B_{max}\)'a ya da en eski istek \(D\) bekleyince gider. Kapalı döngüde, \(n\) örnekli olay güdümlü hâli kodda <code>simule_kapali_n</code> (\(n = 1\) için Ders 0021'in <code>simule_kapali</code> işleviyle özdeş; çıktı 1. bölüm).</li>
+    <li><strong>İki girdi.</strong> (a) <em>ham</em>: \(t(B)\), taranmadan önce yalnız çalışırken ölçülen tablo (<code>np.interp</code>); (b) <em>kalibre</em>: canlı koşulardaki batch hesap süresi medyanı.</li>
+    <li><strong>Hata ölçütü.</strong> Her nokta için \(e = |{\text{benzetim} - \text{ölçüm}}|/\text{ölçüm}\); gruptaki \(e\) değerlerinin medyanı. Bir ölçüt tek noktaya bağlı kalmasın diye medyan alınır.</li>
+    <li><strong>Beklenen kaynaklar.</strong> (i) Benzetimde hizmet süresi sabit: p95 \(\approx\) p50 çıkar, kuyruk dalgalanmasını göremez. (ii) Tek başına ölçülen \(t(B)\), canlı koşuda ölçülen hesap süresinden farklıdır (paylaşımlı GPU, iş parçacığı geçişi). (iii) Planlayıcı yükü \(\bar o\) (6) benzetimde yok. Bunlar sayıyla sınanır (çıktı 8. bölüm).</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Model: \(t(B) = 2 + 0{,}5B\) ms (öğretmek için seçildi; ölçüm değil), \(B_{max} = 4\). Kod aynı sayıları üretir (çıktı 1. bölüm).</p>
+
+  <h3>Adım 1: batch kapalı, \(C = 8\), \(n = 1\)</h3>
+  <p>\(t(1) = 2 + 0{,}5 = 2{,}5\) ms. \(X = 1/2{,}5\text{ ms} = 400\) istek/s. \(\bar R = C/X = 8/400\text{ s} = 20\) ms. \(q = 1 - 1/8 = 0{,}875\): kuyruk \(0{,}875\cdot20 = 17{,}5\) ms, hesap 2,5 ms; toplam 20 ✓.</p>
+
+  <h3>Adım 2: batch açık, \(B_{max} = 4\), \(C = 8\)</h3>
+  <p>\(t(4) = 2 + 2 = 4\) ms. \(X = 4/4\text{ ms} = 1000\) istek/s. \(\bar R = 8/1000 = 8\) ms. \(q = 1 - 4/8 = 0{,}5\): kuyruk 4 ms, hesap 4 ms ✓. Batch açmak \(X\)'i \(2{,}5\) kat artırdı, \(R\)'yi \(2{,}5\) kat düşürdü.</p>
+
+  <h3>Adım 3: \(C = 3 < B_{max}\), \(D = 0\)</h3>
+  <p>Kuyrukta 3 istek, \(k = 3\), \(t(3) = 3{,}5\) ms. \(X = 3/3{,}5\text{ ms} = 857{,}1\) istek/s; \(\bar R = 3{,}5\) ms; \(q = 0\).</p>
+
+  <h3>Adım 4: \(C = 3\), \(D = 2\) ms</h3>
+  <p>Kuyruk 4'e ulaşmaz; en eski istek 2 ms bekler. \(\bar R = 2 + 3{,}5 = 5{,}5\) ms; \(X = 3/5{,}5\text{ ms} = 545{,}5\) istek/s; \(q = 2/5{,}5 = 0{,}364\). Pencere verimi \(\%36{,}4\) düşürdü (Şekil 2).</p>
+
+  <h3>Adım 5: iki örnek, batch kapalı, \(C = 8\)</h3>
+  <p>\(X = 2/2{,}5\text{ ms} = 800\) istek/s; \(\bar R = 8/800 = 10\) ms; \(q = 1 - 2/8 = 0{,}75\) (kuyruk 7,5 ms). Bu hesapta iki örnek birbirini yavaşlatmaz (öğretici varsayım); gerçek GPU'da \(t_2(B) > t_1(B)\) olur (çıktı 3. bölüm).</p>
+
+  <h3>Adım 6: iki örnek, \(B_{max} = 4\), \(C = 8 = nB_{max}\)</h3>
+  <p>\(X = 2\cdot4/4\text{ ms} = 2000\) istek/s; \(\bar R = 8/2000 = 4\) ms; \(q = 1 - 8/8 = 0\). \(C = nB_{max}\) noktası: kuyruk tam sıfıra iner, verim tavanda.</p>
+
+  <h3>Adım 7: \(C/X\) ayrışımı (ölçülen satır)</h3>
+  <p>Açık, \(D = 2\) ms, 1 örnek, \(C = 8\) (çıktı 6. bölüm): \(X = 364\) istek/s, \(C/X = 8/364 = 21{,}98\) ms. Kuyruk 2,00 ms, hesap 19,55 ms: \(2{,}00 + 19{,}55 = 21{,}55\); fark \(\bar o = 0{,}43\) ms. Aynı tabloda \(D = 0\): \(0{,}02 + 18{,}68 + \bar o = 19{,}23\) → \(\bar o = 0{,}53\) ms; \(D = 8\): \(8{,}00 + 15{,}62 + \bar o = 24{,}10\) → \(\bar o = 0{,}48\) ms. Planlayıcı yükü 0,4-0,5 ms ve \(D\)'den bağımsız ✓. Ama hesap süresi 18,68, 19,55 ve 15,62 ms: aynı \(B = 8\) için yaklaşık \(\%20\) oynuyor. Bu, gürültünün işaretidir.</p>
+
+  <h3>Adım 8: iki ortalamanın farkı (\(z\))</h3>
+  <p>Açık \(D = 8\) ms, 2 örnek, \(C = 32\): 4 koşu, \(\bar x = 928{,}0\), \(s = 77{,}3\) → \(\mathrm{SE}_1 = 77{,}3/\sqrt4 = 38{,}7\). Açık \(D = 2\) ms: \(\bar x = 850{,}0\), \(s = 26{,}4\) → \(\mathrm{SE}_2 = 13{,}2\). \(\mathrm{SE}_{\text{fark}} = \sqrt{38{,}7^2 + 13{,}2^2} = \sqrt{1498 + 174} = 40{,}9\) (çıktıda 40,8: yuvarlama). Fark \(78{,}0\); \(z = 78{,}0/40{,}8 = 1{,}91 < 2\): iki ayar ayrılamaz. Kuram da \(C = 32 \ge B_{max}\) iken \(D\)'nin etkisiz olduğunu söyler.</p>
+
+  <h3>Adım 9: bütçeden \(C\)</h3>
+  <p>\(X = 720\), \(k = 1{,}11\), \(b = 50\) ms: \(C \le 720\cdot0{,}05/1{,}11 = 36/1{,}11 = 32{,}4\). Tarama değeri 32 (Bölüm 4).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-8/kod/0022_triton_dinamik_batch_olcum.py</code>. Çalıştırma (cwd: <code>ml-yol-haritasi</code>): <code>asama-8\.venv-gpu\Scripts\python.exe -X utf8 araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0022_triton_dinamik_batch_olcum.py &gt; asama-8\kod\cikti\0022_cikti.txt</code>. Tohum sabit; tek çalıştırma 10 dakikanın altındadır (GPU kilidi sırası hariç). Tepe GPU belleği: tarama boyunca cihaz belleği en çok 10,60 GiB; taban en çok 6,88 GiB; fark 3,72 GiB (6 GiB altında; fark, canlı uygulamanın dalgalanmasını da içerir).</p>
+  <ul>
+    <li><code>ice_aktar</code>: önceki derslerin işlevlerini betiği <em>çalıştırmadan</em> alır (<code>ast</code> ile yalnız adı verilen <code>def</code> ve sabitleri ayıklar): Ders 0021'den <code>simule_kapali</code>, <code>canli_kapali</code>, <code>calistir</code>, <code>yeni_oturum</code>, <code>pct</code>, <code>CONFIG_ORT</code>, <code>PERF_KOMUT</code>; Ders 0020'den <code>simule</code> (açık döngü) ve <code>poisson</code>. Yeniden yazılan tek şey <code>simule_kapali_n</code> (n örnek).</li>
+    <li><code>simule_kapali_n</code>: Bölüm 6'nın benzetimi; \(n = 1\) iken Ders 0021'in <code>simule_kapali</code> işleviyle aynı sayıyı verir (çıktı 1. bölüm).</li>
+    <li><code>GpuOrnek</code>: NVML ile cihaz kullanımını ve belleğini 0,1 s aralıkla örnekleyen iş parçacığı.</li>
+    <li><code>t_olc</code>: 1 ve 2 örnek için \(t_n(B)\) (iş parçacıkları aynı anda çalışır).</li>
+    <li><code>config_pbtxt</code>, <code>perf_analyzer_tarama</code>, <code>pa_csv_oku</code>: <code>config.pbtxt</code> metni üretir; <code>perf_analyzer</code>'ı <code>C</code> başına çağırıp <code>-f</code> CSV'lerini birleştirir; CSV'yi okur. <code>perf_analyzer</code> bu makinede yok: işlev "bulunamadı: ÇALIŞTIRILMADI" yazıp döner.</li>
+    <li><code>nokta</code>: bir (yapılandırma, \(C\)) noktasını <code>canli_kapali</code> ile ölçer ve tüm ölçütleri hesaplar.</li>
+  </ul>
+<pre><code>"""Ders 0022 — Proje: Triton'da dinamik batch ölçümü.
+
+Triton sunucusu ve perf_analyzer bu makinede yok (Docker yok). Betik:
+  1. Elle örnek: kapalı döngüde batch kapalı/açık, D = 0 ve D &gt; 0 (t(B) = 2 + 0,5 B ms).
+  2. Ders 0020 ve 0021 kodunu İÇE AKTARIR (ast ile yalnız işlevleri alır; betikler çalıştırılmaz):
+       0021: simule_kapali, canli_kapali, ozet, calistir, yeni_oturum, pct, CONFIG_ORT, PERF_KOMUT
+       0020: simule (açık döngü; kapalı döngüyle özdeşlik denetimi), poisson
+  3. t(B): 1 örnek ve 2 örnek (aynı anda çalışan) ONNX Runtime CUDA oturumu.
+  4. Deney planı: 8 yapılandırma = {batch kapalı} x {1, 2 örnek} + {açık, D = 0, 2, 8 ms} x {1, 2 örnek};
+     her biri için eşzamanlılık C = 1..64 taraması (perf_analyzer'ın kapalı döngü kipi). config.pbtxt ve
+     perf_analyzer komutları yalnız metindir (ÇALIŞTIRILMADI).
+  5. Canlı ölçüm (asyncio planlayıcısı + gerçek GPU): p50, p95, p99, istek/s, ortalama batch,
+     kuyruk/toplam süre oranı, GPU kullanımı (NVML, tüm cihaz) ve hesap doluluğu.
+  6. CSV (perf_analyzer -f sütun adlarıyla) ve geri okuma denetimi.
+  7. Benzetim karşılaştırması: Ders 0020 kuralı, (a) yalnız ölçülen t(B) ile, (b) canlı koşudan kalibre t(B) ile.
+  8. p95 &lt;= 50 ms bütçesinde en iyi yapılandırma ve tekrarlanabilirlik (3 tekrar) ve aynı kuralın iki adla 5 koşusu (gürültü).
+  9. Şekiller: 0022_tarama.png, 0022_batch_boyutu.png, 0022_benzetim.png.
+Çalıştırma (cwd = ml-yol-haritasi):
+  asama-8/.venv-gpu/Scripts/python.exe -X utf8 araclar/gpu_calistir.py asama-8/.venv-gpu/Scripts/python.exe -X utf8 asama-8/kod/0022_triton_dinamik_batch_olcum.py &gt; asama-8/kod/cikti/0022_cikti.txt
+"""
+import ast
+import asyncio
+import csv
+import gc
+import io
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import warnings
+from collections import deque
+from heapq import heappop, heappush
+from pathlib import Path
+
+import numpy as np
+import onnxruntime as ort
+import torch
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+try:
+    import pynvml
+    pynvml.nvmlInit()
+    NVML = pynvml.nvmlDeviceGetHandleByIndex(0)
+except Exception:
+    NVML = None
+
+warnings.filterwarnings("ignore")
+torch.manual_seed(0)
+np.random.seed(0)
+
+KOD = Path(__file__).resolve().parent
+KOK = KOD.parent                                        # asama-8
+CIKTI = KOD / "cikti"
+GECICI = KOK / ".denetim" / "0022_yap"
+DEPO = GECICI / "model_repo"
+ONNX_KAYNAK = KOK / ".denetim" / "0020_yolo11n.onnx"    # Ders 0020 dışa aktarması
+(DEPO / "yolo11n" / "1").mkdir(parents=True, exist_ok=True)
+CIKTI.mkdir(exist_ok=True)
+if not (DEPO / "yolo11n/1/model.onnx").exists():
+    shutil.copy(ONNX_KAYNAK, DEPO / "yolo11n/1/model.onnx")
+YAZ = print
+BMAX = 16
+BUTCE_MS = 50.0
+CS = [1, 2, 4, 8, 16, 32, 64]
+BLER = [1, 2, 3, 4, 6, 8, 12, 16]
+SURE, ATLA = 2.6, 0.6                                   # saniye: koşu süresi, ısınma payı
+
+
+# ------------------------------------------------------------------ önceki derslerin kodunu içe aktar
+def ice_aktar(yol, adlar, ns):
+    """Betiği çalıştırmadan yalnız adı verilen işlev ve sabitleri alır (üst düzey FunctionDef/Assign)."""
+    agac = ast.parse(Path(yol).read_text(encoding="utf-8"))
+    secilen = []
+    for n in agac.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in adlar:
+            secilen.append(n)
+        elif isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in adlar for t in n.targets):
+            secilen.append(n)
+    bulunan = {n.name if hasattr(n, "name") else n.targets[0].id for n in secilen}
+    eksik = set(adlar) - bulunan
+    assert not eksik, f"{yol}: bulunamadı {eksik}"
+    exec(compile(ast.Module(secilen, []), str(yol), "exec"), ns)
+
+
+# model tensör adları (0021 de ONNX grafiğinden okur)
+import onnx
+_m = onnx.load(str(DEPO / "yolo11n/1/model.onnx"))
+ADI, CADI = _m.graph.input[0].name, _m.graph.output[0].name
+GIRDI = torch.randn(BMAX, 3, 640, 640, device="cuda")
+NS = dict(np=np, asyncio=asyncio, time=time, deque=deque, ort=ort, DEPO=DEPO, GIRDI=GIRDI, ADI=ADI, CADI=CADI,
+          BMAX=BMAX, YAZ=lambda *a, **k: None)
+ice_aktar(KOD / "0021_triton_model_sunumu.py",
+          ["pct", "simule_kapali", "calistir", "yeni_oturum", "canli_kapali", "ozet", "CONFIG_ORT", "PERF_KOMUT"], NS)
+NS["SESS"] = NS["yeni_oturum"]()
+ice_aktar(KOD / "0020_dinamik_batch.py", ["pct", "simule", "poisson"], NS)
+pct, simule_kapali, calistir, yeni_oturum = NS["pct"], NS["simule_kapali"], NS["calistir"], NS["yeni_oturum"]
+canli_kapali, SESS, simule_acik = NS["canli_kapali"], NS["SESS"], NS["simule"]
+NS["rng"] = np.random.default_rng(0)
+sys.setswitchinterval(1e-4)
+
+
+# ------------------------------------------------------------------ yeni benzetimci: n örnek, kapalı döngü
+def simule_kapali_n(C, bmax, D, tfn, n_ornek, parti=6000):
+    """Ders 0020 kuralı, kapalı döngü, n örnek: boşalan örnek kuyruk &gt;= bmax ise hemen, değilse en eski
+    istek D bekleyince bir batch alır. Tamamlanan istek aynı anda yeni istek olarak kuyruğa girer.
+    Döner: (gecikme dizisi, batch boyutları, son bitiş)."""
+    q = deque([0.0] * C)
+    bos = list(range(n_ornek))
+    olay = []
+    t, son, nb = 0.0, 0.0, 0
+    gec, boyut = [], []
+    while nb &lt; parti:
+        while bos and q and (len(q) &gt;= bmax or t &gt;= q[0] + D):
+            k = min(bmax, len(q))
+            j = bos.pop(0)
+            grup = [q.popleft() for _ in range(k)]
+            heappush(olay, (t + tfn(k), j, grup))
+            boyut.append(k)
+            nb += 1
+        aday = []
+        if olay:
+            aday.append(olay[0][0])
+        if bos and q:
+            aday.append(q[0] + D)
+        t = min(aday)
+        while olay and olay[0][0] &lt;= t:
+            d, j, grup = heappop(olay)
+            gec.extend(d - a for a in grup)
+            q.extend([d] * len(grup))
+            bos.append(j)
+            son = d
+    return np.array(gec), np.array(boyut), son
+
+
+# ------------------------------------------------------------------ 1. elle örnek
+YAZ("=== 1. Elle örnek: kapalı döngü, t(B) = 2 + 0,5 B ms, B_max = 4 ===")
+te = lambda k: (2.0 + 0.5 * k) / 1000
+YAZ(" C   batch    D ms   örnek   batch boyutu   gecikme ms   istek/s   kuyruk/toplam   C/istek-s (Little) ms")
+for C, bm, D, n_ in [(8, 1, 0.0, 1), (8, 4, 0.0, 1), (3, 4, 0.0, 1), (3, 4, 2.0, 1), (8, 1, 0.0, 2), (8, 4, 0.0, 2)]:
+    g, b, f = simule_kapali_n(C, bm, D / 1000, te, n_, parti=2000)
+    X = len(g) / f
+    ort_g = float(g.mean())
+    kuy = 1 - te(b[-1]) / ort_g                      # tek boyutlu batch: toplam = kuyruk + hesap
+    YAZ(f"{C:2d}   {'açık ' if bm &gt; 1 else 'kapalı'}   {D:4.1f}   {n_:5d}   {b[-1]:12d}   {1000 * ort_g:10.2f}   {X:7.1f}   {kuy:13.3f}   {1000 * C / X:21.2f}")
+YAZ("elle: C=8 kapalı: t=2,5 ms, X=400, R=C/X=20 ms, kuyruk 1-1/8=0,875; C=8 açık (batch 4): t=4 ms, X=1000, R=8 ms, kuyruk 1-4/8=0,5;")
+YAZ("      C=3 D=0: batch 3, t=3,5 ms, X=857,1; C=3 D=2: döngü 2+3,5=5,5 ms, X=545,5, kuyruk 2/5,5=0,364;")
+YAZ("      2 örnek, C=8 kapalı: X=2/2,5 ms=800, R=10 ms, kuyruk 1-2/8=0,75; 2 örnek, C=8, B_max=4: X=2x4/4 ms=2000, R=4 ms, kuyruk 0 (C = n B_max)")
+g1, b1, f1 = simule_kapali(6, 4, 0.002, te, 3000)
+g2, b2, f2 = simule_kapali_n(6, 4, 0.002, te, 1, 3000)
+YAZ(f"özdeşlik: simule_kapali (0021) ve simule_kapali_n (n=1): p95 {1000 * pct(g1, 95):.3f} / {1000 * pct(g2, 95):.3f} ms, istek/s {len(g1) / f1:.2f} / {len(g2) / f2:.2f}")
+ac = simule_acik(np.arange(1, 2001) * 0.01, 1, 0.0, lambda k: 0.004)
+YAZ(f"içe aktarılan 0020 simule (açık döngü, sınama): her 10 ms'de bir varış, hizmet 4 ms -&gt; gecikme {1000 * pct(ac[0], 50):.2f} ms (beklenen 4,00)")
+
+# ------------------------------------------------------------------ 2. ortam
+YAZ("\n=== 2. Ortam ===")
+if NVML:
+    surucu = pynvml.nvmlSystemGetDriverVersion()
+    surucu = surucu.decode() if isinstance(surucu, bytes) else surucu
+    ad_gpu = pynvml.nvmlDeviceGetName(NVML)
+    ad_gpu = ad_gpu.decode() if isinstance(ad_gpu, bytes) else ad_gpu
+else:
+    surucu, ad_gpu = "?", torch.cuda.get_device_name(0)
+YAZ(f"GPU {ad_gpu} | sürücü {surucu} | Python {platform.python_version()} | torch {torch.__version__} | onnx {onnx.__version__} | "
+    f"onnxruntime {ort.__version__} | {platform.system()} {platform.release()} | sağlayıcı {SESS.get_providers()[0]}")
+YAZ(f"Triton: yok (Docker yok); perf_analyzer: {'var' if shutil.which('perf_analyzer') else 'yok'}; model: YOLO11n FP32 640x640 ONNX, B_max = {BMAX}")
+
+
+class GpuOrnek(threading.Thread):
+    """NVML ile tüm cihazın kullanımını ve belleğini 0,1 s aralıkla örnekler."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.dur = False
+        self.kayit = []
+
+    def run(self):
+        while not self.dur:
+            if NVML:
+                u = pynvml.nvmlDeviceGetUtilizationRates(NVML).gpu
+                m = pynvml.nvmlDeviceGetMemoryInfo(NVML).used
+                self.kayit.append((time.perf_counter(), u, m))
+            time.sleep(0.1)
+
+    def ortalama(self, a, b):
+        s = [u for t, u, m in self.kayit if a &lt;= t &lt;= b]
+        return float(np.mean(s)) if s else float("nan")
+
+
+ornekci = GpuOrnek()
+ornekci.start()
+time.sleep(3.0)
+taban = [(u, m) for t, u, m in ornekci.kayit]
+YAZ(f"taban (bizim yük yok, 3 s): GPU kullanımı ortalama {np.mean([u for u, m in taban]):.1f} %, en küçük {min(u for u, m in taban)} %, "
+    f"en büyük {max(u for u, m in taban)} %; kullanılan bellek {np.mean([m for u, m in taban]) / 2**30:.2f} GiB (canlı uygulama dahil)")
+TABAN_BELLEK = max(m for u, m in taban)
+
+# ------------------------------------------------------------------ 3. t(B): 1 ve 2 örnek
+YAZ("\n=== 3. t(B): ONNX Runtime CUDA, 1 örnek ve 2 örnek aynı anda ===")
+for k_ in range(1, BMAX + 1):
+    for _ in range(2):
+        calistir(SESS, GIRDI[:k_])
+SESS2 = yeni_oturum()
+for k_ in range(1, BMAX + 1):
+    for _ in range(2):
+        calistir(SESS2, GIRDI[:k_])
+
+
+def t_olc(B, n_ornek, sure=0.7):
+    oturum = [SESS, SESS2][:n_ornek]
+    x = GIRDI[:B].contiguous()
+    sonuc = [[] for _ in oturum]
+    bitis = time.perf_counter() + sure
+
+    def is_(j):
+        while time.perf_counter() &lt; bitis:
+            a = time.perf_counter()
+            calistir(oturum[j], x)
+            sonuc[j].append(time.perf_counter() - a)
+
+    ipler = [threading.Thread(target=is_, args=(j,)) for j in range(n_ornek)]
+    for p in ipler:
+        p.start()
+    for p in ipler:
+        p.join()
+    return np.concatenate([np.array(s[3:]) for s in sonuc])
+
+
+T1 = {B: float(np.median(t_olc(B, 1))) for B in BLER}
+T2 = {B: float(np.median(t_olc(B, 2))) for B in BLER}
+YAZ(" B   t1 medyan ms   t1 istek/s   t2 (iki örnek aynı anda) ms   iki örnek toplam istek/s   t2/t1")
+for B in BLER:
+    YAZ(f"{B:2d}   {1000 * T1[B]:12.3f}   {B / T1[B]:10.1f}   {1000 * T2[B]:27.3f}   {2 * B / T2[B]:24.1f}   {T2[B] / T1[B]:5.2f}")
+Bs = np.array(BLER, float)
+
+
+def tfn_ham(ni):
+    Ts = np.array([(T1 if ni == 1 else T2)[b] for b in BLER])
+    return lambda k: float(np.interp(k, Bs, Ts))
+
+
+# ------------------------------------------------------------------ 4. deney planı ve config.pbtxt (yalnız metin)
+YAZ("\n=== 4. Deney planı ===")
+YAPI = []                                               # (ad, bmax, D s, örnek)
+for ni in (1, 2):
+    YAPI.append((f"kapalı/{ni}ö", 1, 0.0, ni))
+for D in (0.0, 2e-3, 8e-3):
+    for ni in (1, 2):
+        YAPI.append((f"açık D={1000 * D:g}/{ni}ö", BMAX, D, ni))
+YAZ("yapılandırma           dynamic_batching   max_queue_delay_microseconds   instance_group count")
+for ad, bm, D, ni in YAPI:
+    YAZ(f"{ad:20s}  {'yok' if bm == 1 else 'var':16s}   {'-' if bm == 1 else int(D * 1e6):28}   {ni:3d}")
+
+
+def config_pbtxt(dinamik, D_us, ornek):
+    """0021'deki yolo11n config.pbtxt metninden türetir (örnek sayısı, dinamik batch bloğu)."""
+    c = re.sub(r"count: \d+", f"count: {ornek}", NS["CONFIG_ORT"])
+    c = re.sub(r"dynamic_batching \{[^}]*\}\n",
+               f"dynamic_batching {{ max_queue_delay_microseconds: {D_us} }}\n" if dinamik else "", c)
+    return c
+
+
+YAZ("\nconfig.pbtxt (yalnız metin; Triton ÇALIŞTIRILMADI) — açık, D = 2 ms, 2 örnek:")
+YAZ(config_pbtxt(True, 2000, 2).rstrip())
+YAZ("config.pbtxt — kapalı, 1 örnek: dynamic_batching bloğu yok; farkı:",
+    "dynamic_batching" in config_pbtxt(False, 0, 1) and "VAR (hata)" or "blok yok (doğru)")
+PA_TEK = ("perf_analyzer -m yolo11n -u localhost:8100 -i http --shape goruntu:3,640,640 "
+          "--concurrency-range {C}:{C} --measurement-interval 5000 --percentile=95 -f {csv}")
+YAZ("sunucu (ÇALIŞTIRILMADI): tritonserver --model-repository=/modeller --http-port=8100 --grpc-port=8101 --metrics-port=8102")
+YAZ("istemci (ÇALIŞTIRILMADI, C başına bir çağrı):", PA_TEK.format(C="&lt;C&gt;", csv="tarama_&lt;C&gt;.csv"))
+PA_SUTUN = ["Concurrency", "Inferences/Second", "Server Queue", "Server Compute Infer", "p50 latency", "p95 latency", "p99 latency"]
+
+
+def perf_analyzer_tarama(cs, csv_yol, model_url="localhost:8100"):
+    """Gerçek perf_analyzer ile C taraması; her C için -f CSV'sini okuyup tek dosyada birleştirir.
+    Bu makinede perf_analyzer yok: çağrılırsa FileNotFoundError yerine açık ileti verir."""
+    if shutil.which("perf_analyzer") is None:
+        YAZ("perf_analyzer bulunamadı: ÇALIŞTIRILMADI")
+        return None
+    satir = []
+    for C in cs:
+        gecici = Path(csv_yol).with_name(f"{Path(csv_yol).stem}_{C}.csv")
+        komut = PA_TEK.format(C=C, csv=gecici).replace("localhost:8100", model_url).split()
+        subprocess.run(komut, check=True, capture_output=True)
+        satir.extend(pa_csv_oku(gecici.read_text(encoding="utf-8")))
+    return satir
+
+
+def pa_csv_oku(metin):
+    """perf_analyzer -f CSV'sini sözlük listesine çevirir (sütun adları Triton belgesindeki adlardır)."""
+    return [{k: float(v) for k, v in s.items() if v not in ("", None)} for s in csv.DictReader(io.StringIO(metin))]
+
+
+perf_analyzer_tarama(CS, GECICI / "pa.csv")
+
+# ------------------------------------------------------------------ 5. canlı tarama
+YAZ(f"\n=== 5. Canlı tarama: kapalı döngü, C = {CS[0]}..{CS[-1]}, B_max = {BMAX}, koşu {SURE} s (ısınma {ATLA} s atılır) ===")
+YAZ("her nokta tek koşu; GPU kullanımı NVML'den, tüm cihaz (canlı uygulama dahil); hesap doluluğu = batch hesap sürelerinin toplamı / pencere / örnek sayısı")
+SATIR = []                                              # her nokta için sözlük
+KAYIT = {}                                              # (ad, C) -&gt; canlı kayıt dizisi
+
+
+def nokta(ad, bm, D, ni, C, sure=SURE):
+    t_a = time.perf_counter()
+    k, pen = asyncio.run(canli_kapali(C, bm, D, ni, sure, ATLA))
+    w0 = float(k[:, 0].min())
+    gec = k[:, 2] - k[:, 0]
+    bsiz, idx = np.unique(k[:, 1], return_index=True)
+    bk = k[idx]
+    kuy = k[:, 1] - k[:, 0]
+    return dict(ad=ad, bmax=bm, D=D, ni=ni, C=C, n=len(k), p50=1000 * pct(gec, 50), p95=1000 * pct(gec, 95),
+                p99=1000 * pct(gec, 99), ort=1000 * float(gec.mean()), X=len(k) / pen, batch=len(k) / len(bsiz),
+                kuyruk_ms=1000 * float(kuy.mean()), hesap_ms=1000 * float(k[:, 4].mean()),
+                kuyruk_oran=float(kuy.mean() / gec.mean()), gpu=ornekci.ortalama(w0, w0 + pen),
+                doluluk=float(bk[:, 4].sum() / pen / ni), pencere=pen), k
+
+
+for ad, bm, D, ni in YAPI:
+    for C in CS:
+        s, k = nokta(ad, bm, D, ni, C)
+        SATIR.append(s)
+        KAYIT[(ad, C)] = k
+        gc.collect()
+    print(f"  {ad} tamam", file=sys.stderr)
+bellek_tepe = max(m for t, u, m in ornekci.kayit)
+YAZ(f"tarama bitti; tepe cihaz belleği {bellek_tepe / 2**30:.2f} GiB (taban en çok {TABAN_BELLEK / 2**30:.2f} GiB; fark {(bellek_tepe - TABAN_BELLEK) / 2**30:.2f} GiB)")
+
+# ------------------------------------------------------------------ 6. benzetim: ham ve kalibre
+cal = {1: {}, 2: {}}
+for s in SATIR:
+    k = KAYIT[(s["ad"], s["C"])]
+    bsiz, idx = np.unique(k[:, 1], return_index=True)
+    for kk, ic in zip(k[idx, 3], k[idx, 4]):
+        cal[s["ni"]].setdefault(int(kk), []).append(ic)
+cal_t = {ni: {kk: float(np.median(v)) for kk, v in cal[ni].items()} for ni in (1, 2)}
+
+
+def tfn_kal(ni):
+    ks = np.array(sorted(cal_t[ni]), float)
+    ts = np.array([cal_t[ni][int(x)] for x in ks])
+    return lambda k: float(np.interp(k, ks, ts))
+
+
+YAZ("\nkalibre t(B): canlı koşulardaki batch hesap süresi medyanı (ms), batch boyutu başına")
+for ni in (1, 2):
+    YAZ(f"  {ni} örnek: " + "  ".join(f"{kk}:{1000 * cal_t[ni][kk]:.2f}" for kk in sorted(cal_t[ni])))
+for s in SATIR:
+    for ad_, tf in (("ham", tfn_ham(s["ni"])), ("kal", tfn_kal(s["ni"]))):
+        g, b, f = simule_kapali_n(s["C"], s["bmax"], s["D"], tf, s["ni"], 5000)
+        s[f"sim_{ad_}_p95"] = 1000 * pct(g, 95)
+        s[f"sim_{ad_}_X"] = len(g) / f
+        s[f"sim_{ad_}_batch"] = float(np.mean(b))
+
+# ------------------------------------------------------------------ 7. tablolar
+YAZ("\n=== 6. Sonuç tabloları ===")
+for ad, bm, D, ni in YAPI:
+    YAZ(f"\n-- {ad}: batch {'kapalı' if bm == 1 else 'açık'}, max_queue_delay {int(D * 1e6)} us, {ni} örnek")
+    YAZ("   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s")
+    for s in [x for x in SATIR if x["ad"] == ad]:
+        YAZ(f"{s['C']:4d} | {s['p50']:8.2f} {s['p95']:8.2f} {s['p99']:8.2f} | {s['X']:7.1f}  {1000 * s['C'] / s['X']:6.2f}  {s['batch']:9.2f}  {s['kuyruk_ms']:9.2f}  {s['hesap_ms']:8.2f}  {s['kuyruk_oran']:13.3f}  {s['gpu']:5.1f}  {s['doluluk']:10.3f} | "
+            f"{s['sim_ham_p95']:12.2f} {s['sim_ham_X']:8.1f} | {s['sim_kal_p95']:12.2f} {s['sim_kal_X']:8.1f}")
+
+# ------------------------------------------------------------------ 8. CSV ve geri okuma
+YAZ("\n=== 7. CSV (perf_analyzer -f sütun adları + yapılandırma ve benzetim sütunları) ===")
+csv_yol = CIKTI / "0022_tarama.csv"
+alanlar = ["yapilandirma", "dinamik_batch", "max_queue_delay_us", "ornek_sayisi", *PA_SUTUN, "ort_batch", "kuyruk_toplam_orani",
+           "gpu_kullanimi_pct", "hesap_doluluk", "sim_ham_p95_us", "sim_ham_ips", "sim_kal_p95_us", "sim_kal_ips"]
+with open(csv_yol, "w", newline="", encoding="utf-8") as f:
+    w = csv.DictWriter(f, fieldnames=alanlar)
+    w.writeheader()
+    for s in SATIR:
+        w.writerow({"yapilandirma": s["ad"], "dinamik_batch": int(s["bmax"] &gt; 1), "max_queue_delay_us": int(s["D"] * 1e6),
+                    "ornek_sayisi": s["ni"], "Concurrency": s["C"], "Inferences/Second": round(s["X"], 2),
+                    "Server Queue": round(1000 * s["kuyruk_ms"]), "Server Compute Infer": round(1000 * s["hesap_ms"]),
+                    "p50 latency": round(1000 * s["p50"]), "p95 latency": round(1000 * s["p95"]), "p99 latency": round(1000 * s["p99"]),
+                    "ort_batch": round(s["batch"], 3), "kuyruk_toplam_orani": round(s["kuyruk_oran"], 4),
+                    "gpu_kullanimi_pct": round(s["gpu"], 1), "hesap_doluluk": round(s["doluluk"], 4),
+                    "sim_ham_p95_us": round(1000 * s["sim_ham_p95"]), "sim_ham_ips": round(s["sim_ham_X"], 2),
+                    "sim_kal_p95_us": round(1000 * s["sim_kal_p95"]), "sim_kal_ips": round(s["sim_kal_X"], 2)})
+geri = [dict(r) for r in csv.DictReader(open(csv_yol, encoding="utf-8"))]
+pa_geri = pa_csv_oku("Concurrency,Inferences/Second,p95 latency\n" + "\n".join(f"{r['Concurrency']},{r['Inferences/Second']},{r['p95 latency']}" for r in geri))
+uyum = all(abs(float(g["p95 latency"]) - 1000 * s["p95"]) &lt;= 1 for g, s in zip(geri, SATIR))
+YAZ(f"{csv_yol.name}: {len(geri)} satır, {len(alanlar)} sütun; pa_csv_oku ile geri okuma: {len(pa_geri)} satır, p95 değerleri ölçümle uyuşuyor: {uyum}")
+
+# ------------------------------------------------------------------ 9. benzetim karşılaştırması
+YAZ("\n=== 8. Ölçüm ile Ders 0020 benzetimcisi ===")
+YAZ("bağıl hata = (benzetim - ölçüm) / ölçüm; medyan mutlak bağıl hata, % (n = nokta sayısı)")
+YAZ("grup                         n   ham p95   ham istek/s   kalibre p95   kalibre istek/s")
+for ad_g, sec in (("1 örnek, tüm C", lambda s: s["ni"] == 1), ("1 örnek, C &lt; 32", lambda s: s["ni"] == 1 and s["C"] &lt; 32),
+                  ("1 örnek, C &gt;= 32", lambda s: s["ni"] == 1 and s["C"] &gt;= 32), ("2 örnek, tüm C", lambda s: s["ni"] == 2),
+                  ("2 örnek, C &lt; 32", lambda s: s["ni"] == 2 and s["C"] &lt; 32), ("2 örnek, C &gt;= 32", lambda s: s["ni"] == 2 and s["C"] &gt;= 32)):
+    S = [s for s in SATIR if sec(s)]
+    h = lambda a, b: 100 * float(np.median([abs(x[a] - x[b]) / x[b] for x in S]))
+    YAZ(f"{ad_g:26s} {len(S):3d}   {h('sim_ham_p95', 'p95'):7.1f}   {h('sim_ham_X', 'X'):11.1f}   {h('sim_kal_p95', 'p95'):11.1f}   {h('sim_kal_X', 'X'):15.1f}")
+for s in SATIR:
+    s["hata_ham_X"] = (s["sim_ham_X"] - s["X"]) / s["X"]
+ort_h = {ni: 100 * np.mean([s["hata_ham_X"] for s in SATIR if s["ni"] == ni]) for ni in (1, 2)}
+YAZ(f"ham benzetimin istek/s işaretli ortalama hatası: 1 örnek {ort_h[1]:+.1f} %, 2 örnek {ort_h[2]:+.1f} % (artı = benzetim iyimser)")
+
+# ------------------------------------------------------------------ 10. karar
+YAZ(f"\n=== 9. Karar: p95 &lt;= {BUTCE_MS:.0f} ms bütçesinde en yüksek istek/s ===")
+uygun = [s for s in SATIR if s["p95"] &lt;= BUTCE_MS]
+sirali = sorted(uygun, key=lambda s: -s["X"])
+YAZ(f"bütçeyi sağlayan nokta: {len(uygun)} / {len(SATIR)}")
+YAZ("yapılandırma           bütçe altında en yüksek istek/s   o noktada C   p95 ms   ort.batch   bütçe dışı ilk C")
+for ad, bm, D, ni in YAPI:
+    S = [s for s in SATIR if s["ad"] == ad]
+    ok = [s for s in S if s["p95"] &lt;= BUTCE_MS]
+    dis = [s["C"] for s in S if s["p95"] &gt; BUTCE_MS]
+    if ok:
+        b = max(ok, key=lambda s: s["X"])
+        YAZ(f"{ad:20s}  {b['X']:30.1f}   {b['C']:11d}   {b['p95']:6.2f}   {b['batch']:9.2f}   {(dis[0] if dis else '-')!s:&gt;14}")
+    else:
+        YAZ(f"{ad:20s}  {'yok':&gt;30}")
+YAZ("\nilk 5 nokta (istek/s'ye göre):")
+for s in sirali[:5]:
+    YAZ(f"  {s['ad']:20s} C={s['C']:2d}  p95 {s['p95']:6.2f} ms  istek/s {s['X']:7.1f}  ort.batch {s['batch']:5.2f}  kuyruk/toplam {s['kuyruk_oran']:.3f}")
+ilk2 = []
+for s in sirali:
+    if s["ad"] not in [x["ad"] for x in ilk2]:
+        ilk2.append(s)
+    if len(ilk2) == 2:
+        break
+YAZ("\ntekrarlanabilirlik: en iyi iki yapılandırmanın noktası 3 kez daha ölçülür (ortalama ± örnek standart sapması, n-1)")
+yap = {y[0]: y for y in YAPI}
+tekrar_sonuc = []
+for s0 in ilk2:
+    ad, bm, D, ni = yap[s0["ad"]]
+    P95, XX = [s0["p95"]], [s0["X"]]
+    for _ in range(3):
+        s, _k = nokta(ad, bm, D, ni, s0["C"])
+        P95.append(s["p95"])
+        XX.append(s["X"])
+    tekrar_sonuc.append((ad, s0["C"], P95, XX))
+    YAZ(f"  {ad:20s} C={s0['C']:2d}  p95 ort {np.mean(P95):6.2f} ± {np.std(P95, ddof=1):5.2f} ms (en büyük {max(P95):6.2f})  istek/s ort {np.mean(XX):7.1f} ± {np.std(XX, ddof=1):5.1f}  [4 koşu: {', '.join(f'{x:.0f}' for x in XX)}]")
+if len(tekrar_sonuc) == 2:
+    (a1, c1, p1, x1), (a2, c2, p2, x2) = tekrar_sonuc
+    se = np.hypot(np.std(x1, ddof=1) / 2, np.std(x2, ddof=1) / 2)
+    YAZ(f"  istek/s farkı {np.mean(x1) - np.mean(x2):.1f}; farkın standart hatası {se:.1f}; z = {(np.mean(x1) - np.mean(x2)) / se:.2f} (n = 4: z &lt; 2 ise fark güvenilir sayılmaz)")
+guvenli = [t for t in tekrar_sonuc if max(t[2]) &lt;= BUTCE_MS]
+if guvenli:
+    sec_ = max(guvenli, key=lambda t: np.mean(t[3]))
+    YAZ(f"KARAR (kural: bütçeyi 4 koşuda sağlayan, istek/s ortalaması en yüksek): {sec_[0]}, C = {sec_[1]}: p95 en kötü koşuda {max(sec_[2]):.2f} ms; ortalama {np.mean(sec_[3]):.0f} istek/s")
+    base = max([s for s in SATIR if s["ad"] == "kapalı/1ö" and s["p95"] &lt;= BUTCE_MS], key=lambda s: s["X"], default=None)
+    if base:
+        YAZ(f"  karşılaştırma: batch kapalı, 1 örnek, bütçe altında en iyi tek koşu {base['X']:.0f} istek/s (C={base['C']}); oran x{np.mean(sec_[3]) / base['X']:.2f}")
+else:
+    YAZ("KARAR: bütçeyi 4 koşuda da sağlayan yapılandırma yok (en iyi iki nokta tekrarda aştı)")
+
+# ------------------------------------------------------------------ 10b. gürültü: aynı kural, C = 1
+YAZ("\n=== 10. Gürültü: aynı kural iki adla (C = 1: batch kapalı = açık D=0, çünkü kuyrukta hep 1 istek var), 5 koşu ===")
+for ad, bm in (("batch kapalı (B_max=1)", 1), ("batch açık D=0 (B_max=16)", BMAX)):
+    xs, ps = [], []
+    for _ in range(5):
+        s, _k = nokta(ad, bm, 0.0, 1, 1)
+        xs.append(s["X"])
+        ps.append(s["p95"])
+    YAZ(f"  {ad:26s} istek/s: {', '.join(f'{x:.0f}' for x in xs)}  ort {np.mean(xs):.1f} ± {np.std(xs, ddof=1):.1f}   p95 ms: {', '.join(f'{p:.1f}' for p in ps)}")
+# ------------------------------------------------------------------ 11. şekiller
+renk = {"kapalı": "#555555", "açık D=0": "#1f77b4", "açık D=2": "#2ca02c", "açık D=8": "#d62728"}
+
+
+def stil(ad):
+    ni = int(ad.split("/")[1][0])
+    r = [v for k, v in renk.items() if ad.startswith(k)][0]
+    return r, "-" if ni == 1 else "--", "o" if ni == 1 else "s"
+
+
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
+for ad, *_ in YAPI:
+    S = [s for s in SATIR if s["ad"] == ad]
+    r, ls, mk = stil(ad)
+    ax[0].plot([s["C"] for s in S], [s["p95"] for s in S], ls, color=r, marker=mk, ms=4, label=ad)
+    ax[1].plot([s["C"] for s in S], [s["X"] for s in S], ls, color=r, marker=mk, ms=4, label=ad)
+ax[0].axhline(BUTCE_MS, color="k", lw=0.8, ls=":")
+ax[0].text(1.05, BUTCE_MS * 1.05, "bütçe 50 ms", fontsize=8)
+for a_, yl in zip(ax, ("p95 gecikme (ms)", "istek/s")):
+    a_.set_xscale("log", base=2)
+    a_.set_xticks(CS)
+    a_.set_xticklabels(CS)
+    a_.set_xlabel("istemci eşzamanlılığı C")
+    a_.set_ylabel(yl)
+    a_.grid(alpha=0.3)
+ax[0].set_yscale("log")
+ax[1].legend(fontsize=7, ncol=2)
+fig.suptitle("Canlı ölçüm: eşzamanlılık taraması (kapalı döngü, YOLO11n, B_max=16)")
+fig.tight_layout()
+fig.savefig(CIKTI / "0022_tarama.png", dpi=130)
+plt.close(fig)
+
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
+for ad, *_ in YAPI:
+    S = sorted([s for s in SATIR if s["ad"] == ad], key=lambda s: s["C"])
+    r, ls, mk = stil(ad)
+    ax[0].plot([s["batch"] for s in S], [s["p95"] for s in S], ls, color=r, marker=mk, ms=4, label=ad)
+    ax[1].plot([s["batch"] for s in S], [s["X"] for s in S], ls, color=r, marker=mk, ms=4, label=ad)
+ax[0].axhline(BUTCE_MS, color="k", lw=0.8, ls=":")
+ax[0].set_yscale("log")
+for a_, yl in zip(ax, ("p95 gecikme (ms)", "istek/s")):
+    a_.set_xlabel("ölçülen ortalama batch boyutu (istek / çalıştırma)")
+    a_.set_ylabel(yl)
+    a_.grid(alpha=0.3)
+ax[1].legend(fontsize=7, ncol=2)
+fig.suptitle("Batch boyutuna göre p95 gecikme ve istek/s (her nokta bir C)")
+fig.tight_layout()
+fig.savefig(CIKTI / "0022_batch_boyutu.png", dpi=130)
+plt.close(fig)
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 4.8))
+for i, (a_, (anah, ad_)) in enumerate(zip(ax, (("p95", "p95 gecikme (ms)"), ("X", "istek/s")))):
+    for ni, mk in ((1, "o"), (2, "s")):
+        S = [s for s in SATIR if s["ni"] == ni]
+        sk = "sim_ham_p95" if anah == "p95" else "sim_ham_X"
+        kk = "sim_kal_p95" if anah == "p95" else "sim_kal_X"
+        a_.scatter([s[anah] for s in S], [s[sk] for s in S], marker=mk, s=18, facecolors="none", edgecolors="#d62728",
+                   label=f"ham t(B), {ni} örnek")
+        a_.scatter([s[anah] for s in S], [s[kk] for s in S], marker=mk, s=14, color="#1f77b4", label=f"kalibre t(B), {ni} örnek")
+    tum = [s[anah] for s in SATIR] + [s["sim_ham_" + ("p95" if anah == "p95" else "X")] for s in SATIR]
+    lo, hi = min(tum) * 0.8, max(tum) * 1.2
+    a_.plot([lo, hi], [lo, hi], "k:", lw=0.8)
+    a_.set_xscale("log")
+    a_.set_yscale("log")
+    a_.set_xlabel("ölçüm: " + ad_)
+    a_.set_ylabel("benzetim: " + ad_)
+    a_.grid(alpha=0.3)
+ax[0].legend(fontsize=7)
+fig.suptitle("Ders 0020 benzetimcisi ve canlı ölçüm (köşegen = tam uyum)")
+fig.tight_layout()
+fig.savefig(CIKTI / "0022_benzetim.png", dpi=130)
+plt.close(fig)
+YAZ("\nşekiller: 0022_tarama.png, 0022_batch_boyutu.png, 0022_benzetim.png; CSV: 0022_tarama.csv")
+ornekci.dur = True</code></pre>
+
+  <h3>Yapılandırma ve komut metinleri (ÇALIŞTIRILMADI)</h3>
+  <p>Aşağıdakiler Triton'da denenmedi. Bayrak adları Triton belgesinden bilinen biçimdedir; sürümündeki <code>perf_analyzer --help</code> ile denetle. <code>--measurement-interval</code> bayrağı ve gRPC bayrakları bu derste doğrulanmadı.</p>
+<pre><code># yolo11n/config.pbtxt: dinamik batch açık, D = 2 ms, 2 örnek
+name: "yolo11n"
+backend: "onnxruntime"
+max_batch_size: 16
+input [ { name: "goruntu"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] } ]
+output [ { name: "cikti"   data_type: TYPE_FP32  dims: [ 84, 8400 ] } ]
+instance_group [ { count: 2  kind: KIND_GPU  gpus: [ 0 ] } ]
+dynamic_batching { max_queue_delay_microseconds: 2000 }
+
+# dinamik batch kapalı: dynamic_batching bloğunu sil; instance_group count: 1 ya da 2
+
+# sunucu (8000, 1984, 8554, 8555 bu makinede yasak; yönlendirilmiş portlar 8100 ve üstü)
+tritonserver --model-repository=/modeller --http-port=8100 --grpc-port=8101 --metrics-port=8102
+
+# istemci: C başına bir çağrı, p95 için --percentile=95, CSV için -f
+perf_analyzer -m yolo11n -u localhost:8100 -i http --shape goruntu:3,640,640 --concurrency-range 32:32 --measurement-interval 5000 --percentile=95 -f tarama_32.csv</code></pre>
+
+  <h3>Gerçek çıktı</h3>
+  <p>Aşağıdaki metin <code>asama-8/kod/cikti/0022_cikti.txt</code> dosyasıdır; ayrıca <code>0022_tarama.csv</code> (56 satır, <code>perf_analyzer -f</code> sütun adlarıyla: <code>Concurrency</code>, <code>Inferences/Second</code>, <code>Server Queue</code>, <code>Server Compute Infer</code>, <code>p50 latency</code>, <code>p95 latency</code>, <code>p99 latency</code>; süreler µs) yazıldı. Sütun adları belgeden alındı; değerler bu betiğin ölçümüdür.</p>
+<pre class="cikti"><code>=== 1. Elle örnek: kapalı döngü, t(B) = 2 + 0,5 B ms, B_max = 4 ===
+ C   batch    D ms   örnek   batch boyutu   gecikme ms   istek/s   kuyruk/toplam   C/istek-s (Little) ms
+ 8   kapalı    0.0       1              1        19.97     400.0           0.875                   20.00
+ 8   açık     0.0       1              4         8.00    1000.0           0.500                    8.00
+ 3   açık     0.0       1              3         3.50     857.1          -0.000                    3.50
+ 3   açık     2.0       1              3         5.50     545.5           0.364                    5.50
+ 8   kapalı    0.0       2              1         9.98     800.0           0.750                   10.00
+ 8   açık     0.0       2              4         4.00    2000.0           0.000                    4.00
+elle: C=8 kapalı: t=2,5 ms, X=400, R=C/X=20 ms, kuyruk 1-1/8=0,875; C=8 açık (batch 4): t=4 ms, X=1000, R=8 ms, kuyruk 1-4/8=0,5;
+      C=3 D=0: batch 3, t=3,5 ms, X=857,1; C=3 D=2: döngü 2+3,5=5,5 ms, X=545,5, kuyruk 2/5,5=0,364;
+      2 örnek, C=8 kapalı: X=2/2,5 ms=800, R=10 ms, kuyruk 1-2/8=0,75; 2 örnek, C=8, B_max=4: X=2x4/4 ms=2000, R=4 ms, kuyruk 0 (C = n B_max)
+özdeşlik: simule_kapali (0021) ve simule_kapali_n (n=1): p95 8.000 / 8.000 ms, istek/s 1000.00 / 1000.00
+içe aktarılan 0020 simule (açık döngü, sınama): her 10 ms'de bir varış, hizmet 4 ms -&gt; gecikme 4.00 ms (beklenen 4,00)
+
+=== 2. Ortam ===
+GPU NVIDIA GeForce RTX 5070 Ti | sürücü 621.14 | Python 3.12.10 | torch 2.15.0+cu132 | onnx 1.23.2 | onnxruntime 1.32.0 | Windows 11 | sağlayıcı CUDAExecutionProvider
+Triton: yok (Docker yok); perf_analyzer: yok; model: YOLO11n FP32 640x640 ONNX, B_max = 16
+taban (bizim yük yok, 3 s): GPU kullanımı ortalama 42.1 %, en küçük 36 %, en büyük 52 %; kullanılan bellek 6.69 GiB (canlı uygulama dahil)
+
+=== 3. t(B): ONNX Runtime CUDA, 1 örnek ve 2 örnek aynı anda ===
+ B   t1 medyan ms   t1 istek/s   t2 (iki örnek aynı anda) ms   iki örnek toplam istek/s   t2/t1
+ 1          6.945        144.0                        11.427                      175.0    1.65
+ 2          7.297        274.1                        13.778                      290.3    1.89
+ 3          7.288        411.6                        18.443                      325.3    2.53
+ 4          8.077        495.2                        20.499                      390.3    2.54
+ 6          8.317        721.4                        19.796                      606.2    2.38
+ 8          9.993        800.6                        22.630                      707.0    2.26
+12         13.950        860.2                        29.761                      806.4    2.13
+16         16.538        967.5                        35.823                      893.3    2.17
+
+=== 4. Deney planı ===
+yapılandırma           dynamic_batching   max_queue_delay_microseconds   instance_group count
+kapalı/1ö             yok                -                                1
+kapalı/2ö             yok                -                                2
+açık D=0/1ö           var                                           0     1
+açık D=0/2ö           var                                           0     2
+açık D=2/1ö           var                                        2000     1
+açık D=2/2ö           var                                        2000     2
+açık D=8/1ö           var                                        8000     1
+açık D=8/2ö           var                                        8000     2
+
+config.pbtxt (yalnız metin; Triton ÇALIŞTIRILMADI) — açık, D = 2 ms, 2 örnek:
+name: "yolo11n"
+backend: "onnxruntime"
+max_batch_size: 16
+input [ { name: "goruntu"  data_type: TYPE_FP32  dims: [ 3, 640, 640 ] } ]
+output [ { name: "cikti"   data_type: TYPE_FP32  dims: [ 84, 8400 ] } ]
+instance_group [ { count: 2  kind: KIND_GPU  gpus: [ 0 ] } ]
+dynamic_batching { max_queue_delay_microseconds: 2000 }
+config.pbtxt — kapalı, 1 örnek: dynamic_batching bloğu yok; farkı: blok yok (doğru)
+sunucu (ÇALIŞTIRILMADI): tritonserver --model-repository=/modeller --http-port=8100 --grpc-port=8101 --metrics-port=8102
+istemci (ÇALIŞTIRILMADI, C başına bir çağrı): perf_analyzer -m yolo11n -u localhost:8100 -i http --shape goruntu:3,640,640 --concurrency-range &lt;C&gt;:&lt;C&gt; --measurement-interval 5000 --percentile=95 -f tarama_&lt;C&gt;.csv
+perf_analyzer bulunamadı: ÇALIŞTIRILMADI
+
+=== 5. Canlı tarama: kapalı döngü, C = 1..64, B_max = 16, koşu 2.6 s (ısınma 0.6 s atılır) ===
+her nokta tek koşu; GPU kullanımı NVML'den, tüm cihaz (canlı uygulama dahil); hesap doluluğu = batch hesap sürelerinin toplamı / pencere / örnek sayısı
+tarama bitti; tepe cihaz belleği 10.60 GiB (taban en çok 6.88 GiB; fark 3.72 GiB)
+
+kalibre t(B): canlı koşulardaki batch hesap süresi medyanı (ms), batch boyutu başına
+  1 örnek: 1:8.14  2:9.88  4:10.43  8:17.54  16:22.53
+  2 örnek: 1:11.04  2:12.35  4:11.85  8:16.15  16:33.54
+
+=== 6. Sonuç tabloları ===
+
+-- kapalı/1ö: batch kapalı, max_queue_delay 0 us, 1 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |     8.55    13.78    16.41 |   111.5    8.97       1.00       0.01      8.62          0.001   72.3       0.961 |         6.95    144.0 |         8.14    122.8
+   2 |    16.31    24.66    30.70 |   115.0   17.39       1.00       8.46      8.33          0.493   71.6       0.958 |        13.89    144.0 |        16.29    122.8
+   4 |    34.47    48.72    52.96 |   112.0   35.71       1.00      26.53      8.54          0.749   71.8       0.957 |        27.78    144.0 |        32.57    122.8
+   8 |    71.67    87.09    92.13 |   110.5   72.40       1.00      63.23      8.67          0.875   72.1       0.958 |        55.56    144.0 |        65.14    122.8
+  16 |   138.01   168.52   172.30 |   116.0  137.93       1.00     128.68      8.21          0.938   71.3       0.952 |       111.13    144.0 |       130.28    122.8
+  32 |   271.82   300.95   304.79 |   118.0  271.19       1.00     263.52      8.27          0.969   71.1       0.976 |       222.26    144.0 |       260.57    122.8
+  64 |   547.28   578.81   583.58 |   116.5  549.36       1.00     537.00      8.31          0.984   72.5       0.968 |       444.51    144.0 |       521.14    122.8
+
+-- kapalı/2ö: batch kapalı, max_queue_delay 0 us, 2 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |     8.93    12.80    19.63 |   107.0    9.35       1.00       0.01      9.07          0.001   71.5       0.485 |        11.43     87.5 |        11.04     90.6
+   2 |    12.05    19.33    24.55 |   154.5   12.94       1.00       0.01     12.57          0.000   71.8       0.971 |        11.43    175.0 |        11.04    181.2
+   4 |    23.92    33.65    42.80 |   158.5   25.24       1.00      12.37     12.29          0.495   73.2       0.974 |        22.85    175.0 |        22.08    181.2
+   8 |    43.41    52.69    59.74 |   180.0   44.44       1.00      33.18     10.82          0.749   71.9       0.974 |        45.71    175.0 |        44.15    181.2
+  16 |    87.03    96.13    99.23 |   182.5   87.67       1.00      76.24     10.62          0.875   72.0       0.969 |        91.41    175.0 |        88.30    181.2
+  32 |   187.92   212.37   220.98 |   168.5  189.91       1.00     178.58     11.67          0.937   71.2       0.984 |       182.83    175.0 |       176.61    181.2
+  64 |   403.84   425.14   429.85 |   156.0  410.26       1.00     390.76     12.22          0.969   72.3       0.953 |       365.66    175.0 |       353.21    181.2
+
+-- açık D=0/1ö: batch açık, max_queue_delay 0 us, 1 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |     8.26    11.37    12.47 |   117.5    8.51       1.00       0.01      8.12          0.001   72.4       0.955 |         6.95    144.0 |         8.14    122.8
+   2 |     9.20    15.12    23.33 |   202.0    9.90       2.00       0.01      9.47          0.001   74.2       0.956 |         7.30    274.1 |         9.88    202.4
+   4 |     9.17    13.74    17.94 |   414.0    9.66       4.00       0.01      9.29          0.001   78.0       0.961 |         8.08    495.2 |        10.43    383.7
+   8 |    17.95    27.11    32.01 |   416.0   19.23       8.00       0.02     18.68          0.001   86.7       0.971 |         9.99    800.6 |        17.54    456.2
+  16 |    23.02    26.67    29.22 |   696.0   22.99      16.00       0.02     22.61          0.001   90.5       0.983 |        16.54    967.5 |        22.53    710.1
+  32 |    43.89    48.70    50.49 |   720.0   44.44      16.00      21.86     21.84          0.497   89.8       0.983 |        33.08    967.5 |        45.06    710.1
+  64 |    90.00    98.72   102.04 |   712.0   89.89      16.00      67.47     22.25          0.749   90.0       0.990 |        66.15    967.5 |        90.13    710.1
+
+-- açık D=0/2ö: batch açık, max_queue_delay 0 us, 2 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |    17.00    22.86    28.07 |    58.0   17.24       1.00       0.01     16.88          0.000   81.2       0.490 |        11.43     87.5 |        11.04     90.6
+   2 |    13.86    19.81    23.26 |   142.0   14.08       2.00       0.01     13.77          0.001   78.7       0.489 |        13.78    145.2 |        12.35    161.9
+   4 |    14.11    21.79    30.40 |   270.0   14.81       4.00       0.01     14.53          0.001   79.5       0.490 |        20.50    195.1 |        11.85    337.6
+   8 |    18.51    24.44    28.19 |   424.0   18.87       8.00       0.02     18.42          0.001   85.0       0.488 |        22.63    353.5 |        16.15    495.3
+  16 |    22.26    24.77    25.73 |   720.0   22.22      16.00       0.02     22.02          0.001   89.7       0.495 |        35.82    446.6 |        33.54    477.1
+  32 |    38.33    43.30    44.00 |   832.0   38.46      16.00       0.03     37.84          0.001   93.8       0.984 |        35.82    893.3 |        33.54    954.1
+  64 |    74.06    81.88    83.88 |   864.0   74.07      16.00      36.93     36.73          0.499   94.0       0.992 |        71.65    893.3 |        67.08    954.1
+
+-- açık D=2/1ö: batch açık, max_queue_delay 2000 us, 1 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |    16.72    28.32    30.19 |    59.5   16.81       1.00       2.01     14.37          0.120   77.1       0.855 |         8.95    111.8 |        10.14     98.6
+   2 |    14.06    20.05    21.80 |   140.0   14.29       2.00       2.00     11.92          0.141   71.5       0.834 |         9.30    215.1 |        11.88    168.3
+   4 |    14.47    22.18    28.33 |   274.0   14.60       4.00       2.00     12.25          0.138   78.2       0.839 |        10.08    396.9 |        12.43    321.9
+   8 |    21.43    27.04    33.35 |   364.0   21.98       8.00       2.00     19.55          0.091   85.3       0.889 |        11.99    667.1 |        19.54    409.5
+  16 |    22.21    26.29    29.81 |   712.0   22.47      16.00       0.02     22.03          0.001   90.3       0.980 |        16.54    967.5 |        22.53    710.1
+  32 |    49.59    57.15    64.86 |   640.0   50.00      16.00      24.74     24.65          0.497   89.8       0.986 |        33.08    967.5 |        45.06    710.1
+  64 |    88.41   100.64   102.01 |   712.0   89.89      16.00      66.85     22.06          0.749   90.5       0.981 |        66.15    967.5 |        90.13    710.1
+
+-- açık D=2/2ö: batch açık, max_queue_delay 2000 us, 2 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |    14.69    22.04    26.70 |    68.5   14.60       1.00       2.00     12.36          0.138   70.5       0.423 |        13.43     74.5 |        13.04     76.7
+   2 |    13.99    21.50    23.99 |   139.0   14.39       2.00       2.00     12.16          0.139   71.6       0.422 |        15.78    126.8 |        14.35    139.4
+   4 |    16.34    21.42    27.93 |   246.0   16.26       4.00       2.00     14.06          0.123   80.3       0.432 |        22.50    177.8 |        13.85    288.8
+   8 |    20.35    26.76    30.01 |   388.0   20.62       8.00       1.99     18.36          0.096   84.5       0.445 |        24.63    324.8 |        18.15    440.8
+  16 |    22.17    27.42    31.96 |   696.0   22.99      16.00       0.02     22.42          0.001   90.5       0.488 |        35.82    446.6 |        33.54    477.1
+  32 |    35.88    42.83    45.48 |   880.0   36.36      16.00       0.02     35.87          0.000   94.2       0.986 |        35.82    893.3 |        33.54    954.1
+  64 |    79.40    85.69    86.19 |   816.0   78.43      16.00      39.45     39.36          0.498   93.8       1.004 |        71.65    893.3 |        67.08    954.1
+
+-- açık D=8/1ö: batch açık, max_queue_delay 8000 us, 1 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |    18.58    27.20    29.37 |    52.5   19.05       1.00       8.01     10.74          0.420   56.9       0.564 |        14.95     66.9 |        16.14     61.9
+   2 |    20.29    28.54    30.68 |    97.0   20.62       2.00       8.00     12.16          0.390   67.7       0.590 |        15.30    130.7 |        17.88    111.9
+   4 |    23.70    35.48    38.56 |   166.0   24.10       4.00       8.00     15.80          0.331   78.9       0.656 |        16.08    248.8 |        18.43    217.1
+   8 |    23.70    28.89    39.99 |   332.0   24.10       8.00       8.00     15.62          0.334   77.0       0.648 |        17.99    444.6 |        25.54    313.3
+  16 |    23.50    29.49    37.90 |   664.0   24.10      16.00       0.02     23.57          0.001   89.5       0.978 |        16.54    967.5 |        22.53    710.1
+  32 |    47.52    54.61    55.70 |   672.0   47.62      16.00      23.56     23.51          0.497   90.1       0.987 |        33.08    967.5 |        45.06    710.1
+  64 |    94.24   108.08   116.84 |   672.0   95.24      16.00      71.26     23.54          0.749   90.0       0.989 |        66.15    967.5 |        90.13    710.1
+
+-- açık D=8/2ö: batch açık, max_queue_delay 8000 us, 2 örnek
+   C |   p50 ms   p95 ms   p99 ms | istek/s  C/X ms  ort.batch  kuyruk ms  hesap ms  kuyruk/toplam  GPU %  hesap dol. | benz.ham p95  istek/s | benz.kal p95  istek/s
+   1 |    19.01    26.99    29.53 |    51.0   19.61       1.00       8.01     11.16          0.410   64.0       0.285 |        19.43     51.5 |        19.04     52.5
+   2 |    19.58    25.00    28.17 |   105.0   19.05       2.00       8.01     10.86          0.420   62.0       0.285 |        21.78     91.8 |        20.35     98.3
+   4 |    17.33    21.11    24.00 |   226.0   17.70       4.00       8.00      9.26          0.457   70.6       0.262 |        28.50    140.4 |        19.85    201.5
+   8 |    18.91    21.60    24.81 |   416.0   19.23       8.00       8.00     10.91          0.417   80.8       0.284 |        30.63    261.2 |        24.15    331.3
+  16 |    16.28    22.58    24.03 |   920.0   17.39      16.00       0.02     17.01          0.001   89.6       0.489 |        35.82    446.6 |        33.54    477.1
+  32 |    33.64    41.84    42.42 |   944.0   33.90      16.00       0.03     33.44          0.001   93.7       0.986 |        35.82    893.3 |        33.54    954.1
+  64 |    65.84    70.77    73.00 |   984.0   65.04      16.00      32.52     32.57          0.497   94.1       1.001 |        71.65    893.3 |        67.08    954.1
+
+=== 7. CSV (perf_analyzer -f sütun adları + yapılandırma ve benzetim sütunları) ===
+0022_tarama.csv: 56 satır, 19 sütun; pa_csv_oku ile geri okuma: 56 satır, p95 değerleri ölçümle uyuşuyor: True
+
+=== 8. Ölçüm ile Ders 0020 benzetimcisi ===
+bağıl hata = (benzetim - ölçüm) / ölçüm; medyan mutlak bağıl hata, % (n = nokta sayısı)
+grup                         n   ham p95   ham istek/s   kalibre p95   kalibre istek/s
+1 örnek, tüm C              28      41.7          35.8          24.7               6.9
+1 örnek, C &lt; 32             20      44.5          35.2          33.6               9.7
+1 örnek, C &gt;= 32             8      33.6          35.9          11.9               4.7
+2 örnek, tüm C              28      16.4          11.3          22.4              14.2
+2 örnek, C &lt; 32             20      29.2          16.5          33.6              14.8
+2 örnek, C &gt;= 32             8      14.2           6.4          19.0               9.4
+ham benzetimin istek/s işaretli ortalama hatası: 1 örnek +40.5 %, 2 örnek -8.1 % (artı = benzetim iyimser)
+
+=== 9. Karar: p95 &lt;= 50 ms bütçesinde en yüksek istek/s ===
+bütçeyi sağlayan nokta: 40 / 56
+yapılandırma           bütçe altında en yüksek istek/s   o noktada C   p95 ms   ort.batch   bütçe dışı ilk C
+kapalı/1ö                                      115.0             2    24.66        1.00                8
+kapalı/2ö                                      158.5             4    33.65        1.00                8
+açık D=0/1ö                                    720.0            32    48.70       16.00               64
+açık D=0/2ö                                    832.0            32    43.30       16.00               64
+açık D=2/1ö                                    712.0            16    26.29       16.00               32
+açık D=2/2ö                                    880.0            32    42.83       16.00               64
+açık D=8/1ö                                    664.0            16    29.49       16.00               32
+açık D=8/2ö                                    944.0            32    41.84       16.00               64
+
+ilk 5 nokta (istek/s'ye göre):
+  açık D=8/2ö          C=32  p95  41.84 ms  istek/s   944.0  ort.batch 16.00  kuyruk/toplam 0.001
+  açık D=8/2ö          C=16  p95  22.58 ms  istek/s   920.0  ort.batch 16.00  kuyruk/toplam 0.001
+  açık D=2/2ö          C=32  p95  42.83 ms  istek/s   880.0  ort.batch 16.00  kuyruk/toplam 0.000
+  açık D=0/2ö          C=32  p95  43.30 ms  istek/s   832.0  ort.batch 16.00  kuyruk/toplam 0.001
+  açık D=0/1ö          C=32  p95  48.70 ms  istek/s   720.0  ort.batch 16.00  kuyruk/toplam 0.497
+
+tekrarlanabilirlik: en iyi iki yapılandırmanın noktası 3 kez daha ölçülür (ortalama ± örnek standart sapması, n-1)
+  açık D=8/2ö          C=32  p95 ort  40.10 ±  3.20 ms (en büyük  43.67)  istek/s ort   928.0 ±  77.3  [4 koşu: 944, 960, 992, 816]
+  açık D=2/2ö          C=32  p95 ort  44.76 ±  1.47 ms (en büyük  46.07)  istek/s ort   850.0 ±  26.4  [4 koşu: 880, 848, 816, 856]
+  istek/s farkı 78.0; farkın standart hatası 40.8; z = 1.91 (n = 4: z &lt; 2 ise fark güvenilir sayılmaz)
+KARAR (kural: bütçeyi 4 koşuda sağlayan, istek/s ortalaması en yüksek): açık D=8/2ö, C = 32: p95 en kötü koşuda 43.67 ms; ortalama 928 istek/s
+  karşılaştırma: batch kapalı, 1 örnek, bütçe altında en iyi tek koşu 115 istek/s (C=2); oran x8.07
+
+=== 10. Gürültü: aynı kural iki adla (C = 1: batch kapalı = açık D=0, çünkü kuyrukta hep 1 istek var), 5 koşu ===
+  batch kapalı (B_max=1)     istek/s: 58, 57, 87, 80, 80  ort 72.4 ± 13.9   p95 ms: 24.7, 25.3, 16.9, 20.1, 19.5
+  batch açık D=0 (B_max=16)  istek/s: 82, 58, 87, 68, 72  ort 73.3 ± 11.2   p95 ms: 19.3, 28.7, 18.6, 24.5, 22.3
+
+şekiller: 0022_tarama.png, 0022_batch_boyutu.png, 0022_benzetim.png; CSV: 0022_tarama.csv</code></pre>
+
+  <h3>Çıktıyı oku</h3>
+  <ul>
+    <li><strong>1. bölüm.</strong> Elle örneğin altı satırı kodla aynı: 400 / 1000 / 857,1 / 545,5 istek/s; 2 örnekte 800 ve 2000. <code>simule_kapali</code> ile <code>simule_kapali_n</code> aynı sayıyı verir (\(p95 = 8{,}000\) ms; \(X = 1000{,}00\)); içe aktarılan 0020 <code>simule</code> işlevi basit bir durumda beklenen 4,00 ms'yi verir.</li>
+    <li><strong>3. bölüm.</strong> \(t_1(16) = 16{,}54\) ms, \(t_2(16) = 35{,}82\) ms: iki örnek aynı anda çalışınca her biri \(2{,}17\) kat yavaşlar; toplam \(893\) istek/s, tek örneğin \(968\) istek/s değerinin altında. Küçük \(B\)'de (\(B = 1\)) \(t_2/t_1 = 1{,}65\) ve toplam \(175\) istek/s, tek örneğin \(144\) değerinin üstünde: ikinci örnek yalnız GPU boşken kazandırır (Ders 0021, Bölüm 4).</li>
+    <li><strong>6. bölüm, batch kapalı.</strong> 1 örnekte \(X\) 110-118 istek/s ve \(C\)'ye bağlı değil; \(C/X\) doğrusal artar (8,97 → 549 ms). Kuyruk oranı (4)'ün öngördüğü \(1 - 1/C\) ile örtüşüyor (0,493, 0,749, 0,875, 0,938, 0,969, 0,984).</li>
+    <li><strong>6. bölüm, batch açık.</strong> 1 örnek, \(D = 0\): \(X\) \(C = 1\)'de 117,5, \(C = 4\)'te 414, \(C = 16\)'da 696, sonra 720 ve 712: \(C \approx B_{max}\)'ta düzleşme. Ortalama batch \(C\)'ye eşit (2,00; 4,00; 8,00), sonra 16,00'da kalıyor.</li>
+    <li><strong>\(D\) etkisi.</strong> 1 örnek, \(C = 8\): \(X = 416\) (\(D = 0\)), 364 (\(D = 2\)), 332 (\(D = 8\)); kuyruk oranı 0,001; 0,091; 0,334. \(q \approx D/\bar R\): \(8/24{,}10 = 0{,}332\) ✓. \(C = 16\)'da üç \(D\) için de oran 0,001, \(C = 32\)'de üçü için de 0,497: \(D\) etkisiz.</li>
+    <li><strong>2 örnek.</strong> \(C \le 16\) iken ortalama batch \(C\)'ye eşit ve hesap doluluğu \(\approx 0{,}49\): ikinci örnek boşta (Bölüm 2). \(C = 32\)'de doluluk 0,98'e çıkar ve kuyruk oranı sıfır, \(C = 64\)'te 0,50 (\(1 - 32/64\)).</li>
+    <li><strong>GPU kullanımı.</strong> Taban %42,1. Batch kapalıda %71-73 (hesap doluluğu 0,95-0,98), açıkta \(C \ge 16\) iken %90-94. Kapalıda "GPU %72 meşgul" iken \(X\) sadece 115 istek/s: yüzde, verimin ölçütü değildir.</li>
+    <li><strong>8. bölüm.</strong> Benzetimci ham \(t(B)\) ile 1 örnekte \(X\)'i medyan \(\%35{,}8\) hata ve işaretli ortalama \(+\%40{,}5\) ile şişiriyor; kalibre \(t(B)\) ile medyan \(\%6{,}9\). p95 hatası \(\%41{,}7 \to \%24{,}7\); \(C \ge 32\)'de \(\%33{,}6 \to \%11{,}9\). 2 örnekte kalibre iyileştirmiyor (\(\%11{,}3 \to \%14{,}2\)): \(t_2\) iki örneğin aynı anda çalıştığı durumun süresidir, tek çalışırken farklıdır.</li>
+    <li><strong>9. bölüm ve 10. bölüm.</strong> Karar tablosu ve tekrar koşuları Bölüm "Sonuç ve karar"da. Gürültü: aynı kural (\(C = 1\), \(D = 0\)) 5 koşuda \(72{,}4 \pm 13{,}9\) ve \(73{,}3 \pm 11{,}2\) istek/s; taramanın \(C = 1\) noktalarında aynı kural 111,5 ve 117,5 verdi: iki ölçüm blokları arasında yaklaşık 1,6 kat kayma.</li>
+  </ul>
+
+<figure>
+<img src="../kod/cikti/0022_tarama.png" alt="Eşzamanlılık taraması: p95 gecikme ve istek/s, sekiz yapılandırma" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Eşzamanlılık taraması (çıktı 6. bölüm). Solda p95 gecikme (log eksen), noktalı çizgi bütçe 50 ms; sağda \(X\). Gri: batch kapalı. Mavi, yeşil, kırmızı: açık, \(D = 0, 2, 8\) ms. Düz çizgi 1 örnek, kesikli çizgi 2 örnek. Batch kapalı seri hiçbir \(C\)'de 200 istek/s'yi geçmez; açık seriler yaklaşık 650-1000 istek/s arasında düzleşir.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0022_batch_boyutu.png" alt="Ölçülen ortalama batch boyutuna göre p95 gecikme ve istek/s" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Aynı noktalar ortalama batch boyutuna göre çizildi. Batch boyutu 16'ya ulaşınca \(X\) düzleşir ve p95 hızla artar: \(C\)'yi büyütmek batch'i büyütmez, yalnız kuyruğu büyütür (kapalı seri 1'de kalır, \(X\) sabit).</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0022_benzetim.png" alt="Ders 0020 benzetimcisi ile canlı ölçümün karşılaştırması" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Benzetim (dikey) ve ölçüm (yatay); köşegen tam uyum. Kırmızı boş işaret: ham \(t(B)\); mavi dolu işaret: kalibre \(t(B)\). Daire 1 örnek, kare 2 örnek. Verim grafiğinde 1 örnek, ham \(t(B)\) ile köşegenin üstünde (iyimser).</figcaption>
+</figure>
+</section>
+
+<section id="sonuc">
+  <h2>Sonuç ve karar</h2>
+  <p>Karar kuralı: p95 \(\le 50\) ms olan noktalar arasında \(X\) en büyük olan; tablodaki en yüksek iki yapılandırmanın noktası 3 kez daha ölçülür ve bütçeyi 4 koşunun hepsinde sağlayan, \(X\) ortalaması büyük olan seçilir. Aşağıdaki değerler çıktıdan (9. bölüm) alındı; her yapılandırma satırı <em>tek koşudur</em>.</p>
+  <table>
+    <tr><th>Yapılandırma</th><th>Bütçe altında en yüksek \(X\) (istek/s)</th><th>o noktada \(C\)</th><th>p95 (ms)</th><th>Bütçeyi aşan ilk \(C\)</th></tr>
+    <tr><td>batch kapalı, 1 örnek</td><td>115,0</td><td>2</td><td>24,66</td><td>8</td></tr>
+    <tr><td>batch kapalı, 2 örnek</td><td>158,5</td><td>4</td><td>33,65</td><td>8</td></tr>
+    <tr><td>açık \(D = 0\), 1 örnek</td><td>720,0</td><td>32</td><td>48,70</td><td>64</td></tr>
+    <tr><td>açık \(D = 0\), 2 örnek</td><td>832,0</td><td>32</td><td>43,30</td><td>64</td></tr>
+    <tr><td>açık \(D = 2\) ms, 1 örnek</td><td>712,0</td><td>16</td><td>26,29</td><td>32</td></tr>
+    <tr><td>açık \(D = 2\) ms, 2 örnek</td><td>880,0</td><td>32</td><td>42,83</td><td>64</td></tr>
+    <tr><td>açık \(D = 8\) ms, 1 örnek</td><td>664,0</td><td>16</td><td>29,49</td><td>32</td></tr>
+    <tr><td>açık \(D = 8\) ms, 2 örnek</td><td>944,0</td><td>32</td><td>41,84</td><td>64</td></tr>
+  </table>
+  <p>Tekrar (4 koşu, ortalama ± örnek standart sapması): açık \(D = 8\) ms, 2 örnek, \(C = 32\): p95 \(40{,}10 \pm 3{,}20\) ms (en kötü 43,67), \(X = 928{,}0 \pm 77{,}3\) (koşular 944, 960, 992, 816). Açık \(D = 2\) ms, 2 örnek, \(C = 32\): p95 \(44{,}76 \pm 1{,}47\) ms (en kötü 46,07), \(X = 850{,}0 \pm 26{,}4\) (880, 848, 816, 856). Fark 78,0; \(\mathrm{SE} = 40{,}8\); \(z = 1{,}91\).</p>
+  <div class="kutu ozet"><span class="etiket">Karar</span>
+    <p><strong>Kural çıktısı:</strong> açık, \(D = 8\) ms, 2 örnek, \(C = 32\): en kötü p95 43,67 ms, ortalama 928 istek/s. Batch kapalı, 1 örnekte bütçe altındaki en iyi tek koşu 115 istek/s: oran \(\times8{,}07\).</p>
+    <p><strong>Yorum.</strong> (1) \(D = 8\) ile \(D = 2\) ayrılamaz (\(z = 1{,}91\)); \(C = 32 \ge B_{max}\) iken \(D\) etkisizdir (Bölüm 3), kuyruk oranı 0,000-0,001. (2) \(D > 0\) yalnız \(C < 16\) iken zarar verir (\(C = 8\): 416 → 332 istek/s). Bu yüzden önerilen ayar: <strong>dinamik batch açık, \(B_{max} = 16\), <code>max_queue_delay</code> en küçük (0-2 ms)</strong>. (3) Örnek sayısı: \(C = 32\)'de 2 örnek (832-944 istek/s) 1 örnekten (640-720, \(C = 16\) ve \(C = 32\) noktaları) yüksek çıktı, ama izole \(t_2(16)\) bunu açıklamıyor (Çıktı 3. bölüm: iki örnek toplamı 893 &lt; 968). İkinci örneğin kazancı bu ölçümle <em>doğrulanmadı</em>; bellek ve karmaşıklık maliyeti var. (4) Bütçe payı: 2 örnek, \(C = 32\)'de p95 41,8-43,3 ms, yani 6,7-8,2 ms marj. Gecikme payı istenirse \(C = 16\) çalışma noktası p95'i 22,6-29,5 ms'ye indirir (tek koşu) ve \(X\)'in büyük kısmını korur (664-920 istek/s; bu aralık da gürültüdür).</p>
+  </div>
+  <p>Bu sayılar <em>bu makinede, bu planlayıcıyla, paylaşımlı GPU'da</em> ölçüldü. Triton'un HTTP/gRPC işleme süresi, serileştirme ve gerçek <code>perf_analyzer</code> ile aynı sayıların çıkacağı doğrulanmadı.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Tek koşuyla karar vermek</span>Belirti: iki ayar arasında \(\%10\)-\(\%40\) fark görüp birini seçmek. Neden: paylaşımlı GPU'da aynı kural farklı sayı verir. Ölçüldü: \(C = 1\), \(D = 0\) aynı kural 5 koşuda 82, 58, 87, 68, 72 ve 58, 57, 87, 80, 80 istek/s (ortalama \(73{,}3 \pm 11{,}2\) ve \(72{,}4 \pm 13{,}9\)); taramada aynı nokta 111,5 ve 117,5 çıktı. \(D = 2\) ve \(D = 8\) farkı (850 ve 928) \(z = 1{,}91\). Düzeltme: en az 3-4 tekrar, \(z\) ya da yayılım; kuramın "etkisiz" dediği farkı gürültü say.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: GPU kullanımı yüzdesini verim sanmak</span>Belirti: "GPU %72 dolu, yetiyor" demek. Neden: NVML çekirdeğin çalıştığı <em>zaman payını</em> verir. Ölçüldü: batch kapalı, 1 örnek: NVML %71-73, hesap doluluğu 0,95-0,98, ama \(X\) = 110-118 istek/s; açık: NVML %90, \(X\) = 700 istek/s. Aynı GPU, 6 kat fark. Taban (bizim yük yok) %42,1: cihazda başka uygulama var. Düzeltme: verimi istek/s ve ortalama batch ile oku; GPU yüzdesini yalnız "boşta mı" kontrolü için kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Düşük eşzamanlılıkla tarayıp \(D\)'ye karar vermek</span>Belirti: \(C \le 8\) taramasında \(D = 0\) hep kazanır, \(D\)'nin faydası görünmez. Neden: kapalı döngüde \(C < B_{max}\) iken kuyruk dolamaz; pencere yalnız bekletir (Bölüm 3). Ölçüldü: 1 örnek, \(C = 8\): \(X\) = 416, 364, 332 (\(D\) = 0, 2, 8). \(D\)'nin faydası (kuyruğu batch'e doldurma) ancak varışların gelişi dengesiz olduğunda, <em>açık döngüde</em> görünür (Ders 0020). Düzeltme: \(D\) kararı için açık döngü ölçümü (<code>--request-rate-range</code>) ekle ya da \(D\)'yi küçük tut.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Eşzamanlılığı büyütüp verim beklemek</span>Belirti: \(C\) 32'den 64'e çıktı, verim aynı, gecikme 2 kat. Neden: \(C \ge nB_{max}\) iken her batch dolu; fazla istek kuyrukta bekler (4). Ölçüldü: açık, 1 örnek, \(D = 0\): \(X\) = 720 → 712; p95 48,70 → 98,72 ms; kuyruk oranı 0,497 → 0,749. Düzeltme: çalışma noktasını \(C \approx nB_{max}\) civarına koy.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Kapasiteyi ham \(t(B)\) tablosundan benzetimle planlamak</span>Belirti: benzetim 967 istek/s der, canlı 712 ölçer. Neden: tablo planlayıcı yükü olmadan, ayrı çalışmada alındı; canlı hesap süresi 22,25 ms (tablodaki 16,54 ms'ye karşı \(\%35\) uzun). Ölçüldü: ham benzetimin 1 örnekte işaretli ortalama \(X\) hatası \(+\%40{,}5\). Benzetim p95'i p50'ye yakın verir: açık, 1 örnek, \(C = 32\): benzetim 33,08 (ham) ve 45,06 ms (kalibre) ile ölçülen p50 43,89, p95 48,70 ms. Düzeltme: benzetimi şekil kontrolü ve kalibre \(t(B)\) ile kullan; kararı canlı ölçümle ver.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Sayıları Triton sayısı sanmak</span>Belirti: "Triton 928 istek/s verir" demek. Neden: ölçülen planlayıcı bu dersin <code>canli_kapali</code> işlevidir; Triton'un istek işleme ve serileştirme ek yükü, gRPC ve çok iş parçacıklı C++ planlayıcısı yok. Düzeltme: Triton kurulabilen bir makinede aynı taramayı <code>perf_analyzer</code> ile yinele ve CSV'leri karşılaştır; bu derste <code>pa_csv_oku</code> aynı sütun adlarını okur.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: İkinci örneği "bedava hızlanma" saymak</span>Belirti: <code>count: 2</code> yazıp verimin iki katını beklemek. Neden: GPU zaten doluysa iki örnek aynı GPU'yu paylaşır (\(t_2(16)/t_1(16) = 2{,}17\)); \(C \le B_{max}\) iken ikinci örnek hiç iş bulmaz (\(\rho_g \approx 0{,}49\)). Düzeltme: \(C\) ve \(B\) bölgesine göre ölç; kazanç \(z\) ile doğrulanmadan bellek harcama.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Kapalı döngü, 1 örnek, \(B_{max} = 16\), \(D = 0\), \(C = 64\), batch hesap süresi \(t(16) = 22{,}25\) ms. Ortalama gecikme \(R\) nedir?</p>
+    <button>22,3 ms</button>
+    <button>66,8 ms</button>
+    <button>89,0 ms</button>
+    <button>44,5 ms</button>
+    <p class="aciklama">Doğru: \(X = 16/22{,}25\text{ ms} = 719\) istek/s; \(R = C/X = 64/719 = 89{,}0\) ms (kimlik (5): \(C\,t/B_{max} = 64\cdot22{,}25/16 = 89{,}0\)). 66,8 ms yalnız kuyruk süresidir (\(q = 0{,}75\)); 22,3 ms yalnız hesaptır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. Batch kapalı (\(B_{max} = 1\)), 2 örnek, \(C = 16\). Kuyruk süresinin toplam süreye oranı \(q\) nedir?</p>
+    <button>0,125</button>
+    <button>0,875</button>
+    <button>0,938</button>
+    <button>0,500</button>
+    <p class="aciklama">Doğru: (4): \(q = 1 - nB_{max}/C = 1 - 2/16 = 0{,}875\) (ölçülen 0,875). 0,938 tek örneğin değeridir (\(1 - 1/16\)); 0,125 hizmetteki payıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">3. Doymuş bölgede \(X = 832\) istek/s ve p95/ortalama oranı \(k = 1{,}13\). Bütçe p95 \(\le 50\) ms. Tarama değerleri 1, 2, 4, ..., 64 iken izin verilen en büyük \(C\) kaçtır?</p>
+    <button>16</button>
+    <button>32</button>
+    <button>36</button>
+    <button>64</button>
+    <p class="aciklama">Doğru: \(C \le Xb/k = 832\cdot0{,}05/1{,}13 = 36{,}8\). Taranan değerlerden en büyüğü 32. 36 taranan değer değildir; 64 bütçeyi aşar (\(R \approx 77\) ms).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. 1 örnek, \(C = 8 < B_{max}\), \(t(8) = 15\) ms, \(D = 5\) ms, planlayıcı yükü ihmal. Verim nedir?</p>
+    <button>400 istek/s</button>
+    <button>533 istek/s</button>
+    <button>1600 istek/s</button>
+    <button>200 istek/s</button>
+    <p class="aciklama">Doğru: \(X = C/(D + t(C)) = 8/(5 + 15)\text{ ms} = 400\) istek/s (Bölüm 3). 533 pencereyi unutur (\(8/15\) ms); 1600 yalnız \(D\)'ye böler.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. A yapılandırması 4 koşuda \(950 \pm 80\), B yapılandırması \(850 \pm 40\) istek/s (ortalama ± örnek standart sapması). \(z\) kaçtır ve sonuç nedir?</p>
+    <button>\(z = 0{,}9\): fark yok</button>
+    <button>\(z = 1{,}1\): belirsiz</button>
+    <button>\(z = 2{,}2\): fark güvenilir sayılır</button>
+    <button>\(z = 4{,}5\): kesin</button>
+    <p class="aciklama">Doğru: \(\mathrm{SE}_A = 80/2 = 40\), \(\mathrm{SE}_B = 40/2 = 20\), \(\mathrm{SE}_{\text{fark}} = \sqrt{1600 + 400} = 44{,}7\); \(z = 100/44{,}7 = 2{,}24\). Standart sapmayı \(\sqrt m\)'ye bölmeyi unutursan \(z = 100/89{,}4 = 1{,}1\) çıkar (Bölüm 5). \(m = 4\) ile bile kesinlik yok; yalnız eşik 2 aşıldı.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle hesap.</strong> \(t(B) = 3 + 0{,}4B\) ms, \(B_{max} = 8\), 1 örnek, \(D = 0\), \(C = 24\). \(X\), \(R\) ve \(q\) nedir?
+      <details><summary>Cevap</summary>
+      <p>\(t(8) = 3 + 3{,}2 = 6{,}2\) ms. \(C = 24 \ge B_{max}\): \(X = 8/6{,}2\text{ ms} = 1290{,}3\) istek/s. \(R = C/X = 24/1290{,}3 = 18{,}6\) ms (\(= 3\cdot6{,}2\)). \(q = 1 - 8/24 = 0{,}667\): kuyruk \(12{,}4\) ms, hesap \(6{,}2\) ms. Kod (<code>simule_kapali_n</code>) \(C = 24\) için ortalama \(18{,}59\) ms, \(X = 1290{,}32\) verir.</p></details></li>
+    <li><strong>Bütçeden \(C\).</strong> Aynı model, ortalama gecikme \(\le 31\) ms. 1 örnekte en büyük \(C\) kaçtır? 2 örnekte (iki örnek birbirini yavaşlatmıyor varsayımıyla)?
+      <details><summary>Cevap</summary>
+      <p>\(R = C/X \le 31\) ms. 1 örnek: \(C \le 1290{,}3\cdot0{,}031 = 40{,}0\) → 40 (\(= 5\) batch \(\times\) 6,2 ms \(= 31{,}0\) ms). 2 örnek: \(X = 2\cdot8/6{,}2\text{ ms} = 2580{,}6\); \(C \le 2580{,}6\cdot0{,}031 = 80\) → 80. Kod: \(C = 40\), \(n = 1\): ortalama 30,98 ms; \(C = 80\), \(n = 2\): 30,96 ms. 2 örnek çekişmesiz varsayım; gerçek GPU'da \(t_2 > t_1\) (çıktı 3. bölüm), yani \(C\) daha küçük çıkar.</p></details></li>
+    <li><strong>Marj yorumu.</strong> Bir yapılandırma 4 koşuda p95 olarak 40, 44, 48, 44 ms verdi (öğretmek için seçilmiş sayılar). Bütçe 50 ms. Güvenli mi?
+      <details><summary>Cevap</summary>
+      <p>\(\bar x = 44\), \(s = \sqrt{(16 + 0 + 16 + 0)/3} = 3{,}27\), \(\mathrm{SE} = 3{,}27/2 = 1{,}63\). Ortalamanın üst sınırı \(44 + 2\cdot1{,}63 = 47{,}3 < 50\). Ama tek bir koşunun 50'yi aşma olasılığı: \(z = (50 - 44)/3{,}27 = 1{,}84\) → normal varsayımla yaklaşık \(\%3\). Marj 6 ms \(\approx 1{,}8s\): kabul edilebilir ama ince; en az 10 koşuyla yinele ya da \(C\)'yi bir basamak düşür (ör. \(C = 16\)).</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "Dinamik batch ölçerken GPU kullanımı neden yalan söyler?" Üç şekil: (1) batch kapalı ve açık için \(X(C)\); (2) \(q = 1 - nB_{max}/C\) kuramı ve ölçümü üst üste; (3) aynı kuralın 5 koşusu.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/deeplearning/triton-inference-server/">NVIDIA Triton Inference Server belgesi</a>. Ders 0021'de okunan sayfalar (<code>user-guide/docs/user_guide/batcher.html</code>: <code>max_queue_delay_microseconds</code>; <code>model_configuration.html</code>: <code>max_batch_size</code>, <code>dims</code>, <code>instance_group</code>; <code>metrics.html</code>: sayaç adları). Bu derste yeni sayfa okunmadı. <code>perf_analyzer</code> bayrakları ve CSV sütun adları genel bilgidir, Triton bu makinede çalıştırılmadı ve metinde işaretlidir; <code>--measurement-interval</code> doğrulanmadı.</li>
+    <li>ONNX Runtime belgesi (<a href="https://onnxruntime.ai/docs">onnxruntime.ai/docs</a>): CUDA yürütme sağlayıcısı, <code>IOBinding</code>. Sürüm kurulu paketten okundu: onnxruntime-gpu 1.32.0.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 22, şu adımı anlamadım". Bölüm 2'yi (kuyruk oranı kimliği) kâğıtta, \(C\), \(n\) ve \(B_{max}\) için iki durumu ayrı ayrı bir kez kendin yaz.</p>
+</section>
+
+<nav class="alt">
+  <a href="0021-triton-model-sunumu.html">← Triton Inference Server ile model sunumu</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0023-rtsp-ffmpeg-donanim-kod-cozme.html">RTSP, FFmpeg ve donanım kod çözme →</a>
+</nav>
+
+</main>
+</body>
+</html>
