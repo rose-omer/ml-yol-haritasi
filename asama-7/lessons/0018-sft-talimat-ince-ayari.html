@@ -1,0 +1,1211 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 18 — Denetimli ince ayar (SFT)</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0017-proje-rope-ve-kv-onbellekli-gpt.html">← Proje: RoPE ve KV önbellekli GPT</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0019-lora-turetmesi.html">LoRA: düşük ranklı adaptörün türetmesi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 18 / 33</p>
+  <h1>Denetimli ince ayar (SFT)</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> taban modelin neden talimat izlemediğini açıklarsın; sohbet şablonunu ve özel token'ları kurup şablon uyuşmazlığını ölçersin; yalnız asistan token'larında kayıp hesaplayan maskeyi (<code>-100</code>) türetir ve gradyanının sıfır olduğunu gösterirsin; paketlenmiş dizide belge sınırı maskesini kurarsın; tam ince ayarın belleğini parametre başına 16 bayt ile hesaplarsın; öğrenme oranı, aşırı öğrenme ve unutmayı ölçersin; aynı işi TRL <code>SFTTrainer</code> ile yapıp ilk örneğin token'larını ve maskesini denetlersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0008): Dil modelinin eğitim kaybı hangi toplamın ortalamasıdır? Perplexity nedir?</summary>
+  <p>\(L = -\frac1N\sum_{t}\ln p_\theta(w_t \mid w_{&lt;t})\): doğru token'a verilen olasılığın eksi doğal logaritması, \(N\) token üzerinden ortalama. Perplexity \(= \exp(L)\). Bu derste toplam aynı kalır; yalnız hangi konumların toplama girdiğini seçeriz.</p></details>
+  <details><summary>Soru 2 (Aşama 3, Ders 0012 ve 0013): AdamW parametre başına kaç ek sayı saklar?</summary>
+  <p>İki: birinci moment \(m\) ve ikinci moment \(v\). Her ikisi parametreyle aynı şekildedir. Gradyan \(g\) da parametre kadar yer tutar. Bölüm 5 bu dört sayıyı bayta çevirir.</p></details>
+  <details><summary>Soru 3 (Ders 0005): RoPE'de \(q_m^\top k_n\) skoru konumlara nasıl bağlıdır?</summary>
+  <p>Yalnız farka: \(q_m^\top k_n = q^\top R_{n-m}k\) (RoFormer §3.4). Mutlak konum girmez. Bölüm 4'te bu, paketlenmiş dizide belgeyi kaydırmanın skoru değiştirmediğini gösterir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0008'de eğitilen model bir <strong>taban model</strong> (base model): metni sürdürür. "3 artı 4 kaç?" diye sorarsan soruya cevap vermez; soruyu içeren bir metin nasıl devam ederdiyse öyle devam eder. Kodun 5. bölümü bunu ölçer: SFT öncesi model "What is 3 plus 4?" isteminden sonra <code>,\nAnd I am indeed to be a brave</code> üretir ve hiçbir sınama sorusunda cevabı bitirmez (durma oranı 0,00).</p>
+  <p>Talimat izleme yeni bir yetenek değil, <em>biçim ve davranış</em> sorunudur: model "kullanıcı soruyor, asistan cevaplıyor ve bitiriyor" kalıbını görmemiştir. Denetimli ince ayar (supervised fine-tuning, SFT) bu kalıbı örneklerle öğretir. InstructGPT'nin hattında ilk adım budur: GPT-3, etiketleyicilerin yazdığı gösterimlerle denetimli öğrenmeyle ince ayarlanır (2203.02155 §3.5). Sonraki adımlar (ödül modeli, PPO; Ders 0021) SFT modelinden başlar.</p>
+  <p>Bu derste dört mühendislik sorusunu cevaplıyoruz:</p>
+  <ul>
+    <li><strong>Veri nasıl dizilir?</strong> Roller, sohbet şablonu, özel token'lar. Eğitim ve çıkarımda şablon farklıysa ne olur?</li>
+    <li><strong>Kayıp nerede hesaplanır?</strong> Yalnız asistan token'larında. Maske ve ortalama kuralı.</li>
+    <li><strong>Ne kadar bellek ve ne kadar adım?</strong> Parametre başına 16 bayt; öğrenme oranı, epoch.</li>
+    <li><strong>Ne kaybedilir?</strong> Felaket unutma ve ölçümü; veri kalitesi.</li>
+  </ul>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>SFT'de model yine bir sonraki token'ı tahmin eder. Değişen iki şey var: (1) metin artık bir <em>konuşma şablonudur</em>; (2) hata yalnız asistanın konuştuğu yerde sayılır. Şekil 1 tek bir örneği gösterir. Üst satır modelin girdisi \(x_t\); alt satır hedefi (bir kaydırılmış etiket). Gri kutularda etiket <code>-100</code>'dür: o konumun kaybı ortalamaya girmez, gradyanı sıfırdır.</p>
+<figure>
+<svg viewBox="0 0 720 235" role="img" aria-label="Sohbet şablonu ve kayıp maskesi">
+<text class="kucuk soluk" x="10" y="26">girdi x_t</text>
+<rect class="kutu" x="10" y="34" width="215" height="40" rx="4"/>
+<text class="kucuk" x="117" y="58" text-anchor="middle">&lt;|sistem|&gt; You are a helpful… &lt;|son|&gt;</text>
+<rect class="kutu" x="230" y="34" width="215" height="40" rx="4"/>
+<text class="kucuk" x="337" y="58" text-anchor="middle">&lt;|kullanici|&gt; What is 3 plus 4? &lt;|son|&gt;</text>
+<rect class="kutu" x="450" y="34" width="95" height="40" rx="4"/>
+<text class="kucuk" x="497" y="58" text-anchor="middle">&lt;|asistan|&gt;</text>
+<rect class="zemin3" x="550" y="34" width="55" height="40" rx="4"/>
+<text x="577" y="59" text-anchor="middle">7</text>
+<rect class="zemin3" x="610" y="34" width="95" height="40" rx="4"/>
+<text class="kucuk" x="657" y="58" text-anchor="middle">&lt;|son|&gt;</text>
+<path class="ince" d="M117,78 L117,118 M337,78 L337,118 M497,78 L497,118 M577,78 L577,118 M657,78 L657,118"/>
+<text class="kucuk soluk" x="10" y="108">etiket y_t = x_(t+1)</text>
+<rect class="kutu" x="10" y="124" width="215" height="34" rx="4"/>
+<text x="117" y="146" text-anchor="middle">−100 (kayba girmez)</text>
+<rect class="kutu" x="230" y="124" width="215" height="34" rx="4"/>
+<text x="337" y="146" text-anchor="middle">−100 (kayba girmez)</text>
+<rect class="zemin3" x="450" y="124" width="95" height="34" rx="4"/>
+<text x="497" y="146" text-anchor="middle">7</text>
+<rect class="zemin3" x="550" y="124" width="55" height="34" rx="4"/>
+<text class="kucuk" x="577" y="146" text-anchor="middle">&lt;|son|&gt;</text>
+<rect class="kutu" x="610" y="124" width="95" height="34" rx="4"/>
+<text class="kucuk" x="657" y="146" text-anchor="middle">hedef yok</text>
+<text class="kucuk soluk" x="10" y="186">maske m_t</text>
+<text x="117" y="206" text-anchor="middle">0</text><text x="337" y="206" text-anchor="middle">0</text>
+<text x="497" y="206" text-anchor="middle">1</text><text x="577" y="206" text-anchor="middle">1</text><text x="657" y="206" text-anchor="middle">–</text>
+<text class="kucuk soluk" x="360" y="228" text-anchor="middle">ilk iki grup: istem (sistem + kullanıcı); yeşil: modelin üretmesi gereken cevap ve durma işareti</text>
+</svg>
+<figcaption>Şekil 1. Tek örneğin şablonu ve kayıp maskesi. Etiket, girdinin bir sola kaydırılmışıdır: <code>&lt;|asistan|&gt;</code> konumunun hedefi cevabın ilk token'ı "7"; "7" konumunun hedefi <code>&lt;|son|&gt;</code>. Sonuncu konumun hedefi yoktur. Kodun 1. bölümü bu tabloyu gerçek kimliklerle yazar (28 token, kayıba giren 2).</figcaption>
+</figure>
+  <p>İkinci sezgi <strong>paketleme</strong> (packing). Örnekler kısa (ortalama 30 token). Her birini ayrı satıra koyup sağa dolgu eklersen hesabın bir kısmı boşa gider. Birkaç örneği art arda yapıştırıp tek uzun diziye koymak dolguyu yok eder. Ama dikkat artık belge sınırını aşar: ikinci örnek birinci örneğe bakabilir. Çözüm dikkat maskesini blok köşegen yapmaktır (Şekil 2).</p>
+<figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="Düz nedensel maske ile blok nedensel maske">
+<text x="150" y="22" text-anchor="middle">düz nedensel (bulaşma var)</text>
+<text x="540" y="22" text-anchor="middle">blok nedensel (belge sınırı)</text>
+<path class="ince" d="M30,52 L30,232 M30,52 L210,52"/>
+<path class="ince" d="M420,52 L420,232 M420,52 L600,52"/>
+<rect class="zemin3" x="30" y="52" width="30" height="30"/><rect class="zemin3" x="30" y="82" width="30" height="30"/><rect class="zemin3" x="60" y="82" width="30" height="30"/>
+<rect class="zemin3" x="30" y="112" width="30" height="30"/><rect class="zemin3" x="60" y="112" width="30" height="30"/><rect class="zemin3" x="90" y="112" width="30" height="30"/>
+<rect class="zemin3" x="30" y="142" width="30" height="30"/><rect class="zemin3" x="60" y="142" width="30" height="30"/><rect class="zemin3" x="90" y="142" width="30" height="30"/><rect class="zemin3" x="120" y="142" width="30" height="30"/>
+<rect class="zemin3" x="30" y="172" width="30" height="30"/><rect class="zemin3" x="60" y="172" width="30" height="30"/><rect class="zemin3" x="90" y="172" width="30" height="30"/><rect class="zemin3" x="120" y="172" width="30" height="30"/><rect class="zemin3" x="150" y="172" width="30" height="30"/>
+<rect class="zemin3" x="30" y="202" width="30" height="30"/><rect class="zemin3" x="60" y="202" width="30" height="30"/><rect class="zemin3" x="90" y="202" width="30" height="30"/><rect class="zemin3" x="120" y="202" width="30" height="30"/><rect class="zemin3" x="150" y="202" width="30" height="30"/><rect class="zemin3" x="180" y="202" width="30" height="30"/>
+<rect class="zemin3" x="420" y="52" width="30" height="30"/><rect class="zemin3" x="420" y="82" width="30" height="30"/><rect class="zemin3" x="450" y="82" width="30" height="30"/>
+<rect class="zemin3" x="420" y="112" width="30" height="30"/><rect class="zemin3" x="450" y="112" width="30" height="30"/><rect class="zemin3" x="480" y="112" width="30" height="30"/>
+<rect class="zemin2" x="420" y="142" width="30" height="30"/><rect class="zemin2" x="450" y="142" width="30" height="30"/><rect class="zemin2" x="480" y="142" width="30" height="30"/><rect class="zemin3" x="510" y="142" width="30" height="30"/>
+<rect class="zemin2" x="420" y="172" width="30" height="30"/><rect class="zemin2" x="450" y="172" width="30" height="30"/><rect class="zemin2" x="480" y="172" width="30" height="30"/><rect class="zemin3" x="510" y="172" width="30" height="30"/><rect class="zemin3" x="540" y="172" width="30" height="30"/>
+<rect class="zemin2" x="420" y="202" width="30" height="30"/><rect class="zemin2" x="450" y="202" width="30" height="30"/><rect class="zemin2" x="480" y="202" width="30" height="30"/><rect class="zemin3" x="510" y="202" width="30" height="30"/><rect class="zemin3" x="540" y="202" width="30" height="30"/><rect class="zemin3" x="570" y="202" width="30" height="30"/>
+<text class="kucuk soluk" x="14" y="72">1</text><text class="kucuk soluk" x="14" y="102">2</text><text class="kucuk soluk" x="14" y="132">3</text><text class="kucuk soluk" x="14" y="162">4</text><text class="kucuk soluk" x="14" y="192">5</text><text class="kucuk soluk" x="14" y="222">6</text>
+<text class="kucuk soluk" x="404" y="72">1</text><text class="kucuk soluk" x="404" y="102">2</text><text class="kucuk soluk" x="404" y="132">3</text><text class="kucuk soluk" x="404" y="162">4</text><text class="kucuk soluk" x="404" y="192">5</text><text class="kucuk soluk" x="404" y="222">6</text>
+<text class="kucuk" x="270" y="150">belge 1: 1-3</text><text class="kucuk" x="270" y="168">belge 2: 4-6</text>
+<text class="kucuk" x="270" y="196" fill="currentColor">turuncu: 1-3 sütunları,</text><text class="kucuk" x="270" y="212">4-6 satırlarında kapalı</text>
+</svg>
+<figcaption>Şekil 2. İki belgenin (3 + 3 token) paketlenmesi. Satır = sorgu konumu, sütun = bakılan konum, yeşil = izinli. Solda ikinci belgenin satırları birinci belgeye de bakar. Sağda turuncu kutular \(-\infty\) ile kapatılır; her belge yalnız kendi önekini görür. Kodun 4. bölümü gerçek modelde ölçer: düz nedensel pakette belge 2'nin logitleri tek başına çalıştırmadan 7,8 kadar sapar; blok maskeli pakette fark \(10^{-5}\) altındadır.</figcaption>
+</figure>
+  <p>Üçüncü sezgi <strong>bellek</strong>. Tam ince ayarda her parametre için dört şey saklanır: ağırlık, gradyan, AdamW'nin \(m\) ve \(v\)'si. Hepsi fp32 ise 4 + 4 + 4 + 4 = 16 bayt. Şekil 3 iki yaygın düzeni karşılaştırır; ikisi de 16'dır.</p>
+<figure>
+<svg viewBox="0 0 720 170" role="img" aria-label="Parametre başına bellek: fp32 ve karışık duyarlık">
+<text class="kucuk soluk" x="10" y="22">fp32 ağırlık, fp32 AdamW (bu dersin kodu)</text>
+<rect class="zemin1" x="10" y="30" width="80" height="34"/><text class="kucuk" x="50" y="52" text-anchor="middle">ağırlık 4</text>
+<rect class="zemin2" x="90" y="30" width="80" height="34"/><text class="kucuk" x="130" y="52" text-anchor="middle">gradyan 4</text>
+<rect class="zemin3" x="170" y="30" width="80" height="34"/><text class="kucuk" x="210" y="52" text-anchor="middle">m 4</text>
+<rect class="kutu" x="250" y="30" width="80" height="34"/><text class="kucuk" x="290" y="52" text-anchor="middle">v 4</text>
+<text x="350" y="52">= 16 bayt / parametre</text>
+<text class="kucuk soluk" x="10" y="100">karışık duyarlık (bf16 ağırlık ve gradyan, fp32 ana ağırlık)</text>
+<rect class="zemin1" x="10" y="108" width="40" height="34"/><text class="kucuk" x="30" y="130" text-anchor="middle">w 2</text>
+<rect class="zemin2" x="50" y="108" width="40" height="34"/><text class="kucuk" x="70" y="130" text-anchor="middle">g 2</text>
+<rect class="kutu" x="90" y="108" width="80" height="34"/><text class="kucuk" x="130" y="130" text-anchor="middle">ana 4</text>
+<rect class="zemin3" x="170" y="108" width="80" height="34"/><text class="kucuk" x="210" y="130" text-anchor="middle">m 4</text>
+<rect class="kutu" x="250" y="108" width="80" height="34"/><text class="kucuk" x="290" y="130" text-anchor="middle">v 4</text>
+<text x="350" y="130">= 16 bayt / parametre</text>
+</svg>
+<figcaption>Şekil 3. Parametre başına bellek (etkinleştirmeler hariç). Kutu genişliği baytla orantılıdır (20 piksel = 1 bayt). İki düzende toplam aynıdır.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Kayıp \(L\); özel kayıp türleri alt indisle. Sözlük boyu \(V\), dizi uzunluğu \(T\), parametreler \(\theta\), öğrenme oranı \(\eta\). Bir örnek \(s = (s_1,\dots,s_T)\) token dizisidir. İlk \(a\) token istemdir (sistem, kullanıcı, asistan başlığı); \(s_{a+1},\dots,s_T\) cevaptır ve durma işaretini içerir. Konum \(t\)'nin logit vektörü \(z_t \in \mathbb{R}^V\), olasılığı \(p_t = \mathrm{softmax}(z_t)\) (Ders 0008).</p>
+
+  <h3>Bölüm 1: SFT amacı</h3>
+  <p><strong>Taban model neden cevap vermez?</strong> Ders 0008 modeli \(p_\theta(w_{1:T}) = \prod_t p_\theta(w_t \mid w_{&lt;t})\) ayrışımını en çoklar (zincir kuralı). İstem \(x\) verilince sürdürme dağılımı \(p_\theta(\cdot \mid x)\) eğitim metninin dağılımına benzer. Eğitim metninde "soru, ardından cevap ve durma" kalıbı güvenilir biçimde yoksa model onu üretmez. Bu bir eksik veri sorunudur; yeni bir hedef gerekmez.</p>
+  <p><strong>Hedef.</strong> Gösterim kümesi \(\mathcal{D} = \{(x^{(i)}, y^{(i)})\}_{i=1}^{n}\). İstenen davranış koşullu dağılımdır \(p_\theta(y \mid x)\). Zincir kuralıyla</p>
+  \[ \ln p_\theta(y \mid x) = \sum_{t=a+1}^{T}\ln p_\theta(s_t \mid s_{&lt;t}), \qquad s = \text{şablon}(x, y). \]
+  <p>SFT kaybı, bu koşullu log-olabilirliğin eksisinin <em>token başına</em> ortalamasıdır:</p>
+  \[ L_{\mathrm{SFT}}(\theta) = -\frac{1}{N_y}\sum_{i=1}^{n}\ \sum_{t=a_i+1}^{T_i}\ln p_\theta\bigl(s^{(i)}_t \mid s^{(i)}_{&lt;t}\bigr), \qquad N_y = \sum_{i}(T_i - a_i). \tag{1} \]
+  <p>InstructGPT bu adımı "etiketleyici gösterimleri üzerinde denetimli öğrenme" diye tanımlar (2203.02155 §3.5). SFT veri kümesi yaklaşık 13 bin istemdir (§3.2; Tablo 6'da eğitim bölmesi: etiketleyici 11 295 + müşteri 1 430 = 12 725). Eşitlik (1), Ders 0008'in çapraz entropisidir; fark yalnız toplamın başlangıcı \(a_i+1\)'dir.</p>
+
+  <h3>Bölüm 2: Kayıp maskeleme</h3>
+  <p><strong>Neden yalnız cevap?</strong> Maskesiz kayıp bütün diziyi toplar. Zincir kuralıyla</p>
+  \[ \ln p_\theta(s) = \underbrace{\sum_{t \le a}\ln p_\theta(s_t \mid s_{&lt;t})}_{\ln p_\theta(\text{istem})} + \underbrace{\sum_{t &gt; a}\ln p_\theta(s_t \mid s_{&lt;t})}_{\ln p_\theta(y \mid x)}. \]
+  <p>İlk terim modele kullanıcı sorularını ve sistem satırını <em>üretmeyi</em> öğretir. Çıkarımda bu konumlar modele verilir, üretilmez. Terim kapasiteyi ve gradyanı harcar. Kod 5. bölüm ölçer: aynı 500 adımda maskeli kayıp ile eğitilen modelin sınama cevap kaybı 0,487, maskesizinki 0,657 (tekrar doğruluğu 0,88 ve 0,70).</p>
+  <p><strong>Maske.</strong> Her konuma \(m_t \in \{0,1\}\) ver: istemde 0, cevapta 1. Konum kaybı \(\ell_t = -\ln p_t[s_t]\) (indeks: doğru token). Maskeli kayıp</p>
+  \[ L = \frac{1}{\sum_t m_t}\sum_t m_t\,\ell_t . \tag{2} \]
+  <p>PyTorch'ta \(m_t = 0\) konumunun etiketine <code>-100</code> yazılır; <code>F.cross_entropy</code> varsayılan <code>ignore_index=-100</code> ile o konumu toplamdan ve paydadan çıkarır. Ders 0008'in <code>GPT.forward(idx, hedef)</code> fonksiyonu <code>hedef</code>'i doğrudan bu çağrıya verdiği için maskeyi değiştirmeden kabul eder.</p>
+  <p><strong>Gradyan.</strong> Softmax ve çapraz entropi için (Aşama 3) \(\partial \ell_t / \partial z_t = p_t - e_{s_t}\); \(e_{s_t}\) doğru token'ın one-hot vektörü. (2)'nin türevi:</p>
+  <ol class="adim">
+    <li>\(\dfrac{\partial L}{\partial z_t} = \dfrac{m_t}{\sum_u m_u}\,\bigl(p_t - e_{s_t}\bigr)\).</li>
+    <li>\(m_t = 0\) ise sağ taraf tam sıfırdır. Maskeli konumdan geriye hiçbir sinyal akmaz. Kodun 2. bölümü bunu sayıyla gösterir: on konumlu iki dizide gradyan büyüklükleri maskeli altı konumda tam \(0{,}0\).</li>
+    <li>Paydadaki \(\sum m\) maskelendikçe küçülür. Cevap konumlarının her biri \(1/T\) yerine \(1/\sum m\) ağırlık alır: gradyan normu büyür. Kod 5. bölüm: ilk 20 adımda ortalama gradyan normu maskeli 13,4, maskesiz 7,0. Ortalama norm 1,0'dan büyük olduğundan norm kırpma (1,0) ikisinde de etkindir; maskeli modelde norm iki kat büyüktür, kırpma daha güçlü çalışır.</li>
+  </ol>
+  <p><strong>Ortalamanın kuralı.</strong> İki dizilik bir batch'te A'nın 3, B'nin 1 cevap token'ı olsun. (2) <em>token ortalamasıdır</em>: toplam kayıp bölü 4. "Dizi başına ortalamanın ortalaması" ise A'ya ve B'ye eşit ağırlık verir; B'nin tek token'ı A'nın üç token'ından üç kat ağır gelir. Elle örnekte iki sonuç farklıdır (Bölüm 'Elle örnek'). Gradyan birikiminde aynı hata çıkar: \(K\) mikro-batch'in geçerli token sayıları \(n_k\), ortalama kayıpları \(\bar\ell_k\) ise doğru toplam kayıp</p>
+  \[ L = \frac{\sum_k n_k \bar\ell_k}{\sum_k n_k} \quad \neq \quad \frac1K\sum_k \bar\ell_k \ \ (\text{genelde}). \]
+  <p>Eşitlik yalnız bütün \(n_k\) aynıysa tutar. Birikimde her mikro-batch kaybını toplam geçerli token sayısına bölmek gerekir.</p>
+  <div class="kutu uyari"><span class="etiket">Uyarı: hepsi -100</span>Batch'te hiç geçerli token yoksa (2)'nin paydası 0'dır ve kayıp <code>nan</code> olur (Kod 2. bölüm: <code>nan (0/0)</code>). Çok uzun istemleri kırpınca cevabın tamamı kesilip atılabilir; veri hattında denetle.</div>
+
+  <h3>Bölüm 3: Sohbet şablonu ve özel token'lar</h3>
+  <p>Şablon \(\sigma(x, y)\) bir dizge üretir. Bu derste: <code>&lt;|sistem|&gt; S &lt;|son|&gt; &lt;|kullanici|&gt; Q &lt;|son|&gt; &lt;|asistan|&gt; A &lt;|son|&gt;</code>. Üretim istemi \(\sigma(x)\) ise <code>&lt;|asistan|&gt;</code> ile biter.</p>
+  <ol class="adim">
+    <li><strong>Eğitim dağılımı.</strong> Model \(p_\theta(\cdot \mid \sigma(x))\) koşullu dağılımını öğrenir. Çıkarımda istem \(\sigma'(x) \ne \sigma(x)\) ise girdi eğitim dağılımının dışına çıkar. Model "asistan konuşuyor" bağlamını göremez ve taban davranışına kayar. Buna şablon uyuşmazlığı denir.</li>
+    <li><strong>Ölçüm.</strong> Qwen2.5-0.5B-Instruct için aynı 40 istemde modelin kendi açgözlü cevabının kaybı, farklı şablonlarla: doğru şablonda 0,348; sistem satırı yokken 0,352 (cevapların 12/40'ı birebir aynı kalır); asistan başlığı yokken 2,036; Llama-2 biçiminde 1,413; düz "Question/Answer" metninde 1,304. Doğru şablon en düşük kayıptır (Kod B2).</li>
+    <li><strong>Özel token'lar.</strong> Rol ve durma işaretleri tek bir kimlik olmalıdır. Metinden <code>&lt;|son|&gt;</code> yazılırsa tokenizer onu 5-6 normal token'a bölebilir; kullanıcı metninde geçen aynı dizge rol sınırı gibi davranabilir (Ders 0002, özel token enjeksiyonu). Kodda <code>tok.ozel_ekle</code> dört özel token ekler (kimlikler 1025-1028).</li>
+    <li><strong>Gömme tablosunu büyütme.</strong> Ders 0008 modelinin \(V = 1024\) satırı var. Yeni kimlikler için tabloya satır eklenir. Çıkış başı gömmeyle bağlı olduğundan (<code>bagla=True</code>) çıkış matrisi de aynı anda büyür. Yeni satır \(e_{\text{yeni}} = \bar e + \epsilon\), \(\bar e\) eski satırların ortalaması, \(\epsilon \sim \mathcal{N}(0, 0{,}02^2 I)\). Ortalama başlangıç, yeni token'ların logitini \(h^\top \bar e\) civarında tutar: ne baskındır ne de imkânsız. Yeni satır sayısı 5'tir (kimlik 1024-1028; 1024, Ders 0002 sözlüğünün <code>&lt;|endoftext|&gt;</code>'ıdır). Gürültü, beş özdeş satırın simetrisini kırar; yoksa üç rol token'ı ve <code>&lt;|son|&gt;</code> ilk adımlarda ayırt edilemez.</li>
+    <li><strong>Durma işareti kaybı.</strong> <code>&lt;|son|&gt;</code> hedefi kayba girer (etiket maskesinde cevaptan sonra gelir). Bu yüzden eğitilen model cevabı bitirir: durma oranı 0,00'dan 1,00'a çıkar. Maskelenseydi model asla durmazdı.</li>
+  </ol>
+
+  <h3>Bölüm 4: Dizi paketleme ve belge sınırı maskesi</h3>
+  <p><strong>Verim.</strong> Dolgulu batch'te (\(B = 16\), rastgele sıra) gerçek token oranı \(\sum_i T_i / (B \max_i T_i)\); Kod 4. bölüm 0,890 ölçer. Paketleme, token'ları \(T_{\text{blok}} = 128\) uzunluklu bloklara dizer (46 252 token, 362 blok); son blok dışında dolgu yoktur: oran 0,998. Kazanç bu veride yaklaşık %12: belge uzunlukları dar (26-38 token). Uzunluk dağılımı genişledikçe kazanç büyür.</p>
+  <p><strong>Maske.</strong> Dikkat skoru \(\alpha_{ij} = \mathrm{softmax}_j\bigl(q_i^\top k_j/\sqrt{d_h} + M_{ij}\bigr)\) (Ders 0003-0004). \(b(i)\) konum \(i\)'nin belge numarası olsun. Blok-nedensel maske</p>
+  \[ M_{ij} = \begin{cases} 0 &amp; j \le i \ \text{ve}\ b(j) = b(i) \\ -\infty &amp; \text{aksi halde.} \end{cases} \tag{3} \]
+  <ol class="adim">
+    <li><strong>Kapalı konumun ağırlığı sıfırdır.</strong> \(M_{ij} = -\infty\) ise \(e^{-\infty} = 0\); \(\alpha_{ij} = 0\) tam eşitlik.</li>
+    <li><strong>Bir katmanın çıktısı.</strong> \(o_i = \sum_j \alpha_{ij}v_j\). Belge 2'deki \(i\) için toplam yalnız belge 2'deki \(j\)'lerden gelir. \(q_i, k_j, v_j\) ise önceki katmanın çıktısının doğrusal izdüşümüdür.</li>
+    <li><strong>Tümevarım.</strong> Katman 0'ın girdisi (gömme) konumsal olarak bağımsızdır. Katman \(l\) çıktısının belge 2 konumları yalnız katman \(l-1\) çıktısının belge 2 konumlarına bağlıysa, katman \(l+1\) için de öyledir (adım 2). Artık bağlantı, RMSNorm ve FFN konum başına çalışır; belgeler arası bilgi taşımaz. Sonuç: belge 2'nin logitleri belge 1'den bağımsızdır. Kod: belge 1'i değiştirince blok maskeli pakette belge 2 logit farkı tam 0.</li>
+    <li><strong>Konum.</strong> RoPE göreli konumdur (Ders 0005, RoFormer §3.4): \(q_m^\top k_n\) yalnız \(n - m\)'e bağlı. Belge 2'nin bir kayma kadar ötelenmesi skoru değiştirmez. Mutlak konum gömmesi olan modellerde konum her belgenin başında sıfırlanmalıdır. Kodda blok maskeli paket, belge 2'yi tek başına çalıştırmayla \(10^{-5}\) altında uyuşur (fark yalnız kayan nokta yuvarlamasıdır).</li>
+    <li><strong>Etiket sınırı.</strong> Belge 1'in son token'ının (<code>&lt;|son|&gt;</code>) hedefi bir sonraki belgenin ilk token'ıdır. Bu hedef anlamsızdır: etiket <code>-100</code> yapılır.</li>
+  </ol>
+
+  <h3>Bölüm 5: Tam ince ayarın bellek hesabı</h3>
+  <p>AdamW (Aşama 3, Ders 0012-0013) her \(\theta_j\) için gradyan \(g_j\), birinci moment \(m_j\), ikinci moment \(v_j\) kullanır. Dört dizi parametre kadar uzundur. \(P\) parametre sayısı, \(b_w, b_g, b_m, b_v\) baytlar ise</p>
+  \[ M_{\text{tam}} = P\,(b_w + b_g + b_m + b_v) . \tag{4} \]
+  <ol class="adim">
+    <li><strong>fp32 düzeni.</strong> \(b = 4+4+4+4 = 16\). Kod 3. bölüm 11 016 960 parametrelik GPT'de ağırlık 44 067 840 B, gradyan 44 067 840 B, \(m\) ve \(v\) birlikte 88 135 680 B ölçer; toplam 176 271 360 B = \(16{,}00 \cdot P\).</li>
+    <li><strong>Karışık duyarlık.</strong> bf16 ağırlık (2) + bf16 gradyan (2) + fp32 ana ağırlık (4) + \(m\) (4) + \(v\) (4) = 16. Yani çoğu pratik düzenin ortak değeri "yaklaşık 16 bayt" olur (müfredattaki ifade).</li>
+    <li><strong>Çarpım.</strong> 0,5 milyar parametre: \(4{,}94\cdot10^8 \cdot 16 = 7{,}9\cdot10^9\) B \(= 7{,}36\) GiB. 7 milyar: 104,3 GiB. 70 milyar: 1043 GiB.</li>
+    <li><strong>Eksik olan.</strong> (4) etkinleştirmeleri (batch, dizi uzunluğu, katman sayısına bağlı) ve geçici tamponları içermez. Gerçek tepe bellek daha yüksektir.</li>
+  </ol>
+  <p>Bu makinede GPU'nun yaklaşık 6 GiB'ı kullanılabilir. Qwen2.5-0.5B'nin tam ince ayarı yalnız ağırlık, gradyan ve AdamW durumlarıyla 7,36 GiB tutar; sığmaz. Bölüm B bu yüzden LoRA adaptörleri üzerinden TRL ile eğitir; kuram Ders 0019'dadır.</p>
+
+  <h3>Bölüm 6: Öğrenme oranı, epoch ve aşırı öğrenme</h3>
+  <ol class="adim">
+    <li><strong>Adım büyüklüğü.</strong> AdamW güncellemesi \(\Delta\theta_j = -\eta\,\hat m_j/(\sqrt{\hat v_j}+\varepsilon)\), oranın büyüklüğü genelde 1 civarındadır. Yani \(n\) adımdan sonra \(\|\theta - \theta_0\|\) için kaba üst sınır \(\eta\,n\sqrt{P}\) ile büyür; gerçekte işaretler değişir ve sınırın çok altında kalır. Ölçüm (Kod 5. bölüm, 500 adım): \(\eta = 3\cdot10^{-5}, 10^{-4}, 3\cdot10^{-4}, 10^{-3}, 3\cdot10^{-3}\) için \(\|\theta-\theta_0\| = 3{,}7;\ 8{,}8;\ 18{,}6;\ 48{,}3;\ 112{,}0\). \(\eta\) 100 kat artınca mesafe 30 kat artar.</li>
+    <li><strong>Çok küçük, çok büyük.</strong> Aynı ölçümde tekrar doğruluğu \(\eta = 3\cdot10^{-5}\)'te 0,05; \(10^{-4}\)'te 0,72; \(3\cdot10^{-4}\)'te 0,88; \(10^{-3}\)'te 0,90; \(3\cdot10^{-3}\)'te 0,05 (eğitim dağılır). Ders 0008'in ön eğitim öğrenme oranı \(10^{-3}\)'tü. Bu veride \(10^{-4}\) ile \(10^{-3}\) arası iyi öğrenir; ama unutma aynı aralıkta hızla artar (Bölüm 7). Kosinüsle \(0{,}1\eta\)'ya inilir.</li>
+    <li><strong>Epoch.</strong> Veri azsa model ezberler. 60 örnekte, 40 epoch (Kod 5. bölüm): eğitim cevap kaybı 4,55'ten 0,006'ya iner; sınama cevap kaybı 5,29'dan başlar, 4. epochta 3,48'e iner, sonra 4,93'e çıkar. Aşırı öğrenme belirtisi: eğitim kaybı sıfıra giderken sınama kaybının yükselmesi ve eğitim cevaplarının çıktıda aynen tekrarlanması.</li>
+    <li><strong>Seçim ölçütü.</strong> InstructGPT yazarları SFT modellerinin doğrulama kaybında 1 epoch sonra aşırı öğrendiğini, ama 16 epoch eğitmenin ödül modeli puanını ve insan tercihini artırdığını bildirir (2203.02155 §3.5). Ders: durma kararını yalnız doğrulama kaybına bağlama; asıl görevi ölçen bir metrik (burada tam eşleşme doğruluğu) izle.</li>
+  </ol>
+
+  <h3>Bölüm 7: Felaket unutma ve ölçümü</h3>
+  <p><strong>Tanım.</strong> \(L_0\) ön eğitim dağılımındaki kayıp, \(\theta_0\) ince ayar öncesi ağırlıklar. Unutma</p>
+  \[ \Delta_{\text{unut}} = L_0(\theta) - L_0(\theta_0) . \]
+  <p>Ölçmek için ön eğitim dağılımından bir bölme ayrı tutulur. Burada TinyShakespeare doğrulama bölümü (Ders 0008'in aynı \(3{,}2828\) değeri).</p>
+  <p><strong>İkinci dereceden türetme.</strong></p>
+  <ol class="adim">
+    <li>\(\theta = \theta_0 + \delta\) yaz. \(L_0\)'ı \(\theta_0\) çevresinde Taylor serisine aç: \(L_0(\theta_0 + \delta) = L_0(\theta_0) + g_0^\top\delta + \tfrac12\delta^\top H_0\delta + O(\|\delta\|^3)\). \(g_0 = \nabla L_0(\theta_0)\), \(H_0\) Hessian (Aşama 3).</li>
+    <li>Ön eğitim sonunda \(\theta_0\) kayıp yüzeyinin dibine yakındır: \(g_0 \approx 0\). Kalan terim \(\Delta_{\text{unut}} \approx \tfrac12\delta^\top H_0\delta\).</li>
+    <li>Rayleigh bölümüyle (Aşama 1, Ders 0002): \(\delta^\top H_0\delta \le \lambda_{\max}(H_0)\|\delta\|^2\). Yani \(\Delta_{\text{unut}} \lesssim \tfrac12\lambda_{\max}\|\delta\|^2\).</li>
+    <li><strong>Sonuç.</strong> Unutma, ağırlık değişiminin <em>karesiyle</em> büyür. Büyük \(\eta\), çok adım, uzun eğitim \(\|\delta\|\)'yı büyütür. Ölçüm (öğrenme oranı taraması): \(\|\delta\| = 3{,}68;\ 8{,}77;\ 18{,}57\) için \(\Delta_{\text{unut}} = 0{,}131;\ 0{,}557;\ 2{,}542\); oran \(\Delta_{\text{unut}}/\|\delta\|^2\) 0,0096; 0,0073; 0,0074. Üçü aynı mertebededir. Daha büyük \(\|\delta\|\)'da ikinci derece yaklaşımı bozulur (oran 0,0024'e düşer).</li>
+  </ol>
+  <p>Azaltma yolları: küçük \(\eta\) ve az adım; ön eğitim verisini ince ayar verisine karıştırmak (InstructGPT'nin ön eğitim gradyanı karıştırması, 2203.02155 §3.5 PPO-ptx); \(\delta\)'yı düşük ranklı alt uzaya sınırlamak (LoRA, Ders 0019). InstructGPT, RLHF aşamasında bazı açık NLP veri kümelerinde gördüğü gerilemeye "alignment tax" der (§1); burada ölçtüğümüz SFT unutması benzer bir bedeldir.</p>
+
+  <h3>Bölüm 8: Veri kalitesi, miktarı ve sentetik veri</h3>
+  <ol class="adim">
+    <li><strong>Kalite.</strong> Etiket hatası doğrudan hedefe girer. 1 535 örneğin %27'sinin cevabı bozulunca tekrar doğruluğu 0,88'den 0,42'ye düşer (Kod 5. bölüm). Maskeleme hatayı süzmez; bozuk cevap yine "doğru hedef"tir.</li>
+    <li><strong>Miktar.</strong> LIMA gözlemi (indirilmeyen kaynak; yalnız adla anılır): güçlü bir ön eğitimli modelde bin kadar özenle seçilmiş örnek, biçimi öğretmeye yeter; bilgi zaten modeldedir. Bu varsayım bizim modelde sağlanmaz: Ders 0008 modeli yalnız Shakespeare görmüştür. Ölçüm: 150 temiz örnekle tekrar doğruluğu 0,03; 1 535 temiz örnekle 0,88. Miktar, taban modelin ne bildiğine göre değer kazanır.</li>
+    <li><strong>Sentetik veri, damıtma.</strong> Öğretmen \(p_T(y \mid x)\) örnekler üretir. Sıra düzeyinde ileri KL: \(\mathrm{KL}(p_T \Vert p_\theta) = \mathbb{E}_{y\sim p_T}[\ln p_T(y\mid x) - \ln p_\theta(y\mid x)]\) (Aşama 1, Ders 0006). Birinci terim \(\theta\)'dan bağımsız olduğundan KL'yi küçültmek \(\mathbb{E}_{y\sim p_T}\ln p_\theta(y\mid x)\)'i büyütmektir. Örnekleme ile \(y^{(j)} \sim p_T\) için \(-\frac1n\sum_j \ln p_\theta(y^{(j)}\mid x)\): bu (1)'in aynısıdır. Yani öğretmen çıktıları üzerinde SFT, ileri KL'nin Monte Carlo tahminidir.</li>
+    <li><strong>Sınır.</strong> Öğrenci öğretmenin hatalarını da kopyalar (adım 1). Sentetik veri doğrulama (kural, test, süzgeç) ister. Bu derste "öğretmen" bir programdır (tam doğru cevap üretir); gerçek bir büyük model öğretmense bu süzgeci siz kurarsınız.</li>
+  </ol>
+
+  <h3>Bölüm 9: TRL <code>SFTTrainer</code> ve hata ayıklama</h3>
+  <ul>
+    <li><strong>Veri biçimi.</strong> <code>prompt</code> ve <code>completion</code> alanlarında sohbet mesajları (<code>role</code>, <code>content</code>). Eğitici modelin şablonunu uygular ve tamamlama dışını maskeler (<code>completion_only_loss</code>, bu verilerde varsayılan olarak açıktır).</li>
+    <li><strong>Neden denetlenir?</strong> Maske sessizce yanlış kurulabilir (hata 1-3). İlk batch'ten <code>labels != -100</code> olan token'ları çöz; cevap ve <code>&lt;|im_end|&gt;</code> dışında bir şey çıkmamalıdır.</li>
+    <li><strong>Ölçüm (Kod B).</strong> LoRA ile (eğitilebilir 8 798 208 / 502 830 976 parametre = %1,75) 300 örnek, 2 epoch, 76 adım (epoch başına 38), 38 s; tepe GPU belleği 2,78 GiB. İlk batch'te kayıba giren token'lar <code>ANSWER: 156&lt;|im_end|&gt;</code> ve ardındaki satır sonu: şablonun <code>&lt;|im_end|&gt;</code> sonrası satır sonu da hedeftir. Biçim uyumu 0/100'den 100/100'e, sayısal doğruluk 80/100'den 95/100'e çıkar (öncesinde cevap uzun açıklamadır ve 40 token'da kesilebildiği için sayı ayıklama eksik sayabilir). Genel metin (Shakespeare) kaybı 3,7279'dan 4,0472'ye çıkar: +0,3193, unutmanın küçük bir örneği.</li>
+    <li><strong>Hata ayıklama kuralı.</strong> İlk örneğin token'larını ve maskesini yazdır; şablonla çıkarım istemini yan yana koy; kaybın ilk adımda \(\ln V\) civarında mı olduğuna bak (Ders 0008).</li>
+  </ul>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>İki dizilik bir batch kuralım. Sözlük 3 token (\(V=3\)), her dizi 5 konum. Logitler (satır = konum):</p>
+  \[ Z^A = \begin{pmatrix}2&amp;1&amp;0\\-1&amp;-1&amp;-2\\-2&amp;-2&amp;-2\\2&amp;1&amp;2\\0&amp;1&amp;2\end{pmatrix},\quad Z^B = \begin{pmatrix}1&amp;1&amp;0\\0&amp;2&amp;-1\\2&amp;1&amp;-2\\-1&amp;2&amp;0\\-2&amp;1&amp;1\end{pmatrix}. \]
+  <p>Tam etiketler: \(y^A = (0,2,1,0,2)\), \(y^B = (1,0,2,2,1)\). Asistan konumları: A'da son üç konum, B'de yalnız son konum. Maskeli etiketler: \(y^A = (-100,-100,1,0,2)\), \(y^B = (-100,-100,-100,-100,1)\).</p>
+
+  <h3>Adım 1: konum başına kayıp</h3>
+  <p>\(\ell_t = \ln\sum_c e^{z_{t,c}} - z_{t,y_t}\) (logsumexp eksi hedef logiti). A için \(\ln\sum e^{z}\) değerleri: \(2{,}4076;\ -0{,}1380;\ -0{,}9014;\ 2{,}8620;\ 2{,}4076\).</p>
+  <ul>
+    <li>A, konum 1: hedef 0, \(z = 2\): \(2{,}4076 - 2 = 0{,}4076\).</li>
+    <li>A, konum 2: hedef 2, \(z = -2\): \(-0{,}1380 + 2 = 1{,}8620\).</li>
+    <li>A, konum 3: hedef 1, \(z = -2\): \(-0{,}9014 + 2 = 1{,}0986\).</li>
+    <li>A, konum 4: hedef 0, \(z = 2\): \(2{,}8620 - 2 = 0{,}8620\).</li>
+    <li>A, konum 5: hedef 2, \(z = 2\): \(2{,}4076 - 2 = 0{,}4076\).</li>
+    <li>B için logsumexp: \(1{,}8620;\ 2{,}1698;\ 2{,}3266;\ 2{,}1698;\ 1{,}7177\). Kayıplar: \(0{,}8620;\ 2{,}1698;\ 4{,}3266;\ 2{,}1698;\ 0{,}7177\).</li>
+  </ul>
+
+  <h3>Adım 2: maskesiz ortalama</h3>
+  <p>Toplam: A \(= 4{,}6378\), B \(= 10{,}2459\). On konumun ortalaması \(14{,}8837/10 = 1{,}4884\). Bu değer istem konumlarının büyük kayıplarını (B'nin 4,3266'sı) içerir; cevabın kalitesiyle ilgisizdir.</p>
+
+  <h3>Adım 3: maskeli token ortalaması (2)</h3>
+  <p>Geçerli konumlar: A'da 3, B'de 1; toplam 4. Toplam kayıp \(1{,}0986 + 0{,}8620 + 0{,}4076 + 0{,}7177 = 3{,}0859\). Token ortalaması \(L = 3{,}0859/4 = 0{,}7715\). <code>F.cross_entropy(..., ignore_index=-100)</code> aynı sayıyı verir (fark 0).</p>
+
+  <h3>Adım 4: dizi ortalamasıyla karşılaştırma</h3>
+  <p>A'nın ortalaması \((1{,}0986 + 0{,}8620 + 0{,}4076)/3 = 0{,}7894\); B'nin \(0{,}7177\). İkisinin ortalaması \(0{,}7536\). Token ortalamasından \(0{,}0179\) farklı: B'nin tek token'ı üç kat ağırlık aldı.</p>
+
+  <h3>Adım 5: gradyan</h3>
+  <p>Maskeli konumlarda \(\partial L/\partial z_t = 0\). Geçerli konumlarda \(\frac14 (p_t - e_{y_t})\). A'nın 3. konumu için \(p = \mathrm{softmax}(-2,-2,-2) = (\tfrac13,\tfrac13,\tfrac13)\), hedef 1: \(\frac14(\tfrac13, \tfrac13-1, \tfrac13) = (0{,}0833; -0{,}1667; 0{,}0833)\); mutlak değerler toplamı \(0{,}3333\). Kod aynı sayıyı yazar: konum 3 için \(0{,}3333\). Sıfır olan altı konum, on konumun maskeli olanlarıdır.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0018_sft.py</code>. Çalıştırma: <code>python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe asama-7/kod/0018_sft.py</code> (GPU kapısı ve kilidiyle). Bölüm A için argüman <code>A</code>, bölüm B için <code>B</code>. Ortam: Python 3.12.10, torch 2.15.0+cu132, transformers 5.23.0, trl 1.19.0, peft 0.22.0; GPU RTX 5070 Ti. Tohum sabittir (<code>manual_seed(0)</code>, <code>random.Random(0)</code>, <code>Generator.manual_seed</code>). A bölümü 187 s sürdü (çıktının sonunda yazılı); B bölümünde TRL eğitimi 38 s, tepe GPU belleği 2,78 GiB (6 GiB altında). GPU kilidini bekleme bu süreye girmez. Ders 0017'nin GPT'si ile Ders 0008'inki aynı arayüzü paylaşır; kod <code>0008_gpt.py</code>'den <code>GPT</code>, <code>yukle</code>, <code>optimizer_kur</code>, <code>lr_cizelge</code>, <code>dogrulama_kaybi</code>'ni içe aktarır (yeniden yazılmaz). Çıktı dosyası <code>asama-7/kod/cikti/0018_cikti.txt</code>; şekil <code>0018_olcumler.png</code>.</p>
+  <p><strong>Yardımcı fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>sablon(soru, cevap)</code>: Bölüm 3'ün şablon dizgesi. <code>cevap=None</code> üretim istemi verir.</li>
+    <li><code>kodla(tok, soru, cevap)</code>: kimlik listesi ve etiket listesi. Etiket, <code>&lt;|asistan|&gt;</code>'a kadar (kendisi dahil) <code>-100</code>; sonra token'ın kendi kimliği.</li>
+    <li><code>sft_modeli(tok)</code>: Ders 0008 GPT'sini yükler, gömme tablosunu 1029 satıra büyütür (ortalama + 0,02 gürültü).</li>
+    <li><code>toplu(...)</code>: sağa dolgulu batch. <code>x = ids[:-1]</code>, <code>y = etiket[1:]</code>; dolgu <code>-100</code>.</li>
+    <li><code>sft_egit(...)</code>: AdamW (<code>wd=0</code>), 10 adım warmup, kosinüs \(0{,}1\eta\)'ya, norm kırpma 1,0, bf16 autocast.</li>
+    <li><code>degerlendir(...)</code>: sınama tam eşleşme (açgözlü üretim, <code>&lt;|son|&gt;</code>'da durur), cevap kaybı, Shakespeare doğrulama kaybı.</li>
+    <li><code>blok_maskesi(maske)</code>: Ders 0007'nin <code>is_causal=True</code> dikkat çağrısını geçici olarak verilen bool maskeyle değiştirir.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Şablon, özel token'lar, ilk örneğin token, kimlik ve etiket tablosu (hata ayıklama); şablonun parça parça ve bütün halde kodlanmasının aynı olduğu denetimi.</li>
+    <li>Elle örnek: iki dizi, \(V=3\); maskeli ve maskesiz ortalama, dizi ortalaması, <code>F.cross_entropy</code> karşılaştırması, maskeli konumların gradyanı, hepsi <code>-100</code> olunca <code>nan</code>.</li>
+    <li>Bellek: ağırlık, gradyan, AdamW durumunun baytları; \(16{,}00\) bayt/parametre denetimi; 0,5B, 1,5B, 7B, 70B için çarpım.</li>
+    <li>Paketleme: dolgu oranı ve paket oranı; blok maskeli ve düz nedensel pakette belge 2 logitlerinin tek başına çalıştırmayla karşılaştırması; belge 1 değişince etkisi.</li>
+    <li>SFT deneyleri: taban, maskeli, maskesiz; öğrenme oranı taraması (öğrenme ve unutma, \(\|\theta-\theta_0\|\)); 60 örnekte 40 epoch; veri kalitesi ve miktarı.</li>
+    <li>B1-B2: Qwen2.5-0.5B-Instruct şablonu ve şablon uyuşmazlığı ölçümü.</li>
+    <li>B3-B5: TRL <code>SFTTrainer</code> ile LoRA'lı SFT; ilk batch'in <code>labels</code> denetimi; SFT öncesi ve sonrası biçim uyumu, doğruluk ve unutma.</li>
+  </ol>
+<pre><code>"""Ders 0018 — Denetimli ince ayar (SFT).
+
+Bölüm A (sıfırdan): Ders 0008'in GPT'si (Ders 0017 projesindeki modelle aynı arayüz) küçük bir
+soru-cevap şablonuyla, kayıp maskeli olarak ince ayarlanır. Bölüm B: Qwen2.5-0.5B-Instruct'ı
+TRL SFTTrainer ile ince ayarlar ve şablonu denetler.
+
+Çalıştırma (GPU kapısıyla):
+  python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe asama-7/kod/0018_sft.py &gt; asama-7/kod/cikti/0018_cikti.txt
+Tek bölüm için argüman: A ya da B. Tohum sabit; tek çalıştırma &lt; 10 dk.
+"""
+import math
+import platform
+import random
+import re
+import sys
+import time
+from contextlib import contextmanager
+from importlib import import_module
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+KOD = Path(__file__).resolve().parent
+CIKTI = KOD / "cikti"
+GECICI = KOD / "tmp0018"
+sys.path.insert(0, str(KOD))
+g = import_module("0008_gpt")                      # Ders 0008: GPT, yukle, optimizer_kur, lr_cizelge
+AYGIT = g.AYGIT
+baslik = g.baslik
+SISTEM = "You are a helpful assistant."
+OZEL = ["&lt;|sistem|&gt;", "&lt;|kullanici|&gt;", "&lt;|asistan|&gt;", "&lt;|son|&gt;"]
+
+
+def kontrol(ad, kosul):
+    print(f"{ad}: {'GEÇTİ' if kosul else 'KALDI'}")
+    assert kosul, ad
+
+
+# ================================================================ A1. Şablon, token'lar, maske
+def sablon(soru, cevap=None, sistem=SISTEM):
+    """Sohbet şablonu (dizge). cevap=None ise üretim istemi: '&lt;|asistan|&gt;' ile biter."""
+    s = f"&lt;|sistem|&gt;{sistem}&lt;|son|&gt;&lt;|kullanici|&gt;{soru}&lt;|son|&gt;&lt;|asistan|&gt;"
+    return s if cevap is None else s + f"{cevap}&lt;|son|&gt;"
+
+
+def tokenizer_kur():
+    tok = g.tokenizer_yukle()
+    for ad in OZEL:
+        tok.ozel_ekle(ad)
+    return tok
+
+
+def kodla(tok, soru, cevap):
+    """(ids, etiket). Etiket: asistan başlığına kadar -100; cevap ve &lt;|son|&gt; kendi kimliği."""
+    ids = tok.encode(sablon(soru, cevap))
+    a = ids.index(tok.ozel["&lt;|asistan|&gt;"])
+    return ids, [-100] * (a + 1) + ids[a + 1:]
+
+
+def veri_kur(tok):
+    """Toplama (a + b, 0..9) ve sözcük tekrarı. Eğitim ve sınama havuzları ayrık."""
+    metin = g.VERI.read_text(encoding="utf-8")[: int(0.9 * len(g.VERI.read_text(encoding="utf-8")))]
+    sayac = {}
+    for w in re.findall(r"[a-z]{4,8}", metin.lower()):
+        sayac[w] = sayac.get(w, 0) + 1
+    kelimeler = [w for w, c in sorted(sayac.items(), key=lambda x: (-x[1], x[0])) if c &gt;= 8][:1500]
+    r = random.Random(0)
+    r.shuffle(kelimeler)
+    k_test, k_egit = kelimeler[:40], kelimeler[40:]
+    ciftler = [(a, b) for a in range(10) for b in range(10)]
+    r.shuffle(ciftler)
+    c_test, c_egit = ciftler[:25], ciftler[25:]
+
+    def topla(a, b):
+        return (f"What is {a} plus {b}?", str(a + b), "topla")
+
+    def tekrar(w):
+        return (f"Repeat:\n{w}", w, "tekrar")
+
+    egit = [topla(a, b) for a, b in c_egit] + [tekrar(w) for w in k_egit]
+    test = [topla(a, b) for a, b in c_test] + [tekrar(w) for w in k_test]
+    return egit, test
+
+
+def ornekleri_kodla(tok, liste):
+    return [dict(ids=i, lab=l, tur=t, soru=s, cevap=c) for (s, c, t) in liste for i, l in [kodla(tok, s, c)]]
+
+
+# ================================================================ A2. Model ve eğitim
+def sft_modeli(tok):
+    """Ders 0008'in önceden eğitilmiş GPT'si; yeni özel token'lar için gömme tablosu büyütülür.
+    Yeni satırlar = mevcut satırların ortalaması + N(0, 0.02^2) gürültü (özdeş satırları ayırmak için)."""
+    taban = g.yukle()
+    V = max(tok.ozel.values()) + 1
+    sd = taban.state_dict()
+    gen = torch.Generator().manual_seed(0)
+    eski = sd["emb.weight"]
+    yeni = eski.mean(0, keepdim=True).repeat(V - eski.shape[0], 1) + 0.02 * torch.randn(V - eski.shape[0], eski.shape[1], generator=gen)
+    w = torch.cat([eski, yeni])
+    sd["emb.weight"], sd["bas.weight"] = w, w
+    m = g.GPT(V=V, d=g.CFG["d"], h=g.CFG["h"], M=g.CFG["M"], ilk=None)
+    m.load_state_dict(sd)
+    return m.to(AYGIT)
+
+
+def toplu(ornekler, idx, maske=True, pad=0):
+    """Sağa dolgulu batch: x = ids[:-1], y = etiket[1:] (maskesizde y = ids[1:]); dolgu y'de -100."""
+    secili = [ornekler[i] for i in idx]
+    L = max(len(o["ids"]) for o in secili) - 1
+    x = torch.full((len(secili), L), pad, dtype=torch.long)
+    y = torch.full((len(secili), L), -100, dtype=torch.long)
+    for i, o in enumerate(secili):
+        n = len(o["ids"]) - 1
+        x[i, :n] = torch.tensor(o["ids"][:-1])
+        y[i, :n] = torch.tensor((o["lab"] if maske else o["ids"])[1:])
+    return x.to(AYGIT), y.to(AYGIT)
+
+
+@torch.no_grad()
+def cevap_kaybi(model, ornekler, B=64):
+    """Yalnız cevap token'larında (maskeli) token ağırlıklı ortalama kayıp; sınama ölçüsü."""
+    model.eval()
+    toplam, sayi = 0.0, 0
+    for b in range(0, len(ornekler), B):
+        x, y = toplu(ornekler, range(b, min(b + B, len(ornekler))))
+        logit = model(x)
+        toplam += F.cross_entropy(logit.float().view(-1, logit.size(-1)), y.view(-1), ignore_index=-100, reduction="sum").item()
+        sayi += (y != -100).sum().item()
+    model.train()
+    return toplam / sayi
+
+
+def sft_egit(model, egit, adim, B=16, lr=3e-4, maske=True, tohum=0, epoch_kaydi=None, test=None):
+    """AdamW (Ders 0008'in iki gruplu kurulumu, wd=0), 10 adım warmup + kosinüs, norm kırpma 1,0, bf16 autocast."""
+    opt, _ = g.optimizer_kur(model, lr, 0.0)
+    gen = torch.Generator().manual_seed(tohum)
+    sira, kayit = [], []
+    model.train()
+    for a in range(adim):
+        if len(sira) &lt; B:
+            sira += torch.randperm(len(egit), generator=gen).tolist()
+        idx, sira = sira[:B], sira[B:]
+        for grup in opt.param_groups:
+            grup["lr"] = g.lr_cizelge(a, lr, 0.1 * lr, 10, adim)
+        x, y = toplu(egit, idx, maske)
+        with torch.autocast(AYGIT, dtype=torch.bfloat16):
+            _, kayip = model(x, y)
+        opt.zero_grad(set_to_none=True)
+        kayip.backward()
+        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item()
+        opt.step()
+        kayit.append((kayip.item(), gn))
+        if epoch_kaydi is not None and (a + 1) % math.ceil(len(egit) / B) == 0:
+            epoch_kaydi.append((cevap_kaybi(model, egit), cevap_kaybi(model, test)))
+    return kayit
+
+
+@torch.no_grad()
+def uret_ac(model, tok, soru, max_yeni=14):
+    """Açgözlü üretim; &lt;|son|&gt; görülünce durur. (üretilen metin, durdu mu)"""
+    son = tok.ozel["&lt;|son|&gt;"]
+    idx = torch.tensor([tok.encode(sablon(soru))], device=AYGIT)
+    cikti = []
+    for _ in range(max_yeni):
+        s = model(idx)[0, -1].float().argmax().item()
+        if s == son:
+            return tok.decode(cikti), True
+        cikti.append(s)
+        idx = torch.cat([idx, torch.tensor([[s]], device=AYGIT)], 1)
+    return tok.decode(cikti), False
+
+
+def degerlendir(model, tok, test, dogr):
+    model.eval()
+    dogru = {"topla": [0, 0], "tekrar": [0, 0]}
+    durdu = 0
+    for o in test:
+        metin, bitti = uret_ac(model, tok, o["soru"])
+        dogru[o["tur"]][0] += int(metin == o["cevap"])
+        dogru[o["tur"]][1] += 1
+        durdu += int(bitti)
+    model.train()
+    return dict(topla=dogru["topla"][0] / dogru["topla"][1], tekrar=dogru["tekrar"][0] / dogru["tekrar"][1],
+                durdu=durdu / len(test), cevap_kaybi=cevap_kaybi(model, test),
+                shak=g.dogrulama_kaybi(model, dogr, g.T_BAGLAM))
+
+
+def ozet(ad, r):
+    print(f"{ad:&lt;34s} toplama {r['topla']:.2f} | tekrar {r['tekrar']:.2f} | durdu {r['durdu']:.2f} | "
+          f"sınama cevap kaybı {r['cevap_kaybi']:.3f} | Shakespeare doğrulama kaybı {r['shak']:.4f}")
+
+
+# ================================================================ A bölümleri
+def a_sablon(tok, egit):
+    baslik("1. Şablon, özel token'lar ve ilk örneğin maskesi (hata ayıklama)")
+    print("özel token'lar ve kimlikleri:", {k: v for k, v in tok.ozel.items()})
+    soru, cevap, _ = ("What is 3 plus 4?", "7", "topla")
+    dizge = sablon(soru, cevap)
+    print("şablon dizgisi:", repr(dizge))
+    ids, lab = kodla(tok, soru, cevap)
+    parcali = []
+    for p in (["&lt;|sistem|&gt;", SISTEM, "&lt;|son|&gt;", "&lt;|kullanici|&gt;", soru, "&lt;|son|&gt;", "&lt;|asistan|&gt;", cevap, "&lt;|son|&gt;"]):
+        parcali += tok.encode(p)
+    kontrol("bütün dizgeyi kodlamak = parça parça kodlamak", ids == parcali)
+    print(f"{'konum':&gt;5} {'id':&gt;5}  {'token':&lt;14} {'etiket (sonraki token)':&lt;22}")
+    for i in range(len(ids)):
+        sonraki = lab[i + 1] if i + 1 &lt; len(ids) else "-"
+        parca = tok.decode([ids[i]]).replace("\n", "\\n")
+        print(f"{i:5d} {ids[i]:5d}  {parca:&lt;14} {str(sonraki):&lt;22}")
+    n_cevap = sum(1 for v in lab if v != -100)
+    print(f"{len(ids)} token; kayıba giren {n_cevap} (cevap + &lt;|son|&gt;); maske oranı {1 - n_cevap / len(ids):.2f}")
+    uz = [len(o["ids"]) for o in egit]
+    kay = [sum(1 for v in o["lab"] if v != -100) for o in egit]
+    print(f"eğitim kümesi: {len(egit)} örnek; ortalama uzunluk {np.mean(uz):.1f} token (en çok {max(uz)}); "
+          f"kayıba giren {np.mean(kay):.2f} token/örnek = %{100 * sum(kay) / sum(uz):.1f}")
+    # şablon uyuşmazlığı: soru-cevap biçimi bozulursa model asistan başlığını görmez
+    yanlis = tok.encode(f"&lt;|kullanici|&gt;{soru}&lt;|son|&gt;")           # &lt;|asistan|&gt; başlığı yok
+    print("uyuşmazlık: &lt;|asistan|&gt; eksik istemde son token:", repr(tok.decode(yanlis[-1:])), "(üretim bu başlıksız başlar)")
+
+
+def a_elle_maske():
+    baslik("2. Elle örnek: -100 etiketi ve ortalama")
+    rng = np.random.default_rng(0)
+    L = [rng.integers(-2, 3, (5, 3)).astype(float) for _ in range(2)]
+    lab_tam = [np.array([0, 2, 1, 0, 2]), np.array([1, 0, 2, 2, 1])]
+    lab_mas = [np.array([-100, -100, 1, 0, 2]), np.array([-100, -100, -100, -100, 1])]
+
+    def pozisyon_kaybi(logit, e):
+        lse = np.log(np.exp(logit).sum(1))
+        return lse - logit[np.arange(len(e)), np.where(e &lt; 0, 0, e)]
+
+    k = [pozisyon_kaybi(L[i], lab_tam[i]) for i in range(2)]
+    for i in range(2):
+        print(f"dizi {'AB'[i]}: konum başına kayıp = {np.round(k[i], 4).tolist()}  maske = {lab_mas[i].tolist()}")
+    gecerli = [lab_mas[i] != -100 for i in range(2)]
+    ust = sum(k[i][gecerli[i]].sum() for i in range(2))
+    n = sum(gecerli[i].sum() for i in range(2))
+    print(f"maskesiz ortalama (10 konum)        = {sum(k[0]) / 1 / 10 + sum(k[1]) / 10:.6f}")
+    print(f"maskeli toplam = {ust:.6f}; geçerli token {n} (A: {gecerli[0].sum()}, B: {gecerli[1].sum()})")
+    token_ort = ust / n
+    dizi_ort = np.mean([k[i][gecerli[i]].mean() for i in range(2)])
+    print(f"token ortalaması = {ust:.6f} / {n} = {token_ort:.6f}")
+    print(f"dizi ortalamasının ortalaması = ({k[0][gecerli[0]].mean():.6f} + {k[1][gecerli[1]].mean():.6f}) / 2 = {dizi_ort:.6f}")
+    lg = torch.tensor(np.concatenate(L), dtype=torch.float64)
+    et = torch.tensor(np.concatenate(lab_mas))
+    f = F.cross_entropy(lg, et, ignore_index=-100).item()
+    print(f"F.cross_entropy(ignore_index=-100) = {f:.6f}; fark {abs(f - token_ort):.1e}")
+    kontrol("maskeli token ortalaması = F.cross_entropy", abs(f - token_ort) &lt; 1e-9)
+    # gradyan: maskeli konumların logit gradyanı sıfır
+    lg.requires_grad_(True)
+    F.cross_entropy(lg, et, ignore_index=-100).backward()
+    gs = lg.grad.abs().sum(1)
+    print("konum başına |gradyan| toplamı:", np.round(gs.numpy(), 4).tolist())
+    kontrol("maskeli konumların gradyanı tam sıfır", bool((gs[et == -100] == 0).all()))
+    t = F.cross_entropy(torch.zeros(2, 3), torch.tensor([-100, -100]), ignore_index=-100).item()
+    print(f"tüm etiketler -100 ise ortalama = {t} (0/0)")
+
+
+def a_bellek(model, tok):
+    baslik("3. Tam ince ayarın bellek hesabı: parametre başına bayt")
+    m = g.GPT(V=model.cfg["V"], d=384, h=6, M=6, ilk=None).to(AYGIT)
+    n = g.numel(m)
+    torch.cuda.synchronize()
+    a0 = torch.cuda.memory_allocated()
+    opt, _ = g.optimizer_kur(m, 1e-4, 0.0)
+    x = torch.randint(0, 1000, (4, 32), device=AYGIT)
+    with torch.autocast(AYGIT, dtype=torch.bfloat16):
+        _, kayip = m(x, x)
+    kayip.backward()
+    opt.step()
+    torch.cuda.synchronize()
+    agirlik = sum(p.numel() * p.element_size() for p in m.parameters())
+    grad = sum(p.grad.numel() * p.grad.element_size() for p in m.parameters())
+    durum = sum(t.numel() * t.element_size() for s in opt.state.values() for k, t in s.items() if k in ("exp_avg", "exp_avg_sq"))
+    print(f"parametre {n:,}; ağırlık {agirlik:,} B ({agirlik / n:.2f} B/param); gradyan {grad:,} B ({grad / n:.2f}); "
+          f"AdamW m ve v {durum:,} B ({durum / n:.2f})")
+    print(f"toplam {agirlik + grad + durum:,} B = {(agirlik + grad + durum) / n:.2f} B/param")
+    kontrol("ağırlık + gradyan + m + v = 16 B/param (fp32 ağırlık, fp32 AdamW)", (agirlik + grad + durum) == 16 * n)
+    print("ayrıca: bfloat16 ağırlık 2 + bfloat16 gradyan 2 + fp32 ana ağırlık 4 + m 4 + v 4 = 16 B/param (karışık duyarlık)")
+    print(f"{'model':&lt;22}{'parametre':&gt;14}{'16 B/param':&gt;14}{'+ etkinleştirmeler':&gt;20}")
+    tablo = [("bu ders GPT", n), ("Qwen2.5-0.5B", 494_032_768), ("Qwen2.5-1.5B", 1_543_714_304),
+             ("7B sınıfı", 7_000_000_000), ("70B sınıfı", 70_000_000_000)]
+    for ad, p in tablo:
+        print(f"{ad:&lt;22}{p:&gt;14,}{p * 16 / 2**30:&gt;11.2f} GiB{'(bu sayıya girmez)':&gt;22}")
+    kontrol("Qwen2.5-0.5B tam ince ayarı 6 GiB sınırını aşar (7,4 GiB &gt; 6)", 494_032_768 * 16 / 2**30 &gt; 6)
+    del m, opt
+    torch.cuda.empty_cache()
+    return tablo
+
+
+@contextmanager
+def blok_maskesi(maske):
+    """Dikkate (T, T) bool maske verir: True = bakabilir. Ders 0007'nin is_causal=True çağrısını geçici değiştirir."""
+    asil = F.scaled_dot_product_attention
+
+    def yeni(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, **kw):
+        return asil(q, k, v, attn_mask=maske, dropout_p=dropout_p, **kw)
+
+    F.scaled_dot_product_attention = yeni
+    try:
+        yield
+    finally:
+        F.scaled_dot_product_attention = asil
+
+
+def a_paketleme(model, tok, egit):
+    baslik("4. Dizi paketleme ve belge sınırı maskesi")
+    T = 128
+    uz = [len(o["ids"]) for o in egit]
+    # dolgulu batch (B=16, rastgele sıra) ve paketleme: gerçek token oranı
+    gen = torch.Generator().manual_seed(0)
+    p = torch.randperm(len(egit), generator=gen).tolist()
+    dolgulu_gercek = dolgulu_toplam = 0
+    for b in range(0, len(p) - 15, 16):
+        l = [uz[i] for i in p[b:b + 16]]
+        dolgulu_gercek += sum(l)
+        dolgulu_toplam += 16 * max(l)
+    paket_blok = math.ceil(sum(uz) / T)
+    print(f"dolgulu batch (B=16): gerçek token oranı {dolgulu_gercek / dolgulu_toplam:.3f}")
+    print(f"paketleme (T={T}): {sum(uz)} token -&gt; {paket_blok} blok; gerçek token oranı {sum(uz) / (paket_blok * T):.3f}")
+    model.eval()
+    d1 = egit[0]["ids"]
+    d2 = egit[1]["ids"]
+    d1b = egit[2]["ids"]
+    n1, n2 = len(d1), len(d2)
+    belge = torch.tensor([0] * n1 + [1] * n2)
+    ust = torch.tril(torch.ones(n1 + n2, n1 + n2, dtype=torch.bool))
+    blok = ust &amp; (belge[:, None] == belge[None, :])
+    print(f"belge uzunlukları {n1} ve {n2}; blok-nedensel maskede izinli göz sayısı {int(blok.sum())} / {int(ust.sum())} (düz nedensel)")
+    print("belge 2'nin ilk satırı, belge 1 sütunları (düz nedensel / blok):",
+          ust[n1, :n1].int().tolist()[:6], "... /", blok[n1, :n1].int().tolist()[:6], "...")
+    with torch.no_grad():
+        tek = model(torch.tensor([d2], device=AYGIT)).float()[0]
+        paket = torch.tensor([d1 + d2], device=AYGIT)
+        duz = model(paket).float()[0, n1:]
+        with blok_maskesi(blok.to(AYGIT)):
+            blokla = model(paket).float()[0, n1:]
+        paket_b = torch.tensor([d1b[:n1] + d2] if len(d1b) &gt;= n1 else [d1b + [0] * (n1 - len(d1b)) + d2], device=AYGIT)
+        duz_b = model(paket_b).float()[0, n1:]
+        with blok_maskesi(blok.to(AYGIT)):
+            blokla_b = model(paket_b).float()[0, n1:]
+    print(f"belge 2 logitleri, tek başına ile düz nedensel paket farkı : {(tek - duz).abs().max().item():.3e}")
+    print(f"belge 2 logitleri, tek başına ile blok maskeli paket farkı : {(tek - blokla).abs().max().item():.3e}")
+    print(f"belge 1 değişince belge 2 logiti, düz nedensel: {(duz - duz_b).abs().max().item():.3e}; blok maskeli: {(blokla - blokla_b).abs().max().item():.3e}")
+    kontrol("blok maskeli paket = ayrı ayrı çalıştırma (fark &lt; 1e-4)", (tek - blokla).abs().max().item() &lt; 1e-4)
+    kontrol("düz nedensel pakette belge 1 belge 2'yi etkiler (fark &gt; 1e-3)", (tek - duz).abs().max().item() &gt; 1e-3)
+    model.train()
+    return dolgulu_gercek / dolgulu_toplam, sum(uz) / (paket_blok * T)
+
+
+def a_deneyler(tok, egit, test, dogr):
+    baslik("5. SFT deneyleri (11 milyon parametreli GPT, 500 adım, B=16)")
+    sonuc = {}
+    t0 = time.time()
+    m0 = sft_modeli(tok)
+    r0 = degerlendir(m0, tok, test, dogr)
+    ozet("SFT öncesi (gömme büyütülmüş taban)", r0)
+    for soru in ("What is 3 plus 4?", "Repeat:\nlove"):
+        metin, bitti = uret_ac(m0, tok, soru, 14)
+        print(f"  taban, istem {soru!r}: {metin!r} (durdu: {bitti})")
+    print(f"  not: Ders 0008 taban modelinin Shakespeare doğrulama kaybı 3.2828 (1024'lük gömme); {m0.cfg['V']} satıra büyütünce {r0['shak']:.4f}")
+    sonuc["taban"] = r0
+    adim = 500
+    for ad, maske in (("SFT, maskeli kayıp (lr 3e-4)", True), ("SFT, maskesiz kayıp (lr 3e-4)", False)):
+        torch.manual_seed(0)
+        m = sft_modeli(tok)
+        kayit = sft_egit(m, egit, adim, maske=maske)
+        r = degerlendir(m, tok, test, dogr)
+        r["kayit"] = kayit
+        ozet(ad, r)
+        sonuc[ad] = r
+        gn = np.mean([k[1] for k in kayit[:20]])
+        print(f"  ilk 20 adımda ortalama gradyan normu (kırpma öncesi) {gn:.3f}; son adım kaybı {kayit[-1][0]:.3f}")
+        if maske:
+            gor = [o for o in egit if o["tur"] == "topla"][:25] + [o for o in egit if o["tur"] == "tekrar"][:40]
+            rg = degerlendir(m, tok, gor, dogr)
+            print(f"  eğitimde görülen 25 toplama + 40 tekrar: toplama {rg['topla']:.2f} | tekrar {rg['tekrar']:.2f} (ezber denetimi)")
+            print("  örnek çıktılar:", [uret_ac(m, tok, s)[0] for s in ("What is 3 plus 4?", "What is 9 plus 9?", "Repeat:\nlove", "Repeat:\n" + test[-1]["cevap"])])
+            ana = m
+        else:
+            print(f"  maskesiz: ilk adım kaybı {kayit[0][0]:.3f}, son adım {kayit[-1][0]:.3f}; maskeli ilk adım {sonuc['SFT, maskeli kayıp (lr 3e-4)']['kayit'][0][0]:.3f}")
+    kontrol("maskeli SFT toplama+tekrar doğruluğu maskesizden yüksek ya da eşit", (sonuc["SFT, maskeli kayıp (lr 3e-4)"]["topla"] + sonuc["SFT, maskeli kayıp (lr 3e-4)"]["tekrar"])
+            &gt;= (sonuc["SFT, maskesiz kayıp (lr 3e-4)"]["topla"] + sonuc["SFT, maskesiz kayıp (lr 3e-4)"]["tekrar"]))
+
+    print("\n--- öğrenme oranı taraması (maskeli, 500 adım): öğrenme ve unutma ---")
+    lrler = [3e-5, 1e-4, 3e-4, 1e-3, 3e-3]
+    tarama = []
+    for lr in lrler:
+        torch.manual_seed(0)
+        m = sft_modeli(tok)
+        sft_egit(m, egit, adim, lr=lr)
+        r = degerlendir(m, tok, test, dogr)
+        r["dtheta"] = math.sqrt(sum(((p.detach() - q.detach()) ** 2).sum().item() for p, q in zip(m.parameters(), m0.parameters())))
+        ozet(f"lr {lr:.0e}", r)
+        print(f"{'':&lt;34s} ||theta - theta_0|| = {r['dtheta']:.3f}; Shakespeare kaybı artışı {r['shak'] - r0['shak']:+.4f}; "
+              f"artış / ||.||^2 = {(r['shak'] - r0['shak']) / r['dtheta'] ** 2:.5f}")
+        tarama.append((lr, r))
+    print("  Shakespeare kaybındaki artış (unutma), taban", f"{r0['shak']:.4f}:",
+          [f"{lr:.0e}: {r['shak'] - r0['shak']:+.3f}" for lr, r in tarama])
+
+    print("\n--- aşırı öğrenme: 60 örnek, 40 epoch (lr 3e-4) ---")
+    alt = [o for o in egit if o["tur"] == "topla"][:20] + [o for o in egit if o["tur"] == "tekrar"][:40]
+    torch.manual_seed(0)
+    m = sft_modeli(tok)
+    ep = []
+    sft_egit(m, alt, 40 * math.ceil(len(alt) / 12), B=12, epoch_kaydi=ep, test=test)
+    for e in (0, 1, 2, 4, 9, 19, 39):
+        print(f"  epoch {e + 1:2d}: eğitim cevap kaybı {ep[e][0]:.3f} | sınama cevap kaybı {ep[e][1]:.3f}")
+    en_iyi = int(np.argmin([e[1] for e in ep]))
+    print(f"  sınama kaybı en düşük epoch {en_iyi + 1} ({ep[en_iyi][1]:.3f}); son epoch {ep[-1][1]:.3f}")
+    r_alt = degerlendir(m, tok, test, dogr)
+    ozet("60 örnek, 40 epoch sonu", r_alt)
+
+    print("\n--- veri kalitesi ve miktarı (500 adım, lr 3e-4) ---")
+    r = random.Random(1)
+    bozuk = []
+    for o in egit:
+        o = dict(o)
+        if r.random() &lt; 0.3:
+            yanlis = str((int(o["cevap"]) + r.randint(1, 5)) % 19) if o["tur"] == "topla" else r.choice(egit)["cevap"]
+            o["cevap"] = yanlis
+            o["ids"], o["lab"] = kodla(tok, o["soru"], yanlis)
+        bozuk.append(o)
+    yar = random.Random(2).sample(egit, 150)
+    n_boz = sum(1 for a, b in zip(egit, bozuk) if a["cevap"] != b["cevap"])
+    kalite = {}
+    for ad, veri in ((f"temiz, {len(yar)} örnek", yar), (f"temiz, {len(egit)} örnek", egit), (f"%{100 * n_boz / len(egit):.0f} yanlış cevap, {len(egit)} örnek", bozuk)):
+        torch.manual_seed(0)
+        m = sft_modeli(tok)
+        sft_egit(m, veri, adim)
+        rr = degerlendir(m, tok, test, dogr)
+        ozet(ad, rr)
+        kalite[ad] = rr
+    print(f"A bölümü süresi: {time.time() - t0:.0f} s")
+    return sonuc, tarama, ep, kalite
+
+
+def a_ciz(sonuc, tarama, ep, kalite, tablo, paket):
+    fig, ax = plt.subplots(1, 4, figsize=(17, 3.6))
+    e = np.arange(1, len(ep) + 1)
+    ax[0].plot(e, [x[0] for x in ep], label="eğitim (60 örnek)")
+    ax[0].plot(e, [x[1] for x in ep], label="sınama")
+    ax[0].set_xlabel("epoch"); ax[0].set_ylabel("cevap kaybı"); ax[0].set_title("Aşırı öğrenme"); ax[0].legend()
+    for lr, r in tarama:
+        ax[1].scatter(r["shak"], r["topla"] * 0.5 + r["tekrar"] * 0.5)
+        ax[1].annotate(f"{lr:.0e}", (r["shak"], r["topla"] * 0.5 + r["tekrar"] * 0.5), textcoords="offset points", xytext=(4, 4))
+    ax[1].set_xlabel("Shakespeare doğrulama kaybı (unutma)"); ax[1].set_ylabel("sınama doğruluğu"); ax[1].set_title("Öğrenme oranı")
+    ad = list(kalite)
+    ax[2].bar(range(3), [(kalite[a]["topla"] + kalite[a]["tekrar"]) / 2 for a in ad])
+    ax[2].set_xticks(range(3)); ax[2].set_xticklabels([a.replace(", ", "\n") for a in ad], fontsize=8);ax[2].set_title("Veri kalitesi ve miktarı")
+    ax[2].set_ylabel("sınama doğruluğu")
+    bay = [4, 4, 8]
+    adlar = ["ağırlık", "gradyan", "AdamW m, v"]
+    tbl = tablo[1:]
+    alt = np.zeros(len(tbl))
+    for b, a in zip(bay, adlar):
+        h = np.array([p * b / 2**30 for _, p in tbl])
+        ax[3].bar(range(len(tbl)), h, bottom=alt, label=a)
+        alt += h
+    ax[3].set_yscale("log"); ax[3].set_xticks(range(len(tbl))); ax[3].set_xticklabels([a.replace(" ", "\n") for a, _ in tbl], fontsize=8)
+    ax[3].axhline(6, color="k", ls="--", lw=1); ax[3].text(0, 7, "6 GiB sınırı", fontsize=8)
+    ax[3].set_ylabel("GiB (etkinleştirmeler hariç)"); ax[3].set_title("Tam ince ayar: 16 B/param"); ax[3].legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0018_olcumler.png", dpi=120)
+    plt.close(fig)
+    print("şekil: 0018_olcumler.png")
+
+
+# ================================================================ B: Qwen + TRL
+def b_bolumu():
+    from datasets import Dataset
+    from peft import LoraConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from trl import SFTConfig, SFTTrainer
+    import peft, transformers, trl
+
+    baslik("B1. Qwen2.5-0.5B-Instruct: sohbet şablonu")
+    print(f"transformers {transformers.__version__}, trl {trl.__version__}, peft {peft.__version__}")
+    ad = "Qwen/Qwen2.5-0.5B-Instruct"
+    tok = AutoTokenizer.from_pretrained(ad)
+    tok.padding_side = "left"
+    model = AutoModelForCausalLM.from_pretrained(ad, dtype=torch.bfloat16).to("cuda")
+    torch.cuda.reset_peak_memory_stats()
+    print(f"parametre: {sum(p.numel() for p in model.parameters()):,}; eos {tok.eos_token!r}, pad {tok.pad_token!r}")
+    mesaj = [{"role": "user", "content": "What is 2 + 3?"}, {"role": "assistant", "content": "ANSWER: 5"}]
+    dizge = tok.apply_chat_template(mesaj, tokenize=False)
+    print("şablonlu dizge:", repr(dizge))
+    ids = tok(dizge, add_special_tokens=False)["input_ids"]
+    print("özel token'lar:", {t: tok.convert_tokens_to_ids(t) for t in ("&lt;|im_start|&gt;", "&lt;|im_end|&gt;", "&lt;|endoftext|&gt;")})
+    print("ilk 8 token:", [tok.decode([i]).replace("\n", "\\n") for i in ids[:8]], f"... toplam {len(ids)}")
+    print("üretim istemi sonu:", repr(tok.apply_chat_template(mesaj[:1], tokenize=False, add_generation_prompt=True)[-30:]))
+
+    # --- veri
+    r = random.Random(0)
+    havuz = set()
+    while len(havuz) &lt; 420:
+        op = r.choice("+-*")
+        a, b = (r.randint(10, 99), r.randint(10, 99)) if op != "*" else (r.randint(2, 19), r.randint(2, 19))
+        havuz.add((a, op, b))
+    havuz = sorted(havuz)
+    r.shuffle(havuz)
+
+    def kayit(t):
+        a, op, b = t
+        return dict(soru=f"What is {a} {op} {b}?", cevap=str(eval(f"{a}{op}{b}")))
+
+    egit_l, test_l = [kayit(t) for t in havuz[:300]], [kayit(t) for t in havuz[300:400]]
+
+    @torch.no_grad()
+    def uret(m, istemler, max_yeni=40):
+        m.eval()
+        cikti = []
+        for b in range(0, len(istemler), 25):
+            enc = tok(istemler[b:b + 25], return_tensors="pt", padding=True, add_special_tokens=False).to("cuda")
+            o = m.generate(**enc, max_new_tokens=max_yeni, do_sample=False, temperature=None, top_p=None, top_k=None, pad_token_id=tok.pad_token_id)
+            cikti += tok.batch_decode(o[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        return cikti
+
+    def istem(soru):
+        return tok.apply_chat_template([{"role": "user", "content": soru}], tokenize=False, add_generation_prompt=True)
+
+    def olc(m, ad_):
+        yan = uret(m, [istem(o["soru"]) for o in test_l])
+        biçim = sum(bool(re.fullmatch(r"ANSWER: -?\d+", y.strip())) for y in yan)
+        dogru = sum(bool((s := re.findall(r"-?\d+", y.replace(",", ""))) and s[-1] == o["cevap"]) for y, o in zip(yan, test_l))
+        print(f"{ad_}: biçim uyumu {biçim}/100, sayısal doğruluk {dogru}/100; ilk üç çıktı: {[y.strip()[:60] for y in yan[:3]]}")
+        return biçim, dogru, yan
+
+    # --- şablon uyuşmazlığı
+    baslik("B2. Şablon uyuşmazlığı: aynı model, aynı cevap, farklı şablon")
+    sor = [o["soru"] for o in test_l[:40]]
+    dogru_istem = [istem(s) for s in sor]
+    hedef = uret(model, dogru_istem, 24)                      # modelin kendi (açgözlü) cevabı
+    sablonlar = {
+        "doğru (apply_chat_template)": dogru_istem,
+        "sistem satırı yok": [f"&lt;|im_start|&gt;user\n{s}&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\n" for s in sor],
+        "asistan başlığı yok": [tok.apply_chat_template([{"role": "user", "content": s}], tokenize=False) for s in sor],
+        "Llama-2 biçimi [INST]": [f"[INST] {s} [/INST]" for s in sor],
+        "düz metin Soru/Cevap": [f"Question: {s}\nAnswer:" for s in sor],
+    }
+    print(f"{'şablon':&lt;30}{'cevap kaybı':&gt;13}{"çıktı aynı":&gt;13}")
+    sonuc_sablon = {}
+    for ad_, ist in sablonlar.items():
+        top, say, ayni = 0.0, 0, 0
+        for i, (p, h) in enumerate(zip(ist, hedef)):
+            p_ids = tok(p, add_special_tokens=False)["input_ids"]
+            h_ids = tok(h, add_special_tokens=False)["input_ids"]
+            x = torch.tensor([p_ids + h_ids], device="cuda")
+            with torch.no_grad():
+                lg = model(x).logits[0, len(p_ids) - 1:-1].float()
+            top += F.cross_entropy(lg, torch.tensor(h_ids, device="cuda"), reduction="sum").item()
+            say += len(h_ids)
+        yan = uret(model, ist, 24)
+        ayni = sum(a.strip() == b.strip() for a, b in zip(yan, hedef))
+        sonuc_sablon[ad_] = (top / say, ayni)
+        print(f"{ad_:&lt;30}{top / say:&gt;13.3f}{ayni:&gt;10d}/40")
+    kontrol("doğru şablonda cevap kaybı en düşük", min(sonuc_sablon, key=lambda k: sonuc_sablon[k][0]) == "doğru (apply_chat_template)")
+
+    # --- SFT öncesi
+    baslik("B3. TRL SFTTrainer: SFT öncesi ölçüm")
+    pre = olc(model, "SFT öncesi")
+    peft_bellek_oncesi = torch.cuda.max_memory_allocated() / 2**30
+
+    baslik("B4. TRL SFTTrainer: eğitim")
+    veri = Dataset.from_list([dict(prompt=[{"role": "user", "content": o["soru"]}],
+                                   completion=[{"role": "assistant", "content": f"ANSWER: {o['cevap']}"}]) for o in egit_l])
+    torch.manual_seed(0)
+    cfg = SFTConfig(output_dir=str(GECICI / "sft0018"), per_device_train_batch_size=8, num_train_epochs=2, learning_rate=2e-4,
+                    lr_scheduler_type="cosine", warmup_steps=5, logging_steps=10, save_strategy="no", report_to="none",
+                    bf16=True, max_length=256, seed=0, data_seed=0, disable_tqdm=True)
+    lora = LoraConfig(r=16, lora_alpha=32, target_modules="all-linear", lora_dropout=0.0, task_type="CAUSAL_LM")
+    tr = SFTTrainer(model=model, args=cfg, train_dataset=veri, processing_class=tok, peft_config=lora)
+    egitilebilir = sum(p.numel() for p in tr.model.parameters() if p.requires_grad)
+    toplam = sum(p.numel() for p in tr.model.parameters())
+    print(f"eğitilebilir parametre {egitilebilir:,} / {toplam:,} = %{100 * egitilebilir / toplam:.2f} (LoRA; Ders 0019'da türetilir)")
+    print(f"completion_only_loss = {tr.args.completion_only_loss} (prompt-completion verisinde varsayılan: yalnız tamamlama)")
+    b = next(iter(tr.get_train_dataloader()))
+    ids0, lab0, mask0 = b["input_ids"][0], b["labels"][0], b["attention_mask"][0]
+    gercek = mask0.bool()
+    print("ilk örnek, giriş (özel token'larla):", repr(tok.decode(ids0[gercek])))
+    print("ilk örnek, kayıba giren token'lar :", repr(tok.decode(lab0[lab0 != -100])))
+    n_kay = int((lab0 != -100).sum())
+    print(f"ilk örnek: {int(gercek.sum())} token, kayıba giren {n_kay}; batch'te -100 oranı {(b['labels'] == -100).float().mean().item():.3f}")
+    kontrol("kayıp yalnız 'ANSWER: n&lt;|im_end|&gt;' üzerinde", re.fullmatch(r"ANSWER: -?\d+&lt;\|im_end\|&gt;\n?", tok.decode(lab0[lab0 != -100])) is not None)
+    shak = g.VERI.read_text(encoding="utf-8")
+    shak = shak[int(0.9 * len(shak)):]
+    sid = tok(shak, add_special_tokens=False)["input_ids"][:512 * 24]
+    pencere = torch.tensor(sid).view(24, 512).to("cuda")
+
+    @torch.no_grad()
+    def shak_kaybi(m):
+        m.eval()
+        top = 0.0
+        for i in range(0, 24, 2):
+            x = pencere[i:i + 2]
+            lg = m(x).logits[:, :-1].float()
+            top += F.cross_entropy(lg.reshape(-1, lg.size(-1)), x[:, 1:].reshape(-1), reduction="sum").item()
+        return top / (24 * 511)
+
+    unut0 = shak_kaybi(tr.model)
+    t0 = time.time()
+    tr.train()
+    sure = time.time() - t0
+    kayip_logu = [(h["step"], h["loss"]) for h in tr.state.log_history if "loss" in h]
+    print("eğitim kaybı (adım, kayıp):", [(s, round(l, 3)) for s, l in kayip_logu])
+    print(f"eğitim süresi {sure:.0f} s; tepe GPU belleği {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+    baslik("B5. SFT sonrası ölçüm ve unutma")
+    sonra = olc(tr.model, "SFT sonrası")
+    unut1 = shak_kaybi(tr.model)
+    print(f"Shakespeare (genel metin) kaybı: SFT öncesi {unut0:.4f} -&gt; sonrası {unut1:.4f} (fark {unut1 - unut0:+.4f})")
+    print(f"sayısal doğruluk: öncesi {pre[1]}/100 -&gt; sonrası {sonra[1]}/100; biçim uyumu {pre[0]}/100 -&gt; {sonra[0]}/100")
+    for o, y in list(zip(test_l, sonra[2]))[:3]:
+        print(f"  {o['soru']} -&gt; {y.strip()!r} (doğru {o['cevap']})")
+    kontrol("SFT biçim uyumunu artırdı", sonra[0] &gt; pre[0])
+    print(f"tepe GPU belleği (B bölümü): {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    CIKTI.mkdir(exist_ok=True)
+    GECICI.mkdir(exist_ok=True)
+    torch.manual_seed(0)
+    parca = sys.argv[1] if len(sys.argv) &gt; 1 else "AB"
+    print(f"Python {platform.python_version()}, torch {torch.__version__}, aygıt {torch.cuda.get_device_name(0)}")
+    if "A" in parca:
+        tok = tokenizer_kur()
+        egit_l, test_l = veri_kur(tok)
+        egit, test = ornekleri_kodla(tok, egit_l), ornekleri_kodla(tok, test_l)
+        dogr = np.memmap(CIKTI / "0008_dogrulama.bin", dtype=np.uint16, mode="r")
+        print(f"eğitim {len(egit)} örnek, sınama {len(test)} örnek (eğitimde görülmeyen toplama çiftleri ve sözcükler)")
+        a_sablon(tok, egit)
+        a_elle_maske()
+        m = sft_modeli(tok)
+        tablo = a_bellek(m, tok)
+        a_paketleme(m, tok, egit)
+        del m
+        sonuc, tarama, ep, kalite = a_deneyler(tok, egit, test, dogr)
+        a_ciz(sonuc, tarama, ep, kalite, tablo, None)
+        torch.cuda.empty_cache()
+    if "B" in parca:
+        b_bolumu()
+    print(f"\ntepe GPU belleği (süreç): {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+  <p><strong>Çıktı</strong> (<code>0018_cikti.txt</code>, olduğu gibi):</p>
+<pre class="cikti"><code>Python 3.12.10, torch 2.15.0+cu132, aygıt NVIDIA GeForce RTX 5070 Ti
+eğitim 1535 örnek, sınama 65 örnek (eğitimde görülmeyen toplama çiftleri ve sözcükler)
+
+=== 1. Şablon, özel token'lar ve ilk örneğin maskesi (hata ayıklama) ===
+özel token'lar ve kimlikleri: {'&lt;|endoftext|&gt;': 1024, '&lt;|sistem|&gt;': 1025, '&lt;|kullanici|&gt;': 1026, '&lt;|asistan|&gt;': 1027, '&lt;|son|&gt;': 1028}
+şablon dizgisi: '&lt;|sistem|&gt;You are a helpful assistant.&lt;|son|&gt;&lt;|kullanici|&gt;What is 3 plus 4?&lt;|son|&gt;&lt;|asistan|&gt;7&lt;|son|&gt;'
+bütün dizgeyi kodlamak = parça parça kodlamak: GEÇTİ
+konum    id  token          etiket (sonraki token)
+    0  1025  &lt;|sistem|&gt;     -100                  
+    1   578  You            -100                  
+    2   429   are           -100                  
+    3   258   a             -100                  
+    4   292   he            -100                  
+    5   108  l              -100                  
+    6   112  p              -100                  
+    7   612  ful            -100                  
+    8   367   as            -100                  
+    9   115  s              -100                  
+   10   733  ist            -100                  
+   11   446  ant            -100                  
+   12    46  .              -100                  
+   13  1028  &lt;|son|&gt;        -100                  
+   14  1026  &lt;|kullanici|&gt;  -100                  
+   15   467  What           -100                  
+   16   326   is            -100                  
+   17    32                 -100                  
+   18    51  3              -100                  
+   19   589   pl            -100                  
+   20   387  us             -100                  
+   21    32                 -100                  
+   22    52  4              -100                  
+   23    63  ?              -100                  
+   24  1028  &lt;|son|&gt;        -100                  
+   25  1027  &lt;|asistan|&gt;    55                    
+   26    55  7              1028                  
+   27  1028  &lt;|son|&gt;        -                     
+28 token; kayıba giren 2 (cevap + &lt;|son|&gt;); maske oranı 0.93
+eğitim kümesi: 1535 örnek; ortalama uzunluk 30.1 token (en çok 38); kayıba giren 4.03 token/örnek = %13.4
+uyuşmazlık: &lt;|asistan|&gt; eksik istemde son token: '&lt;|son|&gt;' (üretim bu başlıksız başlar)
+
+=== 2. Elle örnek: -100 etiketi ve ortalama ===
+dizi A: konum başına kayıp = [0.4076, 1.862, 1.0986, 0.862, 0.4076]  maske = [-100, -100, 1, 0, 2]
+dizi B: konum başına kayıp = [0.862, 2.1698, 4.3266, 2.1698, 0.7177]  maske = [-100, -100, -100, -100, 1]
+maskesiz ortalama (10 konum)        = 1.488380
+maskeli toplam = 3.085949; geçerli token 4 (A: 3, B: 1)
+token ortalaması = 3.085949 / 4 = 0.771487
+dizi ortalamasının ortalaması = (0.789404 + 0.717736) / 2 = 0.753570
+F.cross_entropy(ignore_index=-100) = 0.771487; fark 0.0e+00
+maskeli token ortalaması = F.cross_entropy: GEÇTİ
+konum başına |gradyan| toplamı: [0.0, 0.0, 0.3333, 0.2888, 0.1674, 0.0, 0.0, 0.0, 0.0, 0.2561]
+maskeli konumların gradyanı tam sıfır: GEÇTİ
+tüm etiketler -100 ise ortalama = nan (0/0)
+
+=== 3. Tam ince ayarın bellek hesabı: parametre başına bayt ===
+parametre 11,016,960; ağırlık 44,067,840 B (4.00 B/param); gradyan 44,067,840 B (4.00); AdamW m ve v 88,135,680 B (8.00)
+toplam 176,271,360 B = 16.00 B/param
+ağırlık + gradyan + m + v = 16 B/param (fp32 ağırlık, fp32 AdamW): GEÇTİ
+ayrıca: bfloat16 ağırlık 2 + bfloat16 gradyan 2 + fp32 ana ağırlık 4 + m 4 + v 4 = 16 B/param (karışık duyarlık)
+model                      parametre    16 B/param  + etkinleştirmeler
+bu ders GPT               11,016,960       0.16 GiB    (bu sayıya girmez)
+Qwen2.5-0.5B             494,032,768       7.36 GiB    (bu sayıya girmez)
+Qwen2.5-1.5B           1,543,714,304      23.00 GiB    (bu sayıya girmez)
+7B sınıfı              7,000,000,000     104.31 GiB    (bu sayıya girmez)
+70B sınıfı            70,000,000,000    1043.08 GiB    (bu sayıya girmez)
+Qwen2.5-0.5B tam ince ayarı 6 GiB sınırını aşar (7,4 GiB &gt; 6): GEÇTİ
+
+=== 4. Dizi paketleme ve belge sınırı maskesi ===
+dolgulu batch (B=16): gerçek token oranı 0.890
+paketleme (T=128): 46252 token -&gt; 362 blok; gerçek token oranı 0.998
+belge uzunlukları 28 ve 29; blok-nedensel maskede izinli göz sayısı 841 / 1653 (düz nedensel)
+belge 2'nin ilk satırı, belge 1 sütunları (düz nedensel / blok): [1, 1, 1, 1, 1, 1] ... / [0, 0, 0, 0, 0, 0] ...
+belge 2 logitleri, tek başına ile düz nedensel paket farkı : 7.768e+00
+belge 2 logitleri, tek başına ile blok maskeli paket farkı : 3.815e-06
+belge 1 değişince belge 2 logiti, düz nedensel: 9.066e-01; blok maskeli: 0.000e+00
+blok maskeli paket = ayrı ayrı çalıştırma (fark &lt; 1e-4): GEÇTİ
+düz nedensel pakette belge 1 belge 2'yi etkiler (fark &gt; 1e-3): GEÇTİ
+
+=== 5. SFT deneyleri (11 milyon parametreli GPT, 500 adım, B=16) ===
+SFT öncesi (gömme büyütülmüş taban) toplama 0.00 | tekrar 0.00 | durdu 0.00 | sınama cevap kaybı 9.640 | Shakespeare doğrulama kaybı 3.2828
+  taban, istem 'What is 3 plus 4?': ',\nAnd I am indeed to be a brave' (durdu: False)
+  taban, istem 'Repeat:\nlove': ', and be the last of Norfolk,\n' (durdu: False)
+  not: Ders 0008 taban modelinin Shakespeare doğrulama kaybı 3.2828 (1024'lük gömme); 1029 satıra büyütünce 3.2828
+SFT, maskeli kayıp (lr 3e-4)       toplama 0.00 | tekrar 0.88 | durdu 1.00 | sınama cevap kaybı 0.487 | Shakespeare doğrulama kaybı 5.8248
+  ilk 20 adımda ortalama gradyan normu (kırpma öncesi) 13.352; son adım kaybı 0.204
+  eğitimde görülen 25 toplama + 40 tekrar: toplama 0.04 | tekrar 1.00 (ezber denetimi)
+  örnek çıktılar: ['12', '11', 'love', 'wild']
+SFT, maskesiz kayıp (lr 3e-4)      toplama 0.04 | tekrar 0.70 | durdu 1.00 | sınama cevap kaybı 0.657 | Shakespeare doğrulama kaybı 7.4232
+  ilk 20 adımda ortalama gradyan normu (kırpma öncesi) 7.002; son adım kaybı 0.307
+  maskesiz: ilk adım kaybı 6.284, son adım 0.307; maskeli ilk adım 7.605
+maskeli SFT toplama+tekrar doğruluğu maskesizden yüksek ya da eşit: GEÇTİ
+
+--- öğrenme oranı taraması (maskeli, 500 adım): öğrenme ve unutma ---
+lr 3e-05                           toplama 0.04 | tekrar 0.05 | durdu 1.00 | sınama cevap kaybı 1.477 | Shakespeare doğrulama kaybı 3.4137
+                                   ||theta - theta_0|| = 3.684; Shakespeare kaybı artışı +0.1309; artış / ||.||^2 = 0.00964
+lr 1e-04                           toplama 0.04 | tekrar 0.72 | durdu 1.00 | sınama cevap kaybı 0.637 | Shakespeare doğrulama kaybı 3.8398
+                                   ||theta - theta_0|| = 8.768; Shakespeare kaybı artışı +0.5570; artış / ||.||^2 = 0.00725
+lr 3e-04                           toplama 0.00 | tekrar 0.88 | durdu 1.00 | sınama cevap kaybı 0.487 | Shakespeare doğrulama kaybı 5.8248
+                                   ||theta - theta_0|| = 18.571; Shakespeare kaybı artışı +2.5420; artış / ||.||^2 = 0.00737
+lr 1e-03                           toplama 0.04 | tekrar 0.90 | durdu 1.00 | sınama cevap kaybı 0.508 | Shakespeare doğrulama kaybı 8.9758
+                                   ||theta - theta_0|| = 48.306; Shakespeare kaybı artışı +5.6929; artış / ||.||^2 = 0.00244
+lr 3e-03                           toplama 0.00 | tekrar 0.05 | durdu 1.00 | sınama cevap kaybı 2.302 | Shakespeare doğrulama kaybı 14.0584
+                                   ||theta - theta_0|| = 111.976; Shakespeare kaybı artışı +10.7756; artış / ||.||^2 = 0.00086
+  Shakespeare kaybındaki artış (unutma), taban 3.2828: ['3e-05: +0.131', '1e-04: +0.557', '3e-04: +2.542', '1e-03: +5.693', '3e-03: +10.776']
+
+--- aşırı öğrenme: 60 örnek, 40 epoch (lr 3e-4) ---
+  epoch  1: eğitim cevap kaybı 4.554 | sınama cevap kaybı 5.291
+  epoch  2: eğitim cevap kaybı 2.184 | sınama cevap kaybı 3.615
+  epoch  3: eğitim cevap kaybı 1.291 | sınama cevap kaybı 3.633
+  epoch  5: eğitim cevap kaybı 0.539 | sınama cevap kaybı 3.603
+  epoch 10: eğitim cevap kaybı 0.276 | sınama cevap kaybı 4.047
+  epoch 20: eğitim cevap kaybı 0.176 | sınama cevap kaybı 4.591
+  epoch 40: eğitim cevap kaybı 0.006 | sınama cevap kaybı 4.934
+  sınama kaybı en düşük epoch 4 (3.481); son epoch 4.934
+60 örnek, 40 epoch sonu            toplama 0.04 | tekrar 0.00 | durdu 1.00 | sınama cevap kaybı 4.934 | Shakespeare doğrulama kaybı 4.5575
+
+--- veri kalitesi ve miktarı (500 adım, lr 3e-4) ---
+temiz, 150 örnek                   toplama 0.00 | tekrar 0.03 | durdu 1.00 | sınama cevap kaybı 4.812 | Shakespeare doğrulama kaybı 7.6312
+temiz, 1535 örnek                  toplama 0.00 | tekrar 0.88 | durdu 1.00 | sınama cevap kaybı 0.487 | Shakespeare doğrulama kaybı 5.8248
+%27 yanlış cevap, 1535 örnek       toplama 0.00 | tekrar 0.42 | durdu 1.00 | sınama cevap kaybı 0.890 | Shakespeare doğrulama kaybı 6.1680
+A bölümü süresi: 187 s
+şekil: 0018_olcumler.png
+
+=== B1. Qwen2.5-0.5B-Instruct: sohbet şablonu ===
+transformers 5.23.0, trl 1.19.0, peft 0.22.0
+parametre: 494,032,768; eos '&lt;|im_end|&gt;', pad '&lt;|endoftext|&gt;'
+şablonlu dizge: '&lt;|im_start|&gt;system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.&lt;|im_end|&gt;\n&lt;|im_start|&gt;user\nWhat is 2 + 3?&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\nANSWER: 5&lt;|im_end|&gt;\n'
+özel token'lar: {'&lt;|im_start|&gt;': 151644, '&lt;|im_end|&gt;': 151645, '&lt;|endoftext|&gt;': 151643}
+ilk 8 token: ['&lt;|im_start|&gt;', 'system', '\\n', 'You', ' are', ' Q', 'wen', ','] ... toplam 44
+üretim istemi sonu: 'm_end|&gt;\n&lt;|im_start|&gt;assistant\n'
+
+=== B2. Şablon uyuşmazlığı: aynı model, aynı cevap, farklı şablon ===
+şablon                          cevap kaybı   çıktı aynı
+doğru (apply_chat_template)           0.348        40/40
+sistem satırı yok                     0.352        12/40
+asistan başlığı yok                   2.036         0/40
+Llama-2 biçimi [INST]                 1.413         0/40
+düz metin Soru/Cevap                  1.304         0/40
+doğru şablonda cevap kaybı en düşük: GEÇTİ
+
+=== B3. TRL SFTTrainer: SFT öncesi ölçüm ===
+SFT öncesi: biçim uyumu 0/100, sayısal doğruluk 80/100; ilk üç çıktı: ['The sum of 62 and 37 is 99.', 'The result of subtracting 90 from 85 is:\n\n-15\n\nThis can be c', 'The sum of 53 and 87 is 140.']
+
+=== B4. TRL SFTTrainer: eğitim ===
+eğitilebilir parametre 8,798,208 / 502,830,976 = %1.75 (LoRA; Ders 0019'da türetilir)
+completion_only_loss = None (prompt-completion verisinde varsayılan: yalnız tamamlama)
+ilk örnek, giriş (özel token'larla): '&lt;|im_start|&gt;system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.&lt;|im_end|&gt;\n&lt;|im_start|&gt;user\nWhat is 66 + 90?&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\nANSWER: 156&lt;|im_end|&gt;\n'
+ilk örnek, kayıba giren token'lar : 'ANSWER: 156&lt;|im_end|&gt;\n'
+ilk örnek: 48 token, kayıba giren 9; batch'te -100 oranı 0.828
+kayıp yalnız 'ANSWER: n&lt;|im_end|&gt;' üzerinde: GEÇTİ
+{'loss': '0.8174', 'grad_norm': '0.04531', 'learning_rate': '0.0001984', 'entropy': '0.3375', 'mean_token_accuracy': '0.9211', 'num_tokens': '3740', 'epoch': '0.2632'}
+{'loss': '0.01186', 'grad_norm': '0.4269', 'learning_rate': '0.0001814', 'entropy': '0.01066', 'mean_token_accuracy': '0.9969', 'num_tokens': '7503', 'epoch': '0.5263'}
+{'loss': '0.02179', 'grad_norm': '0.2318', 'learning_rate': '0.0001487', 'entropy': '0.004255', 'mean_token_accuracy': '0.9938', 'num_tokens': '1.127e+04', 'epoch': '0.7895'}
+{'loss': '0.01821', 'grad_norm': '0.0126', 'learning_rate': '0.0001066', 'entropy': '0.01037', 'mean_token_accuracy': '0.997', 'num_tokens': '1.483e+04', 'epoch': '1.053'}
+{'loss': '0.01965', 'grad_norm': '0.2739', 'learning_rate': '6.327e-05', 'entropy': '0.008248', 'mean_token_accuracy': '0.9955', 'num_tokens': '1.86e+04', 'epoch': '1.316'}
+{'loss': '0.003533', 'grad_norm': '0.01551', 'learning_rate': '2.698e-05', 'entropy': '0.005429', 'mean_token_accuracy': '0.9984', 'num_tokens': '2.235e+04', 'epoch': '1.579'}
+{'loss': '0.004847', 'grad_norm': '0.08116', 'learning_rate': '4.759e-06', 'entropy': '0.004693', 'mean_token_accuracy': '0.9985', 'num_tokens': '2.612e+04', 'epoch': '1.842'}
+{'train_runtime': '37.09', 'train_samples_per_second': '16.18', 'train_steps_per_second': '2.049', 'train_loss': '0.1183', 'entropy': '0.004915', 'mean_token_accuracy': '0.9975', 'num_tokens': '2.817e+04', 'epoch': '2'}
+eğitim kaybı (adım, kayıp): [(10, 0.817), (20, 0.012), (30, 0.022), (40, 0.018), (50, 0.02), (60, 0.004), (70, 0.005)]
+eğitim süresi 38 s; tepe GPU belleği 2.42 GiB
+
+=== B5. SFT sonrası ölçüm ve unutma ===
+SFT sonrası: biçim uyumu 100/100, sayısal doğruluk 95/100; ilk üç çıktı: ['ANSWER: 99', 'ANSWER: -5', 'ANSWER: 140']
+Shakespeare (genel metin) kaybı: SFT öncesi 3.7279 -&gt; sonrası 4.0472 (fark +0.3193)
+sayısal doğruluk: öncesi 80/100 -&gt; sonrası 95/100; biçim uyumu 0/100 -&gt; 100/100
+  What is 62 + 37? -&gt; 'ANSWER: 99' (doğru 99)
+  What is 85 - 90? -&gt; 'ANSWER: -5' (doğru -5)
+  What is 53 + 87? -&gt; 'ANSWER: 140' (doğru 140)
+SFT biçim uyumunu artırdı: GEÇTİ
+tepe GPU belleği (B bölümü): 2.78 GiB
+
+tepe GPU belleği (süreç): 2.78 GiB</code></pre>
+  <p><strong>Çıktıyı oku.</strong></p>
+  <ul>
+    <li><strong>Şablon ve maske.</strong> 28 token'lık ilk örnekte yalnız 2 etiket kayıba girer (maske oranı 0,93). Eğitim kümesinde cevap payı %13,4; yani maskesiz kayıp token'ların %86,6'sını boşuna toplar.</li>
+    <li><strong>Gradyan.</strong> Maskeli konumların gradyanı tam sıfırdır; <code>F.cross_entropy</code> ile fark 0.</li>
+    <li><strong>Bellek.</strong> Ölçülen 16,00 bayt/parametre. Qwen2.5-0.5B için 7,36 GiB: 6 GiB sınırını aşar.</li>
+    <li><strong>Paketleme.</strong> Dolgu oranı 0,890, paket oranı 0,998. Blok maskeli pakette belge 2, tek başına çalıştırmayla uyuşur (fark \(4\cdot10^{-6}\)); düz nedensel pakette 7,8 kadar sapar.</li>
+    <li><strong>Maskeli ve maskesiz.</strong> Aynı veri, adım ve öğrenme oranıyla maskeli SFT'de tekrar doğruluğu 0,88, maskesizde 0,70. İki modelde de toplama doğruluğu sıfıra yakın. Ezber denetimi satırı daha kötü bir şey söyler: eğitimde görülen 25 toplama sorusunda da doğruluk 0,04; görülen sözcük tekrarında 1,00. Toplama bu bütçede öğrenilmedi: eğitim örneklerinin yalnız %5'i toplama (75 / 1 535) ve 500 adım yetmedi. Bu bir veri dengesi ve bütçe sorunudur; Bölüm 8'in miktar uyarısının bir örneği.</li>
+    <li><strong>Öğrenme oranı.</strong> \(\eta\) büyüdükçe \(\|\theta-\theta_0\|\) ve Shakespeare kaybı artar; \(3\cdot10^{-3}\)'te eğitim dağılır.</li>
+    <li><strong>Qwen.</strong> Doğru şablonda cevap kaybı en düşük (0,348); "asistan başlığı yok" en yüksek (2,036). SFT sonrası biçim uyumu 0'dan 100'e, doğruluk 80'den 95'e çıkar. Genel metin kaybı 3,7279'dan 4,0472'ye artar (unutma).</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Eğitim ve çıkarım şablonu farklı</span>Belirti: eğitim kaybı düşer ama üretim kalitesi kötü; model cevabı uzatır ya da konuyu dağıtır. Neden: model \(p_\theta(\cdot \mid \sigma(x))\)'i öğrenmiştir; çıkarımda başka bir \(\sigma'\) kullanırsın. Ölçüm: Qwen'de asistan başlığını atınca cevap kaybı 0,348'den 2,036'ya çıkar. Düzeltme: çıkarımda da <code>apply_chat_template(..., add_generation_prompt=True)</code> kullan; <code>tokenizer.chat_template</code>'i modelle birlikte kaydet.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Durma işaretini maskelemek</span>Belirti: model cevabı bitirmez, üretim <code>max_new_tokens</code>'a kadar sürer. Neden: durma işareti (<code>&lt;|son|&gt;</code>, <code>&lt;|im_end|&gt;</code>) kayıpta yoksa model onu üretmeyi öğrenmez. Tipik tuzak: <code>pad_token == eos_token</code> iken "pad kimliğini <code>-100</code> yap" kuralı gerçek EOS'u da siler. Düzeltme: maskeyi kimliğe göre değil konuma göre kur (dolgu konumları <code>-100</code>), ilk batch'te son etiketin EOS olduğunu denetle. Bu derste durma oranı 0,00'dan 1,00'a çıkar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Bütün diziden kayıp almak</span>Belirti: eğitim kaybı güzel düşer, ama sınama cevap kaybı kötü. Neden: kayıp istem tahminine de harcanır (Bölüm 2). Ölçüm: maskesiz 0,657, maskeli 0,487; tekrar doğruluğu 0,70 ve 0,88. Düzeltme: ilk örneğin <code>labels</code>'ını yazdır; yalnız cevap ve durma işareti <code>-100</code> dışında olsun.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Ortalamanın ortalaması</span>Belirti: gradyan birikimi açıp kapatınca eğri değişir; kısa cevaplı örnekler ağır basar. Neden: \(\frac1K\sum_k\bar\ell_k \ne \sum_k n_k\bar\ell_k/\sum_k n_k\). Elle örnekte 0,7536 ile 0,7715. Düzeltme: her mikro-batch kaybını <em>toplam</em> geçerli token sayısına böl.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Paketlemede belge sınırı maskesi yok</span>Belirti: paketli eğitimde model iyi görünür ama paketsiz çıkarımda tutarsız. Neden: ikinci belge birinciyi görür; çıkarımda yoktur. Ölçüm: belge 2 logitleri tek başına çalıştırmadan 7,8 sapar; belge 1'i değiştirmek belge 2 logitini 0,91 kadar oynatır. Düzeltme: blok maske (3) ya da paketlemeyi kapat. Sınırdaki hedefi de <code>-100</code> yap.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Yeni özel token için gömme tablosunu büyütmemek</span>Belirti: <code>IndexError: index out of range in self</code> ya da CUDA <code>device-side assert</code>. Neden: kimlik \(\ge V\). Düzeltme: <code>model.resize_token_embeddings</code> (HF) ya da elle satır ekle; bağlı çıkış matrisini de büyüt; yeni satırı ortalama + gürültüyle ilkle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Yalnız eğitim kaybına bakmak</span>Belirti: eğitim kaybı sıfıra gider; üretimde eğitim cevapları aynen çıkar. Neden: aşırı öğrenme. Ölçüm: 60 örnekte eğitim kaybı 0,006, sınama kaybı 4. epochta en düşük 3,48, sonra 4,93. Düzeltme: sınama kaybını ve görev metriğini izle; erken dur; veriyi artır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Unutmayı ölçmemek</span>Belirti: görev metriği güzel, ama modelin genel metin yeteneği çöktü. Ölçüm: \(\eta = 10^{-3}\)'te Shakespeare kaybı 3,28'den 8,98'e çıkar. Düzeltme: ön eğitim dağılımından bir bölmeyi her değerlendirmede ölç; \(\eta\)'yı ve adımı küçült; ön eğitim verisi karıştır.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Etiket dizisi \((-100,-100,-100,5,9,2)\) olan, 6 konumlu bir örnekte konum kayıpları \((3{,}0;\ 2{,}0;\ 4{,}0;\ 0{,}6;\ 0{,}3;\ 0{,}9)\). <code>ignore_index=-100</code> ile ortalama kayıp nedir?</p>
+    <button>\(10{,}8/6 = 1{,}80\)</button>
+    <button>\(1{,}8/6 = 0{,}30\)</button>
+    <button>\(1{,}8/3 = 0{,}60\)</button>
+    <button>\(1{,}8/9 = 0{,}20\)</button>
+    <p class="aciklama">Doğru: yalnız son üç konum geçerli; toplam \(0{,}6+0{,}3+0{,}9 = 1{,}8\), pay da payda da geçerli konum sayısı 3: \(0{,}60\). \(1{,}80\) maskesiz ortalamadır (hepsinin toplamı 10,8). \(0{,}30\) payda olarak dizi uzunluğunu alır; maskeli konumlar paydadan da çıkar. 0,20 anlamsız bir paydadır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. 7 milyar parametreli bir modeli fp32 AdamW ile tam ince ayarlıyorsun. Etkinleştirmeler hariç ağırlık, gradyan ve AdamW durumları için gereken bellek yaklaşık nedir?</p>
+    <button>28 GB (yalnız ağırlık)</button>
+    <button>112 GB</button>
+    <button>56 GB</button>
+    <button>14 GB</button>
+    <p class="aciklama">Doğru: \(7\cdot10^9\cdot(4+4+4+4) = 112\cdot10^9\) bayt (yaklaşık 104 GiB). 28 GB yalnız fp32 ağırlıktır. 56 GB ağırlık ile gradyanın toplamı (28+28), AdamW'yi saymaz. 14 GB bf16 ağırlıktır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. İki belgeyi paketledin ve düz nedensel maske kullandın. RoPE'li bir model için hangisi doğrudur?</p>
+    <button>Konumları sıfırlamak yeterlidir; bulaşma olmaz</button>
+    <button>Bulaşma yoktur, çünkü RoPE göreli konumdur</button>
+    <button>Bulaşma yalnız dikkat başı sayısı 1 ise vardır</button>
+    <button>Belge 2, belge 1'e bakar; blok maske gerekir</button>
+    <p class="aciklama">Doğru: RoPE skoru yalnız \(n-m\)'e bağlıdır; ama maske kapatılmadıkça belge 2'nin sorguları belge 1'in anahtarlarına bakar ve değerlerini toplar. Konum sıfırlamak maskenin yerini tutmaz. RoPE'nin göreli olması bulaşmayı önlemez; yalnız ötelemenin skoru değiştirmediğini söyler. Kodda bulaşma ölçüldü (7,8).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. SFT sırasında doğrulama kaybı 1. epochtan sonra yükselmeye başladı, ama görev metriği (tam eşleşme) hâlâ artıyor. InstructGPT bulgusuna göre ne yaparsın?</p>
+    <button>Görev metriğini izlemeye devam et; durma kararını yalnız doğrulama kaybına bağlama</button>
+    <button>Hemen dur; yükselen doğrulama kaybı kesin kötüdür</button>
+    <button>Öğrenme oranını 10 kat artır</button>
+    <button>Maskeyi kaldır</button>
+    <p class="aciklama">Doğru: InstructGPT yazarları SFT'nin doğrulama kaybında 1 epoch sonra aşırı öğrendiğini ama 16 epoch eğitimin ödül puanını ve tercihleri artırdığını bildirir (§3.5). Kayıp ile görev başarısı ayrı ölçüdür. Yine de bu bir izin değil, uyarıdır: kendi modelinde 60 örnekte yükselen sınama kaybı gerçek aşırı öğrenmeydi (tam eşleşme 0). İki ölçüyü birlikte izle.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Fine-tuning sonrası modelin ön eğitim dağılımındaki kaybı \(L_0\), ince ayar öncesine göre \(\Delta\) arttı. Ağırlık değişimi \(\delta\) iki katına çıkarsa, ikinci dereceden yaklaşımla \(\Delta\) yaklaşık kaç katına çıkar?</p>
+    <button>2 katına</button>
+    <button>\(\sqrt2\) katına</button>
+    <button>4 katına</button>
+    <button>Değişmez</button>
+    <p class="aciklama">Doğru: \(\Delta \approx \tfrac12\delta^\top H_0\delta\); \(\delta\) iki katına çıkınca ikinci dereceden terim 4 katına çıkar (Bölüm 7). Kodda \(\|\delta\|\) 8,77'den 18,57'ye (yaklaşık 2,1 kat) çıkarken \(\Delta\) 0,557'den 2,542'ye (4,6 kat) çıktı. İlk dereceden bir model (2 kat) bunu açıklayamaz.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle maske.</strong> Dizi C'nin logitleri \(\begin{pmatrix}0&amp;0\\1&amp;0\\0&amp;2\end{pmatrix}\) (\(V=2\)), hedefleri \((0, 1, 1)\). İlk konum istem, sonraki ikisi cevap. Maskeli token ortalamasını ve ilk konumun gradyanını bul.
+      <details><summary>Cevap</summary>
+      <p>Konum 2: \(z = (1,0)\), hedef 1. \(\ln(e^1+e^0) = \ln 3{,}7183 = 1{,}3133\). Kayıp \(1{,}3133 - 0 = 1{,}3133\). Konum 3: \(z = (0,2)\), hedef 1. \(\ln(1 + e^2) = \ln 8{,}3891 = 2{,}1269\). Kayıp \(2{,}1269 - 2 = 0{,}1269\). Geçerli iki konum: \(L = (1{,}3133 + 0{,}1269)/2 = 0{,}7201\). Konum 1 maskeli: \(\partial L/\partial z_1 = (0,0)\) tam sıfır (Bölüm 2, adım 2).</p></details></li>
+    <li><strong>Paketleme kazancı.</strong> Her örneğin uzunluğu rastgele 10-40 token. B=16 dolgulu batch'te beklenen gerçek token oranını yaklaşık hesapla; paketlemeyle (T=128) kıyasla. Kodun 4. bölümündeki 0,890 ve 0,998 ile karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>Uzunluk 10-40 eşit dağılımlıysa ortalama 25. 16 örneğin en büyüğünün beklentisi yaklaşık \(10 + 30\cdot16/17 = 38{,}2\). Oran \(\approx 25/38{,}2 = 0{,}65\). Paketlemede son blok dışında dolgu yoktur: toplam \(16\cdot25 = 400\) token 4 blokta (\(512\) hücre) \(400/512 = 0{,}78\); çok sayıda örnekte oran 1'e yaklaşır. Bu derste uzunluklar 26-38 arasında (ortalama 30) ve dar olduğu için dolgu oranı yüksektir (0,890). Uzunluk dağılımı genişledikçe paketleme kazancı büyür.</p></details></li>
+    <li><strong>Bellek hesabı.</strong> 1,5 milyar parametreli bir modeli bf16 ağırlık, bf16 gradyan ve fp32 ana ağırlık + fp32 AdamW ile ince ayarlıyorsun. Etkinleştirmeler hariç GiB cinsinden gereken bellek nedir? Yalnız bf16 ağırlığı AdamW 8-bit (\(m\), \(v\) birer bayt) ile tutarsan kaç GiB? (\(1\,\mathrm{GiB} = 2^{30}\) bayt)
+      <details><summary>Cevap</summary>
+      <p>Birinci düzen: \(1{,}5\cdot10^9\cdot(2+2+4+4+4) = 24\cdot10^9\) B \(= 22{,}35\) GiB. İkinci düzen yalnız bf16 ağırlık (2) + bf16 gradyan (2) + 8-bit \(m\), \(v\) (1+1) = 6 bayt: \(1{,}5\cdot10^9\cdot6 = 9\cdot10^9\) B \(= 8{,}38\) GiB. Ama ana ağırlık olmadan bf16 ağırlığı doğrudan güncellemek küçük adımları yuvarlama hatasıyla yutar; pratikte ana ağırlık ya da stokastik yuvarlama gerekir. Bu yüzden 6 bayt riskli bir alt sınırdır.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "SFT'de sessiz hatalar: şablon, maske ve paketleme". Üç şekil: (1) Şekil 1 gibi şablon ve maske; (2) Şekil 2 gibi belge sınırı maskesi; (3) öğrenme oranı ile unutma grafiği (\(\|\theta-\theta_0\|\) ve Shakespeare kaybı).</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><strong>InstructGPT</strong> — Ouyang ve ark., "Training language models to follow instructions with human feedback" (arXiv 2203.02155). §3.2 veri kümesi (SFT için yaklaşık 13 bin istem), Tablo 6 (bölme boyutları), §3.5 SFT (16 epoch, kosinüs öğrenme oranı sönümü, artık dropout 0,2; doğrulama kaybı 1 epoch sonra aşırı öğrenir), "alignment tax" (§1), ön eğitim gradyanı karıştırma (PPO-ptx).</li>
+    <li><strong>RoFormer</strong> — Su ve ark. (arXiv 2104.09864) §3.4: RoPE skorunun göreli konuma bağlılığı (Bölüm 4).</li>
+  </ul>
+  <p>Kaynak notunda indirilmeyen, adla anılanlar: LIMA gözlemi (Zhou ve ark. 2023) yalnız anılmıştır; bu derste doğrulanmamıştır. TRL ve PEFT için paket sürümleri koddan okunmuştur (trl 1.19.0, peft 0.22.0).</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 18, şu adımı anlamadım". Kayıp maskesini kâğıtta bir kez kendin türet.</p>
+</section>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,1107 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 22 — DPO: doğrudan tercih optimizasyonunun türetmesi</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0021-rlhf-odul-modeli-ppo-grpo.html">← RLHF: ödül modeli, PPO ve GRPO</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0023-llm-degerlendirmesi.html">LLM değerlendirmesi: ölçütler ve istatistik →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 22 / 33</p>
+  <h1>DPO: doğrudan tercih optimizasyonunun türetmesi</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> KL düzenlileştirilmiş amacın kapalı biçimli en iyi politikasını Gibbs eşitsizliğiyle kâğıtta türetirsin; ödülü politikayla yazıp \(Z(x)\)'in Bradley-Terry farkında nasıl sadeleştiğini gösterirsin; DPO kaybını ve gradyanını çıkarır, "yanlış sıralanan çifte büyük ağırlık" yorumunu sayıyla doğrularsın; \(\beta\)'nın rolünü, dizi log olasılığının ve istem maskesinin hesabını, referans log olasılıklarının önceden hesaplanmasını açıklarsın; RL döngüsünün yokluğunun bedelini (dağılım dışı veri, uzunluk yanlılığı) ve IPO, KTO, SimPO, ORPO'nun amaç farkını söylersin. Kodda DPO kaybını sıfırdan yazar, Qwen2.5-0.5B-Instruct + LoRA ile UltraFeedback'in kısa bir alt kümesinde eğitir, TRL <code>DPOTrainer</code> ile aynı batch'te karşılaştırır ve örtük ödül doğruluğu eğrisini çizersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0021): Bradley-Terry ödül modeli kaybı nedir ve ödüle ortak bir sabit eklemek onu neden değiştirmez?</summary>
+  <p>\(L(\varphi) = -E\big[\ln\sigma\big(r_\varphi(x,y_w) - r_\varphi(x,y_l)\big)\big]\). Olasılık yalnız skor farkına bağlıdır; \(r \to r + c\) farkı değiştirmez. Bu ders bu değişmezliği iki kez kullanır: \(Z(x)\) tam bir "\(x\)'e bağlı sabit"tir ve farkta düşer.</p></details>
+  <details><summary>Soru 2 (Ders 0021): KL düzenlileştirilmiş RL amacı nedir? \(\beta\) büyürse politika nereye gider?</summary>
+  <p>\(\max_\pi\, E_{y\sim\pi}[r(x,y)] - \beta\,\mathrm{KL}(\pi \Vert \pi_{\text{ref}})\). \(\beta \to \infty\) iken politika \(\pi_{\text{ref}}\)'te kalır; \(\beta \to 0\) iken yalnız ödülü kovalar. Ders 0021 bu amacı PPO ve GRPO ile örnekleyerek çözdü. Bu ders amacı <em>çözmeden</em> eniyisini yazar.</p></details>
+  <details><summary>Soru 3 (Aşama 1, Ders 0006): Gibbs eşitsizliği ne söyler?</summary>
+  <p>\(\mathrm{KL}(P \Vert Q) \ge 0\) ve eşitlik yalnız \(P = Q\) iken sağlanır. Kanıt: Jensen eşitsizliği ile \(-E_P[\ln(Q/P)] \ge -\ln E_P[Q/P] = -\ln\sum Q = 0\). Aşağıda bunu bir kez daha, tam biçimiyle yazacağız.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0021'deki RLHF hattı çalışır, ama pahalıdır. Dört model vardır (politika, referans, ödül modeli, PPO'da değer modeli). Eğitim bir döngüdür: örnekle, puanla, güncelle. Ödül modeli vekildir ve aşırı optimize edilirse ödül hacklenir. Hiperparametreler kırılgandır.</p>
+  <p>DPO (Rafailov ve ark., 2023) bir soru sorar: KL düzenlileştirilmiş amacın eniyisi <em>kapalı biçimli</em> yazılabiliyorsa, ödül modelini ayrı eğitmek ve RL ile o eniyiyi aramak gerekli mi? Cevap hayır. Ödül, eniyi politikanın bir fonksiyonudur. Tercih verisinin olabilirliği ödülün farkına bağlıdır. Bu farkta zor terim (\(Z(x)\), tüm dizilerin toplamı) düşer. Geriye politika üzerine <em>düz bir sınıflandırma kaybı</em> kalır: iki dizi log olasılığı, iki referans log olasılığı, bir sigmoid.</p>
+  <p>Pratik sonuç: tek model eğitilir, referans log olasılıkları bir kez hesaplanıp saklanabilir, örnekleme döngüsü yoktur. Bedel de vardır: veri çevrimdışıdır, politikanın kendi hatalarını görmez; kayıp dizi log olasılığı toplamına bağlıdır ve uzunlukla ilişkilidir. Bu derste hem türetmeyi hem bedeli ölçeriz.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>İki hat yan yana. RLHF'de ödül modeli ayrı bir ağdır; politika onun skorunu RL ile kovalar. DPO'da ödül modeli <em>yoktur</em>: politikanın referansa göre log oranı, \(\hat r_\theta = \beta\ln(\pi_\theta/\pi_{\text{ref}})\), ödülün yerine geçer. Aynı Bradley-Terry kaybı, bu örtük (implicit) ödülün farkına uygulanır. Gradyan politikaya doğrudan akar.</p>
+<figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="RLHF ve DPO hatları: RLHF'de tercih verisi, ödül modeli ve RL döngüsü; DPO'da tek kayıp">
+<text class="kucuk soluk" x="14" y="18">RLHF (Ders 0021): iki eğitim, bir örnekleme döngüsü</text>
+<rect class="kutu" x="14" y="28" width="110" height="44" rx="4"/><text x="69" y="48" text-anchor="middle">tercih verisi</text><text class="kucuk soluk" x="69" y="64" text-anchor="middle">(x, yw, yl)</text>
+<path class="cizgi" d="M124,50 L160,50"/>
+<rect class="zemin3" x="160" y="28" width="120" height="44" rx="4"/><text x="220" y="48" text-anchor="middle">ödül modeli</text><text class="kucuk soluk" x="220" y="64" text-anchor="middle">Bradley-Terry kaybı</text>
+<path class="cizgi" d="M280,50 L320,50"/>
+<rect class="zemin2" x="320" y="28" width="150" height="44" rx="4"/><text x="395" y="48" text-anchor="middle">RL döngüsü (PPO, GRPO)</text><text class="kucuk soluk" x="395" y="64" text-anchor="middle">örnekle, puanla, güncelle</text>
+<path class="cizgi" d="M470,50 L510,50"/>
+<rect class="zemin1" x="510" y="28" width="110" height="44" rx="4"/><text x="565" y="48" text-anchor="middle">politika πθ</text><text class="kucuk soluk" x="565" y="64" text-anchor="middle">dört model bellekte</text>
+<text class="kucuk soluk" x="14" y="118">DPO: tek kayıp, örnekleme yok</text>
+<rect class="kutu" x="14" y="128" width="110" height="44" rx="4"/><text x="69" y="148" text-anchor="middle">tercih verisi</text><text class="kucuk soluk" x="69" y="164" text-anchor="middle">(x, yw, yl)</text>
+<path class="cizgi" d="M124,150 L160,150"/>
+<rect class="zemin1" x="160" y="128" width="190" height="44" rx="4"/><text x="255" y="148" text-anchor="middle">log πθ(y|x) − log πref(y|x)</text><text class="kucuk soluk" x="255" y="164" text-anchor="middle">örtük ödül r̂ = β · (log oran)</text>
+<path class="cizgi" d="M350,150 L390,150"/>
+<rect class="zemin3" x="390" y="128" width="230" height="44" rx="4"/><text x="505" y="148" text-anchor="middle">−log σ( r̂(yw) − r̂(yl) )</text><text class="kucuk soluk" x="505" y="164" text-anchor="middle">tek sınıflandırma kaybı</text>
+<path class="cizgi" d="M505,172 L505,200 L69,200 L69,172" stroke-dasharray="5 4"/>
+<text class="kucuk soluk" x="290" y="216" text-anchor="middle">gradyan doğrudan πθ'ye; πref donuk, log olasılıkları bir kez hesaplanabilir</text>
+<text class="kucuk soluk" x="14" y="250">Ödül modeli ayrı bir ağ olarak yok; politika hem dil modeli hem ödül modelidir (makale §4).</text>
+</svg>
+<figcaption>Şekil 1. RLHF ve DPO hatları. DPO, ödül modeli eğitimini ve RL döngüsünü tek bir log olasılık farkı üzerinde sınıflandırma kaybına indirger. Referans modelin çıktısı yalnız sabit bir terim olarak girer.</figcaption>
+</figure>
+  <p>İkinci sezgi <strong>gradyanın ağırlığı</strong>. Çift için örtük ödül sıralaması doğruysa (\(\hat r_w \gg \hat r_l\)) kayıp küçüktür ve gradyan küçüktür. Sıralama yanlışsa (\(\hat r_w \ll \hat r_l\)) gradyan büyüktür: model o çiftte "yanlış bildiği" için daha çok öğrenir. Ağırlık \(\sigma(\hat r_l - \hat r_w)\) bir sigmoiddir; Şekil 2 kaybı ve ağırlığı çizer. Ders 0021'deki ödül modeli gradyanı (denklem 2) aynı biçimdeydi; fark, skorun artık bir politikanın log oranı olması.</p>
+<figure>
+<svg viewBox="0 0 740 250" role="img" aria-label="DPO kaybı ve gradyan ağırlığı: marja göre">
+<text class="kucuk soluk" x="40" y="14">kayıp  −ln σ(m),  m = r̂w − r̂l</text>
+<path class="eksen" d="M40,200 L340,200 M190,14 L190,200"/>
+<path class="s2" d="M40.0,19.9 L46.2,27.4 L52.5,34.9 L58.8,42.3 L65.0,49.8 L71.2,57.2 L77.5,64.7 L83.8,72.1 L90.0,79.5 L96.2,86.8 L102.5,94.1 L108.8,101.4 L115.0,108.5 L121.2,115.6 L127.5,122.6 L133.8,129.5 L140.0,136.2 L146.2,142.7 L152.5,149.0 L158.8,154.9 L165.0,160.6 L171.2,165.9 L177.5,170.8 L183.8,175.2 L190.0,179.2 L196.2,182.7 L202.5,185.8 L208.8,188.4 L215.0,190.6 L221.2,192.4 L227.5,194.0 L233.8,195.2 L240.0,196.2 L246.2,197.0 L252.5,197.6 L258.8,198.1 L265.0,198.5 L271.2,198.9 L277.5,199.1 L283.8,199.3 L290.0,199.5 L296.2,199.6 L302.5,199.7 L308.8,199.7 L315.0,199.8 L321.2,199.8 L327.5,199.9 L333.8,199.9 L340.0,199.9"/>
+<circle class="d2" cx="190" cy="179.2" r="4"/><text class="kucuk" x="198" y="172">m = 0: ln 2 = 0,6931</text>
+<text class="kucuk soluk" x="40" y="216">−6</text><text class="kucuk soluk" x="186" y="216">0</text><text class="kucuk soluk" x="330" y="216">+6</text>
+<text class="kucuk soluk" x="60" y="40">yanlış sıralı: kayıp büyür, eğim −1'e yaklaşır</text>
+<text class="kucuk soluk" x="400" y="14">ağırlık  σ(−m) = σ(r̂l − r̂w)</text>
+<path class="eksen" d="M400,200 L700,200 M550,20 L550,200"/>
+<path class="s1" d="M400.0,20.4 L406.2,20.6 L412.5,20.7 L418.8,20.9 L425.0,21.2 L431.2,21.5 L437.5,22.0 L443.8,22.5 L450.0,23.2 L456.2,24.1 L462.5,25.3 L468.8,26.7 L475.0,28.5 L481.2,30.8 L487.5,33.7 L493.8,37.2 L500.0,41.5 L506.2,46.6 L512.5,52.8 L518.8,60.1 L525.0,68.4 L531.2,77.7 L537.5,88.0 L543.8,98.8 L550.0,110.0 L556.2,121.2 L562.5,132.0 L568.8,142.3 L575.0,151.6 L581.2,159.9 L587.5,167.2 L593.8,173.4 L600.0,178.5 L606.2,182.8 L612.5,186.3 L618.8,189.2 L625.0,191.5 L631.2,193.3 L637.5,194.7 L643.8,195.9 L650.0,196.8 L656.2,197.5 L662.5,198.0 L668.8,198.5 L675.0,198.8 L681.2,199.1 L687.5,199.3 L693.8,199.4 L700.0,199.6"/>
+<circle class="d1" cx="550" cy="110" r="4"/><text class="kucuk" x="558" y="104">m = 0: ağırlık 0,5</text>
+<path class="ince" d="M400,110 L700,110"/>
+<text class="kucuk soluk" x="400" y="216">−6</text><text class="kucuk soluk" x="546" y="216">0</text><text class="kucuk soluk" x="690" y="216">+6</text>
+<text class="kucuk soluk" x="420" y="42">yanlış sıralı çift: ağırlık 1'e yakın</text>
+<text class="kucuk soluk" x="40" y="240">Yatay eksen: marj m. Doğru sıralı ve emin çiftte (m &gt; 4) gradyan 0'a yaklaşır.</text>
+</svg>
+<figcaption>Şekil 2. DPO kaybı ve gradyan ağırlığı marja göre. Marj 0 iken kayıp \(\ln 2\) ve ağırlık 1/2'dir; ağırlık, çiftin ne kadar yanlış sıralandığını ölçer (Kod A5 ve A4 aynı sayıları verir).</figcaption>
+</figure>
+  <p>Üçüncü sezgi <strong>\(\beta\)</strong>. Marj \(m = \beta\,g\) olur; \(g\) iki yanıtın log oran farkıdır (politikanın referansa göre ne kadar kaydığı). \(\beta\) küçükse aynı \(g\) için marj küçük kalır, ağırlık 1/2'ye yakın durur ve politika referanstan uzağa gidebilir. \(\beta\) büyükse küçük bir \(g\) bile marjı doyurur ve çift "çözülmüş" sayılır; politika referansa yakın kalır. Bu, RL amacındaki \(\beta\)'nın (KL cezası) aynısıdır; Bölüm 7 bunu açık yazar.</p>
+  <p>Dördüncü sezgi <strong>bedel</strong>. DPO veriyi tek seferde, çevrimdışı görür. Veriyi başka bir model yazmışsa, \(\pi_{\text{ref}}\) altında bu yanıtlar olası değildir; log oranlar bu bölgede anlamlıdır ama politikanın <em>kendi</em> örnekleyeceği yanıtlara dair bir sinyal yoktur. Ayrıca log olasılık token'lar üzerinden toplanır; uzun yanıtın toplamı büyük (negatif) bir sayıdır. Bu iki konuyu Bölüm 9'da türetip kodda ölçeriz.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p>Gösterim. İstem \(x\), yanıt \(y\) (token dizisi), \(\pi_\theta(y\mid x) = \prod_t \pi_\theta(y_t\mid x, y_{&lt;t})\). Referans \(\pi_{\text{ref}}\) (donuk). Gerçek (gizli) ödül \(r^*(x,y)\). Tercih verisi \(D = \{(x, y_w, y_l)\}\); \(y_w\) seçilen, \(y_l\) reddedilen. \(\sigma(z) = 1/(1+e^{-z})\). Denklem numaraları DPO makalesinin (arXiv 2305.18290) numaralarıdır; "Ek A.n" makalenin ekidir. \(\beta\) KL katsayısıdır. Bu bölümde \(x\) sabit tutulur ve yanıt kümesi sonlu varsayılır; dil modelinde küme \(|V|^T\) boyutludur, bu yüzden toplamı hesaplamak olanaksızdır ve türetmenin amacı o toplamı hiç hesaplamamaktır.</p>
+
+  <h3>Bölüm 1: Çıkış noktası (makale denklem 1-3)</h3>
+  <ol class="adim">
+    <li><strong>Bradley-Terry (denklem 1).</strong> \(p^*(y_1 \succ y_2\mid x) = \dfrac{e^{r^*(x,y_1)}}{e^{r^*(x,y_1)} + e^{r^*(x,y_2)}} = \sigma\big(r^*(x,y_1) - r^*(x,y_2)\big)\). Ders 0021, Bölüm 1.</li>
+    <li><strong>Ödül modeli kaybı (denklem 2).</strong> \(L_R(r_\varphi, D) = -E_{(x,y_w,y_l)\sim D}\big[\ln\sigma\big(r_\varphi(x,y_w) - r_\varphi(x,y_l)\big)\big]\).</li>
+    <li><strong>RL amacı (denklem 3).</strong> \(\max_{\pi}\; E_{x\sim D,\,y\sim\pi(\cdot\mid x)}\big[r(x,y)\big] - \beta\,\mathrm{KL}\big(\pi(y\mid x)\,\Vert\,\pi_{\text{ref}}(y\mid x)\big)\).</li>
+  </ol>
+  <p>Klasik hat önce (2) ile \(r_\varphi\)'yi öğrenir, sonra (3)'ü RL ile çözer. DPO'nun fikri: (3)'ün eniyisini \(r\) cinsinden yaz, sonra bu ilişkiyi tersine çevirip \(r\)'yi (2)'ye koy.</p>
+
+  <h3>Bölüm 2: Kapalı biçimli eniyi politika (makale denklem 4; Ek A.1, denklem 11-15)</h3>
+  <p>Sabit bir \(x\) için amaç, \(\pi(\cdot\mid x)\) olasılık dağılımı üzerinde \(J(\pi) = \sum_y \pi(y\mid x)\,r(x,y) - \beta\sum_y \pi(y\mid x)\ln\dfrac{\pi(y\mid x)}{\pi_{\text{ref}}(y\mid x)}\) olur. Politika sınıfı parametresizdir (her dağılım serbest). Adımlar:</p>
+  <ol class="adim">
+    <li><strong>Ortak beklenti.</strong> İki terim de \(E_{y\sim\pi}\) altındadır: \(J(\pi) = E_{y\sim\pi}\big[r(x,y) - \beta\ln\dfrac{\pi(y\mid x)}{\pi_{\text{ref}}(y\mid x)}\big]\) (denklem 11).</li>
+    <li><strong>Enbüyütmeyi enküçültmeye çevir.</strong> \(J\)'yi \(-\beta\)'ya bölmek işareti çevirir: \(\max_\pi J(\pi) \iff \min_\pi E_{y\sim\pi}\big[\ln\dfrac{\pi}{\pi_{\text{ref}}} - \dfrac{1}{\beta}r\big]\) (denklem 12'nin ikinci satırı).</li>
+    <li><strong>Ödülü logaritmanın içine al.</strong> \(\dfrac1\beta r = \ln\exp(\dfrac1\beta r)\). Böylece \(\ln\dfrac{\pi}{\pi_{\text{ref}}} - \dfrac1\beta r = \ln\dfrac{\pi(y\mid x)}{\pi_{\text{ref}}(y\mid x)\exp(r/\beta)}\).</li>
+    <li><strong>Bölme fonksiyonu.</strong> \(Z(x) = \sum_y \pi_{\text{ref}}(y\mid x)\exp\big(\tfrac1\beta r(x,y)\big)\) olsun. \(Z\) yalnız \(x\)'e, \(\pi_{\text{ref}}\)'e ve \(r\)'ye bağlıdır; \(\pi\)'ye bağlı <em>değildir</em>. Paya ve paydaya \(Z\) ekleyip çıkar:
+      \[\ln\frac{\pi}{\pi_{\text{ref}}e^{r/\beta}} = \ln\frac{\pi}{\tfrac{1}{Z}\pi_{\text{ref}}e^{r/\beta}} - \ln Z. \tag{12}\]</li>
+    <li><strong>\(\pi^*\) tanımı.</strong> \(\pi^*(y\mid x) := \dfrac{1}{Z(x)}\pi_{\text{ref}}(y\mid x)\exp\big(\tfrac1\beta r(x,y)\big)\). Her \(y\) için \(\pi^* \ge 0\) ve \(\sum_y \pi^* = Z/Z = 1\); yani \(\pi^*\) geçerli bir dağılımdır (\(\pi_{\text{ref}}\)'in desteği tam ise \(\pi^* &gt; 0\)).</li>
+    <li><strong>KL biçimi.</strong> (12)'yi \(E_{y\sim\pi}\) altında yaz:
+      \[\min_\pi\; E_{y\sim\pi}\Big[\ln\frac{\pi(y\mid x)}{\pi^*(y\mid x)}\Big] - \ln Z(x) = \min_\pi\; \mathrm{KL}\big(\pi\,\Vert\,\pi^*\big) - \ln Z(x). \tag{13, 14}\]
+      Eşdeğer ve doğrudan bir özdeşlik: her \(\pi\) için \(J(\pi) = \beta\ln Z(x) - \beta\,\mathrm{KL}(\pi\Vert\pi^*)\). Kod A1 bunu beş rastgele \(\pi\) için 1e-16 düzeyinde doğrular.</li>
+    <li><strong>Gibbs eşitsizliği.</strong> \(\ln Z\) sabittir. \(\mathrm{KL}(\pi\Vert\pi^*) \ge 0\): Jensen ile \(\mathrm{KL}(\pi\Vert\pi^*) = -E_\pi\big[\ln\tfrac{\pi^*}{\pi}\big] \ge -\ln E_\pi\big[\tfrac{\pi^*}{\pi}\big] = -\ln\sum_{y}\pi^*(y) = 0\). \(-\ln\) kesin dışbükey olduğu için eşitlik yalnız \(\pi^*/\pi\) sabit iken, yani \(\pi = \pi^*\) iken sağlanır. Sonuç:
+      \[\pi^*(y\mid x) = \frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\,\exp\!\Big(\frac{1}{\beta}\,r(x,y)\Big). \tag{4}\]
+      Eniyi değer \(J(\pi^*) = \beta\ln Z(x)\).</li>
+    <li><strong>Sınırlar.</strong> \(\beta\to\infty\): \(\exp(r/\beta)\to1\), \(\pi^*\to\pi_{\text{ref}}\). \(\beta\to0\): \(\pi^*\), \(r\)'nin en büyük olduğu yanıta yığılır. Elle örnek 1 üç yanıtta tablosunu verir.</li>
+  </ol>
+  <p>Denklem (4) "ödülü ağırlık yapan bir yeniden ağırlıklandırma"dır: referans dağılım, \(e^{r/\beta}\) ile çarpılıp normalize edilir. Ama \(Z(x)\)'i hesaplamak tüm yanıtları toplamayı gerektirir. Bu yüzden (4) tek başına kullanışlı değildir; sonraki iki bölüm \(Z\)'yi yok eder.</p>
+
+  <h3>Bölüm 3: Ödülü politikayla ifade etmek (denklem 5)</h3>
+  <ol class="adim">
+    <li>(4)'ün iki yanının logaritmasını al: \(\ln\pi^*(y\mid x) = -\ln Z(x) + \ln\pi_{\text{ref}}(y\mid x) + \dfrac1\beta r(x,y)\).</li>
+    <li>\(r\)'yi yalnız bırak:
+      \[r(x,y) = \beta\ln\frac{\pi^*(y\mid x)}{\pi_{\text{ref}}(y\mid x)} + \beta\ln Z(x). \tag{5}\]</li>
+  </ol>
+  <p>Bu, <em>her</em> ödül işlevi için doğrudur: \(\pi^*\) o ödülün eniyisidir. Ödül, log oran artı yalnız \(x\)'e bağlı bir sabittir. Sabit kısım \(\beta\ln Z(x)\) hesaplanamaz; ama aşağıda düşer.</p>
+
+  <h3>Bölüm 4: \(Z(x)\) Bradley-Terry farkında sadeleşir (denklem 6; Ek A.2, denklem 16-17)</h3>
+  <ol class="adim">
+    <li>Gerçek ödül \(r^*\) ve onun eniyisi \(\pi^*\) için (5) şunu verir: \(r^*(x,y) = \beta\ln\dfrac{\pi^*(y\mid x)}{\pi_{\text{ref}}(y\mid x)} + \beta\ln Z(x)\) (denklem 17).</li>
+    <li>Bradley-Terry'yi sigmoid biçiminde yaz: \(p^*(y_1\succ y_2\mid x) = \dfrac{1}{1 + \exp\big(r^*(x,y_2) - r^*(x,y_1)\big)}\) (denklem 16'nın pay ve paydayı \(e^{r^*(x,y_1)}\)'e bölmesi).</li>
+    <li>Farkı al. Aynı \(x\) için iki yanıtın \(\beta\ln Z(x)\) terimi aynıdır:
+      \[r^*(x,y_2) - r^*(x,y_1) = \beta\ln\frac{\pi^*(y_2\mid x)}{\pi_{\text{ref}}(y_2\mid x)} - \beta\ln\frac{\pi^*(y_1\mid x)}{\pi_{\text{ref}}(y_1\mid x)} + \underbrace{\beta\ln Z(x) - \beta\ln Z(x)}_{=\,0}.\]</li>
+    <li>Yerine koy:
+      \[p^*(y_1\succ y_2\mid x) = \frac{1}{1 + \exp\Big(\beta\ln\dfrac{\pi^*(y_2\mid x)}{\pi_{\text{ref}}(y_2\mid x)} - \beta\ln\dfrac{\pi^*(y_1\mid x)}{\pi_{\text{ref}}(y_1\mid x)}\Big)}. \tag{6}\]</li>
+  </ol>
+  <p>Tercih olasılığı artık yalnız \(\pi^*\) ve \(\pi_{\text{ref}}\) cinsinden yazılı. Ödül modeli ve \(Z\) çıktı. Kod A2, üç yanıtlı örnekte \(\sigma(r_3 - r_1)\) ile (6)'nın aynı sayıyı verdiğini doğrular.</p>
+
+  <h3>Bölüm 5: DPO kaybı (denklem 7) ve kayıpsızlık (Teorem 1)</h3>
+  <ol class="adim">
+    <li><strong>Parametrik politika.</strong> (6) eniyi politika için doğrudur. Parametreli \(\pi_\theta\)'yı "bir ödülün eniyisi" sayarız: \(\hat r_\theta(x,y) := \beta\ln\dfrac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}\). Bu ödül sınıfında \(\pi_\theta\) kendi ödülünün eniyisidir ve \(Z_\theta = 1\) (aşağıdaki Teorem 1).</li>
+    <li><strong>Olabilirlik.</strong> (6)'da \(\pi^*\) yerine \(\pi_\theta\) koy; \(D\) üzerinde çiftlerin negatif log olabilirliğini al (denklem 2'nin aynısı, \(r_\varphi\) yerine \(\hat r_\theta\)):
+      \[L_{\text{DPO}}(\pi_\theta;\pi_{\text{ref}}) = -E_{(x,y_w,y_l)\sim D}\Big[\ln\sigma\Big(\beta\ln\frac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)} - \beta\ln\frac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Big)\Big]. \tag{7}\]</li>
+    <li><strong>Okuma.</strong> (7), "marj" \(m_\theta = \hat r_\theta(x,y_w) - \hat r_\theta(x,y_l)\) üzerinde \(-\ln\sigma(m_\theta)\) ortalamasıdır. \(\pi_\theta = \pi_{\text{ref}}\) iken \(m = 0\) ve kayıp \(\ln 2 = 0{,}6931\) (Kod A3).</li>
+  </ol>
+  <p><strong>Bu yeniden parametrelemede bir şey kaybolur mu?</strong> Makale §5.1 bunu iki lemma ve bir teoremle yanıtlar.</p>
+  <ul>
+    <li><em>Tanım 1.</em> \(r\) ve \(r'\) denktir iff \(r(x,y) - r'(x,y) = f(x)\).</li>
+    <li><em>Lemma 1.</em> Aynı sınıftaki iki ödül aynı Bradley-Terry tercih dağılımını verir: \(f(x)\) farkta düşer (Ders 0021'deki kayma değişmezliği).</li>
+    <li><em>Lemma 2.</em> Aynı sınıftaki iki ödül aynı eniyi politikayı verir: \(r + f(x)\) için \(\pi_{\text{ref}}e^{(r+f)/\beta} = e^{f(x)/\beta}\,\pi_{\text{ref}}e^{r/\beta}\); çarpan \(x\)'e bağlıdır ve \(Z\) ile birlikte düşer. Kod A2: \(r + 5\) ve \(r - 3\) aynı \(\pi^*\)'ı verir.</li>
+    <li><em>Teorem 1.</em> Her ödül sınıfı \(\beta\ln\dfrac{\pi}{\pi_{\text{ref}}}\) biçimindeki bir üyeyi içerir. İzdüşüm (denklem 8): \(f(r;\pi_{\text{ref}},\beta)(x,y) = r(x,y) - \beta\ln\sum_y\pi_{\text{ref}}(y\mid x)\exp\big(\tfrac1\beta r(x,y)\big) = r - \beta\ln Z\). (5)'i koyunca \(f(r) = \beta\ln\dfrac{\pi_r}{\pi_{\text{ref}}}\). Bu temsilci \(Z = 1\) olan üyedir; yani \(\sum_y \pi_{\text{ref}}\exp(\hat r/\beta) = \sum_y\pi = 1\).</li>
+  </ul>
+  <p>Sonuç: örtük ödül parametrelemesi, Bradley-Terry ile uyumlu hiçbir ödül sınıfını kısıtlamaz; \(\pi_\theta\) normalize bir dağılım olduğu için \(Z = 1\) kısıtı zaten sağlanır. Kod A2 izdüşümü sayıyla doğrular (\(r - \beta\ln Z = \beta\ln\pi^*/\pi_{\text{ref}}\)).</p>
+
+  <h3>Bölüm 6: DPO gradyanı (Ek A.4, denklem 21-22; §4 gradyan ifadesi)</h3>
+  <ol class="adim">
+    <li><strong>Tanım.</strong> \(u := \hat r_\theta(x,y_l) - \hat r_\theta(x,y_w) = -m_\theta\). Kayıp (7) bir çift için \(\ell = -\ln\sigma(-u)\). Not: Ek A.4'ün denklem (21)'i bu işareti \(-\ln\sigma(u)\) diye yazar; bu, ana metindeki (7) ile çelişir. Biz (7)'den başlıyoruz; sonuç makalenin ana metindeki gradyanıyla aynı çıkar.</li>
+    <li><strong>Zincir kuralı.</strong> \(\sigma'(z) = \sigma(z)\sigma(-z)\) ve \(\dfrac{d}{du}\ln\sigma(-u) = -\dfrac{\sigma'(-u)}{\sigma(-u)} = -\sigma(u)\). Yani \(\dfrac{d\ell}{du} = \sigma(u)\).</li>
+    <li><strong>\(u\)'nun gradyanı.</strong> \(\pi_{\text{ref}}\) \(\theta\)'ya bağlı değildir: \(\nabla_\theta u = \beta\big(\nabla_\theta\ln\pi_\theta(y_l\mid x) - \nabla_\theta\ln\pi_\theta(y_w\mid x)\big)\).</li>
+    <li><strong>Birleştir.</strong>
+      \[\nabla_\theta L_{\text{DPO}} = -\beta\,E_{(x,y_w,y_l)\sim D}\Big[\underbrace{\sigma\big(\hat r_\theta(x,y_l) - \hat r_\theta(x,y_w)\big)}_{\text{yanlış sıralamada büyük}}\Big(\underbrace{\nabla_\theta\ln\pi_\theta(y_w\mid x)}_{\text{artır}} - \underbrace{\nabla_\theta\ln\pi_\theta(y_l\mid x)}_{\text{azalt}}\Big)\Big]. \tag{g}\]</li>
+    <li><strong>Yorum.</strong> Gradyan, \(y_w\)'nun olasılığını artırır, \(y_l\)'nin olasılığını azaltır. Ağırlık \(\sigma(\hat r_l - \hat r_w)\): örtük ödül \(y_l\)'yi \(y_w\)'dan yüksek puanlıyorsa (yanlış sıra) ağırlık 1'e yakın; doğru ve emin sıradaysa 0'a yakın. Makale, bu ağırlık olmayan "saf" sürümün dili bozabildiğini bildirir (Ek, Tablo 3). Ağırlık, (2) için Ders 0021'de bulduğumuz \(\sigma(-\Delta)\)'nın aynısıdır.</li>
+    <li><strong>Tek çiftli doğrulama.</strong> Kod A4: dört yanıtlı softmax politikasında autograd gradyanı ile (g) 1e-12 içinde aynı. Logit uzayında \(\nabla_{z}\ln\pi(y) = e_y - \pi\) olduğu için fark \(e_{y_w} - e_{y_l}\)'ya iner (\(\pi\) düşer).</li>
+  </ol>
+  <p>Dil modelinde \(\nabla_\theta\ln\pi_\theta(y\mid x) = \sum_t\nabla_\theta\ln\pi_\theta(y_t\mid x,y_{&lt;t})\): çifte tek bir ağırlık verilir ve o ağırlık iki yanıtın <em>tüm</em> token'larına aynen uygulanır. Hangi token'ın "suçlu" olduğuna dair bir bilgi yoktur.</p>
+
+  <h3>Bölüm 7: \(\beta\)'nın rolü</h3>
+  <ol class="adim">
+    <li><strong>İki rol, tek sayı.</strong> RL amacında \(\beta\) KL cezasıdır (Bölüm 2: \(\beta\to\infty\) iken \(\pi^*\to\pi_{\text{ref}}\)). Kayıp (7)'de \(\beta\), log oran farkı \(g = \ln\tfrac{\pi_\theta(y_w)}{\pi_{\text{ref}}(y_w)} - \ln\tfrac{\pi_\theta(y_l)}{\pi_{\text{ref}}(y_l)}\)'yi marja çevirir: \(m = \beta g\).</li>
+    <li><strong>Ağırlık ve gradyan ölçeği.</strong> (g)'den \(\|\nabla L\| \propto \beta\,\sigma(-\beta g)\). \(\beta\) büyükse \(\sigma(-\beta g)\) hızlı doyar: küçük \(g\) bile çifti "çözer". \(\beta\) küçükse ağırlık geniş bir \(g\) aralığında 1/2'ye yakındır, ama çarpan \(\beta\) gradyanı küçültür. Kod A5 tabloyu verir: \(g = 5\) için ağırlık \(\beta = 0{,}01\)'de 0,4875, \(\beta = 1\)'de 0,0067.</li>
+    <li><strong>Sonlu eniyi yoktur.</strong> Veri her çiftte \(y_w\)'yu seçiyorsa, \(-\ln\sigma(\beta g)\) \(g\)'de kesin azalandır; \(g\to\infty\) kaybı 0'a götürür. Eğitim, \(y_l\)'nin olasılığını sonsuza kadar itmeye çalışır. Kaybı durduran şey \(\beta\)'nın ağırlığı ve erken durdurmadır.</li>
+  </ol>
+
+  <h3>Bölüm 8: Dizi log olasılığı, istem maskesi, referansın önceden hesabı</h3>
+  <ol class="adim">
+    <li><strong>Dizi log olasılığı.</strong> \(\ln\pi_\theta(y\mid x) = \sum_{t=1}^{T}\ln\pi_\theta(y_t\mid x,y_{&lt;t})\). Uygulamada \(x\) ve \(y\) tek diziye birleştirilir; model her konumda sonraki token'ın dağılımını verir; konum \(t-1\)'in logit'inden token \(t\)'nin log olasılığı alınır (kayma 1). Kod A6, vektörel toplamın döngüyle aynı olduğunu gösterir.</li>
+    <li><strong>İstem maskesi.</strong> Toplam yalnız yanıt token'larında alınır (<code>completion_mask</code>); istem token'larının payı atılır. Kritik nokta: istem iki yanıtta <em>aynıdır</em> ve nedensel modelde istem token'larının log olasılığı yanıta bağlı değildir. İstem terimi hem \(y_w\) hem \(y_l\) için aynı sayıdır; marj \(m\) bir farktır, istem terimi düşer. Elle örnek 3'te örtük ödüller \(0{,}02\) kayar, marj 0,15 kalır. Yani maske <em>kayıp değerini</em> değiştirmez; örtük ödülün <em>mutlak</em> değerini ve izlenen "ödül" metriklerini değiştirir. Maskelemezsen metriklerde istem uzunluğu gürültüsü olur ve istem token'ları için gereksiz hesap yapılır. (SFT'de durum farklı: Ders 0018'de istem maskesi kaybı değiştirir, çünkü orada fark alınmaz.)</li>
+    <li><strong>Referansın önceden hesabı.</strong> \(\ln\pi_{\text{ref}}(y_w\mid x)\) ve \(\ln\pi_{\text{ref}}(y_l\mid x)\) \(\theta\)'ya bağlı değildir ve veri sabittir. Eğitimden önce tüm veri üzerinde bir kez hesaplanıp saklanabilir (çift başına iki sayı). Eğitim sırasında referans model bellekte tutulmaz. LoRA ile referansı ayrı yüklemek de gerekmez: adaptör kapatılınca taban model referanstır (<code>disable_adapter</code>). Bu derste her iki yol da kodlanır; ikisi aynı sayıyı verir.</li>
+    <li><strong>Başlangıç denetimi.</strong> \(\pi_\theta = \pi_{\text{ref}}\) iken \(m = 0\) ve kayıp \(\ln 2\). Eğitimin ilk adımında kayıp 0,6931 değilse log olasılık hesabında hata vardır (maske, kayma, dolgu).</li>
+    <li><strong>\(\pi_{\text{ref}}\) seçimi.</strong> Makale (§4): veri \(\pi_{\text{SFT}}\) ile üretildiyse \(\pi_{\text{ref}} = \pi_{\text{SFT}}\). Değilse \(\pi_{\text{ref}} = \arg\max_\pi E_{(x,y_w)\sim D}[\ln\pi(y_w\mid x)]\), yani seçilen yanıtlar üzerinde SFT; amaç, gerçek referans ile \(\pi_{\text{ref}}\) arasındaki dağılım kaymasını azaltmaktır. Bu derste veri UltraFeedback'tir; yanıtlar başka modellerden gelir, \(\pi_{\text{ref}}\) Qwen2.5-0.5B-Instruct'tır ve ikisi aynı dağılımdan değildir (Bölüm 9).</li>
+  </ol>
+
+  <h3>Bölüm 9: RL döngüsü olmamasının bedeli</h3>
+  <ol class="adim">
+    <li><strong>Çevrimdışı veri, dağılım dışı yanıtlar.</strong> Türetme (4)-(7) tam dağılım üzerinde geçerli bir eniyi \(\pi^*\) varsayar. Pratikte yalnız \(D\)'deki çiftlerde marj kısıtlanır. \(\pi_\theta\) kendi örnekleyeceği yanıtlarda \(\pi_{\text{ref}}\)'ten saparsa, o yanıtlara hiç etiket yoktur. (7) yalnız \(\ln\pi_\theta(y_w)-\ln\pi_\theta(y_l)\) farkını açmayı ister; ikisinin birden düşmesi de kaybı azaltabilir. Olasılık kütlesi \(D\)'de olmayan yanıtlara kayabilir. Kod B, \(\ln\pi_\theta/\pi_{\text{ref}}\)'in \(y_w\) ve \(y_l\) için ayrı ayrı yönünü ölçer.</li>
+    <li><strong>Uzunluk yanlılığı.</strong> \(\hat r_\theta(x,y) = \beta\sum_t\ln\dfrac{\pi_\theta(y_t\mid\cdot)}{\pi_{\text{ref}}(y_t\mid\cdot)}\) token toplamıdır; uzun yanıtın örtük ödülü daha çok terimden oluşur ve daha geniş bir aralıkta oynar. Veri çoğunlukla seçilen yanıtı daha uzun tutuyorsa (insan ve model yargıçlar çoğu zaman uzun yanıtı sever), marjı büyütmenin kolay yolu "uzun yanıtın olasılığını artır"dır. Bu makaleden gelen bir sonuç değildir; Kod B veride ve çıktıda ölçer.</li>
+    <li><strong>RL ile karşılaştırma.</strong> PPO ve GRPO yanıtı politikadan örnekler; politika kendi hatalı yanıtlarına ödül görür (çevrimiçi). DPO'da bu geri besleme yoktur. Karşılığında DPO daha ucuz ve daha kararlıdır (örnekleme yok, değer modeli yok, ödül modeli yok).</li>
+  </ol>
+
+  <h3>Bölüm 10: DPO türevleri (her birinin amaç farkı tek satırda)</h3>
+  <p>Bu makalelerin metni bu kurs için indirilmedi (kaynak notunda yok). Aşağıdaki biçimler yalnız amaç farkını anlatır; ayrıntı ve sabitler için ilk makaleye bak. Doğrulanan tek biçim: IPO'nun TRL uygulaması (Kod C1).</p>
+  <ul>
+    <li><strong>IPO.</strong> Sigmoid yerine kare kayıp: \(\big(g - \tfrac{1}{2\tau}\big)^2\). Marj sınırsız büyüyemez, sabit bir hedefe çekilir; Bölüm 7'deki "sonlu eniyi yok" sorununu giderir. TRL'de \(g\) uzunluğa bölünür.</li>
+    <li><strong>KTO.</strong> Çift gerekmez; her yanıt tek başına "iyi" ya da "kötü" etiketlidir. İyi yanıtın örtük ödülü bir referans noktasının üstüne, kötününki altına itilir (beklenti-kayıp biçimli bir değer işlevi).</li>
+    <li><strong>SimPO.</strong> Referans modeli atar. Ödül, uzunluğa bölünmüş ortalama log olasılıktır: \(\tfrac{\beta}{|y|}\ln\pi_\theta(y\mid x)\); marja sabit bir hedef \(\gamma\) eklenir. Uzunluk yanlılığına karşı yapılmıştır.</li>
+    <li><strong>ORPO.</strong> Referans modeli atar. SFT kaybına, seçilen ve reddedilen yanıtın "odds" (\(P/(1-P)\)) oranının log sigmoid cezasını ekler; tek aşamada hem SFT hem tercih.</li>
+  </ul>
+
+  <h3>Bölüm 11: Çevrimiçi ve çevrimdışı tercih öğrenmesi</h3>
+  <ul>
+    <li><strong>Çevrimdışı (bu ders):</strong> \(D\) sabit; \(y_w, y_l\) başka bir politikadan. Tek geçiş, ucuz, ama dağılım kayması riski.</li>
+    <li><strong>Çevrimiçi:</strong> her turda mevcut \(\pi_\theta\)'dan çift örneklenir, bir ödül modeli ya da insan etiketler, DPO kaybı bu yeni çiftlerde uygulanır (yinelemeli DPO) ya da PPO ve GRPO kullanılır (Ders 0021). Veri politikayla aynı dağılımdadır; maliyet üretim ve etiketlemedir.</li>
+    <li><strong>Seçim kuralı.</strong> Etiketli tercih verisi hazır ve ucuz kalite isteniyorsa çevrimdışı DPO. Doğrulanabilir ödül varsa (Ders 0021, kural tabanlı) ve politikanın kendi hatalarından öğrenmesi gerekiyorsa çevrimiçi RL.</li>
+  </ul>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Beş küçük örnek. Her sayı Kod A1-A5'in çıktısıyla aynıdır.</p>
+
+  <h3>Örnek 1: Kapalı biçimli eniyi politika (A1)</h3>
+  <ul>
+    <li>Üç yanıt. \(\pi_{\text{ref}} = (0{,}5;\ 0{,}3;\ 0{,}2)\), ödül \(r = (0;\ 1;\ 2)\), \(\beta = 1\).</li>
+    <li>\(e^{r/\beta} = (1;\ 2{,}7183;\ 7{,}3891)\). \(\pi_{\text{ref}}e^{r/\beta} = (0{,}5;\ 0{,}8155;\ 1{,}4778)\).</li>
+    <li>\(Z = 0{,}5 + 0{,}8155 + 1{,}4778 = 2{,}7933\); \(\ln Z = 1{,}0272\).</li>
+    <li>\(\pi^* = (0{,}1790;\ 0{,}2919;\ 0{,}5291)\). Olasılık kütlesi yüksek ödüle kaydı: \(\pi_{\text{ref}}\)'te 0,2 olan üçüncü yanıt 0,5291 oldu.</li>
+    <li>Değer denetimi: \(E_{\pi^*}[r] = 0{,}2919 + 1{,}0581 = 1{,}3501\); \(\mathrm{KL}(\pi^*\Vert\pi_{\text{ref}}) = 0{,}3228\); \(J(\pi^*) = 1{,}3501 - 0{,}3228 = 1{,}0272 = \beta\ln Z\). Referansın değeri \(J(\pi_{\text{ref}}) = E_{\pi_{\text{ref}}}[r] - 0 = 0{,}7\). Eniyi daha yüksek.</li>
+    <li>\(\beta\) taraması (aynı \(\pi_{\text{ref}}\) ve \(r\)): \(\beta = 2\): \((0{,}3250;\ 0{,}3215;\ 0{,}3534)\) (referansa yakın). \(\beta = 0{,}5\): \((0{,}0367;\ 0{,}1626;\ 0{,}8008)\). \(\beta = 0{,}1\): \((0{,}0000;\ 0{,}0001;\ 0{,}9999)\) (en yüksek ödüle yığılır).</li>
+    <li>20000 rastgele dağılım denemesinde en yüksek \(J\) 1,0272'yi aşmaz; 1500 Adam adımı da \(\pi^*\)'a 3e-16 içinde yakınsar.</li>
+  </ul>
+
+  <h3>Örnek 2: \(Z\) sadeleşir (A2)</h3>
+  <ul>
+    <li>\(\hat r = \beta\ln(\pi^*/\pi_{\text{ref}}) = (-1{,}0272;\ -0{,}0272;\ 0{,}9728)\). Gerçek ödüle dönmek için \(\beta\ln Z = 1{,}0272\) eklenir: \((0;\ 1;\ 2)\). Denklem (5) doğrulandı.</li>
+    <li>\(P(y_3\succ y_1)\): ödülle \(\sigma(2-0) = 0{,}8808\); politikayla \(\sigma(0{,}9728 + 1{,}0272) = \sigma(2) = 0{,}8808\). \(\ln Z\) hiç hesaplanmadı. Altı çiftin hepsinde fark 6e-17 altında.</li>
+    <li>\(r\)'ye \(+5\) ya da \(-3\) eklemek \(\pi^*\)'ı değiştirmez: yine \((0{,}1790;\ 0{,}2919;\ 0{,}5291)\) (Lemma 2).</li>
+  </ul>
+
+  <h3>Örnek 3: Bir çiftin DPO kaybı, istem maskesi dahil (A3)</h3>
+  <ul>
+    <li>Seçilen yanıtın üç token'ı. \(\pi_\theta\): \((-1{,}2;\ -0{,}8;\ -2{,}0)\), toplam \(-4{,}0\). \(\pi_{\text{ref}}\): \((-1{,}5;\ -1{,}0;\ -2{,}1)\), toplam \(-4{,}6\).</li>
+    <li>Reddedilen yanıtın dört token'ı. \(\pi_\theta\): \((-1{,}9;\ -1{,}1;\ -2{,}5;\ -1{,}7)\), toplam \(-7{,}2\). \(\pi_{\text{ref}}\): \((-1{,}6;\ -1{,}2;\ -2{,}2;\ -1{,}3)\), toplam \(-6{,}3\).</li>
+    <li>\(\beta = 0{,}1\): \(\hat r_w = 0{,}1\,(-4{,}0 + 4{,}6) = 0{,}06\); \(\hat r_l = 0{,}1\,(-7{,}2 + 6{,}3) = -0{,}09\). Marj \(m = 0{,}15\).</li>
+    <li>\(\sigma(0{,}15) = 0{,}5374\). Kayıp \(= -\ln 0{,}5374 = 0{,}6210\). Ağırlık \(\sigma(-0{,}15) = 0{,}4626\). Gradyan çarpanı \(\beta\cdot0{,}4626 = 0{,}04626\).</li>
+    <li>İstemin üç token'ı da toplanırsa (istem log olasılığı: \(\pi_\theta\) için \(-4{,}0\), \(\pi_{\text{ref}}\) için \(-4{,}2\); fark \(+0{,}2\), \(\beta\) ile \(+0{,}02\)): \(\hat r_w = 0{,}08\), \(\hat r_l = -0{,}07\). Marj hâlâ 0,15. Örtük ödüller kaydı, kayıp kaymadı.</li>
+    <li>Başlangıçta \(\pi_\theta = \pi_{\text{ref}}\): marj 0, kayıp \(-\ln\sigma(0) = 0{,}6931 = \ln 2\).</li>
+  </ul>
+
+  <h3>Örnek 4: Gradyan formülü (A4)</h3>
+  <ul>
+    <li>Dört yanıtlı softmax politikası, logit \(\theta = (0{,}3;\ -0{,}4;\ 0{,}9;\ 0{,}1)\); referans logit \((0;\ 0{,}2;\ -0{,}1;\ 0{,}5)\); \(y_w = 2\), \(y_l = 0\) (sıfırdan sayılan indeks), \(\beta = 0{,}5\).</li>
+    <li>Marj \(0{,}35\); kayıp \(-\ln\sigma(0{,}35) = 0{,}5334\); ağırlık \(\sigma(-0{,}35) = 0{,}4134\).</li>
+    <li>Formül (g): \(\nabla_\theta L = -\beta\cdot0{,}4134\,(e_{y_w} - e_{y_l}) = -0{,}2067\,(e_2 - e_0)\): bileşenler \((+0{,}2067;\ 0;\ -0{,}2067;\ 0)\).</li>
+    <li>Autograd aynı vektörü verir (fark 1e-12 altında). \(y_w\)'nun logit'i için bileşen negatif: gradyan inişi onu artırır. \(y_l\)'nin logit'i için pozitif: azaltır. Bileşenlerin toplamı 0'dır (softmax kayma değişmezliği).</li>
+  </ul>
+
+  <h3>Örnek 5: \(\beta\) ve ağırlık (A5)</h3>
+  <ul>
+    <li>Log oran farkı \(g = 5\) (politika, \(y_w\)'yu \(y_l\)'ye göre referansa kıyasla \(e^5\) kat kaydırdı).</li>
+    <li>\(\beta = 0{,}01\): marj 0,05, ağırlık 0,4875, kayıp 0,6685 (neredeyse \(\ln 2\)).</li>
+    <li>\(\beta = 0{,}1\): marj 0,5, ağırlık 0,3775, kayıp 0,4741.</li>
+    <li>\(\beta = 0{,}5\): marj 2,5, ağırlık 0,0759, kayıp 0,0789.</li>
+    <li>\(\beta = 1\): marj 5, ağırlık 0,0067, kayıp 0,0067: çift çözüldü, gradyan yok.</li>
+    <li>Ters yön, \(g = -5\): \(\beta = 1\) ağırlık 0,9933 ve kayıp 5,0067; \(\beta = 0{,}1\) ağırlık 0,6225 ve kayıp 0,9741. Büyük \(\beta\), yanlış sıralı çifte güçlü tepki verir.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: DPO kaybı, örtük ödül doğruluğu ve TRL karşılaştırması</h2>
+  <p>Dosya: <code>asama-7/kod/0022_dpo.py</code>. Çalıştırma: <code>python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe -X utf8 -u asama-7/kod/0022_dpo.py &gt; asama-7/kod/cikti/0022_cikti.txt</code> (GPU kapısı ve kilidiyle; yalnız Bölüm A için <code>python asama-7/kod/0022_dpo.py A</code>, GPU gerekmez). Tohum sabit. Bu çalıştırmada LoRA eğitimleri 104 sn (\(\beta = 0{,}1\)) ve 274 sn (\(\beta = 0{,}5\)) sürdü; GPU başka derslerin işleriyle paylaşıldığı için süreler dalgalanır (ilk denemede sıra beklemesi ve yavaşlama oldu). Tepe GPU belleği 4,39 GiB. Paketler: transformers 5.23.0, trl 1.19.0, peft 0.22.0. Önceki derslerin kodundan içe aktarılan bir şey yok: bu ders GPT yerine Qwen2.5-0.5B-Instruct kullanır.</p>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li><strong>A1</strong> eniyi politika: \(Z\), \(\pi^*\), \(J(\pi) = \beta\ln Z - \beta\,\mathrm{KL}(\pi\Vert\pi^*)\) özdeşliği, 20000 rastgele dağılım ve Adam ile sayısal eniyileme. <strong>A2</strong> \(r = \beta\ln(\pi^*/\pi_{\text{ref}}) + \beta\ln Z\), Bradley-Terry'de \(Z\)'nin sadeleşmesi, Lemma 2, izdüşüm (denklem 8). <strong>A3</strong> token log olasılıklarından elle DPO kaybı ve istem terimi. <strong>A4</strong> gradyan formülü ve autograd. <strong>A5</strong> \(\beta\) ve ağırlık tablosu. <strong>A6</strong> maskeli dizi log olasılığı.</li>
+    <li><strong>B1</strong> UltraFeedback (<code>trl-lib/ultrafeedback_binarized</code>) tek turlu kısa çiftleri: istem en çok 48 token, her yanıt en çok 127 token (+ eos). 320 eğitim, 100 sınama çifti; sınama çiftleri veri kümesinin ayrı bir aralığından (satır 20000 sonrası). <strong>B2</strong> referans log olasılıkları bir kez, adaptör kapalıyken hesaplanır (<code>disable_adapter</code>); istem maskesi denetimi. <strong>B3</strong> taban modelin üretim uzunluğu (16 istem, açgözlü, en çok 128 token). <strong>B4</strong> LoRA (\(r = 16\), \(\alpha = 32\), tüm doğrusal katmanlar), lr \(2\cdot10^{-4}\), etkin batch 8 (2 çift x 4 birikim), 40 adım, \(\beta \in \{0{,}1;\ 0{,}5\}\); her 10 adımda sınama ve ilk 100 eğitim çifti üzerinde örtük ödül doğruluğu, marj, log oranlar. <strong>B5</strong> özet tablo, uzunluk ve doğruluk ayrımı.</li>
+    <li><strong>C1</strong> aynı 8 çiftlik batch'te TRL <code>DPOTrainer</code> kaybı ile bizim kaybımız; IPO için de aynı karşılaştırma. TRL'ye taban model ve <code>peft_config</code> verilir; B'de eğitilen adaptör ağırlıkları kopyalanır. Referans, adaptör kapalı taban modeldir.</li>
+  </ol>
+  <p><strong>Tam kod.</strong></p>
+<pre><code>"""Ders 0022 — DPO: doğrudan tercih optimizasyonunun türetmesi.
+
+Bölüm A (CPU, float64): KL düzenlileştirilmiş amacın kapalı biçimli en iyi politikası (Gibbs),
+Z(x)'in sadeleşmesi, DPO kaybı ve gradyanı (autograd ile), dizi log olasılığı ve istem maskesi.
+Bölüm B (GPU): Qwen2.5-0.5B-Instruct + LoRA, UltraFeedback ikili tercih verisinin kısa bir
+alt kümesinde DPO'yu sıfırdan yazılmış kayıpla eğitir; referans log olasılıkları önceden hesaplanır;
+örtük ödül doğruluğu eğrisi, beta taraması, uzunluk yanlılığı ölçümü.
+Bölüm C (GPU): aynı batch'te TRL DPOTrainer'ın kaybı ile sayısal karşılaştırma.
+
+Çalıştırma:
+  Bölüm A (GPU gerekmez):  python asama-7/kod/0022_dpo.py A
+  Hepsi (GPU kapısıyla):   python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe -X utf8 \
+                             asama-7/kod/0022_dpo.py &gt; asama-7/kod/cikti/0022_cikti.txt
+Tohum sabit; tek çalıştırma &lt; 10 dk.
+"""
+import math
+import platform
+import random
+import sys
+import time
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+KOD = Path(__file__).resolve().parent
+CIKTI = KOD / "cikti"
+GECICI = KOD / "tmp0022"
+CIKTI.mkdir(exist_ok=True)
+SEED = 0
+TUR = sys.argv[1] if len(sys.argv) &gt; 1 else "ABC"
+
+
+def baslik(s):
+    print(f"\n=== {s} ===")
+
+
+def kontrol(ad, kosul):
+    print(f"{ad}: {'GEÇTİ' if kosul else 'KALDI'}")
+    assert kosul, ad
+
+
+def sig(x):
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+# ================================================================ A. Matematik
+def a_bolumu():
+    torch.set_default_dtype(torch.float64)
+    g = torch.Generator().manual_seed(SEED)
+
+    # ---------------------------------------------------------------- A1
+    baslik("A1. KL düzenlileştirilmiş amacın en iyisi: pi* = pi_ref exp(r/beta) / Z (DPO denklem 4, Ek A.1)")
+    ref = torch.tensor([0.5, 0.3, 0.2])
+    r = torch.tensor([0.0, 1.0, 2.0])
+
+    def amac(pi, beta):
+        """J(pi) = E_pi[r] - beta KL(pi || pi_ref)  (denklem 3 / 11)."""
+        return (pi * r).sum() - beta * (pi * (pi / ref).log()).sum()
+
+    def optimum(beta):
+        w = ref * torch.exp(r / beta)
+        z = w.sum()
+        return w / z, z
+
+    print("pi_ref =", [round(v, 4) for v in ref.tolist()], " r =", r.tolist())
+    for beta in (2.0, 1.0, 0.5, 0.1):
+        pis, z = optimum(beta)
+        print(f"beta = {beta:&lt;4}: Z = {z.item():.4f}, ln Z = {z.log().item():.4f}, "
+              f"pi* = {[round(v, 4) for v in pis.tolist()]}, J(pi*) = {amac(pis, beta).item():.4f}, "
+              f"beta ln Z = {beta * z.log().item():.4f}")
+    beta = 1.0
+    pis, z = optimum(beta)
+    # (13)-(14): J(pi) = beta ln Z - beta KL(pi || pi*) her pi için
+    enb = 0.0
+    for _ in range(5):
+        pi = torch.distributions.Dirichlet(torch.ones(3)).sample()
+        sag = beta * z.log() - beta * (pi * (pi / pis).log()).sum()
+        enb = max(enb, abs((amac(pi, beta) - sag).item()))
+    print(f"J(pi) = beta ln Z - beta KL(pi || pi*): 5 rastgele pi için en büyük fark {enb:.2e}")
+    kontrol("denklem (13)-(14) özdeşliği (1e-12)", enb &lt; 1e-12)
+    # 20000 rastgele dağılım pi* değerini aşamaz (Gibbs)
+    pis_list = torch.distributions.Dirichlet(torch.ones(3) * 0.7).sample((20000,))
+    degerler = (pis_list * r).sum(1) - beta * (pis_list * (pis_list / ref).log()).sum(1)
+    print(f"20000 rastgele pi: en yüksek J = {degerler.max().item():.4f} &lt;= J(pi*) = {amac(pis, beta).item():.4f}")
+    kontrol("pi* en büyük J'yi verir (Gibbs eşitsizliği)", degerler.max().item() &lt;= amac(pis, beta).item() + 1e-12)
+    # sayısal eniyileme: logit üzerinde gradyan çıkışı pi*'a varır
+    th = torch.zeros(3, requires_grad=True)
+    opt = torch.optim.Adam([th], lr=0.05)
+    for _ in range(1500):
+        opt.zero_grad()
+        (-amac(torch.softmax(th, 0), beta)).backward()
+        opt.step()
+    fark = (torch.softmax(th, 0) - pis).abs().max().item()
+    print(f"1500 Adam adımı sonunda pi = {[round(v, 4) for v in torch.softmax(th, 0).tolist()]}, "
+          f"pi*'dan en büyük sapma {fark:.1e}")
+    kontrol("sayısal eniyileme pi*'a yakınsar (1e-4)", fark &lt; 1e-4)
+
+    # ---------------------------------------------------------------- A2
+    baslik("A2. Ödülün politikayla ifadesi ve Z'nin sadeleşmesi (denklem 5, 6; Ek A.2, denklem 16-17)")
+    rhat = beta * (pis / ref).log()
+    lnz = z.log().item()
+    print(f"r_hat = beta ln(pi*/pi_ref) = {[round(v, 4) for v in rhat.tolist()]}")
+    print(f"r_hat + beta ln Z           = {[round(v, 4) for v in (rhat + beta * lnz).tolist()]}   (r = {r.tolist()})")
+    kontrol("r = beta ln(pi*/pi_ref) + beta ln Z  (denklem 5, 1e-12)", (rhat + beta * lnz - r).abs().max().item() &lt; 1e-12)
+    enb = 0.0
+    for i in range(3):
+        for j in range(3):
+            if i == j:
+                continue
+            p_r = sig((r[i] - r[j]).item())
+            p_pi = sig((rhat[i] - rhat[j]).item())
+            enb = max(enb, abs(p_r - p_pi))
+    print(f"P(y3 &gt; y1): ödülle sigmoid(r3 - r1) = {sig(2.0):.4f}; politikayla sigmoid(r_hat3 - r_hat1) = "
+          f"{sig((rhat[2] - rhat[0]).item()):.4f}; 6 çiftte en büyük fark {enb:.1e}")
+    kontrol("Bradley-Terry olasılığı Z olmadan aynı (denklem 6)", enb &lt; 1e-12)
+    # Lemma 1-2: r + f(x) aynı pi*'ı ve aynı tercihi verir
+    for c in (+5.0, -3.0):
+        w = ref * torch.exp((r + c) / beta)
+        print(f"  r + ({c:+.1f}) için pi* = {[round(v, 4) for v in (w / w.sum()).tolist()]}")
+    kontrol("ödüle sabit eklemek pi*'ı değiştirmez (Lemma 2)",
+            ((ref * torch.exp((r + 5.0) / beta)) / (ref * torch.exp((r + 5.0) / beta)).sum() - pis).abs().max().item() &lt; 1e-12)
+    # Teorem 1 izdüşümü (8): f(r) = r - beta ln Z = beta ln(pi*/pi_ref)
+    print(f"izdüşüm f(r) = r - beta ln Z = {[round(v, 4) for v in (r - beta * lnz).tolist()]}")
+    kontrol("izdüşüm (denklem 8) = beta ln(pi*/pi_ref)", (r - beta * lnz - rhat).abs().max().item() &lt; 1e-12)
+
+    # ---------------------------------------------------------------- A3
+    baslik("A3. Elle örnek: token log olasılıklarından DPO kaybı (denklem 7), istem maskesi dahil")
+    # her dizi: istem (3 token) + yanıt. Istem log olasılıkları iki yanıtta da aynıdır.
+    ist_pi = [-2.0, -1.5, -0.5]
+    ist_ref = [-2.2, -1.4, -0.6]
+    w_pi, w_ref = [-1.2, -0.8, -2.0], [-1.5, -1.0, -2.1]
+    l_pi, l_ref = [-1.9, -1.1, -2.5, -1.7], [-1.6, -1.2, -2.2, -1.3]
+    b = 0.1
+    sw_pi, sw_ref, sl_pi, sl_ref = sum(w_pi), sum(w_ref), sum(l_pi), sum(l_ref)
+    print(f"ln pi(yw|x) = {sw_pi:.1f}, ln pi_ref(yw|x) = {sw_ref:.1f}; ln pi(yl|x) = {sl_pi:.1f}, ln pi_ref(yl|x) = {sl_ref:.1f}")
+    rw, rl = b * (sw_pi - sw_ref), b * (sl_pi - sl_ref)
+    marj = rw - rl
+    print(f"beta = {b}: r_hat_w = {rw:.2f}, r_hat_l = {rl:.2f}, marj = {marj:.2f}")
+    kayip = -math.log(sig(marj))
+    print(f"sigmoid(marj) = {sig(marj):.4f}, kayıp = -ln sigmoid(marj) = {kayip:.4f}, ağırlık sigmoid(-marj) = {sig(-marj):.4f}")
+    print(f"ağırlık x beta = {b * sig(-marj):.5f} (gradyan çarpanı)")
+    # istem dahil edilirse: iki yanıtın toplamına aynı istem terimi eklenir, fark değişmez
+    ist_fark = sum(ist_pi) - sum(ist_ref)
+    rw2, rl2 = b * (sw_pi + sum(ist_pi) - sw_ref - sum(ist_ref)), b * (sl_pi + sum(ist_pi) - sl_ref - sum(ist_ref))
+    print(f"istem dahil: r_hat_w = {rw2:.2f}, r_hat_l = {rl2:.2f}, marj = {rw2 - rl2:.2f} (örtük ödüller kayar, marj kaymaz; istem terimi {b * ist_fark:+.2f})")
+    kontrol("istem terimi marjda sadeleşir", abs((rw2 - rl2) - marj) &lt; 1e-12)
+    # başlangıç: pi = pi_ref ise marj 0, kayıp ln 2
+    print(f"pi = pi_ref iken kayıp = -ln sigmoid(0) = {-math.log(0.5):.4f} = ln 2 = {math.log(2):.4f}")
+
+    # ---------------------------------------------------------------- A4
+    baslik("A4. Gradyan: autograd ile -beta sigmoid(r_hat_l - r_hat_w) (grad ln pi(yw) - grad ln pi(yl)) (Ek A.4, denklem 21-22)")
+    th = torch.tensor([0.3, -0.4, 0.9, 0.1], requires_grad=True)
+    th_ref = torch.tensor([0.0, 0.2, -0.1, 0.5])
+    yw, yl, bt = 2, 0, 0.5
+    lp = torch.log_softmax(th, 0)
+    lp_ref = torch.log_softmax(th_ref, 0)
+    u = bt * (lp[yw] - lp_ref[yw]) - bt * (lp[yl] - lp_ref[yl])
+    L = -F.logsigmoid(u)
+    L.backward()
+    pi = torch.softmax(th, 0).detach()
+    ew, el = torch.eye(4)[yw] - pi, torch.eye(4)[yl] - pi              # grad_th ln pi(y) = e_y - pi
+    rhw = bt * (lp[yw] - lp_ref[yw]).item()
+    rhl = bt * (lp[yl] - lp_ref[yl]).item()
+    agirlik = sig(rhl - rhw)
+    elle = -bt * agirlik * (ew - el)
+    print(f"marj u = {u.item():.6f}, kayıp {L.item():.6f}, ağırlık sigmoid(r_hat_l - r_hat_w) = {agirlik:.6f}")
+    print("autograd :", [round(v, 6) for v in th.grad.tolist()])
+    print("formül   :", [round(v, 6) for v in elle.tolist()])
+    kontrol("DPO gradyan formülü autograd ile aynı (1e-12)", (th.grad - elle).abs().max().item() &lt; 1e-12)
+    print("gradyan toplamı (softmax kayma değişmezliği) =", f"{th.grad.sum().item():.1e}")
+
+    # ---------------------------------------------------------------- A5
+    baslik("A5. beta'nın rolü: ağırlık sigmoid(-beta g) ve kayıp, g = ln(pi/pi_ref)(yw) - ln(pi/pi_ref)(yl)")
+    gler = (-20.0, -5.0, 0.0, 5.0, 20.0)
+    print("g          " + "".join(f"{g:&gt;10.1f}" for g in gler))
+    for bb in (0.01, 0.1, 0.5, 1.0):
+        print(f"agirlik b={bb:&lt;4}" + "".join(f"{sig(-bb * g):&gt;10.4f}" for g in gler))
+    for bb in (0.01, 0.1, 0.5, 1.0):
+        print(f"kayip   b={bb:&lt;4}" + "".join(f"{-math.log(sig(bb * g)):&gt;10.4f}" for g in gler))
+    kontrol("g = 0 iken ağırlık 1/2 (beta'dan bağımsız)", all(abs(sig(-bb * 0.0) - 0.5) &lt; 1e-15 and abs(-math.log(sig(bb * 0.0)) - math.log(2)) &lt; 1e-15
+                                                   for bb in (0.01, 0.1, 0.5, 1.0)))
+
+    # ---------------------------------------------------------------- A6
+    baslik("A6. Dizi log olasılığı = token log olasılıklarının toplamı; maskeleme (rastgele logitlerle)")
+    V, T = 11, 7
+    logits = torch.randn(2, T, V, generator=g)
+    ids = torch.randint(0, V, (2, T), generator=g)
+    maske = torch.tensor([[0, 0, 0, 1, 1, 1, 1], [0, 0, 0, 1, 1, 0, 0]], dtype=torch.float64)   # 1 = yanıt token'ı
+    lp = torch.log_softmax(logits[:, :-1], -1).gather(-1, ids[:, 1:, None]).squeeze(-1)           # token t+1'in log olasılığı
+    toplam = (lp * maske[:, 1:]).sum(1)
+    el_ile = []
+    for i in range(2):
+        s = 0.0
+        for t in range(1, T):
+            if maske[i, t] == 1:
+                p = torch.softmax(logits[i, t - 1], 0)[ids[i, t]]
+                s += math.log(p.item())
+        el_ile.append(s)
+    print("vektörel :", [round(v, 6) for v in toplam.tolist()])
+    print("döngüyle :", [round(v, 6) for v in el_ile])
+    kontrol("maskeli toplam döngüyle aynı", max(abs(a - b2) for a, b2 in zip(toplam.tolist(), el_ile)) &lt; 1e-12)
+
+    # ---------------------------------------------------------------- Şekiller
+    fig, ax = plt.subplots(1, 3, figsize=(13, 3.6))
+    for bb, ren in zip((2.0, 1.0, 0.5, 0.1), ("#c2571a", "#1f5fbf", "#1a7f37", "#7a3fb5")):
+        pp, _ = optimum(bb)
+        ax[0].plot([0, 1, 2], pp.numpy(), "o-", color=ren, label=f"beta = {bb}")
+    ax[0].plot([0, 1, 2], ref.numpy(), "k--", label="pi_ref")
+    ax[0].set_xticks([0, 1, 2]); ax[0].set_xlabel("yanıt (r = 0, 1, 2)"); ax[0].set_ylabel("olasılık")
+    ax[0].set_title("pi*: beta küçüldükçe ödülü kovalar"); ax[0].legend(fontsize=8)
+    x = np.linspace(-6, 6, 400)
+    ax[1].plot(x, 1 / (1 + np.exp(x)), color="#1f5fbf", label="sigmoid(-marj)")
+    ax[1].plot(x, -np.log(1 / (1 + np.exp(-x))), color="#c2571a", label="kayıp -ln sigmoid(marj)")
+    ax[1].axvline(0, color="gray", lw=0.6); ax[1].set_xlabel("marj = r_hat_w - r_hat_l"); ax[1].legend(fontsize=8)
+    ax[1].set_title("kayıp ve gradyan ağırlığı")
+    gg = np.linspace(-40, 40, 400)
+    for bb, ren in zip((0.01, 0.1, 0.5), ("#7a3fb5", "#1a7f37", "#1f5fbf")):
+        ax[2].plot(gg, bb / (1 + np.exp(bb * gg)), color=ren, label=f"beta = {bb}")
+    ax[2].set_xlabel("g = log oran farkı (yw - yl)"); ax[2].set_ylabel("beta sigmoid(-beta g)")
+    ax[2].set_title("gradyan çarpanı"); ax[2].legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0022_optimum_ve_agirlik.png", dpi=130)
+    plt.close(fig)
+    torch.set_default_dtype(torch.float32)
+
+
+# ================================================================ B. Qwen + LoRA + DPO
+AD = "Qwen/Qwen2.5-0.5B-Instruct"
+N_EGIT, N_TEST = 320, 100
+MIKRO, BIRIKIM = 2, 4                      # etkin batch = 8 çift
+ADIM = N_EGIT // (MIKRO * BIRIKIM)         # 40 adım, 1 epoch
+LR = 2e-4
+
+
+def veri_sec(tok, ds, n, uzun_sinir=128, ist_sinir=48):
+    """Tek turlu, kısa çiftleri süz: istem &lt;= 48, her yanıt &lt;= 127 token (+ eos)."""
+    cikti = []
+    for ex in ds:
+        if len(ex["chosen"]) != 2 or len(ex["rejected"]) != 2:
+            continue
+        u, c, rj = ex["chosen"][0]["content"], ex["chosen"][1]["content"], ex["rejected"][1]["content"]
+        if c.strip() == rj.strip() or not c.strip() or not rj.strip():
+            continue
+        if len(u) &gt; 400 or len(c) &gt; 900 or len(rj) &gt; 900:
+            continue
+        lu, lc, lr = (len(tok(s, add_special_tokens=False)["input_ids"]) for s in (u, c, rj))
+        if lu &lt;= ist_sinir and lc &lt;= uzun_sinir - 1 and lr &lt;= uzun_sinir - 1:
+            cikti.append(dict(istem=u, secilen=c, reddedilen=rj, puan_s=ex["score_chosen"], puan_r=ex["score_rejected"]))
+            if len(cikti) == n:
+                break
+    return cikti
+
+
+def veri_hazirla(tok):
+    from datasets import load_dataset
+    baslik("B1. Veri: UltraFeedback ikili tercih (trl-lib/ultrafeedback_binarized), kısa çiftler")
+    ham = load_dataset("trl-lib/ultrafeedback_binarized", split="train")
+    egit = veri_sec(tok, ham.select(range(0, 20000)), N_EGIT)
+    test = veri_sec(tok, ham.select(range(20000, 40000)), N_TEST)
+    print(f"eğitim çifti {len(egit)}, sınama çifti {len(test)}")
+    for ad, d in (("eğitim", egit), ("sınama", test)):
+        lc = np.array([len(tok(e["secilen"], add_special_tokens=False)["input_ids"]) for e in d])
+        lr_ = np.array([len(tok(e["reddedilen"], add_special_tokens=False)["input_ids"]) for e in d])
+        print(f"{ad}: seçilen ort. {lc.mean():.1f} token, reddedilen ort. {lr_.mean():.1f} token; "
+              f"seçilen daha uzun olan çift oranı {np.mean(lc &gt; lr_):.3f}; "
+              f"'uzun olanı seç' kuralının doğruluğu {np.mean(lc &gt; lr_) + 0.5 * np.mean(lc == lr_):.3f}")
+    return egit, test
+
+
+def tokenle(tok, ornek):
+    """TRL ile aynı: istem = sohbet şablonu + üretim istemi; yanıt + eos; yanıt token'ları = completion_mask 1."""
+    ist = tok.apply_chat_template([{"role": "user", "content": ornek["istem"]}], tokenize=False, add_generation_prompt=True)
+    ids_i = tok(ist, add_special_tokens=False)["input_ids"]
+    ids_c = tok(ist + ornek["secilen"] + tok.eos_token, add_special_tokens=False)["input_ids"]
+    ids_r = tok(ist + ornek["reddedilen"] + tok.eos_token, add_special_tokens=False)["input_ids"]
+    assert ids_c[:len(ids_i)] == ids_i and ids_r[:len(ids_i)] == ids_i, "istem sınırı token sınırında değil"
+    return dict(prompt_ids=ids_i, chosen_ids=ids_c[len(ids_i):], rejected_ids=ids_r[len(ids_i):])
+
+
+def batch_kur(tok, kayitlar, aygit="cuda"):
+    """[seçilenler; reddedilenler] biçiminde sağa dolgulu batch. completion_mask: yanıt token'ı = 1."""
+    seqs, mask = [], []
+    for anahtar in ("chosen_ids", "rejected_ids"):
+        for k in kayitlar:
+            seqs.append(k["prompt_ids"] + k[anahtar])
+            mask.append([0] * len(k["prompt_ids"]) + [1] * len(k[anahtar]))
+    T = max(len(s) for s in seqs)
+    pad = tok.pad_token_id
+    ids = torch.tensor([s + [pad] * (T - len(s)) for s in seqs])
+    att = torch.tensor([[1] * len(s) + [0] * (T - len(s)) for s in seqs])
+    cm = torch.tensor([m + [0] * (T - len(m)) for m in mask])
+    return dict(input_ids=ids.to(aygit), attention_mask=att.to(aygit), completion_mask=cm.to(aygit))
+
+
+def dizi_logp(model, b, istem_dahil=False):
+    """Dizi log olasılığı: yanıt token'larının log olasılıkları toplamı (istem token'ları maskeli)."""
+    logits = model(input_ids=b["input_ids"], attention_mask=b["attention_mask"], use_cache=False).logits[:, :-1].float()
+    hedef = b["input_ids"][:, 1:]
+    lp = logits.gather(-1, hedef[..., None]).squeeze(-1) - torch.logsumexp(logits, -1)
+    m = b["attention_mask"][:, 1:].float() if istem_dahil else b["completion_mask"][:, 1:].float()
+    return (lp * m).sum(1)
+
+
+def dpo_kaybi(pi_w, pi_l, ref_w, ref_l, beta):
+    """DPO kaybı (denklem 7). Girdi: dizi log olasılıkları. Çıktı: ortalama kayıp, r_hat_w, r_hat_l."""
+    rw = beta * (pi_w - ref_w)
+    rl = beta * (pi_l - ref_l)
+    return -F.logsigmoid(rw - rl).mean(), rw.detach(), rl.detach()
+
+
+@torch.no_grad()
+def ref_logp_hesapla(model, tok, kayitlar, bs=4):
+    """Referans log olasılıklarını bir kez hesapla (adaptör kapalı)."""
+    model.eval()
+    cw, cl = [], []
+    for i in range(0, len(kayitlar), bs):
+        b = batch_kur(tok, kayitlar[i:i + bs])
+        with model.disable_adapter():
+            lp = dizi_logp(model, b)
+        n = lp.numel() // 2
+        cw.append(lp[:n].cpu()); cl.append(lp[n:].cpu())
+    return torch.cat(cw), torch.cat(cl)
+
+
+@torch.no_grad()
+def olc(model, tok, kayitlar, ref, beta, bs=4):
+    model.eval()
+    pw, pl = [], []
+    for i in range(0, len(kayitlar), bs):
+        b = batch_kur(tok, kayitlar[i:i + bs])
+        lp = dizi_logp(model, b)
+        n = lp.numel() // 2
+        pw.append(lp[:n].cpu()); pl.append(lp[n:].cpu())
+    pw, pl = torch.cat(pw), torch.cat(pl)
+    kay, rw, rl = dpo_kaybi(pw, pl, ref[0], ref[1], beta)
+    marj = rw - rl
+    uz_s = torch.tensor([len(k["chosen_ids"]) for k in kayitlar])
+    uz_r = torch.tensor([len(k["rejected_ids"]) for k in kayitlar])
+    sec_uzun = uz_s &gt; uz_r
+    return dict(kayip=kay.item(), dogruluk=((marj &gt; 0).float() + 0.5 * (marj == 0).float()).mean().item(), marj=marj.mean().item(),
+                rw=rw.mean().item(), rl=rl.mean().item(),
+                dw=(pw - ref[0]).mean().item(), dl=(pl - ref[1]).mean().item(),
+                dog_uzun=(marj[sec_uzun] &gt; 0).float().mean().item(), dog_kisa=(marj[~sec_uzun] &gt; 0).float().mean().item(),
+                n_uzun=int(sec_uzun.sum()), n_kisa=int((~sec_uzun).sum()))
+
+
+@torch.no_grad()
+def uret_uzunluk(model, tok, istemler, adaptor_acik, max_yeni=128):
+    model.eval()
+    tok.padding_side = "left"
+    sab = []
+    for i in range(0, len(istemler), 12):
+        pr = [tok.apply_chat_template([{"role": "user", "content": u}], tokenize=False, add_generation_prompt=True)
+              for u in istemler[i:i + 12]]
+        enc = tok(pr, return_tensors="pt", padding=True, add_special_tokens=False).to("cuda")
+        if adaptor_acik:
+            cikis = model.generate(**enc, max_new_tokens=max_yeni, do_sample=False)
+        else:
+            with model.disable_adapter():
+                cikis = model.generate(**enc, max_new_tokens=max_yeni, do_sample=False)
+        for c in cikis[:, enc["input_ids"].shape[1]:]:
+            ids = c.tolist()
+            if tok.eos_token_id in ids:
+                n, bitti = ids.index(tok.eos_token_id), True
+            else:
+                n, bitti = len(ids), False
+            sab.append((n, bitti, tok.decode(ids[:n], skip_special_tokens=True)))
+    tok.padding_side = "right"
+    return sab
+
+
+def model_yukle():
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM
+    torch.manual_seed(SEED)
+    m = AutoModelForCausalLM.from_pretrained(AD, dtype=torch.bfloat16).to("cuda")
+    cfg = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+                     task_type="CAUSAL_LM")
+    return get_peft_model(m, cfg)
+
+
+def egit_kos(tok, egit_t, test_t, ref_e, ref_t, beta, ad):
+    model = model_yukle()
+    params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
+    uyar = 5
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: (s + 1) / uyar if s &lt; uyar else max(0.0, 1 - s / ADIM))
+    idx = list(range(len(egit_t)))
+    random.Random(SEED).shuffle(idx)
+    gunluk = []
+    ilk = olc(model, tok, test_t, ref_t, beta)
+    ref_ei = (ref_e[0][:100], ref_e[1][:100])
+    ilk_e = olc(model, tok, egit_t[:100], ref_ei, beta)
+    gunluk.append((0, ilk, float("nan"), float("nan"), ilk_e))
+    t0 = time.time()
+    for s in range(ADIM):
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        toplam_k, dog = 0.0, 0.0
+        for a in range(BIRIKIM):
+            sec = idx[(s * BIRIKIM + a) * MIKRO:(s * BIRIKIM + a + 1) * MIKRO]
+            b = batch_kur(tok, [egit_t[i] for i in sec])
+            lp = dizi_logp(model, b)
+            n = lp.numel() // 2
+            rw_ref = ref_e[0][sec].to("cuda"); rl_ref = ref_e[1][sec].to("cuda")
+            kay, rw, rl = dpo_kaybi(lp[:n], lp[n:], rw_ref, rl_ref, beta)
+            (kay / BIRIKIM).backward()
+            toplam_k += kay.item() / BIRIKIM
+            dog += (rw &gt; rl).float().mean().item() / BIRIKIM
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step(); sched.step()
+        if (s + 1) % 10 == 0:
+            o = olc(model, tok, test_t, ref_t, beta)
+            o_e = olc(model, tok, egit_t[:100], ref_ei, beta)
+            gunluk.append((s + 1, o, toplam_k, dog, o_e))
+            print(f"  [{ad}] adım {s + 1:&gt;3}: eğitim kaybı {toplam_k:.4f}, eğitim doğruluğu {dog:.3f} | sınama kaybı {o['kayip']:.4f}, "
+                  f"doğruluk {o['dogruluk']:.3f}, marj {o['marj']:.3f}, r_w {o['rw']:+.3f}, r_l {o['rl']:+.3f} | ilk 100 eğitim çiftinde doğruluk {o_e['dogruluk']:.3f}")
+    print(f"  [{ad}] süre {time.time() - t0:.0f} sn")
+    return model, gunluk
+
+
+def b_bolumu():
+    from transformers import AutoTokenizer
+    import peft, transformers, trl
+    baslik("B0. Ortam")
+    print(f"transformers {transformers.__version__}, trl {trl.__version__}, peft {peft.__version__}")
+    tok = AutoTokenizer.from_pretrained(AD)
+    tok.padding_side = "right"
+    print(f"eos {tok.eos_token!r}, pad {tok.pad_token!r}")
+    egit, test = veri_hazirla(tok)
+    egit_t = [tokenle(tok, e) for e in egit]
+    test_t = [tokenle(tok, e) for e in test]
+    lp_i = [len(k["prompt_ids"]) for k in egit_t]
+    print(f"istem uzunluğu (şablonlu) ort. {np.mean(lp_i):.1f}, en çok {max(lp_i)} token; "
+          f"en uzun dizi {max(len(k['prompt_ids']) + max(len(k['chosen_ids']), len(k['rejected_ids'])) for k in egit_t)} token")
+    torch.cuda.reset_peak_memory_stats()
+
+    baslik("B2. Referans log olasılıklarını önceden hesapla (adaptör kapalı, bir kez)")
+    model0 = model_yukle()
+    t0 = time.time()
+    ref_e = ref_logp_hesapla(model0, tok, egit_t)
+    ref_t = ref_logp_hesapla(model0, tok, test_t)
+    print(f"{len(egit_t)} + {len(test_t)} çift için {time.time() - t0:.0f} sn")
+    lw = np.array([len(k["chosen_ids"]) for k in test_t]); lr_ = np.array([len(k["rejected_ids"]) for k in test_t])
+    print(f"sınama kümesi, referans altında: ln pi_ref(yw|x) ort. {ref_t[0].mean():.2f}, ln pi_ref(yl|x) ort. {ref_t[1].mean():.2f}; "
+          f"token başına {np.mean(ref_t[0].numpy() / lw):.3f} ve {np.mean(ref_t[1].numpy() / lr_):.3f}")
+    # istem maskesi: marj değişmez, örtük ödüller değişir
+    b = batch_kur(tok, test_t[:8])
+    with torch.no_grad():
+        model0.eval()
+        with model0.disable_adapter():
+            a = dizi_logp(model0, b, istem_dahil=False)
+            d = dizi_logp(model0, b, istem_dahil=True)
+    n = a.numel() // 2
+    print(f"istem maskesi: yanıt logp ort. {a[:n].mean():.2f}; istem dahil {d[:n].mean():.2f}; "
+          f"(seçilen - reddedilen) farkı maskeli {(a[:n] - a[n:]).mean():.4f}, istem dahil {(d[:n] - d[n:]).mean():.4f}")
+    del model0
+    torch.cuda.empty_cache()
+
+    baslik("B3. Taban modelin üretim uzunluğu (16 sınama istemi, açgözlü, en çok 128 token)")
+    model = model_yukle()
+    istemler = [e["istem"] for e in test[:16]]
+    taban = uret_uzunluk(model, tok, istemler, adaptor_acik=False)
+    print(f"taban: ort. uzunluk {np.mean([x[0] for x in taban]):.1f} token, 128'e çarpan {sum(1 for x in taban if not x[1])}/16")
+    del model
+    torch.cuda.empty_cache()
+
+    baslik(f"B4. DPO eğitimi: LoRA r=16, lr {LR}, etkin batch {MIKRO * BIRIKIM}, {ADIM} adım (1 epoch), 2 beta değeri")
+    kosular = {}
+    sonuc_uz = {}
+    for beta in (0.1, 0.5):
+        model, gun = egit_kos(tok, egit_t, test_t, ref_e, ref_t, beta, f"beta={beta}")
+        kosular[beta] = gun
+        son = uret_uzunluk(model, tok, istemler, adaptor_acik=True)
+        sonuc_uz[beta] = son
+        print(f"  [beta={beta}] DPO sonrası: ort. uzunluk {np.mean([x[0] for x in son]):.1f} token, 128'e çarpan {sum(1 for x in son if not x[1])}/16")
+        if beta == 0.1:
+            torch.save({n_: p.detach().cpu() for n_, p in model.named_parameters() if "lora_" in n_}, GECICI / "adaptor_beta0.1.pt")
+        del model
+        torch.cuda.empty_cache()
+    print(f"tepe GPU belleği: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+
+    baslik(f"B5. Özet tablo (sınama kümesi, {len(test_t)} çift)")
+    print(f"{'beta':&gt;6} {'başlangıç doğr.':&gt;16} {'son doğruluk':&gt;13} {'son marj':&gt;9} {'ln pi/pi_ref (yw)':&gt;18} {'(yl)':&gt;8} {'doğr. seçilen uzun':&gt;19} {'doğr. seçilen kısa':&gt;19} {'üretim uzunluğu':&gt;16}")
+    for beta, gun in kosular.items():
+        o0, o1 = gun[0][1], gun[-1][1]
+        ul = np.mean([x[0] for x in sonuc_uz[beta]])
+        print(f"{beta:&gt;6} {o0['dogruluk']:&gt;16.3f} {o1['dogruluk']:&gt;13.3f} {o1['marj']:&gt;9.3f} {o1['dw']:&gt;18.2f} {o1['dl']:&gt;8.2f} "
+              f"{o1['dog_uzun']:&gt;14.3f} (n={o1['n_uzun']}) {o1['dog_kisa']:&gt;9.3f} (n={o1['n_kisa']}) {ul:&gt;10.1f} (taban {np.mean([x[0] for x in taban]):.1f})")
+    ornek_i = 3
+    print("\nÖrnek istem:", test[ornek_i]["istem"][:150].replace("\n", " "))
+    print("taban yanıt :", taban[ornek_i][2][:220].replace("\n", " "))
+    print("DPO (0.1)   :", sonuc_uz[0.1][ornek_i][2][:220].replace("\n", " "))
+
+    # --- şekil
+    fig, ax = plt.subplots(1, 3, figsize=(13, 3.6))
+    for beta, ren in zip((0.1, 0.5), ("#1f5fbf", "#c2571a")):
+        gun = kosular[beta]
+        st = [g_[0] for g_ in gun]
+        ax[0].plot(st, [g_[1]["dogruluk"] for g_ in gun], "o-", color=ren, label=f"beta = {beta}")
+        ax[0].plot(st, [g_[4]["dogruluk"] for g_ in gun], "^:", color=ren, alpha=0.6, label=f"beta = {beta} (ilk 100 eğitim çifti)")
+        ax[1].plot(st, [g_[1]["marj"] for g_ in gun], "o-", color=ren, label=f"beta = {beta}")
+        ax[2].plot(st, [g_[1]["dw"] for g_ in gun], "o-", color=ren, label=f"yw, beta = {beta}")
+        ax[2].plot(st, [g_[1]["dl"] for g_ in gun], "s--", color=ren, alpha=0.6, label=f"yl, beta = {beta}")
+    ax[0].axhline(0.5, color="gray", lw=0.6); ax[0].set_title("sınama: örtük ödül doğruluğu"); ax[0].set_xlabel("adım")
+    ax[1].axhline(0, color="gray", lw=0.6); ax[1].set_title("sınama: ortalama marj r_hat_w - r_hat_l"); ax[1].set_xlabel("adım")
+    ax[2].axhline(0, color="gray", lw=0.6); ax[2].set_title("sınama: ln pi/pi_ref (dizi toplamı)"); ax[2].set_xlabel("adım")
+    ax[0].legend(fontsize=8); ax[2].legend(fontsize=6, ncol=2)
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0022_dpo_egrileri.png", dpi=130)
+    plt.close(fig)
+
+
+
+# ================================================================ C. TRL karşılaştırması
+def c_bolumu():
+    from datasets import Dataset
+    from peft import LoraConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from trl import DPOConfig, DPOTrainer
+    baslik("C1. TRL DPOTrainer ile aynı batch'te sayısal karşılaştırma (beta = 0.1, eğitilmiş adaptör)")
+    tok = AutoTokenizer.from_pretrained(AD)
+    tok.padding_side = "right"
+    ham = __import__("datasets").load_dataset("trl-lib/ultrafeedback_binarized", split="train")
+    n = 8
+    test = None
+    # B ile aynı sınama verisi: aynı süzgeç, aynı aralık
+    test = veri_sec(tok, ham.select(range(20000, 40000)), N_TEST)
+    test_t = [tokenle(tok, e) for e in test]
+    ds = Dataset.from_list([dict(prompt=tok.apply_chat_template([{"role": "user", "content": e["istem"]}], tokenize=False, add_generation_prompt=True),
+                                 chosen=e["secilen"], rejected=e["reddedilen"]) for e in test[:n]])
+    # TRL'ye taban model + peft_config verilir: referans = adaptör kapalı taban model.
+    # (Eğitilmiş bir PeftModel verilirse TRL onu "önceden eğitilmiş adaptör" sayar ve referans olarak kopyasını kullanır; kayıp ln 2 çıkar.)
+    cfg = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+                     task_type="CAUSAL_LM")
+    taban = AutoModelForCausalLM.from_pretrained(AD, dtype=torch.bfloat16).to("cuda")
+    args = DPOConfig(output_dir=str(GECICI), beta=0.1, per_device_train_batch_size=n, bf16=True, report_to=[],
+                     max_length=None, precompute_ref_log_probs=False, save_strategy="no", logging_strategy="no", seed=SEED)
+    trainer = DPOTrainer(model=taban, args=args, train_dataset=ds, processing_class=tok, peft_config=cfg)
+    model = trainer.model
+    dosya = GECICI / "adaptor_beta0.1.pt"
+    if dosya.exists():
+        durum = torch.load(dosya)
+        kaynak = "B bölümünde eğitilen beta=0.1 adaptörü"
+    else:
+        g = torch.Generator().manual_seed(SEED)
+        durum = {n_: (torch.randn(p.shape, generator=g) * 0.02) for n_, p in model.named_parameters() if "lora_" in n_}
+        kaynak = "rastgele küçük adaptör (B çalışmadı)"
+    with torch.no_grad():
+        ad_ = dict(model.named_parameters())
+        for k, v in durum.items():
+            ad_[k].data.copy_(v.to(ad_[k].dtype).to(ad_[k].device))
+    print(f"adaptör: {kaynak}; kopyalanan tensör {len(durum)}")
+    tds = trainer.train_dataset
+    ayni = all(tds[i]["prompt_ids"] == test_t[i]["prompt_ids"] and tds[i]["chosen_ids"] == test_t[i]["chosen_ids"]
+               and tds[i]["rejected_ids"] == test_t[i]["rejected_ids"] for i in range(n))
+    kontrol("TRL'nin token'ları (istem, seçilen, reddedilen) bizimkiyle aynı", ayni)
+    b_trl = trainer.data_collator([tds[i] for i in range(n)])
+    b_biz = batch_kur(tok, test_t[:n], aygit="cpu")
+    kontrol("TRL'nin batch'i (input_ids, completion_mask) bizimkiyle aynı",
+            bool((b_trl["input_ids"] == b_biz["input_ids"]).all() and (b_trl["completion_mask"] == b_biz["completion_mask"]).all()))
+    b_trl = {k: v.to("cuda") for k, v in b_trl.items()}
+    model.eval()
+    with torch.no_grad():
+        trl_kayip = trainer.compute_loss(model, dict(b_trl)).item()
+        # kendi kaybımız: aynı batch, referans adaptör kapalı (disable_adapter)
+        b = batch_kur(tok, test_t[:n])
+        lp = dizi_logp(model, b)
+        with model.disable_adapter():
+            lr_ = dizi_logp(model, b)
+        h = lp.numel() // 2
+        biz, rw, rl = dpo_kaybi(lp[:h], lp[h:], lr_[:h], lr_[h:], 0.1)
+        biz = biz.item()
+        # önceden hesaplanmış referansla (B2'deki yol): referans ayrı çalıştırmada, bs=4
+        ref_w, ref_l = ref_logp_hesapla(model, tok, test_t[:n])
+        biz_onceden = dpo_kaybi(lp[:h], lp[h:], ref_w.to("cuda"), ref_l.to("cuda"), 0.1)[0].item()
+    print(f"TRL kaybı                     : {trl_kayip:.6f}")
+    print(f"kendi kaybımız (aynı batch)   : {biz:.6f}")
+    print(f"kendi kaybımız (önceden ref.) : {biz_onceden:.6f}")
+    print(f"mutlak fark (TRL - biz)       : {abs(trl_kayip - biz):.2e}; (biz - önceden ref.) {abs(biz - biz_onceden):.2e}")
+    print(f"batch ödülleri: r_hat_w {rw.mean():+.4f}, r_hat_l {rl.mean():+.4f}, doğruluk {(rw &gt; rl).float().mean():.3f}")
+    kontrol("DPO kaybı TRL ile aynı (bf16 gürültüsü içinde, 5e-3)", abs(trl_kayip - biz) &lt; 5e-3 and abs(trl_kayip - math.log(2)) &gt; 1e-3)
+    # IPO: TRL'nin biçimi (uzunluk normlu), kendi yazımımızla
+    trainer.loss_types = ["ipo"]
+    trainer.loss_weights = [1.0]
+    with torch.no_grad():
+        trl_ipo = trainer.compute_loss(model, dict(b_trl)).item()
+        lw = torch.tensor([len(k["chosen_ids"]) for k in test_t[:n]], device="cuda").float()
+        ll = torch.tensor([len(k["rejected_ids"]) for k in test_t[:n]], device="cuda").float()
+        d = (lp[:h] - lr_[:h]) / lw - (lp[h:] - lr_[h:]) / ll
+        biz_ipo = ((d - 1 / (2 * 0.1)) ** 2).mean().item()
+    print(f"IPO (uzunluk normlu, tau = beta = 0.1): TRL {trl_ipo:.6f}, kendi yazımız {biz_ipo:.6f}, fark {abs(trl_ipo - biz_ipo):.2e}")
+    kontrol("IPO kaybı TRL ile aynı (5e-3 göreli)", abs(trl_ipo - biz_ipo) &lt; 5e-3 * max(1.0, abs(biz_ipo)))
+
+
+if __name__ == "__main__":
+    print(f"Python {platform.python_version()}, torch {torch.__version__}"
+          + (f", aygıt {torch.cuda.get_device_name(0)}" if torch.cuda.is_available() and "A" != TUR else ""))
+    random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+    GECICI.mkdir(exist_ok=True)
+    if "A" in TUR:
+        a_bolumu()
+    if "B" in TUR:
+        b_bolumu()
+    if "C" in TUR:
+        c_bolumu()</code></pre>
+  <p><strong>Çıktı</strong> (<code>asama-7/kod/cikti/0022_cikti.txt</code>, olduğu gibi):</p>
+<pre class="cikti"><code>Python 3.12.10, torch 2.15.0+cu132, aygıt NVIDIA GeForce RTX 5070 Ti
+
+=== A1. KL düzenlileştirilmiş amacın en iyisi: pi* = pi_ref exp(r/beta) / Z (DPO denklem 4, Ek A.1) ===
+pi_ref = [0.5, 0.3, 0.2]  r = [0.0, 1.0, 2.0]
+beta = 2.0 : Z = 1.5383, ln Z = 0.4307, pi* = [0.325, 0.3215, 0.3534], J(pi*) = 0.8613, beta ln Z = 0.8613
+beta = 1.0 : Z = 2.7933, ln Z = 1.0272, pi* = [0.179, 0.2919, 0.5291], J(pi*) = 1.0272, beta ln Z = 1.0272
+beta = 0.5 : Z = 13.6363, ln Z = 2.6127, pi* = [0.0367, 0.1626, 0.8008], J(pi*) = 1.3064, beta ln Z = 1.3064
+beta = 0.1 : Z = 97039647.5217, ln Z = 18.3906, pi* = [0.0, 0.0001, 0.9999], J(pi*) = 1.8391, beta ln Z = 1.8391
+J(pi) = beta ln Z - beta KL(pi || pi*): 5 rastgele pi için en büyük fark 3.33e-16
+denklem (13)-(14) özdeşliği (1e-12): GEÇTİ
+20000 rastgele pi: en yüksek J = 1.0272 &lt;= J(pi*) = 1.0272
+pi* en büyük J'yi verir (Gibbs eşitsizliği): GEÇTİ
+1500 Adam adımı sonunda pi = [0.179, 0.2919, 0.5291], pi*'dan en büyük sapma 3.3e-16
+sayısal eniyileme pi*'a yakınsar (1e-4): GEÇTİ
+
+=== A2. Ödülün politikayla ifadesi ve Z'nin sadeleşmesi (denklem 5, 6; Ek A.2, denklem 16-17) ===
+r_hat = beta ln(pi*/pi_ref) = [-1.0272, -0.0272, 0.9728]
+r_hat + beta ln Z           = [0.0, 1.0, 2.0]   (r = [0.0, 1.0, 2.0])
+r = beta ln(pi*/pi_ref) + beta ln Z  (denklem 5, 1e-12): GEÇTİ
+P(y3 &gt; y1): ödülle sigmoid(r3 - r1) = 0.8808; politikayla sigmoid(r_hat3 - r_hat1) = 0.8808; 6 çiftte en büyük fark 5.6e-17
+Bradley-Terry olasılığı Z olmadan aynı (denklem 6): GEÇTİ
+  r + (+5.0) için pi* = [0.179, 0.2919, 0.5291]
+  r + (-3.0) için pi* = [0.179, 0.2919, 0.5291]
+ödüle sabit eklemek pi*'ı değiştirmez (Lemma 2): GEÇTİ
+izdüşüm f(r) = r - beta ln Z = [-1.0272, -0.0272, 0.9728]
+izdüşüm (denklem 8) = beta ln(pi*/pi_ref): GEÇTİ
+
+=== A3. Elle örnek: token log olasılıklarından DPO kaybı (denklem 7), istem maskesi dahil ===
+ln pi(yw|x) = -4.0, ln pi_ref(yw|x) = -4.6; ln pi(yl|x) = -7.2, ln pi_ref(yl|x) = -6.3
+beta = 0.1: r_hat_w = 0.06, r_hat_l = -0.09, marj = 0.15
+sigmoid(marj) = 0.5374, kayıp = -ln sigmoid(marj) = 0.6210, ağırlık sigmoid(-marj) = 0.4626
+ağırlık x beta = 0.04626 (gradyan çarpanı)
+istem dahil: r_hat_w = 0.08, r_hat_l = -0.07, marj = 0.15 (örtük ödüller kayar, marj kaymaz; istem terimi +0.02)
+istem terimi marjda sadeleşir: GEÇTİ
+pi = pi_ref iken kayıp = -ln sigmoid(0) = 0.6931 = ln 2 = 0.6931
+
+=== A4. Gradyan: autograd ile -beta sigmoid(r_hat_l - r_hat_w) (grad ln pi(yw) - grad ln pi(yl)) (Ek A.4, denklem 21-22) ===
+marj u = 0.350000, kayıp 0.533382, ağırlık sigmoid(r_hat_l - r_hat_w) = 0.413382
+autograd : [0.206691, 0.0, -0.206691, 0.0]
+formül   : [0.206691, -0.0, -0.206691, -0.0]
+DPO gradyan formülü autograd ile aynı (1e-12): GEÇTİ
+gradyan toplamı (softmax kayma değişmezliği) = 0.0e+00
+
+=== A5. beta'nın rolü: ağırlık sigmoid(-beta g) ve kayıp, g = ln(pi/pi_ref)(yw) - ln(pi/pi_ref)(yl) ===
+g               -20.0      -5.0       0.0       5.0      20.0
+agirlik b=0.01    0.5498    0.5125    0.5000    0.4875    0.4502
+agirlik b=0.1     0.8808    0.6225    0.5000    0.3775    0.1192
+agirlik b=0.5     1.0000    0.9241    0.5000    0.0759    0.0000
+agirlik b=1.0     1.0000    0.9933    0.5000    0.0067    0.0000
+kayip   b=0.01    0.7981    0.7185    0.6931    0.6685    0.5981
+kayip   b=0.1     2.1269    0.9741    0.6931    0.4741    0.1269
+kayip   b=0.5    10.0000    2.5789    0.6931    0.0789    0.0000
+kayip   b=1.0    20.0000    5.0067    0.6931    0.0067    0.0000
+g = 0 iken ağırlık 1/2 (beta'dan bağımsız): GEÇTİ
+
+=== A6. Dizi log olasılığı = token log olasılıklarının toplamı; maskeleme (rastgele logitlerle) ===
+vektörel : [-14.848039, -6.522745]
+döngüyle : [-14.848039, -6.522745]
+maskeli toplam döngüyle aynı: GEÇTİ
+
+=== B0. Ortam ===
+transformers 5.23.0, trl 1.19.0, peft 0.22.0
+eos '&lt;|im_end|&gt;', pad '&lt;|endoftext|&gt;'
+
+=== B1. Veri: UltraFeedback ikili tercih (trl-lib/ultrafeedback_binarized), kısa çiftler ===
+eğitim çifti 320, sınama çifti 100
+eğitim: seçilen ort. 60.3 token, reddedilen ort. 48.5 token; seçilen daha uzun olan çift oranı 0.613; 'uzun olanı seç' kuralının doğruluğu 0.617
+sınama: seçilen ort. 62.4 token, reddedilen ort. 56.1 token; seçilen daha uzun olan çift oranı 0.510; 'uzun olanı seç' kuralının doğruluğu 0.520
+istem uzunluğu (şablonlu) ort. 50.6, en çok 77 token; en uzun dizi 199 token
+
+=== B2. Referans log olasılıklarını önceden hesapla (adaptör kapalı, bir kez) ===
+320 + 100 çift için 9 sn
+sınama kümesi, referans altında: ln pi_ref(yw|x) ort. -98.56, ln pi_ref(yl|x) ort. -97.81; token başına -1.528 ve -1.758
+istem maskesi: yanıt logp ort. -98.63; istem dahil -309.77; (seçilen - reddedilen) farkı maskeli -11.3525, istem dahil -11.3525
+
+=== B3. Taban modelin üretim uzunluğu (16 sınama istemi, açgözlü, en çok 128 token) ===
+taban: ort. uzunluk 61.0 token, 128'e çarpan 4/16
+
+=== B4. DPO eğitimi: LoRA r=16, lr 0.0002, etkin batch 8, 40 adım (1 epoch), 2 beta değeri ===
+  [beta=0.1] adım  10: eğitim kaybı 0.7774, eğitim doğruluğu 0.500 | sınama kaybı 0.7179, doğruluk 0.590, marj 0.194, r_w -0.499, r_l -0.693 | ilk 100 eğitim çiftinde doğruluk 0.730
+  [beta=0.1] adım  20: eğitim kaybı 0.4959, eğitim doğruluğu 0.875 | sınama kaybı 0.7400, doğruluk 0.560, marj 0.314, r_w -0.612, r_l -0.926 | ilk 100 eğitim çiftinde doğruluk 0.730
+  [beta=0.1] adım  30: eğitim kaybı 0.5910, eğitim doğruluğu 0.625 | sınama kaybı 0.7445, doğruluk 0.560, marj 0.306, r_w -0.722, r_l -1.027 | ilk 100 eğitim çiftinde doğruluk 0.850
+  [beta=0.1] adım  40: eğitim kaybı 0.6700, eğitim doğruluğu 0.625 | sınama kaybı 0.7269, doğruluk 0.560, marj 0.340, r_w -0.600, r_l -0.940 | ilk 100 eğitim çiftinde doğruluk 0.910
+  [beta=0.1] süre 104 sn
+  [beta=0.1] DPO sonrası: ort. uzunluk 104.1 token, 128'e çarpan 6/16
+  [beta=0.5] adım  10: eğitim kaybı 2.0353, eğitim doğruluğu 0.250 | sınama kaybı 1.0082, doğruluk 0.600, marj 0.576, r_w +0.021, r_l -0.555 | ilk 100 eğitim çiftinde doğruluk 0.700
+  [beta=0.5] adım  20: eğitim kaybı 0.8889, eğitim doğruluğu 0.625 | sınama kaybı 1.1579, doğruluk 0.560, marj 1.314, r_w -0.264, r_l -1.578 | ilk 100 eğitim çiftinde doğruluk 0.730
+  [beta=0.5] adım  30: eğitim kaybı 0.9057, eğitim doğruluğu 0.625 | sınama kaybı 1.1371, doğruluk 0.580, marj 1.208, r_w +0.232, r_l -0.976 | ilk 100 eğitim çiftinde doğruluk 0.850
+  [beta=0.5] adım  40: eğitim kaybı 0.5447, eğitim doğruluğu 0.750 | sınama kaybı 1.0906, doğruluk 0.560, marj 1.306, r_w +0.402, r_l -0.904 | ilk 100 eğitim çiftinde doğruluk 0.910
+  [beta=0.5] süre 274 sn
+  [beta=0.5] DPO sonrası: ort. uzunluk 71.6 token, 128'e çarpan 3/16
+tepe GPU belleği: 4.39 GiB
+
+=== B5. Özet tablo (sınama kümesi, 100 çift) ===
+  beta  başlangıç doğr.  son doğruluk  son marj  ln pi/pi_ref (yw)     (yl)  doğr. seçilen uzun  doğr. seçilen kısa  üretim uzunluğu
+   0.1            0.500         0.560     0.340              -6.00    -9.40          0.647 (n=51)     0.469 (n=49)      104.1 (taban 61.0)
+   0.5            0.500         0.560     1.306               0.80    -1.81          0.608 (n=51)     0.510 (n=49)       71.6 (taban 61.0)
+
+Örnek istem: what is l-lysine? 1 / 1
+taban yanıt : L-lysine is an amino acid that plays a crucial role in the body's metabolism and function. Here are some key points about L-lysine:  1. Structure: L-lysine is a derivative of lysine, which is another amino acid found in 
+DPO (0.1)   : L-lysine is an amino acid that plays a crucial role in the body's metabolism and energy production. It is found in various foods such as meat, fish, dairy products, and legumes. L-lysine is often used to enhance protein 
+
+=== C1. TRL DPOTrainer ile aynı batch'te sayısal karşılaştırma (beta = 0.1, eğitilmiş adaptör) ===
+adaptör: B bölümünde eğitilen beta=0.1 adaptörü; kopyalanan tensör 336
+TRL'nin token'ları (istem, seçilen, reddedilen) bizimkiyle aynı: GEÇTİ
+TRL'nin batch'i (input_ids, completion_mask) bizimkiyle aynı: GEÇTİ
+TRL kaybı                     : 0.874339
+kendi kaybımız (aynı batch)   : 0.874339
+kendi kaybımız (önceden ref.) : 0.881437
+mutlak fark (TRL - biz)       : 5.96e-08; (biz - önceden ref.) 7.10e-03
+batch ödülleri: r_hat_w -0.6875, r_hat_l -0.6423, doğruluk 0.500
+DPO kaybı TRL ile aynı (bf16 gürültüsü içinde, 5e-3): GEÇTİ
+IPO (uzunluk normlu, tau = beta = 0.1): TRL 24.482309, kendi yazımız 24.482309, fark 0.00e+00
+IPO kaybı TRL ile aynı (5e-3 göreli): GEÇTİ</code></pre>
+  <p><strong>Çıktıyı okumak.</strong></p>
+  <ul>
+    <li><strong>Matematik (A).</strong> Bütün A denetimleri GEÇTİ. Gibbs eniyisi \(J(\pi^*) = \beta\ln Z\) (\(\beta = 1\) için 1,0272); 20000 rastgele dağılımın hiçbiri aşmadı; Adam 3e-16 içinde \(\pi^*\)'a yakınsadı. \(Z\) sadeleşmesi: \(\sigma(r_3 - r_1)\) ve \(\sigma(\hat r_3 - \hat r_1)\) ikisi de 0,8808. Gradyan formülü (g) autograd ile 1e-12 içinde aynı. İstem maskesi: toplam log olasılık \(-98{,}63\) (yanıt) ve \(-309{,}77\) (istem dahil), ama (seçilen - reddedilen) farkı iki yolda da \(-11{,}3525\): marj değişmez.</li>
+    <li><strong>Veri (B1).</strong> Eğitim kümesinde seçilen yanıt ortalama 60,3 token, reddedilen 48,5 token; çiftlerin %61,3'ünde seçilen daha uzun. "Hep uzun olanı seç" kuralı eğitimde 0,617 doğruluk verir. Sınama kümesinde seçilen daha uzun olanlar %51,0 (kural: 0,520). Referans altında token başına log olasılık seçilenler için \(-1{,}528\), reddedilenler için \(-1{,}758\): seçilen yanıtlar \(\pi_{\text{ref}}\) için de biraz daha olasıdır.</li>
+    <li><strong>Örtük ödül doğruluğu (B4).</strong> Başlangıçta marj tam 0 (eşitlikler yarım sayıldı): doğruluk 0,500. \(\beta = 0{,}1\): ilk 100 eğitim çiftinde adım 10'da 0,730, adım 40'ta 0,910; sınamada 0,590 ve 0,560. \(\beta = 0{,}5\): eğitimde 0,700 ve 0,910; sınamada 0,600 ve 0,560. Sınama 100 çifttir; doğruluğun standart hatası yaklaşık \(\sqrt{0{,}25/100} = 0{,}05\). 0,56 değeri 0,5'ten bir standart hata kadar uzak: genelleme kanıtı sayılmaz. Eğitim çiftlerini ezberleme 40 adımda hızlı, genelleme zayıf. UltraFeedback etiketleri gürültülü ve model küçük; bu derste doğruluk eğrisi yöntemi göstermek içindir, kalite iddiası taşımaz.</li>
+    <li><strong>\(\beta\)'nın etkisi (B4, B5).</strong> Aynı 40 adımda marj \(\beta = 0{,}5\) için 1,306, \(\beta = 0{,}1\) için 0,340; ama politikanın referanstan uzaklığı ters: \(\beta = 0{,}1\) için \(\ln\pi_\theta/\pi_{\text{ref}}\) seçilende \(-6{,}00\), reddedilende \(-9{,}40\); \(\beta = 0{,}5\) için \(+0{,}80\) ve \(-1{,}81\). Marj \(= \beta\,(d_w - d_l)\): \(0{,}1\cdot3{,}40 = 0{,}34\); \(0{,}5\cdot2{,}61 = 1{,}305\). Küçük \(\beta\) aynı marjı elde etmek için politikayı referanstan çok daha uzağa taşır (Bölüm 7).</li>
+    <li><strong>Olasılık kütlesi kayar (Bölüm 9, madde 1).</strong> \(\beta = 0{,}1\) koşusunda seçilenin dizi log olasılığı da düştü (\(-6{,}00\)); yalnız reddedilen daha çok düştü. Kayıp bunu ister: yalnız fark önemlidir. Düşen kütle nereye gidiyor, bu veride ölçülmedi; \(D\)'de olmayan yanıtlara gitmiş olabilir.</li>
+    <li><strong>Uzunluk (Bölüm 9, madde 2).</strong> 16 sınama isteminde açgözlü üretimin ortalama uzunluğu: taban 61,0 token; \(\beta = 0{,}1\) sonrası 104,1 (128 sınırına çarpan 4'ten 6'ya); \(\beta = 0{,}5\) sonrası 71,6. Örtük ödül doğruluğu seçilenin daha uzun olduğu 51 sınama çiftinde 0,647, daha kısa olduğu 49 çiftte 0,469 (\(\beta = 0{,}1\)); \(\beta = 0{,}5\) için 0,608 ve 0,510. Sınama kümesinde iki sınıf dengeli olmasına rağmen doğruluk seçilen uzunsa yükseliyor; her yarım için standart hata yaklaşık 0,07, yani fark (0,18) bir kanıt değil ipucudur. Üretim uzunluğu 16 istemle ölçüldü; yön net, büyüklük kesin değil.</li>
+    <li><strong>TRL (C1).</strong> İki yoldan gelen token'lar ve batch'ler birebir aynı. Aynı batch'te TRL kaybı 0,874339, bizim kaybımız 0,874339 (fark \(6\cdot10^{-8}\)). IPO için TRL 24,482309, kendi yazımımız 24,482309. Referans log olasılıkları <code>ref_logp_hesapla</code> ile ayrı batch boyutunda (4) önceden hesaplanınca kayıp 0,881437: fark \(7\cdot10^{-3}\); bf16 dolgu ve batch bileşimi gürültüsü, matematik farkı değil. Bu yüzden iki kontrolde eşik farklı: aynı hesap yolunda \(5\cdot10^{-3}\) altı ve TRL kaybının \(\ln 2\)'den uzak olması (Hata 1).</li>
+  </ul>
+  <figure>
+    <img src="../kod/cikti/0022_optimum_ve_agirlik.png" alt="Eniyi politika beta ile, DPO kaybı ve gradyan ağırlığı, beta'ya göre gradyan çarpanı" style="max-width:100%">
+    <figcaption>Şekil 3. Sol: üç yanıtlı örnekte \(\pi^*\), \(\beta\) küçüldükçe yüksek ödüle yığılır (kesik çizgi \(\pi_{\text{ref}}\)). Orta: kayıp ve ağırlık marja göre. Sağ: gradyan çarpanı \(\beta\,\sigma(-\beta g)\) log oran farkı \(g\)'ye göre.</figcaption>
+  </figure>
+  <figure>
+    <img src="../kod/cikti/0022_dpo_egrileri.png" alt="DPO eğitimi: sınama ve eğitim örtük ödül doğruluğu, marj ve log oranlar; beta 0,1 ve 0,5" style="max-width:100%">
+    <figcaption>Şekil 4. Qwen2.5-0.5B-Instruct + LoRA, UltraFeedback kısa çiftleri, 40 adım. Sol: örtük ödül doğruluğu; düz çizgi 100 sınama çifti, noktalı çizgi ilk 100 eğitim çifti. Orta: ortalama marj. Sağ: seçilen (düz) ve reddedilen (kesik) yanıtın referansa göre dizi log oranı; \(\beta = 0{,}1\)'de ikisi de düşer.</figcaption>
+  </figure>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Referansı politikanın kopyası yapmak</span>Belirti: ilk adımda olması gereken kayıp \(\ln 2 = 0{,}6931\) eğitim boyunca ya da eğitilmiş modelde de 0,6931 kalır; marj hep 0. Neden: referans ve politika aynı ağırlıklarla çalışır, log oran 0'dır. Ölçüm: geliştirme sırasında eğitilmiş bir PEFT modeli <code>DPOTrainer</code>'a doğrudan verildiğinde TRL bunu "önceden eğitilmiş adaptör" sayıp referans olarak kopyasını kurdu ve kayıp 0,693147 çıktı (bu çıktı dosyasında yok; düzeltilmiş çalıştırma C1'de). Çözüm: taban modeli ve <code>peft_config</code>'i ver, referans adaptör kapalı taban model olsun; ilk batch'te kaybın \(\ln 2\) olduğunu denetle (Bölüm 8, adım 4).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Eğitim doğruluğunu başarı sanmak</span>Belirti: "örtük ödül doğruluğu 0,91". Neden: aynı çiftlerde eğitiyorsun; 320 çift 40 adımda ezberlenir. Ölçüm: \(\beta = 0{,}1\) koşusunda ilk 100 eğitim çiftinde 0,910, ayrılmış 100 sınama çiftinde 0,560 (standart hata yaklaşık 0,05). Çözüm: doğruluğu ayrılmış sınama çiftlerinde raporla ve güven aralığını yaz; küçük kümede 0,56'yı 0,5'ten ayırt etme.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Yalnızca marja bakıp log olasılıkların düştüğünü görmemek</span>Belirti: marj ve doğruluk iyi, ama üretim kalitesi bozulur ya da yanıtlar garipleşir. Neden: (7) yalnız \(\ln\pi(y_w) - \ln\pi(y_l)\) farkını ödüllendirir; ikisi birden düşebilir (Bölüm 9). Ölçüm: \(\beta = 0{,}1\) için seçilenin log oranı \(-6{,}00\), reddedilenin \(-9{,}40\); marj +0,34. Çözüm: \(\ln\pi_\theta/\pi_{\text{ref}}\)'i \(y_w\) ve \(y_l\) için ayrı izle; seçilenin log olasılığı düşüyorsa lr'yi ya da \(\beta\)'yı gözden geçir, SFT terimi (RPO/ORPO tarzı) ekle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: \(\beta\)'ları marjla karşılaştırmak</span>Belirti: "\(\beta = 0{,}5\) marjı 1,306, \(\beta = 0{,}1\) marjı 0,340: 0,5 daha iyi öğrendi". Neden: marj \(= \beta g\); \(\beta\) büyük olunca aynı \(g\) için marj büyüktür. Ölçüm: \(g = 3{,}40\) ve \(2{,}61\); \(\beta = 0{,}1\) politikayı referanstan daha uzağa götürdü. Çözüm: farklı \(\beta\)'ları ham log oran \(g\), referanstan uzaklık (log oran büyüklüğü) ve sınama doğruluğuyla karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Uzunluk yanlılığını görmemek</span>Belirti: DPO sonrası yanıtlar belirgin uzar; "daha iyi" görünür. Neden: örtük ödül token toplamıdır; seçilen yanıtlar eğitim verisinde çoğunlukla daha uzundur. Ölçüm: eğitimde seçilen daha uzun %61,3; açgözlü üretim 61,0 \(\to\) 104,1 token (\(\beta = 0{,}1\)); doğruluk seçilen uzun çiftlerde 0,647, kısa çiftlerde 0,469. Çözüm: üretim uzunluğunu izle; uzunluk kontrollü değerlendirme yap; uzunluğa göre normlayan bir türev (SimPO, uzunluk normlu IPO) dene.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: \(\pi_{\text{ref}}\)'i veriyi üreten dağılımdan ayrı bırakmak</span>Belirti: log oranlar başlangıçta bile büyük ve gürültülü; eğitim kararsız. Neden: türetme \(y_w, y_l \sim\) \(\pi_{\text{ref}}\) varsayar (makale §4); başka modelin yanıtları \(\pi_{\text{ref}}\) altında düşük olasılıklıdır. Çözüm: veri \(\pi_{\text{SFT}}\) ile üretildiyse \(\pi_{\text{ref}} = \pi_{\text{SFT}}\); değilse önce seçilen yanıtlar üzerinde SFT yap (makale §4). Bu derste veri başka modellerden geldi ve referans hazır Qwen oldu; bu bir ödünleşimdir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: İstem maskesini kayıp için şart sanıp metrikte unutmak</span>Belirti: örtük ödüller (\(\hat r_w\), \(\hat r_l\)) istem uzunluğuyla ölçeklenir; kayıp aynı kalır. Neden: istem terimi iki yanıtta aynıdır ve marjda düşer. Ölçüm: dizi log olasılığı \(-98{,}63\) (maskeli) ve \(-309{,}77\) (istem dahil); fark iki durumda da \(-11{,}3525\). Çözüm: yanıt token'larına maskele ki izlenen ödül metrikleri anlamlı olsun ve gereksiz istem log olasılığı toplanmasın.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">1. \(\beta = 0{,}2\). Seçilen yanıtın log oranı \(\ln(\pi_\theta/\pi_{\text{ref}}) = +1{,}5\), reddedilenin \(-0{,}5\). Bu çiftin DPO kaybı kaçtır?</p>
+    <button>0,5130</button>
+    <button>0,5987</button>
+    <button>0,9130</button>
+    <button>0,4013</button>
+    <p class="aciklama">Doğru: marj \(= 0{,}2\,(1{,}5 - (-0{,}5)) = 0{,}4\); \(\sigma(0{,}4) = 0{,}5987\); kayıp \(= -\ln 0{,}5987 = 0{,}5130\). 0,5987 olasılığın kendisidir. 0,9130 çift ters sıralı olsaydı olurdu (\(-\ln\sigma(-0{,}4)\)). 0,4013 gradyan ağırlığıdır \(\sigma(-0{,}4)\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. İki yanıt. \(\pi_{\text{ref}} = (0{,}6;\ 0{,}4)\), ödül \(r = (0;\ 1)\), \(\beta = 1\). Eniyi politika \(\pi^*\) nedir?</p>
+    <button>\((0{,}6;\ 0{,}4)\)</button>
+    <button>\((0{,}3556;\ 0{,}6444)\)</button>
+    <button>\((0{,}2689;\ 0{,}7311)\)</button>
+    <button>\((0{,}5;\ 0{,}5)\)</button>
+    <p class="aciklama">Doğru: \(\pi_{\text{ref}}e^{r/\beta} = (0{,}6;\ 0{,}4\cdot2{,}7183 = 1{,}0873)\); \(Z = 1{,}6873\); \(\pi^* = (0{,}3556;\ 0{,}6444)\). \((0{,}6;\ 0{,}4)\) referansın kendisidir (\(\beta \to \infty\)). \((0{,}2689;\ 0{,}7311)\) \(\operatorname{softmax}(r)\)'dir: \(\pi_{\text{ref}}\)'i unutur. \((0{,}5;\ 0{,}5)\) \(r\)'yi yok sayar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">3. Bradley-Terry farkında \(Z(x)\) neden düşer?</p>
+    <button>\(Z(x) = 1\) olduğu için; dağılım normalize.</button>
+    <button>\(\beta \ln Z(x)\) terimi sıfır olduğu için.</button>
+    <button>İki yanıtın ödülü aynı \(x\) için aynı \(\beta\ln Z(x)\) terimini taşır; fark alınınca çıkar.</button>
+    <button>Düşmez; DPO \(Z(x)\)'i örnekleme ile tahmin eder.</button>
+    <p class="aciklama">Doğru: \(r(x,y) = \beta\ln\frac{\pi^*}{\pi_{\text{ref}}} + \beta\ln Z(x)\); \(Z\) yalnız \(x\)'e bağlıdır, \(y\)'ye değil. \(r(x,y_1) - r(x,y_2)\) farkında iki \(\beta\ln Z(x)\) birbirini götürür. \(Z = 1\) değildir (Elle örnek 1'de 2,7933); yalnız \(\hat r = \beta\ln(\pi_\theta/\pi_{\text{ref}})\) temsilcisinde \(Z = 1\) olur. \(\beta\ln Z\) genel olarak sıfır değildir. DPO hiçbir şey tahmin etmez: terim cebirsel olarak yok olur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(\beta = 0{,}1\). Bir çiftte marj \(\hat r_w - \hat r_l = -2\) (yanlış sıralı). Gradyanın çarpanı \(\beta\,\sigma(\hat r_l - \hat r_w)\) kaçtır?</p>
+    <button>0,0119</button>
+    <button>0,8808</button>
+    <button>0,0500</button>
+    <button>0,0881</button>
+    <p class="aciklama">Doğru: \(\sigma(2) = 0{,}8808\) ağırlık; çarpan \(0{,}1\cdot0{,}8808 = 0{,}0881\). 0,0119 doğru sıralı (\(+2\)) çiftin çarpanıdır (\(0{,}1\cdot\sigma(-2)\)). 0,8808 \(\beta\) ile çarpılmamış ağırlıktır. 0,0500 marj 0 iken çarpandır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. DPO kaybı hesaplanırken istem token'ları maskelenmez, dizi log olasılığına dahil edilir. Kayıp değeri ne olur?</p>
+    <button>Büyür; istem log olasılığı eklenir.</button>
+    <button>Değişmez; istem terimi iki yanıtta aynıdır ve marjda sadeleşir. Örtük ödüllerin mutlak değeri değişir.</button>
+    <button>Küçülür; daha çok token vardır.</button>
+    <button>NaN olur; istem token'larının etiketi yoktur.</button>
+    <p class="aciklama">Doğru: nedensel modelde istem token'larının log olasılığı yanıta bağlı değildir; \(y_w\) ve \(y_l\) için aynı sayıdır ve marj bir farktır. Kod B2: seçilen eksi reddedilen fark \(-11{,}3525\) iki yolda da aynı, ama yanıt log olasılığı \(-98{,}63\)'ten \(-309{,}77\)'ye gider; yani \(\hat r_w\) ve \(\hat r_l\) tek başına anlamsızlaşır. SFT kaybında (Ders 0018) durum farklıdır: orada fark alınmaz ve istem maskesi kaybı değiştirir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Eniyi politika.</strong> Üç yanıt, \(\pi_{\text{ref}} = (0{,}25;\ 0{,}25;\ 0{,}5)\), \(r = (1;\ 0;\ 0)\), \(\beta = 0{,}5\). \(\pi^*\)'ı, \(Z\)'yi ve \(J(\pi^*)\)'ı bul. \(J(\pi_{\text{ref}})\) kaçtır?
+      <details><summary>Cevap</summary>
+      <p>\(\pi_{\text{ref}}e^{r/\beta} = (0{,}25\,e^2;\ 0{,}25;\ 0{,}5) = (1{,}8473;\ 0{,}25;\ 0{,}5)\). \(Z = 2{,}5973\). \(\pi^* = (0{,}7112;\ 0{,}0963;\ 0{,}1925)\). \(J(\pi^*) = \beta\ln Z = 0{,}5\cdot0{,}9545 = 0{,}4772\). Referans: \(J(\pi_{\text{ref}}) = E_{\pi_{\text{ref}}}[r] - 0 = 0{,}25\). Eniyi ödülü taşıyan ilk yanıtın olasılığını 0,25'ten 0,7112'ye çıkardı; KL bedeli \(E_{\pi^*}[r] - J = 0{,}7112 - 0{,}4772 = 0{,}2340\).</p></details></li>
+    <li><strong>Bir çiftin kaybı.</strong> \(\beta = 0{,}2\). Seçilen yanıt: \(\ln\pi_\theta = -10{,}0\), \(\ln\pi_{\text{ref}} = -12{,}0\). Reddedilen: \(\ln\pi_\theta = -20{,}0\), \(\ln\pi_{\text{ref}} = -18{,}0\). Örtük ödülleri, marjı, kaybı, gradyan ağırlığını ve gradyan çarpanını hesapla. Sıralama doğru mu? İstem log olasılığı iki yanıtta \(-5{,}0\) (\(\pi_\theta\)) ve \(-4{,}0\) (\(\pi_{\text{ref}}\)) ise cevap değişir mi?
+      <details><summary>Cevap</summary>
+      <p>\(\hat r_w = 0{,}2\,(-10{,}0 + 12{,}0) = 0{,}4\); \(\hat r_l = 0{,}2\,(-20{,}0 + 18{,}0) = -0{,}4\). Marj \(0{,}8\). \(\sigma(0{,}8) = 0{,}6900\); kayıp \(= 0{,}3711\). Ağırlık \(\sigma(-0{,}8) = 0{,}3100\); çarpan \(0{,}2\cdot0{,}3100 = 0{,}0620\). Sıralama doğru (marj pozitif). İstem terimi: \(\hat r\)'lara \(0{,}2\,(-5{,}0 + 4{,}0) = -0{,}2\) eklenir: \(\hat r_w = 0{,}2\), \(\hat r_l = -0{,}6\); marj yine 0,8, kayıp aynı.</p></details></li>
+    <li><strong>Doyma.</strong> Veride \(y_w\) her zaman seçiliyor. Kayıp 0,01'in altına inmek için log oran farkı \(g\) ne kadar olmalı? \(\beta = 1\) ve \(\beta = 0{,}1\) için bul. Bu sonuç "sonlu eniyi yok" ve \(\beta\) hakkında ne söyler?
+      <details><summary>Cevap</summary>
+      <p>\(-\ln\sigma(\beta g) < 0{,}01 \iff \sigma(\beta g) > e^{-0{,}01} = 0{,}99005 \iff \beta g > \ln\dfrac{0{,}99005}{0{,}00995} = 4{,}600\). \(\beta = 1\): \(g > 4{,}60\). \(\beta = 0{,}1\): \(g > 46{,}0\), yani \(y_w\) ile \(y_l\) arasındaki olasılık oranı referansa göre \(e^{46}\) kat değişmeli. Kayıp \(g\)'de kesin azalandır; sonlu bir eniyi yoktur. Küçük \(\beta\) aynı doygunluk için politikayı referanstan çok daha uzağa götürür; bu yüzden küçük \(\beta\)'da erken durdurma ve KL izleme önemlidir.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "DPO'nun \(Z(x)\) hilesi: ödül modelini nasıl yok ettiğini tek sayfada görmek". Üç şekil: (1) Şekil 3 sol gibi \(\pi^*\)'ın \(\beta\) ile değişimi; (2) Şekil 4 sağ gibi seçilen ve reddedilenin log oranının birlikte düşmesi; (3) Şekil 2 gibi kayıp ve gradyan ağırlığı.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><strong>DPO</strong> — Rafailov ve ark., "Direct Preference Optimization: Your Language Model is Secretly a Reward Model" (arXiv 2305.18290). §3 (Bradley-Terry, denklem 1-3), §4 (denklem 4-7; gradyan; DPO hattı, \(\pi_{\text{ref}}\) seçimi), §5.1 (Tanım 1, Lemma 1-2, Teorem 1, denklem 8); Ek A.1 (denklem 11-15, eniyi politika), A.2 (denklem 16-17), A.4 (gradyan, denklem 21-22), A.5-A.6 (Lemma ve Teorem 1 kanıtları).</li>
+  </ul>
+  <p>Kaynak notunda indirilmeyen, adla anılanlar: Bradley-Terry (1952) modeli bu derste baştan türetilir. IPO, KTO, SimPO ve ORPO makaleleri indirilmedi; Bölüm 10'daki biçimleri yalnız amaç farkını anlatır ve kesin formüller için ilk makaleye bakılmalıdır. Doğrulanan tek biçim IPO'nun TRL uygulamasıdır (Kod C1). Uzunluk yanlılığı ve log olasılıkların birlikte düşmesi bu makalenin iddiası değil, bu derste küçük bir ölçümle gösterilen olgulardır.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 22, şu adımı anlamadım". Bölüm 2'yi (Gibbs ile eniyi politika) ve Bölüm 4'ü (\(Z\)'nin sadeleşmesi) kâğıtta bir kez kendin yaz; sonra Elle örnek 1 ve 2'deki sayılarla karşılaştır.</p>
+</section>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,1318 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 20 — QLoRA: NF4 ve 4-bit adaptör eğitimi</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0019-lora-turetmesi.html">← LoRA: düşük ranklı adaptörün türetmesi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0021-rlhf-odul-modeli-ppo-grpo.html">RLHF: ödül modeli, PPO ve GRPO →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 20 / 33</p>
+  <h1>QLoRA: NF4 ve 4-bit adaptör eğitimi</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> blok başına absmax nicemlemesini ve hatasını kâğıtta çıkarırsın; NormalFloat4 (NF4) kod tablosunu normal dağılımın nicelikleriyle sıfırdan kurar, bitsandbytes ve makalenin Ek E tablosuyla karşılaştırırsın; "bilgi kuramsal en iyi" iddiasını eşit olasılıklı kutular ve entropi ile açıklar, sınırını (blok absmax, Lloyd-Max) ölçersin; çift nicemlemenin \(8/64 + 32/(64\cdot256) \approx 0{,}127\) bitlik hesabını kurar ve bitsandbytes'ta ölçersin; \(Y = X\,\mathrm{doubleDequant}(\cdot) + sXL_1L_2\) ileri geçişini ve gradyanın donmuş 4-bit ağırlıktan yalnız adaptöre gidişini türetirsin; 7B model için bellek bütçesini bayt bayt hesaplarsın; Qwen2.5-0.5B'de <code>BitsAndBytesConfig</code> ile NF4, FP4 ve int4'ü karşılaştırır, bf16 LoRA ve QLoRA'yı aynı veride eğitip bellek, süre ve kayıp olarak ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0019): LoRA katmanında \(W_0\) için neden gradyan tamponu ayrılmaz? Yine de gradyan \(W_0\) yolundan geçer mi?</summary>
+  <p>\(W_0\) donuktur; \(\partial L/\partial W_0\) hesaplanmaz ve saklanmaz. Ama girdiye giden gradyan \(\partial L/\partial x = W_0^\top g + s\,A^\top B^\top g\) \(W_0\)'dan geçer: \(W_0\) yolu parametre gradyanı üretmez, yalnız \(x\)'e gradyan taşır. Bu derste \(W_0\)'ın 4-bit saklandığı durumda aynı cümleyi yeniden kurarız (Bölüm 6).</p></details>
+  <details><summary>Soru 2 (Ders 0019, alıştırma 2): 7 milyar parametreli modelde \(r=16\), yedi matris, bf16 donuk ağırlık ve fp32 adaptör + AdamW ile etkinleştirmeler hariç bellek kaç GiB'dı? Gövdenin payı?</summary>
+  <p>Yaklaşık 13 GiB: ağırlık 2 bayt/parametre (yaklaşık 12,5 GiB) ve adaptör durumu 16 bayt \(\times\) 40 milyon (0,6 GiB). Bellek neredeyse tamamen <em>donuk ağırlığa</em> gider. Bu ders o payı küçültür: ağırlığı 2 bayttan yaklaşık 0,52 bayta indirir.</p></details>
+  <details><summary>Soru 3 (Ders 0015): absmax ölçekli nicemlemede tek bir aykırı değer (outlier) ne yapar? LLM.int8() buna ne cevap verdi?</summary>
+  <p>Aykırı değer absmax'i büyütür, adım genişliği \(\Delta = \text{absmax}/(2^{b-1}-1)\) artar; sıradan değerlerin çoğu sıfır kutusuna düşer. LLM.int8() aykırı özellik boyutlarını 16 bitte bırakır. QLoRA'nın cevabı farklı: tensörü küçük bloklara böler, her bloğun kendi absmax'i olur (Bölüm 1) ve aykırı değer yalnız kendi 64'lük bloğunu bozar.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0019'da LoRA, 0,5 milyar parametreli modelin eğitim belleğini yaklaşık yedide birine indirdi (formülle 7,36 GiB'dan 1,05 GiB'a); ama donuk ağırlığın kendisi hâlâ tam boyutlu kaldı. 7 milyar parametreli bir modelde bu 12,5 GiB, 65 milyar parametreli modelde \(65\cdot10^9\cdot 2\) bayt \(\approx 121\) GiB eder. Tek bir 48 GB'lık kartta 65B modeli ince ayarlamak için ağırlığı küçültmek gerekir.</p>
+  <p>QLoRA'nın (Dettmers ve ark., 2023) fikri tek cümle: <strong>taban modeli 4 bite nicemle ve dondur; gradyanı bu donmuş 4-bit modelden geçirip bf16 LoRA adaptörlerine ver.</strong> Makalenin özeti: 65B parametreli modeli tek 48 GB GPU'da, 16 bit tam ince ayarın görev başarımını koruyarak ince ayarlamak. Üç yenilik bunu mümkün kılar:</p>
+  <ul>
+    <li><strong>4-bit NormalFloat (NF4).</strong> Normal dağılımlı veri için kurulmuş 4-bit veri türü (kod tablosu).</li>
+    <li><strong>Çift nicemleme (double quantization).</strong> Nicemleme sabitlerinin kendisini nicemler; parametre başına yaklaşık 0,37 bit kazandırır.</li>
+    <li><strong>Sayfalı eniyileyici (paged optimizer).</strong> Eniyileyici durumlarını GPU belleği taşınca CPU RAM'ine alır; bellek sıçramalarını önler.</li>
+  </ul>
+  <p>Bu derste üçünü de ele alırız. NF4'ü, kaynakta anlatılan kurgudan sıfırdan inşa eder ve bitsandbytes'ın tablosuyla karşılaştırırız. Çift nicemlemenin bit hesabını kodla doğrularız. Sonra Qwen2.5-0.5B-Instruct'ta aynı LoRA'yı bf16 tabanda ve NF4 tabanda eğitir, belleği ve kaybı ölçeriz. Sayısal sonuçlar bu makinedeki tek çalıştırmadandır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>QLoRA katmanında <strong>iki veri türü</strong> vardır: <em>saklama</em> (storage) türü NF4, <em>hesap</em> (compute) türü bf16. Ağırlık hep 4-bit saklanır. Matris çarpımından hemen önce bf16'ya açılır (dequantize), çarpım bf16'da yapılır, açılmış kopya bir sonraki katmana geçmeden atılır. Şekil 1 bunu çizer.</p>
+<figure>
+<svg viewBox="0 0 720 300" role="img" aria-label="QLoRA katmanı: NF4 saklama, bf16 hesap, gradyan yönü">
+<text class="kucuk soluk" x="14" y="22">saklama (donuk)</text>
+<rect class="zemin1" x="14" y="30" width="150" height="46" rx="4"/><text x="89" y="52" text-anchor="middle">W  (NF4, 4 bit)</text><text class="kucuk soluk" x="89" y="68" text-anchor="middle">d × k × 0,5 bayt</text>
+<rect class="zemin1" x="14" y="86" width="150" height="30" rx="4"/><text class="kucuk" x="89" y="106" text-anchor="middle">c2 (8 bit), c1 (32 bit)</text>
+<path class="cizgi" d="M164,53 L210,53 M164,101 L190,101 L190,60 L210,60"/>
+<rect class="kutu" x="210" y="34" width="120" height="44" rx="4"/><text x="270" y="54" text-anchor="middle">açma (6)</text><text class="kucuk soluk" x="270" y="70" text-anchor="middle">doubleDequant</text>
+<path class="cizgi" d="M330,56 L380,56"/>
+<rect class="zemin2" x="380" y="34" width="120" height="44" rx="4"/><text x="440" y="54" text-anchor="middle">W~ (bf16)</text><text class="kucuk soluk" x="440" y="70" text-anchor="middle">geçici, atılır</text>
+<text class="kucuk soluk" x="14" y="152">hesap (bf16)</text>
+<rect class="kutu" x="14" y="162" width="46" height="34" rx="4"/><text x="37" y="184" text-anchor="middle">X</text>
+<path class="cizgi" d="M60,179 L110,179 L110,100 L440,100 L440,78"/>
+<path class="cizgi" d="M60,179 L300,179"/>
+<rect class="zemin3" x="300" y="162" width="60" height="34" rx="4"/><text x="330" y="184" text-anchor="middle">L1</text>
+<path class="cizgi" d="M360,179 L390,179"/>
+<rect class="zemin3" x="390" y="162" width="60" height="34" rx="4"/><text x="420" y="184" text-anchor="middle">L2</text>
+<text class="kucuk soluk" x="330" y="214" text-anchor="middle">adaptör (bf16, eğitilir)</text>
+<path class="cizgi" d="M500,56 L540,56 L540,140 M450,179 L520,179 L520,148 L540,148"/>
+<circle class="kutu" cx="540" cy="140" r="14"/><text x="540" y="145" text-anchor="middle">+</text>
+<path class="cizgi" d="M554,140 L600,140"/>
+<rect class="kutu" x="600" y="123" width="46" height="34" rx="4"/><text x="623" y="145" text-anchor="middle">Y</text>
+<text class="kucuk soluk" x="14" y="250">geri: G = dL/dY</text>
+<path class="s2" d="M120,258 L700,258" stroke-dasharray="5 4"/>
+<text class="kucuk" x="14" y="276">dL/dL2 = s (X L1)ᵀ G     dL/dL1 = s Xᵀ (G L2ᵀ)     dL/dX = G W~ᵀ + s G L2ᵀ L1ᵀ</text>
+<text class="kucuk" x="14" y="292">dL/dW: hesaplanmaz. W~ yalnız X'e gradyan taşır.</text>
+</svg>
+<figcaption>Şekil 1. QLoRA katmanı (makale denklem 5 ve 6). Mavi: 4-bit saklanan, donuk parçalar. Turuncu: bf16'ya açılmış geçici kopya. Yeşil: bf16 adaptör (eğitilir). Gradyan \(\tilde W\) üzerinden \(X\)'e akar, ama \(W\) için bir gradyan üretilmez.</figcaption>
+</figure>
+  <p>İkinci sezgi <strong>kod tablosunun nasıl seçildiği</strong>. 4 bit 16 düzey demektir. Düzeyleri eşit aralıklı (int4) koymak, normal dağılımlı ağırlıklar için israftır: çoğu ağırlık sıfıra yakındır, uçlardaki düzeyler az kullanılır. NF4 düzeyleri her biri verinin 1/16'sını yakalayacak biçimde, normal dağılımın nicelikleriyle koyar: ortada sık, uçlarda seyrek. Şekil 2 aynı ölçekte üç tabloyu gösterir (düzey değerleri kodun hesapladığı değerlerdir).</p>
+<figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="NF4, FP4 ve int4 düzeyleri ve normal yoğunluğu">
+<polyline class="s1" points="40.0,87.3 44.0,86.8 48.0,86.2 52.0,85.6 56.0,85.0 60.0,84.4 64.0,83.8 68.0,83.1 72.0,82.4 76.0,81.8 80.0,81.1 84.0,80.3 88.0,79.6 92.0,78.9 96.0,78.1 100.0,77.3 104.0,76.5 108.0,75.7 112.0,74.9 116.0,74.1 120.0,73.2 124.0,72.3 128.0,71.5 132.0,70.6 136.0,69.7 140.0,68.8 144.0,67.9 148.0,66.9 152.0,66.0 156.0,65.0 160.0,64.1 164.0,63.1 168.0,62.1 172.0,61.2 176.0,60.2 180.0,59.2 184.0,58.2 188.0,57.3 192.0,56.3 196.0,55.3 200.0,54.3 204.0,53.4 208.0,52.4 212.0,51.4 216.0,50.5 220.0,49.5 224.0,48.6 228.0,47.7 232.0,46.7 236.0,45.8 240.0,44.9 244.0,44.1 248.0,43.2 252.0,42.4 256.0,41.6 260.0,40.8 264.0,40.0 268.0,39.2 272.0,38.5 276.0,37.8 280.0,37.1 284.0,36.4 288.0,35.8 292.0,35.2 296.0,34.6 300.0,34.1 304.0,33.6 308.0,33.1 312.0,32.6 316.0,32.2 320.0,31.8 324.0,31.5 328.0,31.2 332.0,30.9 336.0,30.7 340.0,30.5 344.0,30.3 348.0,30.2 352.0,30.1 356.0,30.0 360.0,30.0 364.0,30.0 368.0,30.1 372.0,30.2 376.0,30.3 380.0,30.5 384.0,30.7 388.0,30.9 392.0,31.2 396.0,31.5 400.0,31.8 404.0,32.2 408.0,32.6 412.0,33.1 416.0,33.6 420.0,34.1 424.0,34.6 428.0,35.2 432.0,35.8 436.0,36.4 440.0,37.1 444.0,37.8 448.0,38.5 452.0,39.2 456.0,40.0 460.0,40.8 464.0,41.6 468.0,42.4 472.0,43.2 476.0,44.1 480.0,44.9 484.0,45.8 488.0,46.7 492.0,47.7 496.0,48.6 500.0,49.5 504.0,50.5 508.0,51.4 512.0,52.4 516.0,53.4 520.0,54.3 524.0,55.3 528.0,56.3 532.0,57.3 536.0,58.2 540.0,59.2 544.0,60.2 548.0,61.2 552.0,62.1 556.0,63.1 560.0,64.1 564.0,65.0 568.0,66.0 572.0,66.9 576.0,67.9 580.0,68.8 584.0,69.7 588.0,70.6 592.0,71.5 596.0,72.3 600.0,73.2 604.0,74.1 608.0,74.9 612.0,75.7 616.0,76.5 620.0,77.3 624.0,78.1 628.0,78.9 632.0,79.6 636.0,80.3 640.0,81.1 644.0,81.8 648.0,82.4 652.0,83.1 656.0,83.8 660.0,84.4 664.0,85.0 668.0,85.6 672.0,86.2 676.0,86.8 680.0,87.3"/>
+<text class="kucuk soluk" x="14" y="22">standart normal yoğunluğu (NF4 ±1 = ±1,848σ)</text>
+<line class="eksen" x1="40" y1="135" x2="680" y2="135"/>
+<text class="kucuk" x="40" y="121">NF4: 16 düzey</text>
+<circle class="d1" cx="40.0" cy="135" r="4"/>
+<circle class="d1" cx="137.2" cy="135" r="4"/>
+<circle class="d1" cx="192.0" cy="135" r="4"/>
+<circle class="d1" cx="233.6" cy="135" r="4"/>
+<circle class="d1" cx="269.0" cy="135" r="4"/>
+<circle class="d1" cx="300.9" cy="135" r="4"/>
+<circle class="d1" cx="330.9" cy="135" r="4"/>
+<circle class="d1" cx="360.0" cy="135" r="4"/>
+<circle class="d1" cx="385.5" cy="135" r="4"/>
+<circle class="d1" cx="411.5" cy="135" r="4"/>
+<circle class="d1" cx="438.8" cy="135" r="4"/>
+<circle class="d1" cx="468.1" cy="135" r="4"/>
+<circle class="d1" cx="501.0" cy="135" r="4"/>
+<circle class="d1" cx="540.0" cy="135" r="4"/>
+<circle class="d1" cx="591.3" cy="135" r="4"/>
+<circle class="d1" cx="680.0" cy="135" r="4"/>
+<circle class="kutu" cx="360.0" cy="135" r="6" fill="none" stroke="#d33" stroke-width="1.6" style="fill:none"/>
+<line class="eksen" x1="40" y1="175" x2="680" y2="175"/>
+<text class="kucuk" x="40" y="161">FP4 (E2M1): 15 düzey</text>
+<circle class="d3" cx="40.0" cy="175" r="4"/>
+<circle class="d3" cx="146.7" cy="175" r="4"/>
+<circle class="d3" cx="200.0" cy="175" r="4"/>
+<circle class="d3" cx="253.3" cy="175" r="4"/>
+<circle class="d3" cx="280.0" cy="175" r="4"/>
+<circle class="d3" cx="306.7" cy="175" r="4"/>
+<circle class="d3" cx="333.3" cy="175" r="4"/>
+<circle class="d3" cx="360.0" cy="175" r="4"/>
+<circle class="d3" cx="386.7" cy="175" r="4"/>
+<circle class="d3" cx="413.3" cy="175" r="4"/>
+<circle class="d3" cx="440.0" cy="175" r="4"/>
+<circle class="d3" cx="466.7" cy="175" r="4"/>
+<circle class="d3" cx="520.0" cy="175" r="4"/>
+<circle class="d3" cx="573.3" cy="175" r="4"/>
+<circle class="d3" cx="680.0" cy="175" r="4"/>
+<circle class="kutu" cx="360.0" cy="175" r="6" fill="none" stroke="#d33" stroke-width="1.6" style="fill:none"/>
+<line class="eksen" x1="40" y1="215" x2="680" y2="215"/>
+<text class="kucuk" x="40" y="201">int4: 15 düzey</text>
+<circle class="d2" cx="40.0" cy="215" r="4"/>
+<circle class="d2" cx="85.7" cy="215" r="4"/>
+<circle class="d2" cx="131.4" cy="215" r="4"/>
+<circle class="d2" cx="177.1" cy="215" r="4"/>
+<circle class="d2" cx="222.9" cy="215" r="4"/>
+<circle class="d2" cx="268.6" cy="215" r="4"/>
+<circle class="d2" cx="314.3" cy="215" r="4"/>
+<circle class="d2" cx="360.0" cy="215" r="4"/>
+<circle class="d2" cx="405.7" cy="215" r="4"/>
+<circle class="d2" cx="451.4" cy="215" r="4"/>
+<circle class="d2" cx="497.1" cy="215" r="4"/>
+<circle class="d2" cx="542.9" cy="215" r="4"/>
+<circle class="d2" cx="588.6" cy="215" r="4"/>
+<circle class="d2" cx="634.3" cy="215" r="4"/>
+<circle class="d2" cx="680.0" cy="215" r="4"/>
+<circle class="kutu" cx="360.0" cy="215" r="6" fill="none" stroke="#d33" stroke-width="1.6" style="fill:none"/>
+<text class="kucuk soluk" x="40.0" y="242" text-anchor="middle">-1</text>
+<text class="kucuk soluk" x="200.0" y="242" text-anchor="middle">-0,5</text>
+<text class="kucuk soluk" x="360.0" y="242" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="520.0" y="242" text-anchor="middle">0,5</text>
+<text class="kucuk soluk" x="680.0" y="242" text-anchor="middle">1</text>
+</svg>
+<figcaption>Şekil 2. Üç 4-bit kod tablosu \([-1, 1]\) üzerinde. Üstte standart normal yoğunluğu (NF4'ün \(\pm1\)'i \(\pm1{,}848\sigma\)'ya denk gelir). NF4: 16 düzey (7 negatif, sıfır, 8 pozitif), sıfıra yakın sık. FP4 (E2M1) ve int4: ikisinde de 15 farklı düzey vardır (\(+0\) ve \(-0\) aynı sayı ya da \(-8\) kullanılmaz). Kırmızı işaret: sıfır.</figcaption>
+</figure>
+  <p>Üçüncü sezgi <strong>bit maliyeti</strong>. 4 bit yalnız veridir. Her 64 ağırlığın bir ölçeği (fp32, 32 bit) vardır: \(32/64 = 0{,}5\) bit/parametre ek. Çift nicemleme bu 0,5 biti yaklaşık 0,127'ye indirir. Şekil 3 bunu ölçekli çizer.</p>
+<figure>
+<svg viewBox="0 0 720 200" role="img" aria-label="Parametre başına bit: bf16, NF4 ve çift nicemleme">
+<text class="kucuk" x="10" y="50">bf16</text>
+<rect class="zemin2" x="140" y="30" width="480.0" height="30"/>
+<text class="kucuk" x="380.0" y="50" text-anchor="middle">16</text>
+<text class="kucuk soluk" x="628.0" y="50">16,0000 bit</text>
+<text class="kucuk" x="10" y="100">NF4 + fp32 ölçek</text>
+<rect class="zemin1" x="140" y="80" width="120.0" height="30"/>
+<text class="kucuk" x="200.0" y="100" text-anchor="middle">4 bit veri</text>
+<rect class="zemin2" x="260" y="80" width="15.0" height="30"/>
+<text class="kucuk soluk" x="283.0" y="100">4,5000 bit</text>
+<text class="kucuk" x="10" y="150">NF4 + çift nicemleme</text>
+<rect class="zemin1" x="140" y="130" width="120.0" height="30"/>
+<text class="kucuk" x="200.0" y="150" text-anchor="middle">4 bit veri</text>
+<rect class="zemin2" x="260" y="130" width="3.8" height="30"/>
+<text class="kucuk soluk" x="271.8" y="150">4,1270 bit</text>
+<text class="kucuk soluk" x="266" y="76">0,5 bit: fp32 ölçek / 64</text>
+<text class="kucuk soluk" x="266" y="176">0,125 + 0,00195 bit: c2 (8 bit) / 64 + c1 (32 bit) / (64·256)</text>
+</svg>
+<figcaption>Şekil 3. Parametre başına bit. bf16: 16. NF4 + fp32 ölçek (blok 64): \(4 + 0{,}5 = 4{,}5\). NF4 + çift nicemleme: \(4 + 0{,}125 + 0{,}00195 = 4{,}127\). Uzunluk: 30 piksel = 1 bit. Kod A4 bitsandbytes'ta bu sayıları bayt sayarak ölçer.</figcaption>
+</figure>
+  <p>Dördüncü sezgi <strong>bellek</strong>. Şekil 4: 7B modelde etkinleştirmeler hariç bütçe. Ağırlığı 4-bite indirmek bf16 LoRA'ya göre bütçeyi yaklaşık üçte bire düşürür.</p>
+<figure>
+<svg viewBox="0 0 720 200" role="img" aria-label="7B model için bellek: tam ince ayar, bf16 LoRA, QLoRA">
+<text class="kucuk" x="10" y="42">tam ince ayar, fp32</text>
+<rect class="zemin1" x="150" y="26" width="401.6" height="26"/>
+<text class="kucuk" x="560" y="44">100,41 GiB</text>
+<text class="kucuk" x="10" y="94">bf16 LoRA</text>
+<rect class="zemin1" x="150" y="78" width="50.2" height="26"/>
+<rect class="zemin3" x="200.2" y="78" width="2.4" height="26"/>
+<text class="kucuk" x="211" y="96">13,15 GiB (ağırlık 12,55 + adaptör 0,60)</text>
+<text class="kucuk" x="10" y="146">QLoRA NF4 + DQ</text>
+<rect class="zemin1" x="150" y="130" width="12.4" height="26"/>
+<rect class="zemin2" x="162.4" y="130" width="2.0" height="26"/>
+<rect class="zemin3" x="164.4" y="130" width="2.4" height="26"/>
+<text class="kucuk" x="175" y="148">4,20 GiB</text>
+<text class="kucuk soluk" x="150" y="178">mavi: doğrusal ağırlık (3,11 NF4+DQ); turuncu: bf16 gömme ve çıkış (0,49); yeşil: adaptör durumu (0,60). 4 piksel = 1 GiB</text>
+</svg>
+<figcaption>Şekil 4. 7B şekli (\(d=4096\), ara boyut 11008, 32 katman, sözcük 32000; 6,738 milyar parametre) için etkinleştirmeler hariç bellek (GiB). \(r=16\), yedi matris, adaptör + gradyan + \(m\) + \(v\) fp32 (16 bayt/parametre). QLoRA'da gömme ve çıkış matrisleri nicemlenmez (bf16 kalır). Kod A4 aynı sayıları yazar.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> QLoRA makalesi satır vektörü kuralını kullanır: \(Y = XW\), \(X \in \mathbb{R}^{b\times h}\), \(W \in \mathbb{R}^{h\times o}\) (denklem 3). LoRA: \(Y = XW + sX L_1 L_2\), \(L_1 \in \mathbb{R}^{h\times r}\), \(L_2 \in \mathbb{R}^{r\times o}\), \(s\) skaler. Ders 0019'daki gösterimle eşleme: \(L_1 = A^\top\), \(L_2 = B^\top\) ve satır/sütun farkı (\(W_{\text{makale}} = W_0^\top\)). Bu derste matematikte makalenin kuralını, koddaki <code>nn.Linear</code> ile \(x @ W^\top\) yazımı zaten aynıdır. Kayıp \(L\); katman çıktısına gelen gradyan \(G = \partial L/\partial Y \in \mathbb{R}^{b\times o}\). Nicemleme blok boyu \(B_W = 64\); bir bloğun absmax'i \(c\).</p>
+
+  <h3>Bölüm 1: Blok başına absmax nicemleme (makale §2, denklem 1-3)</h3>
+  <p>Tensörü \(X\), sabit aralıklı \(2^b\) düzeye (burada tamsayı kodlara) sığdırmak için absmax ile ölçekleriz. Makale 8-bit için (denklem 1):</p>
+  \[ X^{\text{Int8}} = \operatorname{round}\!\Big(\tfrac{127}{\operatorname{absmax}(X^{\text{FP32}})}\,X^{\text{FP32}}\Big) = \operatorname{round}(c^{\text{FP32}}\cdot X^{\text{FP32}}), \tag{1} \]
+  <p>burada \(c\) nicemleme sabitidir (ölçek). Geri açma (denklem 2): \(\operatorname{dequant}(c, X^{\text{Int8}}) = X^{\text{Int8}}/c = X^{\text{FP32}}\) (yaklaşık). Adımlar:</p>
+  <ol class="adim">
+    <li>4-bit işaretli tamsayı için 127 yerine 7 gelir: \(c = 7/\operatorname{absmax}(X)\), düzeyler \(k/7\cdot\text{absmax}\), \(k=-7,\dots,7\) (15 düzey; bu "int4" satırımızdır).</li>
+    <li>Komşu iki düzey arası \(\Delta = \text{absmax}/7\). Yuvarlamada hata en çok \(\Delta/2\) olur. Hata kutu içinde düzgün dağılıyorsa \(E[e^2] = \Delta^2/12\).</li>
+    <li><strong>Aykırı değer sorunu.</strong> Tensörde bir tek \(40\sigma\) varsa \(\text{absmax} = 40\sigma\) ve \(\Delta = 5{,}7\sigma\). \(|x| < \Delta/2 \approx 2{,}9\sigma\) olan her değer sıfır kutusuna düşer: \(\hat x = 0\), hata \(= x\), kök ortalama kare hata (RMSE) \(\approx \sigma\). Makale: bin'ler iyi kullanılmaz, çoğu değer birkaç bite sıkışır.</li>
+    <li><strong>Çare: bloklar.</strong> \(X \in \mathbb{R}^{b\times h}\) düzleştirilip \(n = (b\times h)/B_W\) bitişik bloğa bölünür; her blok kendi \(c_i\)'si ile (1) uygulanır. Aykırı değer yalnız kendi bloğunu bozar.</li>
+    <li><strong>Maliyet.</strong> Her blok bir \(c_i\) saklar. fp32 ölçek için \(32/B_W\) bit/parametre: \(B_W=64\) iken \(0{,}5\) bit. Blok küçüldükçe hata düşer, maliyet artar (Bölüm 5 ve kod A2: blok 32 ile 64 arasında RMSE'de yaklaşık \(\%5\)).</li>
+  </ol>
+
+  <h3>Bölüm 2: Nicelik nicemlemesi ve bilgi kuramsal gerekçe (makale §3, "4-bit NormalFloat")</h3>
+  <p>Makale NormalFloat'ı "nicelik nicemlemesi (quantile quantization)" üzerine kurar: her kutuya eşit sayıda değer düşürür. Bunun neden "bilgi kuramsal en iyi" sayıldığını adım adım çıkaralım.</p>
+  <ol class="adim">
+    <li>Kod tablosu: \(q_1 < \dots < q_{16}\). Nicemleyici \(x\)'i en yakın düzeye gönderir; kutu sınırları komşu düzeylerin ortası \(t_i = (q_i + q_{i+1})/2\). \(x\)'in dağılımı \(F\) ise \(i\). kutunun olasılığı \(P_i = F(t_i) - F(t_{i-1})\).</li>
+    <li>Saklanan 4-bit indeks \(I\) bir rastgele değişkendir. Entropisi \(H(I) = -\sum_i P_i \log_2 P_i\) bittir ve \(H(I) \le \log_2 16 = 4\).</li>
+    <li>Kanıt: \(4 - H(I) = \sum_i P_i \log_2 \dfrac{P_i}{1/16} = \mathrm{KL}(P \,\Vert\, U)/\ln 2 \ge 0\) (Aşama 1, Ders 0006: KL sapması negatif değildir); \(U\) 16 düzey üzerinde düzgün dağılım. Eşitlik yalnız \(P_i = 1/16\) iken.</li>
+    <li>Yani 4 bitlik kod en çok bilgiyi, <strong>her kutu 1/16 olasılıklıysa</strong> taşır: kod sözcüklerinin hiçbiri boşa gitmez. Kutu sınırları \(t_i = Q(i/16)\) (\(Q\): dağılımın nicelik fonksiyonu) alınırsa bu sağlanır. Makalenin "bilgi kuramsal en iyi" dediği özellik budur.</li>
+    <li>Pratik engel: rastgele bir tensörün niceliklerini tahmin etmek pahalıdır ve yaklaşık algoritmalar aykırı değerlerde büyük hata yapar. Veri \(N(0,\sigma^2)\) ise niceliklerin hepsi \(\sigma\cdot Q_{N(0,1)}(p)\)'dir; yani \(\sigma\) dışında bir tablo yeter. Absmax normalleştirmesi tensörü \([-1,1]\)'e getirir; tablo da \([-1,1]\)'e normalleştirilir. Böylece tek sabit tablo (NF4) her tensör için kullanılır.</li>
+    <li><strong>Sınırlar (kendi ölçümümüz, kaynakta yok).</strong> (i) "Eşit olasılık" ile "en küçük hata" aynı şey değildir. Ortalama hatayı en küçük yapan düzey, kutunun koşullu ortalamasıdır (Lloyd-Max); NF4 buna eşit değildir. Kod A2 bunu ölçer. (ii) Bloktaki veri absmax'e bölündüğü için tam \(N(0,\sigma^2)\) değil, "mutlak değeri en çok 1" olan bir dağılımdır; eşit olasılık yalnız yaklaşık tutar: entropi 4 bit değil 3,88 bit çıkar (kod A2).</li>
+  </ol>
+
+  <h3>Bölüm 3: NF4 kod tablosunun kurulması (makale §3, denklem 4 ve asimetrik kurgu)</h3>
+  <p>Makale üç adım verir: (1) \(N(0,1)\) için \(k\)-bit nicelik nicemleme tablosunu kur; (2) tabloyu \([-1,1]\)'e normalleştir; (3) ağırlık tensörünü absmax ile \([-1,1]\)'e getir. Düzeyler (denklem 4):</p>
+  \[ q_i = \tfrac12\Big( Q_X\!\big(\tfrac{i}{2^k+1}\big) + Q_X\!\big(\tfrac{i+1}{2^k+1}\big) \Big), \tag{4} \]
+  <p>\(Q_X\): standart normalin nicelik fonksiyonu. Adımlar:</p>
+  <ol class="adim">
+    <li><strong>Denklem (4)'ü okumak.</strong> \(2^k = 16\) düzey için 17 sınır gerekir; düzey, iki komşu sınırın ortasıdır. Basılı payda \(2^k+1 = 17\)'dir; \(i = 0, \dots, 16\) alınırsa 16 değil 17 düzey çıkar ve \(i = 0\) ile \(i = 16\) uçlarında \(Q_X(0) = -\infty\), \(Q_X(1) = +\infty\) çıkar. Bu yüzden formülü olduğu gibi uygulayamayız; uçları kırpmak gerekir. Biz bunu "uçları \(\pm Q_X(\delta)\) ile kırpılmış, iç sınırları \(j/16\)" diye uyguladık (kod A1); makale bu ayrıntıyı vermez.</li>
+    <li><strong>Sıfır sorunu.</strong> Simetrik 16 düzeyde sıfır olmaz (çift sayıda düzey, ortada boşluk). Kodda sıfıra en yakın düzey normalleştirilmiş \(\pm0{,}0465\) çıkar. Makale: sıfırın tam gösterimi, dolgu (padding) ve sıfır değerli öğeleri hatasız nicemlemek için önemlidir.</li>
+    <li><strong>Asimetrik kurgu.</strong> Makale iki aralık için nicelik tahmin eder: negatif yarı için \(2^{k-1}\), pozitif yarı için \(2^{k-1}+1\) değer; iki kümeyi birleştirir, ikisinde de çıkan sıfırlardan birini siler. \(k=4\): negatif yarı 8 değer (7 negatif + 0), pozitif yarı 9 değer (0 + 8 pozitif); birleşim \(8 + 9 - 1 = 16\) düzey: <strong>7 negatif, sıfır, 8 pozitif</strong>. Böylece \(2^k\) kodun hepsi kullanılır ve sıfır tam temsil edilir.</li>
+    <li><strong>Uygulama.</strong> bitsandbytes'ın kodu (<code>create_normal_map</code>) bu kurguyu şöyle yapar: pozitif düzeyler için olasılıklar <code>linspace(δ, 0.5, 9)[:-1]</code>, negatifler için <code>linspace(δ, 0.5, 8)[:-1]</code>, \(\delta = 0{,}9677083\); düzey \(= Q_X(p)\); sonunda \(\max|q|\)'ye bölünür. Aşağıdaki "pozitif düzey \(j\)" formülü bunun açık yazılışıdır:
+    \[ q_j^{+} = \frac{Q_X\!\big(0{,}5 + (\delta - 0{,}5)\,j/8\big)}{Q_X(\delta)},\quad j=1,\dots,7;\qquad q_8^{+} = 1;\qquad q_m^{-} = -\frac{Q_X\!\big(0{,}5 + (\delta - 0{,}5)\,m/7\big)}{Q_X(\delta)},\quad m=1,\dots,7. \]
+    İki yarıda aralık sayısı farklıdır (8 ve 7); NF4'ün asimetrisi buradan gelir.</li>
+    <li><strong>\(\delta\)'nın kaynağı.</strong> Makale \(\delta\)'yı basmaz. Biz, \(\delta = \tfrac12\big[(1 - \tfrac1{2(2^k-1)}) + (1 - \tfrac1{2\cdot2^k})\big] = \tfrac12[(1-\tfrac1{30}) + (1-\tfrac1{32})] = 0{,}9677083\ldots\) ifadesinin bitsandbytes'ın sabitiyle 7 haneye kadar aynı olduğunu gözlemledik (kod A1). Bu bir <em>gözlemdir</em>, kaynakta yazan bir türetme değildir.</li>
+    <li><strong>Doğrulama.</strong> Hesaplanan 16 sayı makalenin Ek E listesiyle ve <code>bitsandbytes.functional.get_4bit_type('nf4')</code> ile \(2\cdot10^{-7}\) içinde aynıdır (kod A1; fark yalnız tablonun float32 kaydından).</li>
+    <li><strong>Nicemleme ve açma.</strong> Blok için \(c = \max_i|x_i|\); \(x_i/c\) en yakın \(q\)'ya gider; 4-bit indeks saklanır (iki indeks bir bayta). Açma: \(\hat x_i = q_{\text{indeks}}\cdot c\).</li>
+  </ol>
+
+  <h3>Bölüm 4: Ağırlıkların normalliği varsayımı</h3>
+  <p>NF4'ün kuramı eğitilmiş ağırlıkların sıfır merkezli normal olduğunu varsayar. Makale Ek F: LLaMA 7B'nin ağırlıklarına Shapiro-Wilk testi uygulanır; her gizli birimin (çıkış satırının) ağırlıkları ayrı bir normal dağılıma sahip olduğundan test her birimde ayrı yapılır. %5 anlamlılık eşiğinde birimlerin %7,5'i normal çıkmaz; tam normal dağılım altında beklenen yanlış ret oranı %5'tir. Makale sonucu: "hemen hemen hepsi normal, istisnalar var"; istisnalar aykırı değerlerden ya da testin büyük örneklemlerde duyarlılığından gelebilir. Bu dersin kodu (A3) aynı testi Qwen2.5-0.5B-Instruct'ın altı matrisinde çalıştırır ve ayrıca basıklık ile nicemleme hatasını ölçer; yani varsayımı <em>denetler</em>, kabul etmez.</p>
+
+  <h3>Bölüm 5: Çift nicemleme (makale §3, "Double Quantization")</h3>
+  <ol class="adim">
+    <li>İlk nicemlemede her 64 ağırlığın bir \(c_2^{\text{FP32}}\) sabiti vardır (makalenin adlandırması: ilk düzeyin sabitleri \(c_2\)). Maliyet: \(32/64 = 0{,}5\) bit/parametre.</li>
+    <li>\(c_2\) sabitlerinin kendisi ikinci bir nicemlemeye girdi olur: 256'lık bloklara bölünür; 8-bit (makale FP8) nicemlenir. Bu \(c_2^{\text{FP8}}\) ve ikinci düzeyin sabitleri \(c_1^{\text{FP32}}\) (256 \(c_2\) başına bir) verir.</li>
+    <li>\(c_2\)'ler mutlak değerlerdir, hepsi pozitiftir. Simetrik nicemleme için önce ortalama çıkarılır (sıfır etrafında merkezlenir). Ortalama tek bir sayıdır; maliyeti yok sayılır.</li>
+    <li>Parametre başına bit: \(\displaystyle \frac{8}{64} + \frac{32}{64\cdot 256} = \frac18 + \frac1{512} = \frac{65}{512} \approx 0{,}12695\). Makale: \(0{,}127\).</li>
+    <li>Kazanç: \(0{,}5 - 0{,}12695 = 0{,}37305\) bit/parametre (makale: \(0{,}373\)). 65B parametre için \(65\cdot10^9\cdot0{,}37305/8 = 3{,}03\cdot10^9\) bayt \(\approx 3\) GB (makale: yaklaşık 3 GB).</li>
+    <li>Toplam depolama: \(4 + 0{,}127 = 4{,}127\) bit/parametre. Açma iki aşamalıdır (denklem 6): önce \(c_2\) geri kurulur, sonra ağırlık:
+    \[ \operatorname{doubleDequant}(c_1^{\text{FP32}}, c_2^{k\text{-bit}}, W^{k\text{-bit}}) = \operatorname{dequant}\big(\operatorname{dequant}(c_1^{\text{FP32}}, c_2^{k\text{-bit}}),\, W^{4\text{bit}}\big) = W^{\text{BF16}}. \tag{6} \]</li>
+    <li>Makale ayarı: \(W\) için NF4 ve blok 64 (daha hassas), \(c_2\) için FP8 ve blok 256 (bellek tasarrufu). Makale ek olarak çift nicemlemenin başarımı bozmadığını bildirir (Şekil 3: çift nicemleme başarıma yalnız küçük bir kazanç ekler; asıl işlevi bellek ayarını inceltmektir ve 33B ile 65B modelleri 24 ve 48 GB'lık kartlara sığdırmaya yarar).</li>
+  </ol>
+
+  <h3>Bölüm 6: QLoRA katmanı, ileri ve geri geçiş (makale denklem 3, 5, 6 ve §3 son paragraf)</h3>
+  <p>Tek bir doğrusal katman için QLoRA (denklem 5):</p>
+  \[ Y^{\text{BF16}} = X^{\text{BF16}}\,\operatorname{doubleDequant}(c_1^{\text{FP32}}, c_2^{k\text{-bit}}, W^{\text{NF4}}) + s\,X^{\text{BF16}} L_1^{\text{BF16}} L_2^{\text{BF16}}. \tag{5} \]
+  <p>Açılmış ağırlığa \(\tilde W = \operatorname{doubleDequant}(\cdots)\) diyelim. \(\tilde W\) 4-bit tamsayılar ve sabitlerin bir fonksiyonudur; bunlar eğitilmez. Gradyanları çıkarırız. Eleman düzeyinde: \(Y_{bo} = \sum_h X_{bh}\tilde W_{ho} + s\sum_{h,r}X_{bh}L_{1,hr}L_{2,ro}\).</p>
+  <ol class="adim">
+    <li>\(\displaystyle \frac{\partial L}{\partial L_{2,ro}} = \sum_b G_{bo}\; s\sum_h X_{bh}L_{1,hr} = s\,[(XL_1)^\top G]_{ro}\). Matris biçimi: \(\partial L/\partial L_2 = s\,(XL_1)^\top G \in \mathbb{R}^{r\times o}\).</li>
+    <li>\(\displaystyle \frac{\partial L}{\partial L_{1,hr}} = \sum_{b,o} G_{bo}\, s\,X_{bh}L_{2,ro} = s\,[X^\top G L_2^\top]_{hr}\). Matris biçimi: \(\partial L/\partial L_1 = s\,X^\top (G L_2^\top) \in \mathbb{R}^{h\times r}\).</li>
+    <li>\(\displaystyle \frac{\partial L}{\partial X_{bh}} = \sum_o G_{bo}\Big(\tilde W_{ho} + s\sum_r L_{1,hr}L_{2,ro}\Big)\). Matris biçimi: \(\partial L/\partial X = G\tilde W^\top + s\,G L_2^\top L_1^\top\).</li>
+    <li>Ders 0019'la eşleme: \(L_1 = A^\top\), \(L_2 = B^\top\), tek örnek \(X = x^\top\), \(G = g^\top\), \(h = Ax\): adım 1, \(\partial L/\partial B = s\,g\,h^\top\) verir (Ders 0019, denklem 3); adım 2, \(\partial L/\partial A = s\,(B^\top g)\,x^\top\) (denklem 4). Aynı formüller; \(W_0\) yerine \(\tilde W\).</li>
+    <li><strong>\(W\) için gradyan yoktur.</strong> \(W^{\text{NF4}}\) 4-bit tamsayılardır; açma işlemi parçalı sabit bir fonksiyondur, türevi hemen her yerde sıfırdır ve zaten bu tamsayılar eğitilmez. Makale: parametre güncellemesi için yalnız adaptör ağırlıklarına göre gradyan gerekir (\(\partial E/\partial L_i\)); \(\partial E/\partial L_i\)'nin hesabı, girdiye gradyanı (makalenin yazımıyla \(\partial X/\partial W\)'li zincir) bf16'ya açılmış \(\tilde W\) üzerinden geçirir.</li>
+    <li><strong>Nicemleme hatası nereye gider?</strong> \(\tilde W = W + E\), \(E\) nicemleme hatası. İleri geçiş de geri geçiş de \(\tilde W\)'yi kullanır; model "nicemlenmiş \(W\)" olarak tutarlı bir fonksiyondur. Adaptör bu hatayı telafi etmeyi öğrenir. Makale: nicemleme yüzünden kaybolan başarım adaptör ince ayarıyla geri kazanılır (Tablo 3 ve 4).</li>
+    <li><strong>Hesap türü.</strong> Her kullanımda \(W\) bf16'ya açılır ve çarpım bf16'da yapılır. Açılmış kopya geçicidir; hem ileride hem geride yeniden açılır (bellek için hesap).</li>
+  </ol>
+
+  <h3>Bölüm 7: Sayfalı eniyileyici ve bellek bütçesi (makale §3 "Paged Optimizers", Ek G)</h3>
+  <ol class="adim">
+    <li><strong>Sorun.</strong> Gradyan kontrol noktası (gradient checkpointing) ile uzun diziler işlenirken bellek anlık sıçrar; eniyileyici durumları GPU'da kalırsa bellek biter (makale: 33B model 24 GB'a tam sığmaz, sayfalı eniyileyici gerekir; Şekil 6, batch 1, dizi 512, gradyan kontrol noktası).</li>
+    <li><strong>Çözüm.</strong> NVIDIA birleşik belleği (unified memory) sayfa sayfa CPU ve GPU arasında kendiliğinden taşır, ana bellek ile disk arasındaki sayfalama gibi. Eniyileyici durumları bu bellekte ayrılır: GPU belleği bitince CPU RAM'ine çıkar, güncelleme adımında GPU'ya geri gelir.</li>
+    <li><strong>Hız.</strong> Makale: sayfalama yalnız uzun diziler işlenirken olur, ki nadirdir; bu yüzden sert ölçüm vermez. 65B modelde 48 GB GPU'da batch 16 için sayfalı eniyileyici ile normal eniyileyici aynı hızı verir. Hangi koşulda yavaşlama olduğu "gelecek iş" olarak bırakılır.</li>
+    <li><strong>Bütçe formülü.</strong> Toplam parametre \(P\), doğrusal katman parametreleri \(P_{\text{lin}}\), gömme ve çıkış \(P_{\text{gom}}\), adaptör \(P_L\). Bayt (etkinleştirmeler hariç):
+      <ul>
+        <li>tam ince ayar fp32 AdamW: \(16\,P\);</li>
+        <li>bf16 LoRA: \(2\,P + 16\,P_L\) (adaptör fp32 + gradyan + \(m\) + \(v\));</li>
+        <li>QLoRA (NF4 + çift nicemleme): \(P_{\text{lin}}\cdot\dfrac{4 + 65/512}{8} + 2\,P_{\text{gom}} + 16\,P_L\). Gömme ve çıkış matrisleri nicemlenmez (bitsandbytes yalnız <code>nn.Linear</code>'ları sarar; çıkış matrisi ayrı bir bf16 kalır).</li>
+      </ul>
+      7B şekli için sayılar Şekil 4'te ve kod A4'te. Makalenin Şekil 6'sındaki toplam (7B: 6,9 GB) etkinleştirme gradyanını, eniyileyici durumunu ve adaptörleri de içerir; bizimki yalnız ağırlık + adaptör durumudur, doğrudan aynı değildir.</li>
+    <li>Makalenin Bölüm 2'sindeki bir örnek, bellek payının nereye gittiğini gösterir: LLaMA 7B, FLAN v2, batch 1, adaptörler ağırlığın %0,2'si: adaptör girdi gradyanı 567 MB, adaptör parametreleri 26 MB, gradyan kontrol noktasıyla girdi gradyanı dizi başına ortalama 18 MB, 4-bit taban model 5 048 MB. Çıkarım: adaptörü küçültmek az kazandırır; adaptör sayısını artırmak (her katmana koymak) bellek maliyetini az artırır.</li>
+  </ol>
+
+  <h3>Bölüm 8: Makalenin bulguları</h3>
+  <ul>
+    <li><strong>NF4, FP4 ve int4 (Tablo 2).</strong> Pile Common Crawl ortalama perplexity (125M-13B; OPT, BLOOM, LLaMA, Pythia): Int4 \(34{,}34\), Float4 (E2M1) \(31{,}07\), Float4 (E3M0) \(29{,}48\), NFloat4 + DQ \(27{,}41\). Düşük daha iyi.</li>
+    <li><strong>QLoRA, 16 bit LoRA'ya eşit (Tablo 4).</strong> LLaMA 7B-65B, Alpaca ve FLAN v2 üzerinde ince ayar, 5-shot MMLU ortalaması: BFloat16 \(53{,}0\); Float4 \(52{,}2\); NFloat4 + DQ \(53{,}1\). Makale: NF4 + DQ 16-bit LoRA başarımını tam geri kazanır; FP4 yaklaşık 1 puan geride.</li>
+    <li><strong>Tam ince ayara eşit.</strong> RoBERTa ve T5 (125M-3B) için GLUE ve Super-NaturalInstructions'ta 16, 8 ve 4-bit adaptör yöntemleri tam 16-bit ince ayarı yineler (Tablo 3). Makalenin yorumu: nicemleme yüzünden yitirilen başarım adaptör ince ayarıyla geri kazanılabilir.</li>
+    <li><strong>Hangi katmanlara LoRA?</strong> Makale: en kritik hiperparametre toplam adaptör sayısıdır; her doğrusal katmana adaptör koymak tam ince ayar başarımını yakalamak için gerekir (Şekil 2). \(r\) gibi diğer LoRA hiperparametreleri etkili değildir (Ek A).</li>
+    <li><strong>Boyut-duyarlık ödünleşimi.</strong> Aynı çıkarım ve ince ayar belleğiyle, tabanın parametre sayısını artırıp duyarlığını azaltmak yararlıdır.</li>
+  </ul>
+
+  <h3>Bölüm 9: Uygulama, <code>BitsAndBytesConfig</code> ve PEFT</h3>
+  <p>Transformers'ta 4-bit yükleme tek bir yapılandırma nesnesidir. Bu dersin kodu (<code>yukle_4bit</code>) şunu kullanır:</p>
+<pre><code>cfg = BitsAndBytesConfig(
+    load_in_4bit=True,                       # nn.Linear'lar 4-bit Params4bit olur
+    bnb_4bit_quant_type="nf4",               # "nf4" ya da "fp4"
+    bnb_4bit_use_double_quant=True,          # c2'yi 8 bite nicemle (çift nicemleme)
+    bnb_4bit_compute_dtype=torch.bfloat16)   # açılmış ağırlığın ve matris çarpımının türü
+model = AutoModelForCausalLM.from_pretrained(ad, quantization_config=cfg,
+                                             dtype=torch.bfloat16, device_map={"": 0})
+model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            task_type="CAUSAL_LM"))</code></pre>
+  <ul>
+    <li><code>bnb_4bit_quant_type</code>, <code>bnb_4bit_use_double_quant</code>, <code>bnb_4bit_compute_dtype</code>: kurulu sürümde <code>BitsAndBytesConfig(load_in_4bit=True)</code>'nun varsayılanları <strong>fp4</strong>, <strong>kapalı</strong> ve <strong>float32</strong>'dir (python ile okundu). Yani NF4, çift nicemleme ve bf16 hesabı için üçünü de yazmak gerekir.</li>
+    <li><code>bnb_4bit_compute_dtype</code>: açma sonrası türdür. bf16 yazılmazsa hesap fp32'de yapılır.</li>
+    <li><code>BitsAndBytesConfig</code>'te blok boyu ayarı yoktur; kodda <code>quant_state.blocksize</code> 64 okunur, çift nicemlemede ikinci blok 256 (A4).</li>
+    <li><code>target_modules</code>: makalenin bulgusuna göre yedi matrisin hepsi.</li>
+    <li>Sayfalı eniyileyici: <code>bnb.optim.PagedAdamW32bit(params, lr=...)</code> ya da TRL/Trainer'da <code>optim="paged_adamw_32bit"</code>.</li>
+    <li><code>prepare_model_for_kbit_training</code>: PEFT'in bir yardımcısı; bu derste çalıştırılmadı ve etkisi ölçülmedi. Gradyan kontrol noktası kullanmayan bu derste gerekmedi.</li>
+  </ul>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Üç parça: bir NF4 düzeyini kurmak, 8'lik bir bloğu nicemlemek, dört \(c_2\) sabitini nicemlemek. Her ara sayı kod A0'ın çıktısıyla aynıdır.</p>
+
+  <h3>Adım 1: NF4 düzeylerini kur</h3>
+  <ul>
+    <li>\(\delta = \tfrac12[(1 - 1/30) + (1 - 1/32)] = \tfrac12(0{,}96667 + 0{,}96875) = 0{,}96771\). \(Q_X(\delta) = 1{,}84813\) (standart normal nicelik fonksiyonu).</li>
+    <li>Pozitif düzey \(j=1\): \(p = 0{,}5 + (0{,}96771 - 0{,}5)\cdot 1/8 = 0{,}558464\); \(Q_X(p) = 0{,}14707\); bölüm \(0{,}14707/1{,}84813 = 0{,}0796\). Tablo: \(+0{,}0796\).</li>
+    <li>\(j=2\): \(p = 0{,}616927\); \(Q_X = 0{,}29742\); \(0{,}29742/1{,}84813 = 0{,}1609\). Tablo: \(+0{,}1609\).</li>
+    <li>\(j=7\): \(p = 0{,}909245\); \(Q_X = 1{,}33612\); \(1{,}33612/1{,}84813 = 0{,}7230\). Tablo: \(+0{,}7230\). \(j=8\) için \(p = \delta\) ve düzey \(1\).</li>
+  </ul>
+
+  <h3>Adım 2: 8'lik bloğu nicemle</h3>
+  <p>Blok: \(w = (0{,}12,\ -0{,}05,\ 0{,}30,\ -0{,}41,\ 0{,}02,\ 0{,}18,\ -0{,}26,\ 0{,}07)\).</p>
+  <ul>
+    <li>\(c = \max|w_i| = 0{,}41\). \(w/c = (0{,}2927,\ -0{,}1220,\ 0{,}7317,\ -1{,}0,\ 0{,}0488,\ 0{,}4390,\ -0{,}6341,\ 0{,}1707)\).</li>
+    <li>NF4, en yakın düzey (kutu sınırı komşu düzeylerin ortası): \(0{,}2927\) için düzeyler \(0{,}2461\) ve \(0{,}3379\), ortaları \(0{,}2920\); \(0{,}2927 > 0{,}2920\) olduğundan \(0{,}3379\) (indeks 11). Sonuç indeksler \((11, 6, 14, 0, 8, 12, 1, 9)\), düzeyler \((0{,}3379,\ -0{,}0910,\ 0{,}7230,\ -1,\ 0{,}0796,\ 0{,}4407,\ -0{,}6962,\ 0{,}1609)\).</li>
+    <li>Geri açma \(\hat w = q\cdot c\): \((0{,}1385,\ -0{,}0373,\ 0{,}2964,\ -0{,}41,\ 0{,}0326,\ 0{,}1807,\ -0{,}2854,\ 0{,}0660)\). Hata \(\hat w - w\): \((0{,}0185,\ 0{,}0127,\ -0{,}0036,\ 0,\ 0{,}0126,\ 0{,}0007,\ -0{,}0254,\ -0{,}0040)\). Karesel hata toplamı \(0{,}001341\).</li>
+    <li>int4 (düzeyler \(k/7\)): indeksler \((9, 6, 12, 0, 7, 10, 3, 8)\), düzeyler \((0{,}2857,\ -0{,}1429,\ 0{,}7143,\ -1,\ 0,\ 0{,}4286,\ -0{,}5714,\ 0{,}1429)\); geri açılmış \((0{,}1171,\ -0{,}0586,\ 0{,}2929,\ -0{,}41,\ 0,\ 0{,}1757,\ -0{,}2343,\ 0{,}0586)\); karesel hata toplamı \(0{,}001343\).</li>
+    <li>Yorum: 8 sayıda iki tablo aynı hatayı verir (\(0{,}001341\) ve \(0{,}001343\)). Fark bu kadar küçük bir örnekte gürültüdür; ancak 4 milyon sayıda ortaya çıkar (kod A2: blok 64'te NF4 \(0{,}0919\), int4 \(0{,}1075\)). Elle örnekte bir şey kanıtlanmaz, yalnız işlem gösterilir. Her iki yöntemde de en büyük mutlak değer (\(-0{,}41\)) hatasız temsil edilir: absmax'in kendisi \(\pm1\) düzeyine düşer.</li>
+  </ul>
+
+  <h3>Adım 3: \(c_2\) sabitlerini nicemle (çift nicemleme)</h3>
+  <p>Dört blok, \(c_2 = (0{,}41,\ 0{,}35,\ 0{,}52,\ 0{,}30)\) (her biri 64'lük bir bloğun absmax'i).</p>
+  <ul>
+    <li>Ortalama: \((0{,}41 + 0{,}35 + 0{,}52 + 0{,}30)/4 = 0{,}395\). Ortalaması çıkarılmış: \((0{,}015,\ -0{,}045,\ 0{,}125,\ -0{,}095)\).</li>
+    <li>İkinci düzey ölçek \(c_1 = \max|\cdot| = 0{,}125\). 8-bit simetrik tamsayı: \(\operatorname{round}(127\cdot x/0{,}125)\): \(15{,}24 \to 15\); \(-45{,}72 \to -46\); \(127\); \(-96{,}52 \to -97\).</li>
+    <li>Geri açma: \(q/127\cdot 0{,}125 + 0{,}395\): \((0{,}4098,\ 0{,}3497,\ 0{,}5200,\ 0{,}2995)\). Göreli hata \((0{,}058,\ 0{,}079,\ 0{,}0,\ 0{,}157)\) \(\%\). Her \(c_2\) 32 bit yerine 8 bit tutuldu; hata onda biri yüzde mertebesinde.</li>
+  </ul>
+  <p>Bit hesabı bu örneği büyütür: 256 \(c_2\) sabiti için 256 bayt + bir fp32 \(c_1\) (4 bayt) = 260 bayt; bu sabitlerin yönettiği \(256\cdot64 = 16\,384\) parametre için \(260\cdot8/16\,384 = 0{,}1270\) bit/parametre.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0020_qlora.py</code>. Çalıştırma: <code>python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe -X utf8 asama-7/kod/0020_qlora.py &gt; asama-7/kod/cikti/0020_cikti.txt</code> (GPU kapısı ve kilidiyle). Tohum sabit (20); tek çalıştırma 10 dakikadan kısa; tepe GPU belleği 6 GiB altında. NF4 tablosu, blok nicemleme, çift nicemleme hesabı ve QLoRA katmanı <strong>sıfırdan</strong> yazılır (NumPy ve PyTorch); bitsandbytes ve PEFT yalnız doğrulama için ve Bölüm B'de gerçek eğitim için kullanılır. Bu ders Ders 0008'in GPT'sini değil, doğrudan Qwen2.5-0.5B-Instruct'ı kullanır; çünkü bitsandbytes'ın 4-bit katmanları gerçek bir <code>transformers</code> modeli ister.</p>
+  <p><strong>Yardımcı işlevler.</strong></p>
+  <ul>
+    <li><code>nf4_tablosu()</code>: Bölüm 3'ün formülü; <code>int4_tablosu()</code>, <code>fp4_tablosu()</code> (E2M1) karşılaştırma tabloları.</li>
+    <li><code>blok_nicemle(x, kod, blok)</code> ve <code>blok_ac(...)</code>: denklem (1) ve (2) blok başına; kutu sınırı komşu düzeylerin ortası (<code>torch.bucketize</code>).</li>
+    <li><code>yukle_4bit(cift, tur)</code>: <code>BitsAndBytesConfig</code> ile NF4/FP4 yükleme (Bölüm 9).</li>
+    <li><code>nicemle_linear(model, kod)</code>: sahte nicemleme: katman ağırlıkları nicemlenir, geri açılır ve bf16 yazılır. Aynı model üç farklı tablo için karşılaştırılır.</li>
+    <li><code>egit(...)</code>: adaptör eğitimi; <code>val_kaybi(...)</code>: sabit 32 pencerede (her biri 256 token) token başına kayıp.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li><strong>A0</strong> Elle örnek: üç NF4 düzeyi, 8'lik blok (NF4 ve int4), dört \(c_2\)'nin 8-bit nicemlemesi.</li>
+    <li><strong>A1</strong> NF4 tablosu: makale Ek E ve bitsandbytes ile karşılaştırma, simetrik kurgunun sıfır sorunu, N(0,1) altında kutu olasılıkları ve entropi.</li>
+    <li><strong>A2</strong> \(N(0,1)\) verisinde (4 194 304 sayı) NF4, FP4, int4 hatası; blok boyu taraması; Lloyd-Max karşılaştırması; düzey kullanım entropisi; tek aykırı değer.</li>
+    <li><strong>A3</strong> Gerçek Qwen ağırlıkları: basıklık, Shapiro-Wilk (matris ve satır başına), nicemleme hatası; bitsandbytes ile birebir karşılaştırma.</li>
+    <li><strong>A4</strong> Çift nicemleme: kesir hesabı, bitsandbytes'ta bayt sayımı, kendi \(c_2\) nicemlememiz; 7B bellek bütçesi.</li>
+    <li><strong>A5</strong> İleri/geri geçiş: açılmış ağırlık, gradyanın \(x\)'e akışı, \(W\) için gradyan yokluğu, kendi QLoRA katmanımız (denklem 5), PEFT ile karşılaştırma.</li>
+    <li><strong>B1</strong> Qwen'de NF4, FP4, int4 (sahte nicemleme) ve gerçek bitsandbytes ile doğrulama kaybı.</li>
+    <li><strong>B2</strong> TinyShakespeare: bf16 LoRA, QLoRA ve QLoRA + sayfalı AdamW; bellek, süre, kayıp.</li>
+  </ol>
+<pre><code>"""Ders 0020 — QLoRA: NF4 ve 4-bit adaptör eğitimi.
+
+Bölüm A (sıfırdan, NumPy/PyTorch): A1 NF4 kod tablosunu normal dağılımın nicelikleriyle kur, bitsandbytes ve
+makalenin Ek E tablosuyla karşılaştır; A2 blok absmax nicemleme hatası (NF4, FP4, int4), blok boyu ve aykırı değer;
+A3 gerçek Qwen ağırlıklarında normallik denetimi ve gerçek ağırlıkta hata; A4 çift nicemleme ve bellek bütçesi;
+A5 ileri/geri geçiş: açma (dequantize), gradyan, kendi QLoRA katmanımız ve PEFT.
+Bölüm B (Qwen2.5-0.5B-Instruct): B1 sahte nicemleme ile bf16/NF4/FP4/int4 doğrulama kaybı ve gerçek bitsandbytes;
+B2 TinyShakespeare üzerinde bf16 LoRA ve QLoRA (adamw ve sayfalı adamw) eğitimi, bellek ve süre.
+
+Çalıştırma (GPU kapısıyla, depo kökünden):
+  python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe -X utf8 asama-7/kod/0020_qlora.py &gt; asama-7/kod/cikti/0020_cikti.txt
+Tohum sabit; tek çalıştırma &lt; 10 dk; tepe GPU belleği &lt; 6 GiB.
+"""
+import gc
+import math
+import os
+import platform
+import sys
+import time
+from fractions import Fraction
+from pathlib import Path
+from statistics import NormalDist
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+import matplotlib
+import numpy as np
+import torch
+import torch.nn as nn
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+KOD = Path(__file__).resolve().parent
+CIKTI = KOD / "cikti"
+VERI = KOD.parent / "veri" / "tinyshakespeare.txt"
+AYGIT = "cuda" if torch.cuda.is_available() else "cpu"
+QWEN = "Qwen/Qwen2.5-0.5B-Instruct"
+ND = NormalDist()
+TOHUM = 20
+HEDEFLER = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+# Makale Ek E: NF4 değerleri (arXiv 2305.14314, "NormalFloat 4-bit data type")
+NF4_MAKALE = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453, -0.28444138169288635,
+              -0.18477343022823334, -0.09105003625154495, 0.0, 0.07958029955625534, 0.16093020141124725,
+              0.24611230194568634, 0.33791524171829224, 0.44070982933044434, 0.5626170039176941,
+              0.7229568362236023, 1.0]
+
+
+ZIRVE = [0.0]                                                                    # süreç boyunca en yüksek ayrılan GPU belleği (GiB)
+
+
+def temizle():
+    """Döngüsel başvurulu modelleri topla, önbelleği boşalt; önce tepe değeri kaydet."""
+    gc.collect()
+    if AYGIT == "cuda":
+        torch.cuda.synchronize()
+        ZIRVE[0] = max(ZIRVE[0], torch.cuda.max_memory_allocated() / 2**30)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+
+def baslik(s):
+    print(f"\n=== {s} ===")
+
+
+def gozlem(ad, kosul, ayrinti=""):
+    """Deneysel sonuç: betiği durdurmaz; beklenen sonucun çıkıp çıkmadığını yazar."""
+    print(f"gözlem, {ad}{': ' + ayrinti if ayrinti else ''}: {'evet' if kosul else 'hayır'}")
+
+
+def kontrol(ad, kosul, ayrinti=""):
+    print(f"{ad}{': ' + ayrinti if ayrinti else ''} {'GEÇTİ' if kosul else 'KALDI'}")
+    assert kosul, ad
+
+
+# ================================================================ A0. Elle örnek
+def a0_elle(nf4, ofset):
+    baslik("A0. Elle örnek: tek bir 8'lik blok, NF4 ve int4; sonra c2 sabitlerinin nicemlemesi")
+    # (a) pozitif düzeyler: j = 1..7 için p = 0.5 + (ofset - 0.5) j / 8; düzey = Q(p) / Q(ofset); j = 8 düzeyi 1
+    sig = ND.inv_cdf(ofset)
+    print(f"Q(ofset) = Q({ofset:.7f}) = {sig:.5f}")
+    for j in (1, 2, 7):
+        p = 0.5 + (ofset - 0.5) * j / 8
+        q = ND.inv_cdf(p)
+        print(f"  j={j}: p = 0.5 + {ofset - 0.5:.7f} * {j}/8 = {p:.6f}; Q(p) = {q:.5f}; Q(p)/Q(ofset) = {q / sig:.4f}")
+    print(f"  tablo: {nf4[8]:+.4f} (j=1), {nf4[9]:+.4f} (j=2), {nf4[14]:+.4f} (j=7); j=8 için p = 0.5 + 0.4677 = ofset, düzey 1")
+    kontrol("elle j=1, 2, 7 düzeyleri tablodakiyle aynı", all(abs(ND.inv_cdf(0.5 + (ofset - 0.5) * j / 8) / sig - nf4[7 + j]) &lt; 1e-12 for j in (1, 2, 7)))
+    # (b) 8'lik blok
+    w = np.array([0.12, -0.05, 0.30, -0.41, 0.02, 0.18, -0.26, 0.07])
+    am = np.abs(w).max()
+    xn = w / am
+    print(f"\nw = {w.tolist()}")
+    print(f"absmax c = {am}; w / c = {np.round(xn, 4).tolist()}")
+    for ad, kod in (("NF4", nf4), ("int4", int4_tablosu())):
+        orta = (kod[1:] + kod[:-1]) / 2
+        idx = np.searchsorted(orta, xn)
+        xh = kod[idx] * am
+        print(f"{ad}: indeks {idx.tolist()}, düzey {np.round(kod[idx], 4).tolist()}")
+        print(f"     geri açılmış {np.round(xh, 4).tolist()}; hata {np.round(xh - w, 4).tolist()}; karesel hata toplamı {((xh - w) ** 2).sum():.6f}")
+    # (c) c2 sabitlerinin nicemlemesi (dört blok)
+    c2 = np.array([0.41, 0.35, 0.52, 0.30])
+    ort = c2.mean()
+    cm = c2 - ort
+    c1 = np.abs(cm).max()
+    qc = np.round(127 * cm / c1)
+    geri = qc / 127 * c1 + ort
+    print(f"\nc2 = {c2.tolist()}; ortalama {ort:.4f}; ortalaması çıkarılmış {np.round(cm, 4).tolist()}; c1 = {c1:.4f}")
+    print(f"8-bit tamsayı {qc.astype(int).tolist()}; geri açılmış c2 {np.round(geri, 4).tolist()}; göreli hata {np.round(np.abs(geri - c2) / c2 * 100, 3).tolist()} %")
+    kontrol("c2 geri açılımı en çok %0,5 hata", (np.abs(geri - c2) / c2).max() &lt; 0.005)
+
+
+# ================================================================ A1. NF4 kod tablosu
+def nf4_tablosu(k=4, ofset=None):
+    """k-bit NormalFloat (makale §3, denklem 4 ve asimetrik kurulum; bitsandbytes create_normal_map ile aynı kurgu).
+    Pozitif yarıdan 2^(k-1) = 8, negatif yarıdan 2^(k-1) - 1 = 7 nicelik alınır; 0 eklenir (toplam 16).
+    Her yarıda olasılık [ofset, 0.5) aralığında eşit aralıklı; uçlar +-1'e normalleştirilir."""
+    if ofset is None:
+        ofset = 0.5 * ((1 - 1 / (2 * (2**k - 1))) + (1 - 1 / (2 * 2**k)))     # = 0.9677083...
+    n_poz, n_neg = 2 ** (k - 1), 2 ** (k - 1) - 1
+    poz = [ND.inv_cdf(p) for p in np.linspace(ofset, 0.5, n_poz + 1)[:-1]]
+    neg = [-ND.inv_cdf(p) for p in np.linspace(ofset, 0.5, n_neg + 1)[:-1]]
+    v = np.array(sorted(poz + neg + [0.0]))
+    return v / np.abs(v).max(), ofset
+
+
+def int4_tablosu():
+    return np.arange(-7, 8) / 7.0                                              # denklem (1) ile 127 yerine 7: 15 düzey
+
+
+def fp4_tablosu():
+    """E2M1: işaret, 2 bit üs, 1 bit mantis. Büyüklükler {0, .5, 1, 1.5, 2, 3, 4, 6}; 6'ya bölünerek [-1, 1]'e oturtulur."""
+    b = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6]) / 6.0
+    return np.unique(np.concatenate([-b, b]))                                  # +0 ve -0 aynı sayı: 15 düzey
+
+
+def blok_nicemle(x, kod, blok=64):
+    """x: 1-boyutlu tensör. Blok başına absmax (denklem 1), en yakın düzey. (indeksler, absmax) döner."""
+    xb = x.reshape(-1, blok)
+    am = xb.abs().amax(1, keepdim=True)
+    xn = xb / am.clamp_min(1e-30)
+    orta = (kod[1:] + kod[:-1]) / 2
+    return torch.bucketize(xn.contiguous(), orta), am
+
+
+def blok_ac(idx, am, kod):
+    return (kod[idx] * am).reshape(-1)
+
+
+def hata(x, kod, blok):
+    idx, am = blok_nicemle(x, kod, blok)
+    xh = blok_ac(idx, am, kod)
+    return xh, idx
+
+
+def a1_tablo():
+    baslik("A1. NF4 kod tablosu: normal dağılımın nicelikleri (makale §3, denklem 4)")
+    nf4, ofset = nf4_tablosu()
+    print(f"ofset = 1/2 [(1 - 1/30) + (1 - 1/32)] = {ofset:.7f}; bitsandbytes sabiti 0.9677083")
+    kontrol("ofset formülü bitsandbytes sabitiyle aynı (7 hane)", abs(ofset - 0.9677083) &lt; 1e-7)
+    print("NF4 (16 düzey), kendi kurgumuz:")
+    print("  " + ", ".join(f"{v:+.4f}" for v in nf4))
+    print(f"negatif düzey sayısı {int((nf4 &lt; 0).sum())}, pozitif {int((nf4 &gt; 0).sum())}, tam sıfır var: {bool((nf4 == 0).any())}")
+    kontrol("16 düzey, 7 negatif + 0 + 8 pozitif, uçlar -1 ve +1",
+            len(nf4) == 16 and (nf4 &lt; 0).sum() == 7 and (nf4 &gt; 0).sum() == 8 and nf4[0] == -1 and nf4[-1] == 1)
+    fark_makale = np.abs(nf4 - np.array(NF4_MAKALE)).max()
+    kontrol("makale Ek E tablosuyla en büyük mutlak fark &lt; 1e-6", fark_makale &lt; 1e-6, f"fark {fark_makale:.2e}")
+    import bitsandbytes.functional as BF
+    bnb = BF.get_4bit_type("nf4", device="cpu").double().numpy()
+    fark_bnb = np.abs(nf4 - bnb).max()
+    kontrol("bitsandbytes get_4bit_type('nf4') ile en büyük mutlak fark &lt; 1e-6", fark_bnb &lt; 1e-6, f"fark {fark_bnb:.2e}")
+
+    # denklem (4): 16 düzey için 17 sınır gerekir; sınırlar j/16 (eşit olasılık). Uç sınırlar Q(0), Q(1) sonsuz: +-ofset niceliğiyle kırpılır.
+    sinir = [-ND.inv_cdf(ofset)] + [ND.inv_cdf(j / 16) for j in range(1, 16)] + [ND.inv_cdf(ofset)]
+    q = np.array([(sinir[i] + sinir[i + 1]) / 2 for i in range(16)])
+    print(f"\nDenklem (4) simetrik kurgu (17 sınır, 16 orta nokta): sıfıra en yakın düzey +-{np.abs(q).min() / np.abs(q).max():.4f} (normalleşmiş); tam 0 yok")
+    print(f"  çift sayıda simetrik düzeyin ortası boş kalır; asimetrik kurgu 7 negatif + 0 + 8 pozitif ile sıfırı ekler")
+    kontrol("simetrik kurguda sıfır düzeyi yok", np.abs(q).min() &gt; 1e-3)
+
+    # bölme olasılıkları: N(0,1) altında her düzeyin kutusu (en yakın düzey)
+    sig = ND.inv_cdf(ofset)                                                    # NF4'ün +-1'i N(0,1)'de +-sig'e denk
+    kenar = (nf4[1:] + nf4[:-1]) / 2 * sig
+    cdf = [0.0] + [ND.cdf(e) for e in kenar] + [1.0]
+    p = np.diff(cdf)
+    print(f"\nN(0,1)'de, düzeyler +-{sig:.4f} sigma'ya yerleşince (NF4 +-1 = +-{sig:.4f}) kutu olasılıkları:")
+    print("  " + ", ".join(f"{v:.4f}" for v in p))
+    print(f"  en küçük {p.min():.4f}, en büyük {p.max():.4f}, ideal 1/16 = {1/16:.4f}; entropi {-(p*np.log2(p)).sum():.4f} bit (ideal 4)")
+    i4 = int4_tablosu()
+    kenar4 = (i4[1:] + i4[:-1]) / 2 * sig
+    cdf4 = [0.0] + [ND.cdf(e) for e in kenar4] + [1.0]
+    p4 = np.diff(cdf4)
+    print(f"int4 ({len(i4)} düzey, aynı genişlik): en küçük {p4.min():.4f}, en büyük {p4.max():.4f}, entropi {-(p4*np.log2(p4)).sum():.4f} bit")
+    kontrol("NF4 kutuları int4 kutularından daha dengeli (entropi daha yüksek)", -(p * np.log2(p)).sum() &gt; -(p4 * np.log2(p4)).sum())
+    return nf4, sig, p
+
+
+# ================================================================ A2. Blok absmax hatası
+def a2_hata(nf4):
+    baslik("A2. Blok absmax nicemleme hatası: NF4, FP4 (E2M1), int4 (N(0,1) verisi, 4 194 304 sayı)")
+    rng = np.random.default_rng(TOHUM)
+    x = torch.tensor(rng.standard_normal(2**22), dtype=torch.float64)
+    kodlar = {"NF4": torch.tensor(nf4), "FP4": torch.tensor(fp4_tablosu()), "int4": torch.tensor(int4_tablosu())}
+    bloklar = [32, 64, 128, 256, 1024, 4096, 2**22]
+    tablo = {ad: [] for ad in kodlar}
+    print("RMSE (sigma birimi; sigma = 1) blok boyuna göre:")
+    print(f"{'blok':&gt;9} " + " ".join(f"{ad:&gt;8}" for ad in kodlar))
+    for b in bloklar:
+        satir = []
+        for ad, kod in kodlar.items():
+            xh, _ = hata(x, kod, b)
+            e = (x - xh).pow(2).mean().sqrt().item()
+            tablo[ad].append(e)
+            satir.append(e)
+        print(f"{b:&gt;9} " + " ".join(f"{e:8.4f}" for e in satir))
+    i64 = bloklar.index(64)
+    print(f"\nblok 64: NF4 / int4 RMSE oranı {tablo['NF4'][i64] / tablo['int4'][i64]:.3f}; NF4 / FP4 {tablo['NF4'][i64] / tablo['FP4'][i64]:.3f}")
+    kontrol("blok 64'te NF4 hatası FP4 ve int4'ten küçük", tablo["NF4"][i64] &lt; tablo["FP4"][i64] and tablo["NF4"][i64] &lt; tablo["int4"][i64])
+    kontrol("blok küçüldükçe hata azalır (NF4: 32 &lt; 64 &lt; 4096)", tablo["NF4"][0] &lt; tablo["NF4"][1] &lt; tablo["NF4"][5])
+
+    # blok 64'te ortalama absmax ve Lloyd-Max (k-means) düzeyleri
+    _, am = blok_nicemle(x, kodlar["NF4"], 64)
+    print(f"\nblok 64'te ortalama absmax = {am.mean().item():.3f} sigma; NF4'ün +-1'i N(0,1)'de +-1,848 sigma'ya denk")
+    xn = (x.reshape(-1, 64) / am).reshape(-1)
+    lv = kodlar["NF4"].clone()
+    for _ in range(60):
+        idx = torch.bucketize(xn, (lv[1:] + lv[:-1]) / 2)
+        c = torch.bincount(idx, minlength=16).double()
+        lv = torch.bincount(idx, weights=xn, minlength=16) / c.clamp_min(1)
+    idx = torch.bucketize(xn.reshape(-1, 64), (lv[1:] + lv[:-1]) / 2)
+    e_lm = (x.reshape(-1, 64) - lv[idx] * am).pow(2).mean().sqrt().item()
+    print(f"Lloyd-Max (blok 64'te normalleşmiş veriye k-means, 16 düzey, 60 yineleme) RMSE {e_lm:.4f}; NF4 {tablo['NF4'][i64]:.4f}")
+    print(f"  Lloyd-Max düzeyleri: " + ", ".join(f"{v:+.3f}" for v in lv.tolist()))
+
+    # kod kullanımı (entropi), blok 64
+    print("\nBlok 64'te düzey kullanım entropisi (bit; 16 düzeyde en çok 4):")
+    kul = {}
+    for ad, kod in kodlar.items():
+        _, idx = hata(x, kod, 64)
+        c = torch.bincount(idx.reshape(-1), minlength=len(kod)).double()
+        pr = c / c.sum()
+        ent = -(pr[pr &gt; 0] * pr[pr &gt; 0].log2()).sum().item()
+        kul[ad] = pr.numpy()
+        print(f"  {ad:5s} entropi {ent:.4f} bit; en az kullanılan düzey {pr.min().item():.4f}, en çok {pr.max().item():.4f}")
+    # aykırı değer
+    print("\nAykırı değer: tek sayıyı 40 sigma yap; diğer sayıların RMSE'si (blok boyuna göre)")
+    xo = x.clone()
+    xo[0] = 40.0
+    ay = {}
+    for ad in ("NF4", "int4"):
+        for b in (64, 2**22):
+            xh, _ = hata(xo, kodlar[ad], b)
+            e = (x[1:] - xh[1:]).pow(2).mean().sqrt().item()
+            ay[(ad, b)] = e
+            print(f"  {ad:5s} blok {b:&gt;8}: {e:.4f}")
+    kontrol("tek aykırı değer, tüm tensör tek blokken hatayı 5 kattan fazla büyütür; blok 64'te ihmal edilir",
+            ay[("NF4", 2**22)] &gt; 5 * ay[("NF4", 64)] and ay[("NF4", 64)] &lt; 1.01 * tablo["NF4"][i64])
+    return bloklar, tablo, kul, kodlar
+
+
+# ================================================================ A3. Gerçek ağırlıklarda normallik
+def qwen_agirliklari():
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(QWEN, dtype=torch.float32)
+    return m
+
+
+def a3_normallik(nf4):
+    from scipy import stats
+    baslik("A3. Gerçek ağırlıklar yaklaşık normal mi? Qwen2.5-0.5B-Instruct (Shapiro-Wilk, basıklık, nicemleme hatası)")
+    m = qwen_agirliklari()
+    secim = [("layers.0.self_attn.q_proj", 0), ("layers.0.mlp.down_proj", 0), ("layers.11.self_attn.o_proj", 11),
+             ("layers.11.mlp.gate_proj", 11), ("layers.23.self_attn.k_proj", 23), ("layers.23.mlp.up_proj", 23)]
+    mods = dict(m.model.named_modules())
+    kodlar = {"NF4": torch.tensor(nf4, dtype=torch.float32), "FP4": torch.tensor(fp4_tablosu(), dtype=torch.float32),
+              "int4": torch.tensor(int4_tablosu(), dtype=torch.float32)}
+    rng = np.random.default_rng(TOHUM)
+    print(f"{'matris':32s} {'std':&gt;8} {'ort.':&gt;9} {'basıklık':&gt;9} {'|z|&gt;3 (%)':&gt;10} {'SW W':&gt;7} {'SW p':&gt;9}   RMSE/std: NF4  FP4  int4   satır red %")
+    satirlar, ornek_w = [], None
+    for ad, _ in secim:
+        W = mods[ad].weight.detach()
+        w = W.reshape(-1)
+        sd = w.std().item()
+        z = (w / sd).numpy().astype(np.float64)
+        kurt = stats.kurtosis(z)                                               # fazlalık basıklığı (normalde 0)
+        a3 = float((np.abs(z) &gt; 3).mean()) * 100                               # normalde 0.27
+        sw = stats.shapiro(rng.choice(z, 5000, replace=False))
+        Wn = W.numpy().astype(np.float64)
+        red = np.mean([stats.shapiro(Wn[i]).pvalue &lt; 0.05 for i in range(Wn.shape[0])]) * 100   # makale Ek F: çıkış birimi başına
+        r = {}
+        for k_ad, kod in kodlar.items():
+            xh, _ = hata(w.contiguous(), kod, 64)
+            r[k_ad] = ((w - xh).pow(2).mean().sqrt() / sd).item()
+        print(f"{ad:32s} {sd:8.4f} {w.mean().item():9.1e} {kurt:9.2f} {a3:10.3f} {sw.statistic:7.4f} {sw.pvalue:9.1e}   {r['NF4']:.4f} {r['FP4']:.4f} {r['int4']:.4f}   {red:5.1f}")
+        satirlar.append((ad, kurt, a3, sw.statistic, sw.pvalue, r, red))
+        if ornek_w is None:
+            ornek_w = z
+    gozlem("hepsinde NF4 hatası int4'ten küçük", all(s[5]["NF4"] &lt; s[5]["int4"] for s in satirlar))
+    gozlem("hepsinde NF4 hatası FP4'ten küçük", all(s[5]["NF4"] &lt; s[5]["FP4"] for s in satirlar))
+    print("Not: SW W/p: matrisin 5000 örneği (tek ortak std); 'satır red %': her çıkış satırı ayrı SW, p &lt; 0,05 olan satırların yüzdesi (makale Ek F: %7,5; beklenen yanlış ret %5).")
+    print(f"satır başına ret oranı ortalaması {np.mean([s[6] for s in satirlar]):.1f}%")
+    ort = {k: np.mean([s[5][k] for s in satirlar]) for k in ("NF4", "FP4", "int4")}
+    print(f"6 matrisin ortalaması RMSE/std: NF4 {ort['NF4']:.4f}, FP4 {ort['FP4']:.4f}, int4 {ort['int4']:.4f}")
+    # bitsandbytes ile birebir karşılaştırma (bir matris)
+    import bitsandbytes.functional as BF
+    W = mods["layers.11.mlp.gate_proj"].weight.detach().to(AYGIT)
+    q, st = BF.quantize_4bit(W, blocksize=64, quant_type="nf4")
+    Wb = BF.dequantize_4bit(q, st).reshape(-1)
+    bnb_kod = BF.get_4bit_type("nf4", device="cpu").float()
+    idx, am = blok_nicemle(W.reshape(-1).float().cpu(), bnb_kod, 64)
+    Wk = blok_ac(idx, am, bnb_kod).to(AYGIT)
+    es = (Wk == Wb).float().mean().item()
+    mx = (Wk - Wb).abs().max().item()
+    print(f"\nbitsandbytes quantize_4bit/dequantize_4bit ile kendi blok_nicemle: {es*100:.3f}% eleman birebir aynı; en büyük fark {mx:.2e}")
+    gozlem("bitsandbytes ile %99,9'dan fazlası birebir aynı (kalanlar iki düzey arasındaki eşitlik sınırı)", es &gt; 0.999)
+    z_all = np.concatenate([(mods[a].weight.detach().reshape(-1) / mods[a].weight.detach().std()).numpy()[::40] for a, _ in secim])
+    del m
+    return satirlar, z_all
+
+
+# ================================================================ A4. Çift nicemleme ve bellek bütçesi
+def a4_cift_nicemleme():
+    import bitsandbytes.functional as BF
+    baslik("A4. Çift nicemleme: parametre başına bit ve 7B bellek bütçesi")
+    b1 = Fraction(32, 64)
+    b2 = Fraction(8, 64) + Fraction(32, 64 * 256)
+    print(f"tek düzey sabit: 32/64 = {float(b1):.4f} bit/parametre")
+    print(f"çift nicemleme: 8/64 + 32/(64*256) = {float(Fraction(8, 64)):.4f} + {float(Fraction(32, 64 * 256)):.6f} = {float(b2):.4f} bit/parametre")
+    print(f"kazanç {float(b1 - b2):.4f} bit/parametre; 65B model için {65e9 * float(b1 - b2) / 8 / 1e9:.2f} GB (makale: yaklaşık 3 GB)")
+    kontrol("kesir tam: 8/64 + 32/16384 = 65/512", b2 == Fraction(65, 512))
+    kontrol("0,127 bit ve 0,373 bit kazanç", abs(float(b2) - 0.127) &lt; 5e-4 and abs(float(b1 - b2) - 0.373) &lt; 5e-4)
+
+    # gerçek bitsandbytes ölçümü
+    torch.manual_seed(TOHUM)
+    W = (torch.randn(4096, 2048, device=AYGIT) * 0.02)
+    n = W.numel()
+    sonuc = {}
+    for dq in (False, True):
+        q, st = BF.quantize_4bit(W, blocksize=64, compress_statistics=dq, quant_type="nf4")
+        bayt = q.numel() * q.element_size() + st.absmax.numel() * st.absmax.element_size()
+        if dq:
+            bayt += st.state2.absmax.numel() * st.state2.absmax.element_size() + 4      # + ofset (fp32 tek sayı)
+        d = BF.dequantize_4bit(q, st)
+        rm = ((W - d).pow(2).mean().sqrt() / W.std()).item()
+        sonuc[dq] = (8 * bayt / n, rm)
+        print(f"bitsandbytes dq={dq!s:5}: toplam {bayt:,} bayt = {8*bayt/n:.4f} bit/parametre; RMSE/std {rm:.5f}")
+        if dq:
+            print(f"  c2: {st.absmax.dtype} ({st.absmax.numel():,} sayı), c1: {st.state2.absmax.dtype} ({st.state2.absmax.numel()} sayı, blok {st.state2.blocksize}), ofset (c2 ortalaması) {st.offset.item():.4f}")
+    kontrol("ölçülen bit/parametre: DQ yok 4,5; DQ var 4,127 (4 bit + 0,127)",
+            abs(sonuc[False][0] - 4.5) &lt; 1e-3 and abs(sonuc[True][0] - 4.127) &lt; 2e-3)
+    kontrol("DQ hatayı neredeyse değiştirmez (göreli fark &lt; %1)", abs(sonuc[True][1] / sonuc[False][1] - 1) &lt; 0.01)
+
+    # kendi çift nicemlememiz: c2'yi (blok 64 absmax) ortalamayı çıkar, 8-bit simetrik, blok 256
+    _, am = blok_nicemle(W.reshape(-1).float().cpu(), torch.tensor(nf4_tablosu()[0], dtype=torch.float32), 64)
+    c2 = am.reshape(-1)
+    ort = c2.mean()
+    c2m = (c2 - ort).reshape(-1, 256)
+    c1 = c2m.abs().amax(1, keepdim=True)
+    qc = torch.round(c2m / c1 * 127)
+    c2_geri = (qc / 127 * c1).reshape(-1) + ort
+    rel = ((c2_geri - c2).abs() / c2).max().item()
+    print(f"\nkendi çift nicemlememiz (int8 simetrik, blok 256; makale FP8 kullanır): c2 göreli en büyük hata {rel:.4f} ({c2.numel()} sayı)")
+    kontrol("c2 geri açıldığında göreli hata &lt; %3", rel &lt; 0.03)
+
+    # bellek bütçesi (LLaMA-7B şekli)
+    d, ff, M, V = 4096, 11008, 32, 32000
+    lin = M * (4 * d * d + 3 * d * ff)
+    gom = 2 * V * d
+    P = lin + gom + M * 2 * d + d
+    r = 16
+    lora = M * (4 * r * (d + d) + 3 * r * (ff + d))
+    GiB = 2**30
+    print(f"\n7B şekli (d={d}, ara {ff}, M={M}, sözcük {V}): doğrusal {lin/1e9:.3f} milyar, gömme+çıkış {gom/1e9:.3f} milyar, toplam {P/1e9:.3f} milyar parametre")
+    print(f"LoRA r={r}, yedi matris: {lora:,} parametre (Ders 0019 alıştırması: 39 976 960)")
+    kontrol("LoRA parametre sayısı 39 976 960", lora == 39_976_960)
+    satirlar = [
+        ("tam ince ayar fp32 AdamW", 16 * P),
+        ("bf16 LoRA (ağırlık 2 B)", 2 * P + 16 * lora),
+        ("QLoRA NF4 tek düzey sabit", lin * (4 + 0.5) / 8 + gom * 2 + 16 * lora),
+        ("QLoRA NF4 + çift nicemleme", lin * (4 + float(b2)) / 8 + gom * 2 + 16 * lora),
+    ]
+    print("Ağırlık + adaptör durumu (etkinleştirmeler HARİÇ), GiB:")
+    for ad, b in satirlar:
+        print(f"  {ad:34s} {b / GiB:8.2f}")
+    print(f"  (QLoRA'da doğrusal ağırlık {lin * (4 + float(b2)) / 8 / GiB:.2f} GiB; bf16 gömme ve çıkış {gom * 2 / GiB:.2f} GiB; adaptör+durum {16 * lora / GiB:.2f} GiB)")
+    qlora = lin * (4 + float(b2)) / 8 + gom * 2 + 16 * lora
+    kontrol("QLoRA 7B bütçesi 5 GiB altında; bf16 LoRA 13 GiB üstünde; tam ince ayar 100 GiB üstünde",
+            qlora / GiB &lt; 5 and (2 * P + 16 * lora) / GiB &gt; 13 and 16 * P / GiB &gt; 100)
+    return b2, sonuc, (P, lin, gom, lora, satirlar)
+
+
+# ================================================================ A5. İleri ve geri geçiş
+def yukle_4bit(cift=True, tur="nf4"):
+    from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+    cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type=tur, bnb_4bit_use_double_quant=cift,
+                             bnb_4bit_compute_dtype=torch.bfloat16)
+    return AutoModelForCausalLM.from_pretrained(QWEN, quantization_config=cfg, dtype=torch.bfloat16, device_map={"": 0 if AYGIT == "cuda" else "cpu"})
+
+
+def a5_ileri_geri():
+    import bitsandbytes.functional as BF
+    from peft import LoraConfig, get_peft_model
+    baslik("A5. İleri/geri geçiş: açma, gradyanın donmuş 4-bit ağırlıktan geçmesi, kendi QLoRA katmanımız ve PEFT")
+    m = yukle_4bit()
+    taban = m.model.layers[3].mlp.down_proj
+    print(f"katman: {type(taban).__name__}, ağırlık türü {type(taban.weight).__name__}, saklama {taban.weight.dtype} (iki 4-bit sayı bir bayt), şekil {tuple(taban.weight.shape)} -&gt; mantıksal ({taban.out_features}, {taban.in_features})")
+    print(f"quant_state: tür {taban.weight.quant_state.quant_type}, blok {taban.weight.quant_state.blocksize}, iç içe (çift nicemleme) {taban.weight.quant_state.nested}, hesap türü {taban.compute_dtype}")
+    W = BF.dequantize_4bit(taban.weight.data, taban.weight.quant_state).to(torch.bfloat16)           # (6)
+    print(f"açılmış ağırlık: {tuple(W.shape)} {W.dtype}")
+    kontrol("ağırlık dondurulmuş (requires_grad = False)", not taban.weight.requires_grad)
+
+    torch.manual_seed(TOHUM)
+    x = torch.randn(4, taban.in_features, device=AYGIT, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(4, taban.out_features, device=AYGIT, dtype=torch.bfloat16)
+    y = taban(x)
+    y_el = x @ W.T
+    print(f"\nbitsandbytes katmanı ve elle X @ W_acik^T: en büyük fark {(y - y_el).abs().max().item():.3e} (|y| en büyük {y.abs().max().item():.3f})")
+    kontrol("ileri geçiş açılmış ağırlıkla aynı (bf16 yuvarlama düzeyinde)", (y - y_el).abs().max().item() &lt; 0.05 * y.abs().max().item())
+    (y * g).sum().backward()
+    gx_el = g @ W
+    print(f"dL/dx bitsandbytes ve elle g @ W_acik: en büyük fark {(x.grad - gx_el).abs().max().item():.3e} (|dL/dx| en büyük {x.grad.abs().max().item():.3f})")
+    kontrol("gradyan x'e açılmış ağırlık üzerinden akar", (x.grad - gx_el).abs().max().item() &lt; 0.05 * x.grad.abs().max().item())
+    kontrol("ağırlığın kendisi için gradyan yok (weight.grad = None)", taban.weight.grad is None)
+
+    # kendi QLoRA katmanımız: denklem (5)
+    r, alpha = 16, 32
+    s = alpha / r
+    A = nn.Parameter(torch.randn(r, taban.in_features, device=AYGIT) / math.sqrt(taban.in_features))
+    B = nn.Parameter(torch.randn(taban.out_features, r, device=AYGIT) * 0.02)
+
+    def qlora(x):
+        Wb = BF.dequantize_4bit(taban.weight.data, taban.weight.quant_state).to(torch.bfloat16)
+        return x @ Wb.T + (s * ((x.float() @ A.T) @ B.T)).to(torch.bfloat16)
+
+    x2 = x.detach().clone().requires_grad_(True)
+    yq = qlora(x2)
+    (yq.float() * g.float()).sum().backward()
+    print(f"\nkendi QLoRA katmanı (denklem 5): A.grad {tuple(A.grad.shape)}, B.grad {tuple(B.grad.shape)}, x.grad var: {x2.grad is not None}")
+    gB_el = s * (g.float().T @ (x.detach().float() @ A.detach().T))
+    gA_el = s * ((B.detach().T @ g.float().T) @ x.detach().float())
+    eB = ((B.grad - gB_el).abs().max() / gB_el.abs().max()).item()
+    eA = ((A.grad - gA_el).abs().max() / gA_el.abs().max()).item()
+    print(f"dL/dB = s g^T (x A^T) elle: göreli fark {eB:.2e}; dL/dA = s (B^T g^T) x elle: göreli fark {eA:.2e}")
+    kontrol("LoRA gradyanları Ders 0019'daki formülle aynı", eA &lt; 1e-2 and eB &lt; 1e-2)
+    gx2 = g.float() @ W.float() + s * (g.float() @ B.detach()) @ A.detach()
+    print(f"dL/dx = g W_acik + s (g B) A: göreli fark {((x2.grad.float() - gx2).abs().max() / gx2.abs().max()).item():.2e}")
+
+    # PEFT ile karşılaştırma
+    pm = get_peft_model(m, LoraConfig(r=r, lora_alpha=alpha, target_modules=HEDEFLER, lora_dropout=0.0, task_type="CAUSAL_LM"))
+    pl = pm.base_model.model.model.layers[3].mlp.down_proj
+    with torch.no_grad():
+        pl.lora_A["default"].weight.copy_(A.detach())
+        pl.lora_B["default"].weight.copy_(B.detach())
+        yp = pl(x.detach())
+        yo = qlora(x.detach())
+    print(f"\nPEFT lora.bnb.Linear4bit ve kendi katman: en büyük fark {(yp - yo).abs().max().item():.3e} (|y| en büyük {yo.abs().max().item():.3f}); PEFT ölçeği {pl.scaling['default']}")
+    kontrol("PEFT ile kendi QLoRA katmanımız bf16 yuvarlama düzeyinde aynı", (yp - yo).abs().max().item() &lt; 0.05 * yo.abs().max().item())
+    top = sum(p.numel() for p in pm.parameters() if p.requires_grad)
+    kontrol("eğitilebilir parametre 8 798 208 (bf16 LoRA r=16 ile aynı; Ders 0019)", top == 8_798_208, str(top))
+    donuk4 = sum(p.numel() for p in pm.parameters() if not p.requires_grad)
+    print(f"depolanan donuk eleman sayısı {donuk4:,}; bellek (model.get_memory_footprint) {pm.get_memory_footprint() / 2**30:.3f} GiB")
+    del pm, m, taban, pl
+    temizle()
+
+
+# ================================================================ B. Qwen
+def veri_kur():
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(QWEN)
+    metin = VERI.read_text(encoding="utf-8")
+    ids = torch.tensor(tok(metin)["input_ids"])
+    n = len(ids)
+    kes = int(n * 0.9)
+    return tok, ids[:kes], ids[kes:]
+
+
+def pencereler(ids, T, sayi, rng):
+    bas = rng.integers(0, len(ids) - T - 1, size=sayi)
+    return torch.stack([ids[b:b + T] for b in bas])
+
+
+@torch.no_grad()
+def val_kaybi(model, val, T=256, sayi=32, B=4):
+    """Sabit 32 pencere (tohum 20), her biri 256 token; token başına ortalama kayıp."""
+    rng = np.random.default_rng(TOHUM)
+    w = pencereler(val, T, sayi, rng).to(AYGIT)
+    model.eval()
+    top = 0.0
+    for i in range(0, sayi, B):
+        x = w[i:i + B]
+        top += model(input_ids=x, labels=x).loss.item() * x.shape[0]
+    return top / sayi
+
+
+def nicemle_linear(model, kod, blok=64):
+    """Sahte nicemleme: katman doğrusal ağırlıkları kod tablosuna nicemlenir, geri açılır, bf16 yazılır (gömme/çıkış hariç)."""
+    for ad, mod in model.model.layers.named_modules():
+        if isinstance(mod, nn.Linear):
+            w = mod.weight.data
+            idx, am = blok_nicemle(w.reshape(-1).float(), kod, blok)
+            mod.weight.data = blok_ac(idx, am, kod).reshape(w.shape).to(w.dtype)
+
+
+def b1_dogrulama(nf4, val):
+    from transformers import AutoModelForCausalLM
+    baslik("B1. Qwen2.5-0.5B-Instruct: aynı ağırlıklar farklı 4-bit veri türleriyle (TinyShakespeare doğrulama kaybı)")
+    m = AutoModelForCausalLM.from_pretrained(QWEN, dtype=torch.bfloat16).to(AYGIT)
+    orijinal = {ad: mod.weight.data.clone() for ad, mod in m.model.layers.named_modules() if isinstance(mod, nn.Linear)}
+    mods = dict(m.model.layers.named_modules())
+    sonuc = {"bf16": val_kaybi(m, val)}
+    print(f"{'ağırlık':28s} {'kayıp':&gt;8} {'ppl':&gt;9}")
+    print(f"{'bf16 (nicemleme yok)':28s} {sonuc['bf16']:8.4f} {math.exp(sonuc['bf16']):9.2f}")
+    kodlar = {"NF4 (blok 64)": nf4, "FP4 E2M1 (blok 64)": fp4_tablosu(), "int4 (blok 64)": int4_tablosu()}
+    for ad, kod in kodlar.items():
+        for k, w in orijinal.items():
+            mods[k].weight.data = w.clone()
+        nicemle_linear(m, torch.tensor(kod, dtype=torch.float32, device=AYGIT))
+        sonuc[ad] = val_kaybi(m, val)
+        print(f"{ad:28s} {sonuc[ad]:8.4f} {math.exp(sonuc[ad]):9.2f}")
+    for k, w in orijinal.items():
+        mods[k].weight.data = w
+    gozlem("NF4 kaybı FP4 ve int4'ten düşük", sonuc["NF4 (blok 64)"] &lt; sonuc["FP4 E2M1 (blok 64)"] and sonuc["NF4 (blok 64)"] &lt; sonuc["int4 (blok 64)"])
+    del m, orijinal, mods
+    temizle()
+    for cift, tur in ((True, "nf4"), (False, "nf4"), (True, "fp4")):
+        mb = yukle_4bit(cift, tur)
+        ad = f"bitsandbytes {tur.upper()}{' + DQ' if cift else ''}"
+        sonuc[ad] = val_kaybi(mb, val)
+        print(f"{ad:28s} {sonuc[ad]:8.4f} {math.exp(sonuc[ad]):9.2f}   (bellek {mb.get_memory_footprint() / 2**30:.3f} GiB)")
+        del mb
+        temizle()
+    print("not: bitsandbytes ile sahte nicemleme farkı: bitsandbytes katmanında hesap bf16'da açılmış ağırlıkla yapılır")
+    return sonuc
+
+
+def egit(model, egit_ids, val, adim, lr, optim_ad, B=4, T=256, kayit=20, tohum=TOHUM):
+    """Adaptörü eğit. Sabit pencere dizisi (tohum), sabit öğrenme oranı (10 adım ısınma)."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    if optim_ad == "adamw":
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    else:
+        import bitsandbytes as bnb
+        opt = bnb.optim.PagedAdamW32bit(params, lr=lr, weight_decay=0.0)
+    rng = np.random.default_rng(tohum)
+    egri = [(0, val_kaybi(model, val))]
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    t0 = time.time()
+    kayip_son = []
+    for s in range(1, adim + 1):
+        model.train()
+        x = pencereler(egit_ids, T, B, rng).to(AYGIT)
+        for gp in opt.param_groups:
+            gp["lr"] = lr * min(1.0, s / 10)
+        loss = model(input_ids=x, labels=x).loss
+        loss.backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        kayip_son.append(loss.item())
+        if s % kayit == 0:
+            egri.append((s, val_kaybi(model, val)))
+    torch.cuda.synchronize()
+    sure = (time.time() - t0)
+    tepe = torch.cuda.max_memory_allocated() / 2**30
+    return egri, tepe, sure / adim * 1000, float(np.mean(kayip_son[-10:]))
+
+
+def b2_egitim(val_ids, egit_ids):
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM
+    baslik("B2. TinyShakespeare üzerinde LoRA ve QLoRA (r=16, alpha=32, 7 matris; 120 adım, B=4, T=256, lr 2e-4)")
+    ADIM, LR = 120, 2e-4
+    sonuc = {}
+
+    def lora_kur(m):
+        torch.manual_seed(TOHUM)
+        return get_peft_model(m, LoraConfig(r=16, lora_alpha=32, target_modules=HEDEFLER, lora_dropout=0.0, task_type="CAUSAL_LM"))
+
+    kosular = [("bf16 LoRA + AdamW", "bf16", "adamw"), ("QLoRA NF4+DQ + AdamW", "nf4", "adamw"), ("QLoRA NF4+DQ + sayfalı AdamW", "nf4", "paged")]
+    for ad, taban, opt in kosular:
+        temizle()
+        taban_bellek = torch.cuda.memory_allocated() / 2**30
+        try:
+            if taban == "bf16":
+                m = AutoModelForCausalLM.from_pretrained(QWEN, dtype=torch.bfloat16).to(AYGIT)
+            else:
+                m = yukle_4bit(True, "nf4")
+            yuk = torch.cuda.memory_allocated() / 2**30 - taban_bellek
+            pm = lora_kur(m)
+            egri, tepe, ms, kay = egit(pm, egit_ids, val_ids, ADIM, LR, opt)
+            sonuc[ad] = dict(egri=egri, tepe=tepe, ms=ms, yuk=yuk, kayip=kay)
+            print(f"{ad:30s} başlangıç {taban_bellek:4.2f} | yüklü {yuk:5.2f} GiB | eğitim tepe {tepe:5.2f} GiB | {ms:6.1f} ms/adım | "
+                  f"val {egri[0][1]:.4f} -&gt; {egri[-1][1]:.4f} | son 10 adım eğitim kaybı {kay:.4f}")
+            del pm, m
+            ZIRVE[0] = max(ZIRVE[0], tepe)
+        except Exception as e:                                                   # sayfalı eniyileyici Windows'ta çalışmayabilir
+            print(f"{ad:30s} ÇALIŞMADI: {type(e).__name__}: {str(e)[:120]}")
+        temizle()
+    return sonuc
+
+
+def sekiller(nf4, sig, nf4_p, bloklar, tablo, kul, kodlar, z_all, b2sonuc, b1sonuc):
+    # Şekil 1: düzeyler ve kullanım
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))
+    xs = np.linspace(-3.2, 3.2, 400)
+    ax[0].plot(xs, np.exp(-xs**2 / 2) / math.sqrt(2 * math.pi), "k", lw=1)
+    for v in nf4 * sig:
+        ax[0].axvline(v, color="C0", lw=0.9)
+    for v in int4_tablosu() * sig:
+        ax[0].plot([v, v], [-0.05, -0.012], color="C3", lw=1.2)
+    ax[0].set_title("N(0,1) ve 16 NF4 düzeyi (mavi); int4 (kırmızı)")
+    ax[0].set_xlabel("sigma birimi"); ax[0].set_ylim(-0.06, 0.42)
+    for ad, c in (("NF4", "C0"), ("FP4", "C2"), ("int4", "C3")):
+        pr = kul[ad]
+        ax[1].plot(range(len(pr)), pr, "o-", color=c, ms=3, label=ad)
+    ax[1].axhline(1 / 16, color="gray", ls=":")
+    ax[1].set_xlabel("düzey sırası (küçükten büyüğe)"); ax[1].set_ylabel("kullanım olasılığı")
+    ax[1].set_title("blok 64 absmax sonrası düzey kullanımı"); ax[1].legend()
+    for ad, c in (("NF4", "C0"), ("FP4", "C2"), ("int4", "C3")):
+        ax[2].semilogx(bloklar, tablo[ad], "o-", color=c, label=ad)
+    ax[2].set_xlabel("blok boyu"); ax[2].set_ylabel("RMSE / sigma"); ax[2].set_title("blok boyu ve hata (N(0,1))"); ax[2].legend()
+    plt.tight_layout(); plt.savefig(CIKTI / "0020_nf4.png", dpi=110); plt.close()
+
+    # Şekil 2: gerçek ağırlık histogramı
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4.2))
+    z = np.clip(z_all, -8, 8)
+    h, e = np.histogram(z, bins=160, range=(-8, 8), density=True)
+    c = (e[1:] + e[:-1]) / 2
+    ax[0].semilogy(c, h + 1e-12, "C0", label="Qwen ağırlıkları (standartlaştırılmış)")
+    ax[0].semilogy(c, np.exp(-c**2 / 2) / math.sqrt(2 * math.pi), "k--", label="N(0,1)")
+    ax[0].set_ylim(1e-6, 1); ax[0].set_xlabel("z"); ax[0].legend(); ax[0].set_title("gerçek ağırlıklar yaklaşık normal, kuyruk ağır")
+    ad = list(b2sonuc)
+    for a in ad:
+        e = b2sonuc[a]["egri"]
+        ax[1].plot([s for s, _ in e], [v for _, v in e], "o-", label=a)
+    ax[1].axhline(b1sonuc["bf16"], color="gray", ls=":", label="bf16 taban")
+    ax[1].axhline(b1sonuc["NF4 (blok 64)"], color="C0", ls=":", label="NF4 taban (adaptörsüz)")
+    ax[1].set_xlabel("adım"); ax[1].set_ylabel("doğrulama kaybı"); ax[1].legend(fontsize=7); ax[1].set_title("TinyShakespeare: adaptör eğitimi")
+    plt.tight_layout(); plt.savefig(CIKTI / "0020_egitim.png", dpi=110); plt.close()
+
+
+def main():
+    torch.manual_seed(TOHUM)
+    import bitsandbytes, peft, transformers
+    print(f"Python {platform.python_version()}, torch {torch.__version__}, transformers {transformers.__version__}, peft {peft.__version__}, "
+          f"bitsandbytes {bitsandbytes.__version__}, aygıt {torch.cuda.get_device_name(0) if AYGIT == 'cuda' else 'cpu'}")
+    nf4, sig, nf4_p = a1_tablo()
+    a0_elle(nf4, nf4_tablosu()[1])
+    bloklar, tablo, kul, kodlar = a2_hata(nf4)
+    satirlar, z_all = a3_normallik(nf4)
+    a4_cift_nicemleme()
+    a5_ileri_geri()
+    tok, egit_ids, val_ids = veri_kur()
+    print(f"\nTinyShakespeare Qwen token sayısı: eğitim {len(egit_ids):,}, doğrulama {len(val_ids):,}")
+    b1 = b1_dogrulama(nf4, val_ids)
+    b2 = b2_egitim(val_ids, egit_ids)
+    sekiller(nf4, sig, nf4_p, bloklar, tablo, kul, kodlar, z_all, b2, b1)
+    if len(b2) &gt;= 2:
+        a, b = "bf16 LoRA + AdamW", "QLoRA NF4+DQ + AdamW"
+        baslik("Özet")
+        print(f"yüklü bellek: bf16 {b2[a]['yuk']:.2f} GiB, NF4+DQ {b2[b]['yuk']:.2f} GiB; eğitim tepe: {b2[a]['tepe']:.2f} ve {b2[b]['tepe']:.2f} GiB")
+        print(f"doğrulama kaybı: bf16 taban {b1['bf16']:.4f}; NF4 taban {b1['NF4 (blok 64)']:.4f}; bf16 LoRA sonrası {b2[a]['egri'][-1][1]:.4f}; QLoRA sonrası {b2[b]['egri'][-1][1]:.4f}")
+        print(f"adım süresi: bf16 {b2[a]['ms']:.0f} ms, QLoRA {b2[b]['ms']:.0f} ms (açma maliyeti)")
+        gozlem("QLoRA adaptörü NF4 tabanın kaybını düşürür", b2[b]["egri"][-1][1] &lt; b1["NF4 (blok 64)"])
+    temizle()
+    tepe = ZIRVE[0]
+    print(f"\ntepe GPU belleği (süreç): {tepe:.2f} GiB")
+    kontrol("tepe bellek 6 GiB altında", tepe &lt; 6)
+
+
+if __name__ == "__main__":
+    main()
+</code></pre>
+  <p><strong>Çıktı</strong> (bu makinede, RTX 5070 Ti; <code>asama-7/kod/cikti/0020_cikti.txt</code>):</p>
+<pre class="cikti"><code>Python 3.12.10, torch 2.15.0+cu132, transformers 5.23.0, peft 0.22.0, bitsandbytes 0.50.2, aygıt NVIDIA GeForce RTX 5070 Ti
+
+=== A1. NF4 kod tablosu: normal dağılımın nicelikleri (makale §3, denklem 4) ===
+ofset = 1/2 [(1 - 1/30) + (1 - 1/32)] = 0.9677083; bitsandbytes sabiti 0.9677083
+ofset formülü bitsandbytes sabitiyle aynı (7 hane) GEÇTİ
+NF4 (16 düzey), kendi kurgumuz:
+  -1.0000, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0910, +0.0000, +0.0796, +0.1609, +0.2461, +0.3379, +0.4407, +0.5626, +0.7230, +1.0000
+negatif düzey sayısı 7, pozitif 8, tam sıfır var: True
+16 düzey, 7 negatif + 0 + 8 pozitif, uçlar -1 ve +1 GEÇTİ
+makale Ek E tablosuyla en büyük mutlak fark &lt; 1e-6: fark 1.92e-07 GEÇTİ
+bitsandbytes get_4bit_type('nf4') ile en büyük mutlak fark &lt; 1e-6: fark 1.92e-07 GEÇTİ
+
+Denklem (4) simetrik kurgu (17 sınır, 16 orta nokta): sıfıra en yakın düzey +-0.0465 (normalleşmiş); tam 0 yok
+  çift sayıda simetrik düzeyin ortası boş kalır; asimetrik kurgu 7 negatif + 0 + 8 pozitif ile sıfırı ekler
+simetrik kurguda sıfır düzeyi yok GEÇTİ
+
+N(0,1)'de, düzeyler +-1.8481 sigma'ya yerleşince (NF4 +-1 = +-1.8481) kutu olasılıkları:
+  0.0585, 0.0710, 0.0681, 0.0675, 0.0672, 0.0671, 0.0671, 0.0628, 0.0586, 0.0587, 0.0587, 0.0588, 0.0590, 0.0595, 0.0617, 0.0557
+  en küçük 0.0557, en büyük 0.0710, ideal 1/16 = 0.0625; entropi 3.9962 bit (ideal 4)
+int4 (15 düzey, aynı genişlik): en küçük 0.0302, en büyük 0.1050, entropi 3.7934 bit
+NF4 kutuları int4 kutularından daha dengeli (entropi daha yüksek) GEÇTİ
+
+=== A0. Elle örnek: tek bir 8'lik blok, NF4 ve int4; sonra c2 sabitlerinin nicemlemesi ===
+Q(ofset) = Q(0.9677083) = 1.84813
+  j=1: p = 0.5 + 0.4677083 * 1/8 = 0.558464; Q(p) = 0.14707; Q(p)/Q(ofset) = 0.0796
+  j=2: p = 0.5 + 0.4677083 * 2/8 = 0.616927; Q(p) = 0.29742; Q(p)/Q(ofset) = 0.1609
+  j=7: p = 0.5 + 0.4677083 * 7/8 = 0.909245; Q(p) = 1.33612; Q(p)/Q(ofset) = 0.7230
+  tablo: +0.0796 (j=1), +0.1609 (j=2), +0.7230 (j=7); j=8 için p = 0.5 + 0.4677 = ofset, düzey 1
+elle j=1, 2, 7 düzeyleri tablodakiyle aynı GEÇTİ
+
+w = [0.12, -0.05, 0.3, -0.41, 0.02, 0.18, -0.26, 0.07]
+absmax c = 0.41; w / c = [0.2927, -0.122, 0.7317, -1.0, 0.0488, 0.439, -0.6341, 0.1707]
+NF4: indeks [11, 6, 14, 0, 8, 12, 1, 9], düzey [0.3379, -0.091, 0.723, -1.0, 0.0796, 0.4407, -0.6962, 0.1609]
+     geri açılmış [0.1385, -0.0373, 0.2964, -0.41, 0.0326, 0.1807, -0.2854, 0.066]; hata [0.0185, 0.0127, -0.0036, 0.0, 0.0126, 0.0007, -0.0254, -0.004]; karesel hata toplamı 0.001341
+int4: indeks [9, 6, 12, 0, 7, 10, 3, 8], düzey [0.2857, -0.1429, 0.7143, -1.0, 0.0, 0.4286, -0.5714, 0.1429]
+     geri açılmış [0.1171, -0.0586, 0.2929, -0.41, 0.0, 0.1757, -0.2343, 0.0586]; hata [-0.0029, -0.0086, -0.0071, 0.0, -0.02, -0.0043, 0.0257, -0.0114]; karesel hata toplamı 0.001343
+
+c2 = [0.41, 0.35, 0.52, 0.3]; ortalama 0.3950; ortalaması çıkarılmış [0.015, -0.045, 0.125, -0.095]; c1 = 0.1250
+8-bit tamsayı [15, -46, 127, -97]; geri açılmış c2 [0.4098, 0.3497, 0.52, 0.2995]; göreli hata [0.058, 0.079, 0.0, 0.157] %
+c2 geri açılımı en çok %0,5 hata GEÇTİ
+
+=== A2. Blok absmax nicemleme hatası: NF4, FP4 (E2M1), int4 (N(0,1) verisi, 4 194 304 sayı) ===
+RMSE (sigma birimi; sigma = 1) blok boyuna göre:
+     blok      NF4      FP4     int4
+       32   0.0873   0.1011   0.0970
+       64   0.0919   0.1057   0.1075
+      128   0.0956   0.1088   0.1172
+      256   0.0986   0.1112   0.1261
+     1024   0.1042   0.1150   0.1424
+     4096   0.1096   0.1185   0.1566
+  4194304   0.1330   0.1351   0.2059
+
+blok 64: NF4 / int4 RMSE oranı 0.855; NF4 / FP4 0.870
+blok 64'te NF4 hatası FP4 ve int4'ten küçük GEÇTİ
+blok küçüldükçe hata azalır (NF4: 32 &lt; 64 &lt; 4096) GEÇTİ
+
+blok 64'te ortalama absmax = 2.595 sigma; NF4'ün +-1'i N(0,1)'de +-1,848 sigma'ya denk
+Lloyd-Max (blok 64'te normalleşmiş veriye k-means, 16 düzey, 60 yineleme) RMSE 0.0874; NF4 0.0919
+  Lloyd-Max düzeyleri: -0.945, -0.734, -0.574, -0.443, -0.327, -0.222, -0.123, -0.028, +0.066, +0.160, +0.258, +0.361, +0.473, +0.601, +0.754, +0.953
+
+Blok 64'te düzey kullanım entropisi (bit; 16 düzeyde en çok 4):
+  NF4   entropi 3.8846 bit; en az kullanılan düzey 0.0172, en çok 0.0924
+  FP4   entropi 3.8177 bit; en az kullanılan düzey 0.0201, en çok 0.0857
+  int4  entropi 3.5005 bit; en az kullanılan düzey 0.0118, en çok 0.1466
+
+Aykırı değer: tek sayıyı 40 sigma yap; diğer sayıların RMSE'si (blok boyuna göre)
+  NF4   blok       64: 0.0920
+  NF4   blok  4194304: 0.8663
+  int4  blok       64: 0.1076
+  int4  blok  4194304: 0.9925
+tek aykırı değer, tüm tensör tek blokken hatayı 5 kattan fazla büyütür; blok 64'te ihmal edilir GEÇTİ
+
+=== A3. Gerçek ağırlıklar yaklaşık normal mi? Qwen2.5-0.5B-Instruct (Shapiro-Wilk, basıklık, nicemleme hatası) ===
+matris                                std      ort.  basıklık  |z|&gt;3 (%)    SW W      SW p   RMSE/std: NF4  FP4  int4   satır red %
+layers.0.self_attn.q_proj          0.0667  -1.7e-05     19.76      1.628  0.8621   9.1e-55   0.0968 0.1083 0.1239    58.6
+layers.0.mlp.down_proj             0.0182  -3.3e-06      1.57      0.599  0.9988   7.3e-04   0.0950 0.1072 0.1178    40.3
+layers.11.self_attn.o_proj         0.0174  -1.8e-05     14.81      1.224  0.9148   1.5e-46   0.0930 0.1062 0.1116    86.2
+layers.11.mlp.gate_proj            0.0194   6.7e-05      2.15      0.831  0.9910   2.9e-17   0.0947 0.1069 0.1169    36.3
+layers.23.self_attn.k_proj         0.0188   4.7e-06      3.26      1.170  0.9547   8.1e-37   0.0963 0.1074 0.1230    63.3
+layers.23.mlp.up_proj              0.0204   2.9e-05      0.39      0.430  0.9988   1.3e-03   0.0928 0.1061 0.1109    15.0
+gözlem, hepsinde NF4 hatası int4'ten küçük: evet
+gözlem, hepsinde NF4 hatası FP4'ten küçük: evet
+Not: SW W/p: matrisin 5000 örneği (tek ortak std); 'satır red %': her çıkış satırı ayrı SW, p &lt; 0,05 olan satırların yüzdesi (makale Ek F: %7,5; beklenen yanlış ret %5).
+satır başına ret oranı ortalaması 49.9%
+6 matrisin ortalaması RMSE/std: NF4 0.0948, FP4 0.1070, int4 0.1174
+
+bitsandbytes quantize_4bit/dequantize_4bit ile kendi blok_nicemle: 100.000% eleman birebir aynı; en büyük fark 0.00e+00
+gözlem, bitsandbytes ile %99,9'dan fazlası birebir aynı (kalanlar iki düzey arasındaki eşitlik sınırı): evet
+
+=== A4. Çift nicemleme: parametre başına bit ve 7B bellek bütçesi ===
+tek düzey sabit: 32/64 = 0.5000 bit/parametre
+çift nicemleme: 8/64 + 32/(64*256) = 0.1250 + 0.001953 = 0.1270 bit/parametre
+kazanç 0.3730 bit/parametre; 65B model için 3.03 GB (makale: yaklaşık 3 GB)
+kesir tam: 8/64 + 32/16384 = 65/512 GEÇTİ
+0,127 bit ve 0,373 bit kazanç GEÇTİ
+bitsandbytes dq=False: toplam 4,718,592 bayt = 4.5000 bit/parametre; RMSE/std 0.09197
+bitsandbytes dq=True : toplam 4,327,428 bayt = 4.1270 bit/parametre; RMSE/std 0.09199
+  c2: torch.uint8 (131,072 sayı), c1: torch.float32 (512 sayı, blok 256), ofset (c2 ortalaması) 0.0519
+ölçülen bit/parametre: DQ yok 4,5; DQ var 4,127 (4 bit + 0,127) GEÇTİ
+DQ hatayı neredeyse değiştirmez (göreli fark &lt; %1) GEÇTİ
+
+kendi çift nicemlememiz (int8 simetrik, blok 256; makale FP8 kullanır): c2 göreli en büyük hata 0.0055 (131072 sayı)
+c2 geri açıldığında göreli hata &lt; %3 GEÇTİ
+
+7B şekli (d=4096, ara 11008, M=32, sözcük 32000): doğrusal 6.476 milyar, gömme+çıkış 0.262 milyar, toplam 6.738 milyar parametre
+LoRA r=16, yedi matris: 39,976,960 parametre (Ders 0019 alıştırması: 39 976 960)
+LoRA parametre sayısı 39 976 960 GEÇTİ
+Ağırlık + adaptör durumu (etkinleştirmeler HARİÇ), GiB:
+  tam ince ayar fp32 AdamW             100.41
+  bf16 LoRA (ağırlık 2 B)               13.15
+  QLoRA NF4 tek düzey sabit              4.48
+  QLoRA NF4 + çift nicemleme             4.20
+  (QLoRA'da doğrusal ağırlık 3.11 GiB; bf16 gömme ve çıkış 0.49 GiB; adaptör+durum 0.60 GiB)
+QLoRA 7B bütçesi 5 GiB altında; bf16 LoRA 13 GiB üstünde; tam ince ayar 100 GiB üstünde GEÇTİ
+
+=== A5. İleri/geri geçiş: açma, gradyanın donmuş 4-bit ağırlıktan geçmesi, kendi QLoRA katmanımız ve PEFT ===
+katman: Linear4bit, ağırlık türü Params4bit, saklama torch.uint8 (iki 4-bit sayı bir bayt), şekil (2179072, 1) -&gt; mantıksal (896, 4864)
+quant_state: tür nf4, blok 64, iç içe (çift nicemleme) True, hesap türü torch.bfloat16
+açılmış ağırlık: (896, 4864) torch.bfloat16
+ağırlık dondurulmuş (requires_grad = False) GEÇTİ
+
+bitsandbytes katmanı ve elle X @ W_acik^T: en büyük fark 1.562e-02 (|y| en büyük 6.781)
+ileri geçiş açılmış ağırlıkla aynı (bf16 yuvarlama düzeyinde) GEÇTİ
+dL/dx bitsandbytes ve elle g @ W_acik: en büyük fark 0.000e+00 (|dL/dx| en büyük 2.172)
+gradyan x'e açılmış ağırlık üzerinden akar GEÇTİ
+ağırlığın kendisi için gradyan yok (weight.grad = None) GEÇTİ
+
+kendi QLoRA katmanı (denklem 5): A.grad (16, 4864), B.grad (896, 16), x.grad var: True
+dL/dB = s g^T (x A^T) elle: göreli fark 0.00e+00; dL/dA = s (B^T g^T) x elle: göreli fark 5.02e-07
+LoRA gradyanları Ders 0019'daki formülle aynı GEÇTİ
+dL/dx = g W_acik + s (g B) A: göreli fark 4.03e-03
+
+PEFT lora.bnb.Linear4bit ve kendi katman: en büyük fark 3.125e-02 (|y| en büyük 6.969); PEFT ölçeği 2.0
+PEFT ile kendi QLoRA katmanımız bf16 yuvarlama düzeyinde aynı GEÇTİ
+eğitilebilir parametre 8 798 208 (bf16 LoRA r=16 ile aynı; Ders 0019): 8798208 GEÇTİ
+depolanan donuk eleman sayısı 315,119,488; bellek (model.get_memory_footprint) 0.453 GiB
+
+TinyShakespeare Qwen token sayısı: eğitim 271,646, doğrulama 30,183
+
+=== B1. Qwen2.5-0.5B-Instruct: aynı ağırlıklar farklı 4-bit veri türleriyle (TinyShakespeare doğrulama kaybı) ===
+ağırlık                         kayıp       ppl
+bf16 (nicemleme yok)           3.8719     48.03
+NF4 (blok 64)                  4.0100     55.15
+FP4 E2M1 (blok 64)             4.0427     56.98
+int4 (blok 64)                 4.1577     63.93
+gözlem, NF4 kaybı FP4 ve int4'ten düşük: evet
+bitsandbytes NF4 + DQ          4.0116     55.23   (bellek 0.420 GiB)
+bitsandbytes NF4               4.0100     55.15   (bellek 0.420 GiB)
+bitsandbytes FP4 + DQ          4.2327     68.90   (bellek 0.420 GiB)
+not: bitsandbytes ile sahte nicemleme farkı: bitsandbytes katmanında hesap bf16'da açılmış ağırlıkla yapılır
+
+=== B2. TinyShakespeare üzerinde LoRA ve QLoRA (r=16, alpha=32, 7 matris; 120 adım, B=4, T=256, lr 2e-4) ===
+bf16 LoRA + AdamW              başlangıç 0.00 | yüklü  0.93 GiB | eğitim tepe  4.66 GiB |  265.5 ms/adım | val 3.8719 -&gt; 3.4984 | son 10 adım eğitim kaybı 3.5573
+QLoRA NF4+DQ + AdamW           başlangıç 0.00 | yüklü  0.43 GiB | eğitim tepe  4.17 GiB |  306.0 ms/adım | val 4.0116 -&gt; 3.5564 | son 10 adım eğitim kaybı 3.5933
+QLoRA NF4+DQ + sayfalı AdamW   başlangıç 0.00 | yüklü  0.43 GiB | eğitim tepe  4.17 GiB |  375.7 ms/adım | val 4.0116 -&gt; 3.5557 | son 10 adım eğitim kaybı 3.5947
+
+=== Özet ===
+yüklü bellek: bf16 0.93 GiB, NF4+DQ 0.43 GiB; eğitim tepe: 4.66 ve 4.17 GiB
+doğrulama kaybı: bf16 taban 3.8719; NF4 taban 4.0100; bf16 LoRA sonrası 3.4984; QLoRA sonrası 3.5564
+adım süresi: bf16 266 ms, QLoRA 306 ms (açma maliyeti)
+gözlem, QLoRA adaptörü NF4 tabanın kaybını düşürür: evet
+
+tepe GPU belleği (süreç): 4.66 GiB
+tepe bellek 6 GiB altında GEÇTİ</code></pre>
+  <figure>
+    <img src="../kod/cikti/0020_nf4.png" alt="NF4 düzeyleri, düzey kullanımı ve blok boyuna göre hata" style="max-width:100%">
+    <figcaption>Şekil 5. Sol: \(N(0,1)\) yoğunluğu ve 16 NF4 düzeyi (mavi çizgiler), int4 düzeyleri (kırmızı işaretler). Orta: blok 64 absmax sonrası düzey kullanım olasılıkları (noktalı: 1/16). Sağ: blok boyuna göre RMSE (\(\sigma\) birimi).</figcaption>
+  </figure>
+  <figure>
+    <img src="../kod/cikti/0020_egitim.png" alt="Gerçek ağırlıkların histogramı ve adaptör eğitim eğrileri" style="max-width:100%">
+    <figcaption>Şekil 6. Sol: altı Qwen matrisinin ağırlıkları (her 40. eleman), matris std'sine bölünmüş (mavi) ve \(N(0,1)\) yoğunluğu (kesikli); mantıksal eksen: kuyruklar normalden ağır (\(\pm8\)'deki sıçrama kırpılan değerlerdir). Sağ: TinyShakespeare doğrulama kaybı; noktalı çizgiler adaptörsüz bf16 ve NF4 taban.</figcaption>
+  </figure>
+  <p><strong>Çıktıyı oku.</strong></p>
+  <ul>
+    <li><strong>A0.</strong> Elle hesap kodla aynı: \(j=1,2,7\) düzeyleri \(0{,}0796\), \(0{,}1609\), \(0{,}7230\). 8'lik blokta NF4 karesel hata toplamı \(0{,}001341\), int4 \(0{,}001343\); \(c_2\) geri açılımında en büyük göreli hata \(\%0{,}157\).</li>
+    <li><strong>A1.</strong> Kurduğumuz 16 sayı makalenin Ek E listesi ve bitsandbytes tablosundan en çok \(1{,}9\cdot10^{-7}\) sapar (tablolar float32). Simetrik kurguda sıfıra en yakın düzey \(\pm0{,}0465\); sıfır yok. \(N(0,1)\) altında NF4 kutu olasılıkları en az \(0{,}0557\), en çok \(0{,}0710\) (ideal \(0{,}0625\)); entropi \(3{,}996\) bit. Aynı genişlikli int4'te en az \(0{,}0302\), en çok \(0{,}1050\); entropi \(3{,}793\) bit. Eşit olasılık tam tutmaz: düzeyler nicelik sınırlarının ortasına konur ve en yakın düzey kuralıyla kutu sınırı komşu düzeylerin ortasıdır; bu sınırlar tam \(Q(i/16)\) değildir.</li>
+    <li><strong>A2 (hata).</strong> Blok 64'te \(N(0,1)\) için RMSE: NF4 \(0{,}0919\), FP4 \(0{,}1057\), int4 \(0{,}1075\). NF4/int4 oranı \(0{,}855\), NF4/FP4 \(0{,}870\). Blok boyu büyüdükçe hata artar (NF4: blok 32'de \(0{,}0873\), tüm tensör tek blokken \(0{,}1330\)). Blok 64'te ortalama absmax \(2{,}595\sigma\), yani NF4'ün \(\pm1\)'i \(1{,}848\sigma\)'ya denk olduğundan kodlar blok içinde "yaklaşık" N(0,1) varsayar.</li>
+    <li><strong>A2 (Lloyd-Max).</strong> Blok normalleştirmesinden sonraki veriye \(k\)-means ile en küçük karesel hata düzeyleri kurulunca RMSE \(0{,}0874\) çıkar; NF4'ün \(0{,}0919\)'undan \(\%4{,}9\) düşük. Yani NF4 "eşit olasılık" açısından iyi, "hata" açısından optimum değil. Lloyd-Max düzeyleri \(\pm1\)'e değil \(\pm0{,}95\)'e kadar gider (yorum, ölçülmedi: absmax'e tam eşit değer her blokta yalnız bir elemandır). Bunu makale iddia etmez; iddia ettiği "bilgi kuramsal en iyi"dir (Bölüm 2).</li>
+    <li><strong>A2 (entropi).</strong> Blok 64'te düzey kullanım entropisi: NF4 \(3{,}885\), FP4 \(3{,}818\), int4 \(3{,}501\) bit. Normal veride \(3{,}996\) olan NF4 değeri burada düşer, çünkü absmax normalleştirmesi veriyi saf \(N(0,\sigma^2)\) olmaktan çıkarır.</li>
+    <li><strong>A2 (aykırı değer).</strong> Tek bir sayı \(40\sigma\) iken, diğer sayıların RMSE'si: NF4 tüm tensör tek blokken \(0{,}8663\), blok 64'te \(0{,}0920\) (\(9{,}4\) kat); int4 \(0{,}9925\) ve \(0{,}1076\). Beklenti (Bölüm 1, adım 3): RMSE \(\approx\sigma\) (çoğu değer sıfır kutusuna düşer); ölçüm \(0{,}99\).</li>
+    <li><strong>A3.</strong> Altı gerçek matriste (Qwen2.5-0.5B-Instruct) fazlalık basıklığı \(0{,}39\)-\(19{,}76\) (normalde \(0\)); \(|z|>3\) oranı \(\%0{,}43\)-\(\%1{,}63\) (normalde \(\%0{,}27\)). Dikkat matrisleri (q, k, o) ağır kuyrukludur (basıklık \(3{,}3\)-\(19{,}8\)); MLP matrisleri (down, gate, up) daha yakındır (\(0{,}4\)-\(2{,}2\)). Makalenin Ek F yöntemiyle satır başına Shapiro-Wilk (\(\alpha=0{,}05\)): satırların \(\%15\)-\(\%86\)'sı normal dışı, ortalama \(\%49{,}9\); makalenin LLaMA 7B'de bulduğu \(\%7{,}5\) değildir. Yorum: Qwen2.5-0.5B daha küçük ve farklı bir model; her satır 896-4864 örnek taşıdığından test küçük sapmalara duyarlı; q/k/o'daki aykırı değerler ret oranını yükseltir. Sonuç: varsayım MLP'de iyi, dikkat matrislerinde zayıf; ama hata yine de NF4 lehine: altısında da NF4 \(<\) FP4 ve NF4 \(<\) int4; ortalama RMSE/std NF4 \(0{,}0948\), FP4 \(0{,}1070\), int4 \(0{,}1174\) (\(N(0,1)\)'deki \(0{,}0919\), \(0{,}1057\), \(0{,}1075\) ile kıyasla gerçek ağırlıkta NF4 hatası \(\%3\) yüksek, int4 \(\%9\) yüksek).</li>
+    <li><strong>A3 (bitsandbytes).</strong> <code>quantize_4bit</code> + <code>dequantize_4bit</code> ile kendi <code>blok_nicemle</code>'miz (bitsandbytes tablosuyla): \(\%100{,}000\) eleman birebir aynı, en büyük fark \(0\). Yani blok başına absmax + en yakın düzey, bitsandbytes'ın yaptığıdır.</li>
+    <li><strong>A4.</strong> Bit hesabı tam: \(8/64 + 32/16384 = 65/512\); \(0{,}127\) ve \(0{,}373\); 65B için \(3{,}03\) GB. bitsandbytes'ta bayt sayımı: çift nicemleme yokken \(4{,}5000\), varken \(4{,}1270\) bit/parametre (\(c_2\): <code>uint8</code> 131 072 sayı; \(c_1\): <code>float32</code> 512 sayı, blok 256). Çift nicemleme RMSE'yi \(0{,}09197\)'den \(0{,}09199\)'a çıkarır (göreli fark \(\%0{,}02\)). Kendi \(c_2\) nicemlememizde (int8; makale FP8) en büyük göreli hata \(\%0{,}55\).</li>
+    <li><strong>A4 (bütçe).</strong> 7B şekli için etkinleştirmeler hariç: tam ince ayar \(100{,}41\) GiB; bf16 LoRA \(13{,}15\); QLoRA tek düzey \(4{,}48\); QLoRA + çift nicemleme \(4{,}20\) GiB (doğrusal \(3{,}11\), bf16 gömme ve çıkış \(0{,}49\), adaptör durumu \(0{,}60\)). Çift nicemlemenin kazancı \(0{,}28\) GiB: \(6{,}476\cdot10^9\cdot0{,}373/8/2^{30}\).</li>
+    <li><strong>A5.</strong> bitsandbytes katmanı <code>Linear4bit</code>, ağırlık <code>Params4bit</code> (<code>uint8</code>, iki 4-bit bir bayt), <code>quant_state</code>: nf4, blok 64, iç içe (çift nicemleme). \(X\tilde W^\top\) ile katman çıktısı en çok \(1{,}6\cdot10^{-2}\) farklı (\(|y|\le 6{,}78\); bf16 yuvarlama). \(\partial L/\partial x\) bitsandbytes ile elle \(g\tilde W\) arasında fark \(0\); ağırlık için <code>grad = None</code>. Kendi QLoRA katmanında \(\partial L/\partial B\) ve \(\partial L/\partial A\) Bölüm 6'nın formülüyle göreli \(0\) ve \(5\cdot10^{-7}\) içinde; \(\partial L/\partial x = g\tilde W + s\,gBA\) göreli \(4\cdot10^{-3}\) (bf16 gradyan yuvarlaması). PEFT'in <code>lora.bnb.Linear4bit</code> katmanı ve bizimki \(3{,}1\cdot10^{-2}\) içinde aynı (\(|y|\le6{,}97\); iki toplamın bf16 yuvarlama sırası farklı). PEFT ile eğitilebilir parametre \(8\,798\,208\): Ders 0019'daki bf16 LoRA ile aynı; donuk saklanan eleman \(315\,119\,488\) ve model belleği \(0{,}453\) GiB (adaptör dahil).</li>
+    <li><strong>B1.</strong> Aynı Qwen ağırlıkları, TinyShakespeare doğrulama kaybı (token başına, 32 pencere): bf16 \(3{,}8719\) (perplexity \(48{,}03\)); NF4 \(4{,}0100\) (\(55{,}15\)); FP4-E2M1 \(4{,}0427\) (\(56{,}98\)); int4 \(4{,}1577\) (\(63{,}93\)). Sıra makalenin Tablo 2'sindekiyle aynı: NF4 \(<\) FP4 \(<\) int4. Gerçek bitsandbytes NF4 (tek düzey sabit) \(4{,}0100\): sahte nicemlememizle tamamen aynı; NF4 + DQ \(4{,}0116\) (\(+0{,}0016\)). bitsandbytes'ın FP4 tablosunun bizim E2M1 tablomuzla aynı olduğu doğrulanmadı; bu yüzden \(4{,}2327\) (bitsandbytes) ve \(4{,}0427\) (bizim E2M1) tek bir "FP4 sonucu" sayılmamalıdır. NF4 yüklü model belleği \(0{,}420\) GiB (gömme ve çıkış bf16 kalır).</li>
+    <li><strong>B2 (bellek).</strong> Aynı LoRA (\(r=16\), \(\alpha=32\), yedi matris; \(8\,798\,208\) parametre), aynı veri ve aynı tohumla üç koşu. Model yüklenince ayrılan bellek: bf16 taban \(0{,}93\) GiB, NF4 + DQ taban \(0{,}43\) GiB (\(2{,}2\) kat küçük, \(4\) kat değil: \(151\,936\times896\) gömme ve bağlı çıkış matrisi bf16 kalır, bu tek başına \(0{,}25\) GiB'dır). Eğitim adımının tepe belleği: \(4{,}66\) GiB ve \(4{,}17\) GiB. Fark \(0{,}49\) GiB, yani yalnız ağırlık tasarrufu kadar. Tepenin geri kalanı (yaklaşık \(3{,}7\) GiB) etkinleştirmeler ve \(151\,936\) sözcüklü çıkış logit'leridir; bu küçük modelde ağırlık belleğin küçük payıdır. Ağırlığın payı 7B'de büyür (Şekil 4: \(13{,}15\) GiB'a karşı \(4{,}20\)).</li>
+    <li><strong>B2 (süre).</strong> Adım süresi: bf16 \(265{,}5\) ms; QLoRA \(306{,}0\) ms (\(+\%15\)): her ileri ve geri geçişte her matris için açma. Sayfalı AdamW ile \(375{,}7\) ms (QLoRA'ya göre \(+\%23\)). Süreleri GPU'yu paylaşan başka işler etkileyebilir; tek koşu.</li>
+    <li><strong>B2 (kayıp).</strong> Doğrulama kaybı (32 pencere): bf16 taban \(3{,}8719\); NF4 + DQ taban \(4{,}0116\) (nicemleme bedeli \(+0{,}1397\)). 120 adım sonra bf16 LoRA \(3{,}4984\); QLoRA \(3{,}5564\); QLoRA + sayfalı AdamW \(3{,}5557\). QLoRA nicemleme bedelinin yarıdan fazlasını geri kazanır (\(0{,}1397\to0{,}0580\), \(\%58\)) ama bf16 LoRA'ya <em>eşit olmaz</em> (\(0{,}058\) geride). Makale 7B-65B ölçeğinde eşitlik bildirir; burada model 0,5B, adım 120, tohum tek ve doğrulama 8192 token'dır. Farkın gürültü mü, yoksa küçük modelde nicemlemenin daha pahalı olması mı olduğu ölçülmedi.</li>
+    <li><strong>B2 (sayfalı eniyileyici).</strong> <code>PagedAdamW32bit</code> Windows'ta çalıştı. Kayıp normal AdamW ile aynı çizgide (\(3{,}5557\) ve \(3{,}5564\)). Tepe bellek aynı (\(4{,}17\) GiB): adaptörün eniyileyici durumu yalnız \(8{,}8\cdot10^6\cdot8\) bayt \(\approx 0{,}07\) GiB'dır; bu ölçekte sayfalamanın göreceği bir sıçrama yok. Bu koşuda sayfalama <em>gözlenmedi</em> ve sıçrama <em>üretilmedi</em>; makale de bunu ölçmediğini yazar. Sayfalı eniyileyicinin değeri 33B ve 65B'de, uzun dizilerde kartın belleğini aşan anlarda görünür.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: <code>bnb_4bit_quant_type</code>'ı yazmamak (varsayılan FP4)</span>Belirti: "NF4 ile yükledim" dersin, ama kayıp beklenenden yüksek. Neden: <code>BitsAndBytesConfig(load_in_4bit=True)</code> kurulu sürümde <code>fp4</code>, çift nicemleme kapalı ve hesap türü <code>float32</code> verir. Ölçüm: aynı Qwen modeli, bitsandbytes ile doğrulama kaybı: NF4 + DQ \(4{,}0116\), FP4 + DQ \(4{,}2327\) (bf16 taban \(3{,}8719\)); FP4'ün bedeli NF4'ünkinin \((4{,}2327-3{,}8719)/(4{,}0116-3{,}8719) = 2{,}6\) katı. Düzeltme: <code>bnb_4bit_quant_type="nf4"</code>, <code>bnb_4bit_use_double_quant=True</code>, <code>bnb_4bit_compute_dtype=torch.bfloat16</code> açıkça yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Hesap türünü bırakmak (fp32 hesap)</span>Belirti: eğitim ya da çıkarım beklenenden yavaş ve etkinleştirmeler büyük. Neden: <code>bnb_4bit_compute_dtype</code> varsayılanı <code>float32</code>; açılan ağırlık ve çarpım fp32 olur. Ölçüm: bu derste fp32 hesap türü <em>çalıştırılmadı</em>; bf16 hesabın adım süresi \(306{,}0\) ms (bf16 LoRA \(265{,}5\) ms). Düzeltme: <code>torch.bfloat16</code> ver; hesap türünü değiştirdiysen kayıp eğrisini yeniden karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Tüm tensörü tek blok nicemlemek</span>Belirti: nicemleme hatası beklenenden çok büyük; bir tek aykırı değer bütün tensörü bozar. Neden: absmax aykırı değerle büyür; adım genişliği büyür; sıradan değerler sıfır kutusuna düşer (Bölüm 1). Ölçüm: \(N(0,1)\) verisinde tek bir \(40\sigma\) değer; diğer sayıların RMSE'si NF4'te tek blokken \(0{,}8663\), blok 64'te \(0{,}0920\); int4'te \(0{,}9925\) ve \(0{,}1076\). Düzeltme: blok başına absmax (64); aykırı değer yalnız kendi bloğunu bozar. Maliyet: \(32/64 = 0{,}5\) bit/parametre, çift nicemlemeyle \(0{,}127\).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: "4 bit, bellek 4 kat az" beklemek</span>Belirti: bellek beklenenin çok üstünde. Neden: ölçek sabitleri (\(0{,}127\)-\(0{,}5\) bit), nicemlenmeyen gömme ve çıkış matrisleri, adaptör durumu ve etkinleştirmeler. Ölçüm: Qwen2.5-0.5B bf16 ağırlık \(0{,}93\) GiB, NF4 + DQ \(0{,}43\) GiB (\(2{,}2\) kat; gömme bf16 kalır); eğitim tepesi \(4{,}66\) GiB ve \(4{,}17\) GiB (yalnız \(0{,}49\) GiB fark; etkinleştirmeler ve logit'ler baskın). 7B bütçesi: doğrusal \(3{,}11\) GiB, bf16 gömme ve çıkış \(0{,}49\), adaptör durumu \(0{,}60\): toplam \(4{,}20\) (bf16 LoRA'da \(13{,}15\)). Düzeltme: bütçeyi Bölüm 7'nin formülüyle yap; etkinleştirme belleği için gradyan kontrol noktası ve küçük batch kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: QLoRA'nın bf16 LoRA ile eşit çıkacağını varsaymak</span>Belirti: 4-bit tabanla eğitilen adaptörün kaybı bf16 tabanlı LoRA'dan yüksek. Neden: nicemleme hatası \(E = \tilde W - W\) modelin bir parçası olur; adaptör bunu yalnız kısmen telafi eder. Ölçüm: doğrulama kaybı; bf16 LoRA \(3{,}4984\), QLoRA \(3{,}5564\) (\(0{,}058\) fark; adım 120, tek tohum, 0,5B model). Nicemleme bedeli \(0{,}1397\)'den \(0{,}0580\)'e indi. Makale 7B-65B'de eşitlik bildirir; küçük modelde ve kısa eğitimde eşitlik beklenmemeli. Düzeltme: kendi modelinde ve veride bf16 LoRA ile karşılaştır; fark önemliyse daha büyük taban, daha çok adım ya da blok 32 dene (Alıştırma 3'ün maliyet hesabı).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Sayfalı eniyileyiciyi bellek kazancı sanmak</span>Belirti: sayfalı AdamW'ye geçtin, tepe bellek değişmedi ve eğitim yavaşladı. Neden: sayfalı eniyileyici yalnız GPU belleği taştığında durumları CPU RAM'ine alır; taşma yoksa kazanç yoktur. Ölçüm: tepe bellek \(4{,}17\) GiB (iki koşuda aynı), adım süresi \(306{,}0 \to 375{,}7\) ms (\(+\%23\); nedeni ölçülmedi). Adaptör durumu yalnız \(0{,}07\) GiB. Düzeltme: sayfalı eniyileyiciyi kartın sınırında, uzun dizilerde ve büyük modelde (33B-65B) kullan; sığıyorsa normal AdamW.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Sahte nicemlemeyle bellek ölçmek</span>Belirti: sahte nicemlemede (ağırlığı nicemleyip bf16'ya geri yazmak) bellek değişmez. Neden: ağırlık yine 16 bit saklanır; yalnız değerleri 16 farklı sayıya yuvarlanmıştır. Ölçüm: B1'de sahte NF4 kaybı \(4{,}0100\), gerçek bitsandbytes NF4 \(4{,}0100\) (aynı); ama bellek yalnız gerçek 4-bit saklamada düşer (\(0{,}420\) GiB). Düzeltme: kayıp için sahte nicemleme yeter; bellek ve süre için gerçek <code>Linear4bit</code> kullan.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. W için blok boyu 128, \(c_2\) fp32; çift nicemlemede \(c_2\) 8 bit ve ikinci blok 256, \(c_1\) fp32. Parametre başına toplam bit nedir?</p>
+    <button>4,5 bit</button>
+    <button>4,127 bit</button>
+    <button>yaklaşık 4,0635 bit</button>
+    <button>4,25 bit</button>
+    <p class="aciklama">Doğru: \(4 + 8/128 + 32/(128\cdot256) = 4 + 0{,}0625 + 0{,}00098 = 4{,}0635\). 4,127 blok 64 içindir (\(8/64 + 32/(64\cdot256)\)). 4,5 blok 64 ve çift nicemleme olmadan (\(32/64 = 0{,}5\)). 4,25 blok 128, çift nicemleme olmadan: \(32/128 = 0{,}25\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. NF4 tablosunda neden 7 negatif düzey, bir sıfır ve 8 pozitif düzey vardır?</p>
+    <button>Çift sayıda simetrik düzeyde sıfır olmaz; asimetri sıfırı tam gösterir ve 16 kodun hepsini kullanır.</button>
+    <button>Pozitif ağırlıklar negatiflerden daha çok olduğu için pozitife bir düzey fazla verilir.</button>
+    <button>bf16'ya açarken sıfır özel bir değerdir; donanım 15 düzey ister.</button>
+    <button>Tablo bitsandbytes'ta rastgele sıralanır; sayıların bir anlamı yoktur.</button>
+    <p class="aciklama">Doğru: makale, sıfırın tam gösterimini (dolgu ve sıfır değerli öğeler hatasız nicemlensin diye) ve \(2^k\) kodun hepsinin kullanılmasını ister. Negatif yarıdan \(2^{k-1}\), pozitif yarıdan \(2^{k-1}+1\) nicelik alınıp ikisindeki sıfırdan biri silinir: \(7 + 1 + 8 = 16\). İkinci seçenek yanlış: ağırlıklar sıfır merkezlidir, negatif ve pozitif eşit sıklıktadır. Üçüncüsü uydurma. Dördüncüsü yanlış: tablo sıralıdır ve Ek E'dekiyle aynıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">3. Bir QLoRA katmanında \(s=2\), \(X = (1,\ 2)\) (tek satır), \(L_1 = (1,\ -1)^\top\) (\(h\times r\), \(r=1\)), \(G = \partial L/\partial Y = (3,\ -1)\). \(\partial L/\partial L_2\) nedir?</p>
+    <button>\((6,\ -2)\)</button>
+    <button>\((-6,\ 2)\)</button>
+    <button>\((-3,\ 1)\)</button>
+    <button>\((0,\ 0)\)</button>
+    <p class="aciklama">Doğru: \(XL_1 = 1\cdot1 + 2\cdot(-1) = -1\). \(\partial L/\partial L_2 = s\,(XL_1)^\top G = 2\cdot(-1)\cdot(3,\,-1) = (-6,\ 2)\). Birinci seçenek işareti unutur. Üçüncü seçenek \(s\) çarpanını unutur. Sıfır olması için \(XL_1 = 0\) ya da \(G = 0\) gerekirdi; \(L_2\) için gradyan, \(L_2\) sıfır olsa bile sıfırlanmaz (sıfır olan, \(B=0\) iken \(A\)'nın gradyanıdır).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Doğrusal katmanlarında 12 milyar parametre olan bir modeli NF4 + çift nicemleme ile saklıyorsun (blok 64). Yalnız bu ağırlıkların belleği kaç GiB'dır? (\(1\ \text{GiB} = 2^{30}\) bayt)</p>
+    <button>5,59 GiB</button>
+    <button>6,29 GiB</button>
+    <button>22,35 GiB</button>
+    <button>5,77 GiB</button>
+    <p class="aciklama">Doğru: \(12\cdot10^9 \cdot (4 + 65/512)/8 = 6{,}19\cdot10^9\) bayt \(= 5{,}77\) GiB. 5,59 yalnız 4 bit sayar (ölçekleri unutur). 6,29 ölçeği fp32 ve blok 64 alır (\(4{,}5\) bit). 22,35 bf16'dır (\(2\) bayt/parametre, \(24\cdot10^9\) bayt).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Bir 4-bit kodun 16 kutusundan yalnız dördü kullanılıyor ve her biri olasılık \(0{,}25\) alıyor; öbür 12 kutu boş. Kodun entropisi kaç bittir ve \(4 - H\) neyi ölçer?</p>
+    <button>4 bit; hiçbir şeyi</button>
+    <button>1 bit; kutu sayısını</button>
+    <button>2 bit; \(P\)'nin düzgün dağılımdan KL sapmasını (bit olarak)</button>
+    <button>0,25 bit; ortalama hatayı</button>
+    <p class="aciklama">Doğru: \(H = -4\cdot0{,}25\log_2 0{,}25 = 2\) bit. \(4 - H = 2 = \mathrm{KL}(P\Vert U)/\ln 2\) (Bölüm 2, adım 3): kodun, eşit olasılıklı kullanıma ne kadar uzak olduğunu bit olarak ölçer. NF4'ün hedefi bu farkı sıfıra yaklaştırmaktır (kod A1: normalde 3,996 bit; kod A2: absmax'li bloklarda 3,885 bit).</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle NF4.</strong> Blok \(w = (0{,}30,\ -0{,}10,\ 0{,}05,\ -0{,}60)\). Absmax, normalleştirilmiş değerler, NF4 düzeyleri ve geri açılmış değerlerle karesel hata toplamını bul. NF4 tablosu: \(\ldots, -0{,}1848, -0{,}0910, 0, 0{,}0796, 0{,}1609, \ldots, 0{,}3379, 0{,}4407, 0{,}5626, \ldots\)
+      <details><summary>Cevap</summary>
+      <p>\(c = 0{,}6\). \(w/c = (0{,}5,\ -0{,}1667,\ 0{,}0833,\ -1)\). \(0{,}5\): düzeyler \(0{,}4407\) ve \(0{,}5626\), ortaları \(0{,}5017\); \(0{,}5 < 0{,}5017\) olduğundan \(0{,}4407\) (indeks 12). \(-0{,}1667\): düzeyler \(-0{,}1848\) ve \(-0{,}0910\), ortaları \(-0{,}1379\); \(-0{,}1667 < -0{,}1379\) olduğundan \(-0{,}1848\) (indeks 5). \(0{,}0833\): düzeyler \(0{,}0796\) ve \(0{,}1609\), ortaları \(0{,}1203\); \(0{,}0833 < 0{,}1203\) olduğundan \(0{,}0796\) (indeks 8). \(-1\): düzey \(-1\) (indeks 0). Geri açma \(q\cdot0{,}6\): \((0{,}2644,\ -0{,}1109,\ 0{,}0477,\ -0{,}6)\). Hata: \((-0{,}0356,\ -0{,}0109,\ -0{,}0023,\ 0)\). Karesel toplam: \(0{,}001265 + 0{,}000118 + 0{,}000005 = 0{,}00139\).</p></details></li>
+    <li><strong>33B bellek bütçesi.</strong> LLaMA 33B şekli: \(d=6656\), ara boyut 17920, 60 katman, sözcük 32000; her katmanda dikkat \(q,k,v,o\) hepsi \(d\times d\), FFN'de üç matris \(17920\times6656\). Yedi matrise \(r=16\) LoRA. Etkinleştirmeler hariç bellek: (a) NF4 + çift nicemleme QLoRA, (b) bf16 LoRA. Makale 33B'nin 24 GB'a "tam sığmadığını" yazar; hesabın bununla çelişiyor mu?
+      <details><summary>Cevap</summary>
+      <p>Doğrusal: \(60\,(4\cdot6656^2 + 3\cdot6656\cdot17920) = 32{,}10\cdot10^9\). Gömme + çıkış: \(2\cdot32000\cdot6656 = 0{,}426\cdot10^9\). Adaptör: \(60\,(4\cdot16\cdot2\cdot6656 + 3\cdot16\,(17920+6656)) = 121\,896\,960\). (a) \(32{,}10\cdot10^9\cdot4{,}127/8/2^{30} = 15{,}42\) GiB; gömme + çıkış bf16 \(0{,}79\) GiB; adaptör durumu \(16\cdot121{,}9\cdot10^6/2^{30} = 1{,}82\) GiB; toplam \(18{,}03\) GiB. (b) bf16: \(2\,P/2^{30}\) ve \(P \approx 32{,}53\cdot10^9\): \(60{,}6\) GiB; adaptör durumu \(1{,}82\); toplam \(\approx 62{,}4\) GiB. Oran yaklaşık \(3{,}5\). Çelişki yok: makalenin 24 GB sınırı etkinleştirmeleri, girdi gradyanlarını ve bellek sıçramasını da içerir (Şekil 6: 33B için 24,7 GB toplam); hesabımız yalnız ağırlık + adaptör durumudur. Fark (\(24{,}7 - 18{,}0 \approx 6{,}7\) GB) etkinleştirme, girdi gradyanı ve makalenin adaptör ayarından gelebilir; bu derste ayrıştırılmadı.</p></details></li>
+    <li><strong>Blok boyunu küçültmek değer mi?</strong> Çift nicemlemeli NF4'te blok boyunu 64'ten 32'ye indirirsen parametre başına bit maliyeti ne kadar artar? Kod A2'ye göre \(N(0,1)\) verisinde RMSE ne kadar azalır? Oranları karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>Blok 32: \(8/32 + 32/(32\cdot256) = 0{,}25 + 0{,}0039 = 0{,}2539\) bit; blok 64'te \(0{,}1270\). Artış \(0{,}1270\) bit/parametre; \(0{,}1270/4{,}127 = \%3{,}1\) daha fazla bellek. A2: NF4 RMSE \(0{,}0919 \to 0{,}0873\): \(\%5{,}0\) azalma (\(0{,}0873/0{,}0919 = 0{,}950\)). Yani \(\%3\) bellek karşılığında hata \(\%5\) düşer. Bu RMSE ağırlık hatasıdır, model kaybı değil; kayıp farkı bu derste ölçülmedi. Makale blok 64'ü seçer ve ikinci düzeyde 256 kullanır.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "NF4 neden normal dağılımın nicelikleridir? QLoRA'yı sıfırdan kurmak". Üç şekil: (1) Şekil 2 gibi NF4, FP4 ve int4 düzeyleri normal yoğunluk altında; (2) blok boyuna karşı nicemleme hatası ve tek aykırı değerin etkisi; (3) 7B için bellek bütçesi çubukları (tam, bf16 LoRA, QLoRA).</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><strong>QLoRA</strong> — Dettmers ve ark., "QLoRA: Efficient Finetuning of Quantized LLMs" (arXiv 2305.14314). §2 (blok başına nicemleme, denklem 1-3; LoRA, bellek gereksinimi), §3 (NF4, denklem 4; çift nicemleme; sayfalı eniyileyici; QLoRA, denklem 5 ve 6), §4 (Tablo 2, 3, 4; Şekil 2 ve 3), Ek E (NF4 değerleri), Ek F (ağırlıkların normalliği), Ek G (bellek dökümü, Şekil 6).</li>
+    <li><strong>LoRA</strong> — Hu ve ark. (arXiv 2106.09685); türetme Ders 0019'dadır, bu derste yalnız gradyan formülleri yeniden kullanılır.</li>
+  </ul>
+  <p>Kaynak notunda indirilmeyen, adla anılanlar: Lloyd-Max nicemleyici (koşullu ortalama düzeyler) bu derste yalnız fikir olarak ve kendi ölçümümüzle geçer; Shapiro-Wilk testi scipy'dan çalıştırılmıştır, test makalesi okunmadı. <code>BitsAndBytesConfig</code> alanları ve PEFT davranışı kurulu paketlerden okunmuş ve çalıştırılmıştır (bitsandbytes 0.50.2, peft 0.22.0, transformers 5.23.0). \(\delta = 0{,}9677083\) ofsetinin iki terimli yazılışı bizim gözlemimizdir; makalede yoktur.</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 20, şu adımı anlamadım". Bölüm 3'ü (NF4 düzeylerinin kurulumunu) kâğıtta bir kez kendin yaz ve Adım 1'deki üç düzeyle karşılaştır.</p>
+</section>
+
+</main>
+</body>
+</html>

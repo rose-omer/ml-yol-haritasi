@@ -1,0 +1,1501 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 19 — LoRA: düşük ranklı adaptörün türetmesi</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0018-sft-talimat-ince-ayari.html">← Denetimli ince ayar (SFT)</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0020-qlora-nf4.html">QLoRA: NF4 ve 4-bit adaptör eğitimi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 19 / 33</p>
+  <h1>LoRA: düşük ranklı adaptörün türetmesi</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> tam ince ayarın bellek ve depolama maliyetini bayt bayt hesaplarsın; \(W = W_0 + \tfrac{\alpha}{r}BA\) parametrizasyonunu, \(B = 0\) ilklendirmesini ve \(\partial L/\partial A\), \(\partial L/\partial B\) gradyanlarını kâğıtta türetirsin; \(W_0\) için neden gradyan saklanmadığını gösterirsin; \(\alpha/r\) ve \(\alpha/\sqrt r\) ölçeğini ilk adım kuramıyla ve ölçümle karşılaştırırsın; adaptörü ağırlığa birleştirip değiş tokuş edersin; öğrenilen \(\Delta W\)'nin tekil değerlerini Eckart-Young ile okur, DoRA'nın fikrini söylersin; Ders 0018'in SFT'sini LoRA ile tekrarlar ve PEFT ile sayısal olarak karşılaştırırsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 6, Ders 0025): LoRA katmanında \(B\) neden sıfırla, \(A\) neden rastgele ilklenir? İkisi birden sıfır olsaydı ne olurdu?</summary>
+  <p>\(\Delta W = BA = 0\) olduğu için model başlangıçta değişmez; ince ayar önceden eğitilmiş davranıştan başlar. \(A\) rastgele olduğu için \(B\) ilk adımda gradyan alır. İkisi de sıfırsa \(\partial L/\partial B \propto A = 0\) ve \(\partial L/\partial A \propto B = 0\): her iki gradyan sıfırdır, öğrenme başlamaz. Bölüm 3 bunu türetir.</p></details>
+  <details><summary>Soru 2 (Aşama 1, Ders 0002): \(M \in \mathbb{R}^{d\times k}\) matrisinin en iyi rank-\(r\) yaklaşımı nedir? Hata kaç olur?</summary>
+  <p>Kesilmiş SVD: \(M_r = \sum_{i\le r}\sigma_i u_i v_i^\top\) (Eckart-Young-Mirsky). Frobenius hata \(\|M - M_r\|_F^2 = \sum_{i>r}\sigma_i^2\); spektral hata \(\|M - M_r\|_2 = \sigma_{r+1}\) (MML Teorem 4.25 yalnız spektral norm; Frobenius biçimi Mirsky). Bölüm 8 bunu öğrenilmiş bir \(\Delta W\) üzerinde ölçer.</p></details>
+  <details><summary>Soru 3 (Ders 0018): fp32 AdamW ile tam ince ayarda parametre başına kaç bayt gerekir? Neden?</summary>
+  <p>16 bayt: ağırlık 4 + gradyan 4 + \(m\) 4 + \(v\) 4. Etkinleştirmeler hariç. Qwen2.5-0.5B için \(4{,}94\cdot10^8\cdot 16 = 7{,}36\) GiB. Bu ders bu sayıyı LoRA'da ne kadar küçülttüğümüzü ölçer.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0018'de 0,5 milyar parametreli bir modelin tam ince ayarı 7,36 GiB istedi; 6 GiB'lık bütçeye sığmadı. 7 milyar parametreli modelde aynı hesap 104 GiB eder. Üç maliyet var:</p>
+  <ul>
+    <li><strong>Eğitim belleği.</strong> Her parametre için gradyan ve iki AdamW momenti saklanır (16 bayt/parametre).</li>
+    <li><strong>Depolama.</strong> Her görev için modelin tam kopyası. 100 görev, 100 kopya. LoRA makalesinin örneği: GPT-3 175B için 100 uyarlanmış modeli saklamak \(100 \times 350\) GB \(\approx 35\) TB, oysa 350 GB + 100 \(\times\) 35 MB \(\approx\) 354 GB (LoRA §4.2, dipnot 4).</li>
+    <li><strong>Dağıtım.</strong> Görev değiştirmek için 350 GB'lık ağırlıkları yeniden yüklemek.</li>
+  </ul>
+  <p>LoRA (Low-Rank Adaptation, Hu ve ark.) tek bir varsayıma dayanır: ince ayarın ağırlıkta yaptığı değişim \(\Delta W\) <em>düşük ranklıdır</em>. Bu varsayım doğruysa \(\Delta W\)'yi \(d\times k\) sayıyla değil \(r(d+k)\) sayıyla saklarız. Bu derste varsayımı hem türetir hem sayıyla sınarız: öğrenilmiş bir \(\Delta W\)'nin tekil değerlerine bakarız (Bölüm 8) ve Ders 0018'in SFT'sini LoRA ile tekrarlarız (Bölüm B1).</p>
+  <p>Üç mühendislik sorusu:</p>
+  <ul>
+    <li><strong>Ne kadar tasarruf?</strong> Parametre, gradyan, eniyileyici durumu ve dosya boyutu.</li>
+    <li><strong>Neye dikkat?</strong> İlklendirme, \(\alpha/r\) ölçeği, öğrenme oranı, rank, hangi katmanlar.</li>
+    <li><strong>Çıkarımda ne olur?</strong> Birleştirme, gecikme, adaptör değiş tokuşu, yuvarlama.</li>
+  </ul>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Tam ince ayar \(W_0\)'ın her girdisini oynatır. LoRA \(W_0\)'ı dondurur; yanına iki ince matris koyar: \(B\) (\(d\times r\)) ve \(A\) (\(r\times k\)). Çarpımları \(BA\) tam boyutlu (\(d\times k\)) ama rankı en çok \(r\)'dir. Şekil 1 üç matrisi aynı ölçekte çizer.</p>
+<figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="W0 artı BA: tam ağırlık, dar B ve basık A matrisleri">
+<text class="kucuk soluk" x="14" y="22">W = W0 + s · B · A,   s = α / r,   rank(BA) ≤ r</text>
+<rect class="zemin1" x="14" y="40" width="190" height="190" rx="3"/>
+<text x="109" y="130" text-anchor="middle">W0</text><text class="kucuk soluk" x="109" y="150" text-anchor="middle">d × k, donuk</text>
+<text x="224" y="140" text-anchor="middle" font-size="22">+</text>
+<text x="256" y="140" text-anchor="middle" class="soluk">s ·</text>
+<rect class="zemin3" x="274" y="40" width="34" height="190" rx="3"/>
+<text class="kucuk" x="291" y="248" text-anchor="middle">B</text>
+<text class="kucuk soluk" x="291" y="34" text-anchor="middle">d × r</text>
+<text class="kucuk soluk" x="324" y="140" text-anchor="middle">·</text>
+<rect class="zemin3" x="338" y="40" width="190" height="34" rx="3"/>
+<text class="kucuk" x="433" y="92" text-anchor="middle">A  (r × k)</text>
+<text class="kucuk soluk" x="540" y="62">r = 8, d = k = 384:</text>
+<text class="kucuk soluk" x="540" y="82">B A: 3072 + 3072 = 6144 sayı</text>
+<text class="kucuk soluk" x="540" y="102">W0: 147 456 sayı (24 kat fazla)</text>
+<rect class="zemin2" x="338" y="130" width="100" height="100" rx="3"/>
+<text class="kucuk" x="388" y="178" text-anchor="middle">B A</text>
+<text class="kucuk soluk" x="388" y="194" text-anchor="middle">d × k ama rank ≤ r</text>
+<text class="kucuk soluk" x="456" y="150">her sütun, B'nin sütunlarının</text>
+<text class="kucuk soluk" x="456" y="168">doğrusal bileşimidir:</text>
+<text class="kucuk soluk" x="456" y="186">sütun uzayı ≤ r boyutlu</text>
+</svg>
+<figcaption>Şekil 1. LoRA parametrizasyonu. Mavi: donuk \(W_0\). Yeşil: eğitilen \(B\) ve \(A\). Turuncu: ikisinin çarpımı; tam boyutlu ama düşük ranklı. \(d=k=384\), \(r=8\) için eğitilen sayı \(r(d+k)=6144\), tam matris \(d k = 147\,456\) (yaklaşık 24 kat).</figcaption>
+</figure>
+  <p>İkinci sezgi <strong>ileri ve geri akıştır</strong>. Girdi \(x\) iki yoldan geçer: donuk \(W_0\) yolundan ve dar adaptör yolundan (\(A\) ile \(r\) boyuta iner, \(B\) ile \(d\) boyuta çıkar). İki yolun çıktısı toplanır. Geri geçişte gradyan toplamdan iki yola da gider; ama \(W_0\) yolu parametre gradyanı üretmez, yalnız \(x\)'e giden gradyanı taşır. Şekil 2 bunu çizer.</p>
+<figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="LoRA katmanında ileri ve geri akış">
+<text class="kucuk soluk" x="14" y="24">ileri: y = W0 x + s B (A x)</text>
+<rect class="kutu" x="14" y="100" width="46" height="34" rx="4"/><text x="37" y="122" text-anchor="middle">x</text>
+<path class="cizgi" d="M60,117 L90,117"/>
+<rect class="zemin1" x="120" y="50" width="150" height="40" rx="4"/><text x="195" y="75" text-anchor="middle">W0 (donuk)</text>
+<rect class="zemin3" x="120" y="150" width="60" height="40" rx="4"/><text x="150" y="175" text-anchor="middle">A</text>
+<rect class="zemin3" x="210" y="150" width="60" height="40" rx="4"/><text x="240" y="175" text-anchor="middle">B</text>
+<path class="cizgi" d="M90,117 L90,70 L120,70 M90,117 L90,170 L120,170 M180,170 L210,170"/>
+<text class="kucuk soluk" x="195" y="205" text-anchor="middle">h = A x  (r boyut)</text>
+<path class="cizgi" d="M270,70 L345,70 L345,101 M270,170 L300,170 L300,200 L330,200"/>
+<text class="kucuk" x="305" y="215" text-anchor="start">× s</text>
+<circle class="kutu" cx="345" cy="117" r="16"/><text x="345" y="123" text-anchor="middle">+</text>
+<path class="cizgi" d="M330,200 L345,200 L345,133"/>
+<path class="cizgi" d="M361,117 L420,117"/>
+<rect class="kutu" x="420" y="100" width="46" height="34" rx="4"/><text x="443" y="122" text-anchor="middle">y</text>
+<text class="kucuk soluk" x="500" y="60">geri: g = dL/dy</text>
+<path class="s2" d="M500,75 L700,75" stroke-dasharray="5 4"/>
+<text class="kucuk" x="500" y="100">dL/dB = s g hᵀ        → B güncellenir</text>
+<text class="kucuk" x="500" y="122">dL/dA = s Bᵀ g xᵀ     → A güncellenir</text>
+<text class="kucuk" x="500" y="144">dL/dx = W0ᵀ g + s Aᵀ Bᵀ g</text>
+<text class="kucuk soluk" x="500" y="162">   (W0 yolu yalnız x'e gradyan taşır)</text>
+<text class="kucuk" x="500" y="190">dL/dW0: hesaplanmaz, saklanmaz</text>
+<text class="kucuk soluk" x="500" y="208">(d × k büyüklüğünde bir tampon olurdu)</text>
+</svg>
+<figcaption>Şekil 2. LoRA katmanının ileri ve geri akışı. Mavi: donuk. Yeşil: eğitilen. \(W_0\) için \(d\times k\) gradyan tamponu oluşmaz; gradyan yalnız \(r\) boyutlu \(h\) üzerinden \(A\) ve \(B\)'ye gider.</figcaption>
+</figure>
+  <p>Üçüncü sezgi <strong>bellek</strong>. Şekil 3: Qwen2.5-0.5B için hesap (\(r=16\), yedi matris türü). Donuk ağırlık yalnız bir kez (4 ya da 2 bayt) tutulur; 16 baytlık yük yalnız adaptöre biner.</p>
+<figure>
+<svg viewBox="0 0 720 190" role="img" aria-label="Qwen2.5-0.5B için bellek: tam ince ayar ve LoRA">
+<text class="kucuk soluk" x="10" y="20">tam ince ayar, fp32 (7,36 GiB)</text>
+<rect class="zemin1" x="10" y="26" width="92" height="30"/><text class="kucuk" x="56" y="46" text-anchor="middle">ağırlık 1,84</text>
+<rect class="zemin2" x="102" y="26" width="92" height="30"/><text class="kucuk" x="148" y="46" text-anchor="middle">gradyan 1,84</text>
+<rect class="zemin3" x="194" y="26" width="92" height="30"/><text class="kucuk" x="240" y="46" text-anchor="middle">m 1,84</text>
+<rect class="kutu" x="286" y="26" width="92" height="30"/><text class="kucuk" x="332" y="46" text-anchor="middle">v 1,84</text>
+<text class="kucuk soluk" x="10" y="82">LoRA r = 16, fp32 taban (1,97 GiB)</text>
+<rect class="zemin1" x="10" y="88" width="92" height="30"/><text class="kucuk" x="56" y="108" text-anchor="middle">W0 1,84</text>
+<rect class="zemin3" x="102" y="88" width="7" height="30"/>
+<text class="kucuk soluk" x="118" y="108">A, B ve gradyan, m, v: 0,13</text>
+<text class="kucuk soluk" x="10" y="144">LoRA r = 16, bf16 taban (1,05 GiB)</text>
+<rect class="zemin1" x="10" y="150" width="46" height="30"/><text class="kucuk" x="33" y="170" text-anchor="middle">W0 0,92</text>
+<rect class="zemin3" x="56" y="150" width="7" height="30"/>
+<text class="kucuk soluk" x="72" y="170">+ 0,13</text>
+<text class="kucuk soluk" x="400" y="46">uzunluk: 50 piksel = 1 GiB</text>
+<text class="kucuk soluk" x="400" y="108">etkinleştirmeler üç düzende de eklenir</text>
+</svg>
+<figcaption>Şekil 3. Etkinleştirmeler hariç bellek. LoRA'da gradyan, \(m\) ve \(v\) yalnız 8,8 milyon adaptör parametresi içindir (\(16\cdot 8{,}8\cdot10^6\) B \(= 0{,}13\) GiB). Kod A3 aynı sayıları yazar.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> Donuk ağırlık \(W_0 \in \mathbb{R}^{d\times k}\) (çıkış \(d\), girdi \(k\); PyTorch <code>nn.Linear</code> ağırlığının şekli). Girdi \(x \in \mathbb{R}^k\), çıktı \(y \in \mathbb{R}^d\). Adaptör \(B \in \mathbb{R}^{d\times r}\), \(A \in \mathbb{R}^{r\times k}\), \(r \ll \min(d,k)\). Ölçek \(s\) (LoRA'da \(s=\alpha/r\)). Ara değer \(h = Ax \in \mathbb{R}^r\). Kayıp \(L\); çıktıya gelen gradyan \(g = \partial L/\partial y \in \mathbb{R}^d\). Bir batch'te \(X \in \mathbb{R}^{N\times k}\) satırları girdilerdir. Kayıp ve ağırlık gradyanı için \(\hat G = \partial L/\partial W\) (tam ince ayarda hesaplanacak olan gradyan).</p>
+
+  <h3>Bölüm 1: Tam ince ayar ve içsel boyut</h3>
+  <p>Tam ince ayar, önceden eğitilmiş \(\Phi_0\)'dan başlar ve koşullu dil modelleme amacını en çoklar (LoRA §2, denklem 1):</p>
+  \[ \max_{\Phi}\ \sum_{(x,y)\in\mathcal{Z}}\ \sum_{t=1}^{|y|}\ \ln P_\Phi(y_t \mid x, y_{&lt;t}). \tag{1} \]
+  <p>Her görev için \(|\Delta\Phi| = |\Phi_0|\) boyutlu yeni bir artış öğrenilir. LoRA, artışı küçük bir \(\Theta\) kümesiyle kodlar (LoRA §2, denklem 2): \(\max_\Theta \sum\sum \ln p_{\Phi_0+\Delta\Phi(\Theta)}(y_t \mid x, y_{&lt;t})\), \(|\Theta| \ll |\Phi_0|\).</p>
+  <p><strong>Neden işe yarar?</strong> Aghajanyan ve ark. önceden eğitilmiş dil modellerinin düşük bir "içsel boyuta" sahip olduğunu gösterdi: tüm parametre uzayı yerine rastgele küçük bir altuzayda eğitmek de görevi öğrenir. LoRA bu gözlemden esinlenir ve benzerini ağırlık değişimine varsayar: \(\Delta W\)'nin "içsel rankı" düşüktür (LoRA §4.1). Makale bunun her görev için doğru olmayacağını da söyler: görev, ön eğitimdekinden başka bir dilde ise \(r=d_{\text{model}}\)'a yakın bir rank gerekir (LoRA §7.2, dipnot 6). Bu bir <em>varsayımdır</em>; Bölüm 8 onu kendi modelimizde sınar.</p>
+
+  <h3>Bölüm 2: Parametrizasyon ve ilklendirme</h3>
+  <p>\(\Delta W\)'yi iki ince matrisin çarpımı olarak yazarız. Makalenin denklemi (3):</p>
+  \[ h_{\text{çıkış}} = W_0 x + \Delta W x = W_0 x + B A x, \qquad W = W_0 + \tfrac{\alpha}{r} B A. \tag{2} \]
+  <p>Burada çıktıya \(\tfrac{\alpha}{r}\) ölçeği çarpılır (makale: \(\Delta Wx\) bu ölçekle çarpılır). Bu derste \(s=\alpha/r\) yazılır ve (2) şöyle okunur: \(y = W_0x + sB(Ax)\).</p>
+  <ol class="adim">
+    <li><strong>Parametre sayısı.</strong> \(B\): \(dr\); \(A\): \(rk\). Toplam \(r(d+k)\) (tam: \(dk\)). Kare matriste \(d=k\): oran \(2r/d\).</li>
+    <li><strong>\(B = 0\).</strong> \(\Delta W = BA = 0\). Model ilk adımda \(W_0\)'ın modelidir: <code>logit</code> tabanla bit düzeyinde aynıdır (Kod C: fark \(0\)).</li>
+    <li><strong>\(A\) rastgele.</strong> Makale Gauss kullanır. PyTorch ve PEFT'te varsayılan: <code>kaiming_uniform_(a=√5)</code>. \(A\in\mathbb{R}^{r\times k}\) için <code>fan_in</code> \(=k\); kazanç \(\sqrt{2/(1+a^2)} = \sqrt{1/3}\); standart sapma \(\sqrt{1/3}/\sqrt k\); sınır \(\sqrt3\cdot\text{std} = 1/\sqrt k\). Girdi \(U(-1/\sqrt k,\,1/\sqrt k)\) için varyans \(= \tfrac{(1/\sqrt k)^2}{3} = \tfrac{1}{3k}\). Her satırın beklenen kare normu \(k\cdot\tfrac1{3k} = \tfrac13\). Kod A6 \(\|A_j\|^2\)'yi \(0{,}317\)-\(0{,}334\) ölçer.</li>
+    <li><strong>Neden ikisi sıfır olmaz?</strong> Bölüm 3'te göreceğiz: \(\partial L/\partial B \propto A\) ve \(\partial L/\partial A \propto B\). İkisi de sıfırsa ikisi de sıfır gradyan alır; başlangıç bir eyer noktasıdır.</li>
+    <li><strong>Neden ikisi rastgele olmaz?</strong> \(BA \ne 0\) olur; model ilk adımda bozulur (başlangıç davranışı kaybolur).</li>
+  </ol>
+
+  <h3>Bölüm 3: \(\partial L/\partial A\) ve \(\partial L/\partial B\) türetmesi</h3>
+  <p>Tek girdi için ileri geçiş: \(h = Ax\) (\(h_j = \sum_l A_{jl}x_l\)); \(y = W_0x + s\,Bh\) (\(y_i = (W_0x)_i + s\sum_j B_{ij}h_j\)). \(g_i = \partial L/\partial y_i\) bilinir.</p>
+  <ol class="adim">
+    <li><strong>\(B\) için.</strong> \(\partial y_i/\partial B_{ij} = s\,h_j\), \(i'\neq i\) için \(\partial y_{i'}/\partial B_{ij}=0\). Zincir kuralı: \(\dfrac{\partial L}{\partial B_{ij}} = g_i\, s\, h_j\). Matris biçimi:
+      \[ \frac{\partial L}{\partial B} = s\, g\, h^\top = s\, g\,(Ax)^\top \in \mathbb{R}^{d\times r}. \tag{3} \]</li>
+    <li><strong>\(h\) için.</strong> \(\partial y_i/\partial h_j = sB_{ij}\). \(\dfrac{\partial L}{\partial h_j} = \sum_i g_i\,sB_{ij} = s\,(B^\top g)_j\).</li>
+    <li><strong>\(A\) için.</strong> \(\partial h_j/\partial A_{jl} = x_l\). \(\dfrac{\partial L}{\partial A_{jl}} = \dfrac{\partial L}{\partial h_j}\,x_l = s\,(B^\top g)_j\,x_l\). Matris biçimi:
+      \[ \frac{\partial L}{\partial A} = s\,B^\top g\,x^\top \in \mathbb{R}^{r\times k}. \tag{4} \]</li>
+    <li><strong>Girdi için</strong> (önceki katmana gidecek gradyan): \(\dfrac{\partial L}{\partial x} = W_0^\top g + s\,A^\top B^\top g\). \(W_0\) donuk olsa da bu terimde yer alır; gradyan \(W_0\)'dan <em>geçer</em>, ama \(W_0\) güncellenmez.</li>
+    <li><strong>Batch.</strong> Satırlar \(x_n\) ve \(g_n\); \(G\in\mathbb{R}^{N\times d}\) (satırlar \(g_n^\top\)), \(H = XA^\top \in\mathbb{R}^{N\times r}\). Toplam gradyan \(\partial L/\partial B = s\,G^\top H\) ve \(\partial L/\partial A = s\,B^\top G^\top X\).</li>
+    <li><strong>Tam gradyanla ilişki.</strong> Tam ince ayarın ağırlık gradyanı \(\hat G = \partial L/\partial W = \sum_n g_nx_n^\top = G^\top X \in\mathbb{R}^{d\times k}\). (3) ve (4) toplamlarında \(g_nx_n^\top\) çıkarılırsa
+      \[ \frac{\partial L}{\partial B} = s\,\hat G\,A^\top,\qquad \frac{\partial L}{\partial A} = s\,B^\top\hat G. \tag{5} \]
+      Yani adaptörün gradyanı, tam gradyanın \(A^\top\) ve \(B^\top\) ile izdüşürülmüşüdür.</li>
+  </ol>
+  <p><strong>\(W_0\) için gradyan saklanmaz.</strong> (3) ve (4)'ün hesabı \(h\)'yi (\(N\times r\)) ve \(B^\top g\)'yi (\(r\)) kullanır; \(\hat G\)'yi (\(d\times k\)) oluşturmaz. İş yükü \(O(N(d+k)r)\), tam \(\hat G\) için \(O(Ndk)\). <code>requires_grad=False</code> olan parametre için PyTorch <code>.grad</code> tamponu da açmaz. Şekil 2 bunu çizdi; kod A2 donuk hiçbir parametrede gradyan olmadığını denetler.</p>
+  <p><strong>İlk adım.</strong> \(B=0\) ise (4) sıfırdır, (3) sıfır değildir (\(g\neq0\), \(h\neq0\) iken). İlk adımda yalnız \(B\) hareket eder; \(A\) ancak \(B\neq0\) olunca gradyan alır. Elle örnek bunu sayıyla gösterir. AdamW kullanırsan sıfır gradyanlı \(A\), ağırlık sönümü yüzünden yine de çok az küçülür; bu yüzden adaptörlerde ağırlık sönümünü sıfır ya da küçük tut.</p>
+
+  <h3>Bölüm 4: Bir SGD adımı ve \(\alpha\) ile \(r\) ölçeği</h3>
+  <p>SGD (öğrenme oranı \(\eta\)) bir adımda \(B' = B - \eta\,\partial L/\partial B\), \(A' = A - \eta\,\partial L/\partial A\). Etkin ağırlık \(\Delta W = sBA\) şu kadar değişir (birinci derece):</p>
+  \[ \delta(\Delta W) = s\,(\delta B\,A + B\,\delta A) = -\eta\,s^2\left(\hat G\,A^\top A + B B^\top \hat G\right). \tag{6} \]
+  <p>(5)'i yerine koyduk. \(B=0\) başlangıcında yalnız ilk terim kalır: \(\delta(\Delta W) = -\eta s^2\,\hat G\,A^\top A\).</p>
+  <ol class="adim">
+    <li><strong>\(A^\top A\)'nın beklentisi.</strong> \(A\)'nın girdileri bağımsız, sıfır ortalamalı, varyans \(1/(3k)\) ise \(\mathbb{E}[(A^\top A)_{ll'}] = \sum_j \mathbb{E}[A_{jl}A_{jl'}] = r\cdot\tfrac{1}{3k}\,\delta_{ll'}\). Yani \(\mathbb{E}[A^\top A] = \tfrac{r}{3k}I_k\).</li>
+    <li><strong>Etkin tam ince ayar.</strong> \(\mathbb{E}[\delta(\Delta W)] = -\eta\,\tfrac{s^2 r}{3k}\,\hat G\). Bu, tam ince ayarın SGD adımıdır; etkin öğrenme oranı \(\eta_{\text{etkin}} = \eta\,s^2 r/(3k)\).</li>
+    <li><strong>İlk adım kayıp düşüşü.</strong> \(L\)'nin birinci derece düşüşü \(\langle \hat G, -\delta(\Delta W)\rangle = \eta s^2\,\|\hat G A^\top\|_F^2\). \(\hat G A^\top\)'in her sütunu \(\hat G a_j\)'dir; \(\mathbb{E}\|\hat G a_j\|^2 = \|\hat G\|_F^2/(3k)\). \(r\) sütun toplanır: \(\mathbb{E}[\text{düşüş}] = \eta\,\tfrac{s^2 r}{3k}\,\|\hat G\|_F^2\).</li>
+    <li><strong>\(s\)'nin \(r\)'ye bağı.</strong> SGD'de ilk adımın etkisi \(s^2 r\) ile orantılıdır. \(s=\alpha/r\) seçilirse \(s^2r = \alpha^2/r\): rank büyüdükçe adım <em>küçülür</em>. \(s=\alpha/\sqrt r\) seçilirse \(s^2 r = \alpha^2\): \(r\)'den bağımsız. Rank-kararlı LoRA (rsLoRA) önerisi budur: \(s=\alpha/\sqrt r\).</li>
+    <li><strong>Adam için ilk adım.</strong> Adam'ın ilk adımı işaret adımıdır: \(\delta B_{ij} = -\eta\,\mathrm{sign}(\partial L/\partial B_{ij})\). Birinci derece düşüş \(\eta\,\|s\hat G A^\top\|_1 = \eta s \sum_{ij}|(\hat G A^\top)_{ij}|\). \(r\) sütunun her birinin girdi büyüklüğü \(r\)'den bağımsızdır; toplam \(r\) ile doğru büyür. Düşüş \(\propto s\,r\). Bu kez \(s=\alpha/r\) <em>sabit</em> bırakır; \(s=\alpha/\sqrt r\) \(\sqrt r\) ile büyütür. LoRA makalesi de Adam ile \(\alpha\)'yı ilk denenen \(r\)'ye sabitler ve Adam ile \(\alpha\)'yı ayarlamanın, ilklendirme uygun ölçeklenirse, öğrenme oranını ayarlamakla yaklaşık aynı olduğunu söyler (§4.1).</li>
+  </ol>
+  <p>Kod A6 bu dört iddiayı \(d=k=512\), \(r=1\ldots256\) için ölçer (10 \(A\) örneğinin ortalaması). \(r=256\) ile \(r=1\) arasında ilk adım kayıp düşüşü oranı: SGD \(\alpha/r\) için \(0{,}0038\) (kuram \(1/256=0{,}0039\)); SGD \(\alpha/\sqrt r\) için \(0{,}963\) (kuram 1); Adam \(\alpha/r\) için \(0{,}983\) (kuram 1); Adam \(\alpha/\sqrt r\) için \(15{,}72\) (kuram \(\sqrt{256}=16\)).</p>
+  <div class="kutu uyari"><span class="etiket">Kapsam sınırı</span>Bu bir <em>tek adım</em> analizidir. rsLoRA'nın "uzun eğitimde kararlılık" iddiası ve \(\alpha/\sqrt r\) önerisi kaynak notundaki makalelerde yok (rsLoRA makalesi indirilmedi); burada yalnız tek adım kuramı ve bu makinedeki ölçüm verilir. Bölüm B1'deki SFT sonucu da bir görev, bir tohum ve küçük bir modeldir.</div>
+
+  <h3>Bölüm 5: Parametre ve bellek hesabı</h3>
+  <p>Tam ince ayar (Ders 0018, denklem 4): \(M_{\text{tam}} = P\,(b_w+b_g+b_m+b_v) = 16P\) (fp32). LoRA'da \(W_0\) donuktur. Donuk ağırlık \(b_w\) bayt ister; gradyan ve AdamW durumu yalnız \(P_L\) adaptör parametresi içindir:</p>
+  \[ M_{\text{LoRA}} = P\,b_w + P_L\,(4 + 4 + 4 + 4),\qquad P_L = \sum_{\text{matris}\ i} r\,(d_i + k_i). \tag{7} \]
+  <ol class="adim">
+    <li><strong>Parametre.</strong> Bir \(d\times k\) matris için \(r(d+k)\). GPT-3 175B (\(d=12288\), 96 katman, yalnız \(W_q\) ve \(W_v\), \(r=4\)): \(2\cdot96\cdot4\cdot(12288+12288) = 18\,874\,368\). Makale aynı bütçeyi "18M" yazar (Tablo 5). Tek matriste \(12288^2 = 150\,994\,944\) yerine \(4\cdot 24\,576 = 98\,304\).</li>
+    <li><strong>Depolama.</strong> fp16'da \(18{,}87\cdot10^6\cdot2\) B \(= 36{,}0\) MiB. Makale: 350 GB'tan 35 MB'a, yaklaşık 10 000 kat küçülme (§4.2). Aynı sayı: \(350\,\text{GB}/37{,}7\,\text{MB} \approx 9272\).</li>
+    <li><strong>Qwen2.5-0.5B</strong> (\(d=896\), ara boyut 4864, 24 katman, anahtar ve değer boyutu 128). Yedi matris: \(q\): \((896,896)\); \(k,v\): \((128,896)\); \(o\): \((896,896)\); gate ve up: \((4864,896)\); down: \((896,4864)\). Bir katmanda \(r\,(1792+1024+1024+1792+3\cdot5760) = 22\,912\,r\). \(r=16\): \(366\,592\) \(\times\) 24 \(= 8\,798\,208\) (Ders 0018'de PEFT'in verdiği sayı). Toplamın \(\%1{,}78\)'i.</li>
+    <li><strong>Bellek (fp32 taban).</strong> \(4P + 16P_L = 1{,}84 + 0{,}13 = 1{,}97\) GiB, tam ince ayarda \(7{,}36\) GiB. bf16 taban: \(2P+16P_L = 1{,}05\) GiB.</li>
+    <li><strong>Makalenin sayısı.</strong> Eniyileyici durumlarını donuk parametreler için saklamamak VRAM'i "en çok 2/3" azaltır (§4.2); GPT-3 175B'de 1,2 TB'tan 350 GB'a. Eğitim hızında %25 artış (§4.2, dipnot 5).</li>
+    <li><strong>Eksik olan.</strong> Etkinleştirmeler. Gradyan \(\partial L/\partial x\) donuk katmandan da geçtiği için ileri geçişin ara değerleri saklanmak zorundadır. Ölçüm: ders GPT'sinde bir adımın tepe belleği tam ince ayarda \(333{,}5\) MiB, LoRA'da \(282{,}6\) MiB (oran \(0{,}85\)); durum belleği (gradyan, \(m\), \(v\)) \(126\) MiB'tan \(3{,}6\) MiB'a düştü ama etkinleştirmeler kaldı. Küçük modelde bu oran, büyük modelde ağırlık payı arttıkça Şekil 3'e yaklaşır.</li>
+  </ol>
+
+  <h3>Bölüm 6: Hangi katmanlara, hangi rank?</h3>
+  <p>Makale yalnız dikkat matrislerini uyarlar (§4.2) ve aynı bütçede hangi matrislerin seçileceğini sorar. GPT-3'te 18M parametre bütçesiyle (Tablo 5): yalnız \(W_q\) (\(r=8\)) WikiSQL'de \(70{,}4\); yalnız \(W_v\) \(73{,}0\); \(W_q,W_v\) (\(r=4\)) \(73{,}7\); dört matris (\(r=2\)) \(73{,}7\) (\(\pm0{,}5\)). Sonuç: bütçeyi tek matrise büyük rankla yığmak yerine daha çok matrise küçük rankla yaymak daha iyi. Rank taraması (Tablo 6): \(W_q,W_v\) ile \(r=1\) bile \(73{,}4\); \(r=8\) için \(73{,}8\); \(r=64\) için \(73{,}5\). Makale bunu, \(\Delta W\)'nın çok küçük bir içsel ranka sahip olabileceği diye yorumlar (§7.2).</p>
+  <p>Bugünkü uygulama (PEFT, Qwen vb.) yedi matrisin hepsine (dikkat ve FFN) adaptör koyar. Gerekçe: bütçeyi yayar; kod A3 Qwen'de \(r=16\) için \(\%1{,}78\) parametre ölçer. <strong>Bizim GPT'de</strong> \(W_q,W_k,W_v\) tek <code>W_qkv</code> matrisidir (\(1152\times384\)); adaptör \(A\)'yı üçü paylaşır (makaledeki gibi üç ayrı \(A\) yoktur). Kod B1 beş matris türünün hepsine \(r=8\) koyar.</p>
+  <p><strong>Rank seçimi.</strong> Pratik kural: \(r\) küçükten başla (\(8\) ya da \(16\)); doğrulama kaybı \(r\) arttıkça düzleşirse dur. \(r\)'yi \(d_{\text{model}}\)'a yaklaştırmak LoRA'yı tam ince ayara yaklaştırır (§4.1: tüm ağırlık matrislerine uygulanıp \(r\) ön eğitilmiş matrisin rankına eşitlenirse tam ince ayarın ifade gücü kabaca geri kazanılır).</p>
+
+  <h3>Bölüm 7: Birleştirme, gecikme ve değiş tokuş</h3>
+  <p>Dağıtımda \(W = W_0 + sBA\) bir kez hesaplanır ve katman tek bir <code>nn.Linear</code> olur (makale §4.1: ek çıkarım gecikmesi yoktur). Birleştirilmemiş katman \(y=W_0x + sB(Ax)\) üç ayrı çekirdek (ve bir toplama) çalıştırır.</p>
+  <ol class="adim">
+    <li><strong>Eşdeğerlik.</strong> \((W_0 + sBA)x = W_0x + sB(Ax)\) doğrusallıktan gelir. Sayısal fark yalnız kayan nokta sırası farkıdır: ders GPT'sinde logit farkı \(1{,}1\cdot10^{-5}\) (logit ölçeği \(13{,}0\)).</li>
+    <li><strong>İşlem sayısı.</strong> Birleştirilmemiş: \(dk + r(d+k)\) çarpma/token. Birleştirilmiş: \(dk\). \(r(d+k)/dk = 2r/d\) (kare): \(r=16\), \(d=4096\) için \(\%0{,}78\). FLOP farkı küçük, <em>çekirdek sayısı</em> farkı değil: kod A4 tek token'da birleştirilmemiş katmanın \(81{,}9\) µs'ye karşı taban \(43{,}1\) µs ölçer (\(+90\%\)); sekiz tek-token'lık batch'te \(87{,}4\) µs'ye karşı \(21{,}7\) µs (\(+302\%\)); 512 token'lık ön doldurmada \(+10\%\); \(8\times512\) token'da \(+19\%\) (ek çekirdekler ve çıktı boyunda ek toplama). Birleştirilmiş katman tabanla aynı süredir (\(43{,}0\) µs).</li>
+    <li><strong>Değiş tokuş.</strong> Görev 1'den görev 2'ye: \(W \leftarrow W - s_1B_1A_1 + s_2B_2A_2\). \(W_0\) sunucuda kalır; adaptör boyu \(r(d+k)\). Makale bunu çok az bellek yüküyle yapılan hızlı bir işlem olarak anlatır (§4.1).</li>
+    <li><strong>Yuvarlama.</strong> Her çıkarma ve toplama yuvarlama hatası ekler. Kod B3 tek matriste \(2\times100\) değiş tokuştan sonra en büyük sapmayı ölçer: fp32'de \(1{,}5\cdot10^{-6}\), bf16'da \(2{,}3\cdot10^{-2}\) (\(|W_0|_{\max}=0{,}233\)). Çözüm: \(W_0\)'ı ayrı sakla; her değişimde \(W_0 + \Delta W_{\text{yeni}}\)'yi baştan kur.</li>
+    <li><strong>Sınır.</strong> Birleştirilmiş ağırlıkla tek batch'te farklı görevlerin örneklerini işlemek kolay değildir (makale §4.2); gecikmenin önemli olmadığı yerde birleştirmeden, örnek başına adaptör seçerek yapılır.</li>
+  </ol>
+
+  <h3>Bölüm 8: SVD, Eckart-Young ve öğrenilen \(\Delta W\)</h3>
+  <p><strong>Teorem</strong> (Eckart-Young-Mirsky; Aşama 1, Ders 0002; MML Teorem 4.25 yalnız spektral normu verir, Frobenius biçimi Mirsky'nin genellemesidir). \(M = U\Sigma V^\top\) SVD ise rank-\(r\) matrisler içinde en yakını \(M_r = \sum_{i\le r}\sigma_iu_iv_i^\top\)'dir ve</p>
+  \[ \|M - M_r\|_F^2 = \sum_{i>r}\sigma_i^2,\qquad \|M - M_r\|_2 = \sigma_{r+1}. \tag{8} \]
+  <ol class="adim">
+    <li><strong>LoRA'nın \(\Delta W\)'si.</strong> \(\mathrm{rank}(sBA)\le\min(\mathrm{rank}\,B,\mathrm{rank}\,A)\le r\). Yani LoRA, \(\Delta W\)'yi rank-\(r\) matrisler kümesine sınırlar.</li>
+    <li><strong>Tam ince ayarın \(\Delta W\)'si.</strong> \(\Delta W_{\text{tam}} = W_{\text{ince}} - W_0\) tam ranklı olabilir. (8)'e göre rank-\(r\) matrislerin ulaşabileceği en küçük hata \(\sum_{i>r}\sigma_i^2\)'dir. LoRA'nın \(\Delta W\)'si bu SVD kesmesi <em>değildir</em>: amaç farklıdır (kaybı en küçüklemek, \(\|\Delta W_{\text{tam}} - \cdot\|\)'ı değil). Ama kesme, "rank \(r\) yeterli mi?" sorusunun ölçülebilir karşılığıdır.</li>
+    <li><strong>Enerji oranı.</strong> \(E(r) = \sum_{i\le r}\sigma_i^2/\sum_i\sigma_i^2\). \(\Delta W\) gerçekten düşük ranklıysa küçük \(r\)'de \(E(r)\) 1'e yakın olur. Karşılaştırma tabanı: aynı şekilde Gauss matris (rank yapısı yok). Kodda \(1024\times384\) Gauss matrislerde \(E(8)=0{,}056\), \(E(32)=0{,}202\) ölçülür.</li>
+    <li><strong>İkinci ölçü: kesme deneyi.</strong> Her \(\Delta W_{\text{tam}}\)'ı \(r\)'ye kes, modele geri koy, sınama kaybını ölç. Kayıp tam ince ayara yakınsa \(\Delta W\)'nin kayıp için gereken kısmı düşük ranklıdır.</li>
+    <li><strong>Makalenin gözlemleri.</strong> \(W_q\), \(W_v\) için \(r=8\) ve \(r=64\) adaptörlerinin üst tekil vektör altuzayları örtüşür; kalan yönler gürültü gibidir (§7.2). \(\Delta W\), \(W_0\)'ın üst tekil yönlerini <em>tekrar etmez</em>; \(W_0\)'da vurgulanmayan yönleri büyütür (§7.3).</li>
+  </ol>
+
+  <h3>Bölüm 9: DoRA fikri (yalnız fikir)</h3>
+  <p>DoRA (Weight-Decomposed LoRA) kaynak notunda yoktur; makale indirilmedi. Fikir ve PEFT'teki uygulama kısaca: ağırlığı büyüklük ve yöne ayır. Çıkış birimi \(i\) için satır \(W_{i,:}\)'nin normu \(m_i = \|W_{i,:}\|\) ve yön \(W_{i,:}/\|W_{i,:}\|\). Ayrışma \(W_{i,:} = m_i\,W_{i,:}/\|W_{i,:}\|\) kimliktir. DoRA yönü LoRA ile günceller, büyüklüğü ayrı bir vektör olarak öğrenir:</p>
+  \[ W' = \mathrm{diag}(m)\,\frac{W_0 + sBA}{\|W_0 + sBA\|_{\text{satır}}},\qquad m_{\text{başlangıç}} = \|W_0\|_{\text{satır}}. \tag{9} \]
+  <p>\(B=0\) iken \(W'=W_0\) (model değişmez). Ek parametre: \(d\). (9)'da satır normu yalnız \(m\) ile belirlenir; yön ve büyüklük ayrı öğrenilir. Kod A5 bu iki özelliği (başlangıçta eşitlik, norm bağımsızlığı) sayıyla denetler; DoRA'nın doğruluk kazancı bu derste <em>ölçülmedi</em>.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Küçük bir katman kuralım: \(d=3\), \(k=4\), \(r=2\), \(\alpha=4\), yani \(s=\alpha/r=2\). Tek girdi, kayıp \(L=\tfrac12\|y-t\|^2\) (öyle ki \(g = \partial L/\partial y = y-t\)). SGD öğrenme oranı \(\eta=0{,}05\).</p>
+  \[ W_0 = \begin{pmatrix}1&amp;0&amp;2&amp;-1\\0&amp;1&amp;1&amp;0\\2&amp;-1&amp;0&amp;1\end{pmatrix},\quad A = \begin{pmatrix}1&amp;0&amp;1&amp;0\\0&amp;1&amp;0&amp;-1\end{pmatrix},\quad B = \begin{pmatrix}0&amp;0\\0&amp;0\\0&amp;0\end{pmatrix},\quad x = \begin{pmatrix}1\\2\\0\\1\end{pmatrix},\quad t = \begin{pmatrix}1\\1\\3\end{pmatrix}. \]
+
+  <h3>Adım 1: ileri geçiş, \(B=0\)</h3>
+  <ul>
+    <li>\(h = Ax = (1\cdot1+0\cdot2+1\cdot0+0\cdot1,\ 0\cdot1+1\cdot2+0\cdot0-1\cdot1) = (1,\ 1)\).</li>
+    <li>\(W_0x\): satır 1: \(1+0+0-1 = 0\); satır 2: \(0+2+0+0=2\); satır 3: \(2-2+0+1 = 1\). Yani \(W_0x = (0,2,1)\).</li>
+    <li>\(y = W_0x + s\,Bh = (0,2,1) + 2\cdot0 = (0,2,1)\): model tabanla aynı.</li>
+    <li>\(g = y-t = (-1,\ 1,\ -2)\). \(L = \tfrac12(1+1+4) = 3\).</li>
+  </ul>
+
+  <h3>Adım 2: gradyanlar, \(B=0\)</h3>
+  <ul>
+    <li>(3): \(\partial L/\partial B = s\,g\,h^\top = 2\begin{pmatrix}-1\\1\\-2\end{pmatrix}(1\ \ 1) = \begin{pmatrix}-2&amp;-2\\2&amp;2\\-4&amp;-4\end{pmatrix}\).</li>
+    <li>(4): \(\partial L/\partial A = s\,B^\top g\,x^\top\). \(B^\top g = (0,0)\) olduğu için \(\partial L/\partial A = 0\) (\(2\times4\) sıfır matris).</li>
+    <li>Kod, autograd ile bu iki matris arasında fark \(0{,}0\) ölçer.</li>
+  </ul>
+
+  <h3>Adım 3: SGD adımı</h3>
+  <ul>
+    <li>\(B_1 = B - \eta\,\partial L/\partial B = 0 - 0{,}05\begin{pmatrix}-2&amp;-2\\2&amp;2\\-4&amp;-4\end{pmatrix} = \begin{pmatrix}0{,}1&amp;0{,}1\\-0{,}1&amp;-0{,}1\\0{,}2&amp;0{,}2\end{pmatrix}\). \(A\) değişmedi.</li>
+    <li>\(\Delta W = sB_1A\): \(B_1A\)'nın satırı \((0{,}1,0{,}1)\cdot A = (0{,}1,\ 0{,}1,\ 0{,}1,\ -0{,}1)\); satır 2: \((-0{,}1,-0{,}1,-0{,}1,0{,}1)\); satır 3: \((0{,}2,0{,}2,0{,}2,-0{,}2)\). \(s=2\) ile: \(\Delta W = \begin{pmatrix}0{,}2&amp;0{,}2&amp;0{,}2&amp;-0{,}2\\-0{,}2&amp;-0{,}2&amp;-0{,}2&amp;0{,}2\\0{,}4&amp;0{,}4&amp;0{,}4&amp;-0{,}4\end{pmatrix}\). Rank 1: her satır \((1,1,1,-1)\)'in katı. Çünkü \(B_1\)'in iki sütunu aynı.</li>
+  </ul>
+
+  <h3>Adım 4: ikinci ileri geçiş</h3>
+  <ul>
+    <li>\(s\,B_1h = 2\,(0{,}1+0{,}1,\ -0{,}1-0{,}1,\ 0{,}2+0{,}2) = 2(0{,}2,\,-0{,}2,\,0{,}4) = (0{,}4,\,-0{,}4,\,0{,}8)\).</li>
+    <li>\(y = (0,2,1) + (0{,}4,-0{,}4,0{,}8) = (0{,}4,\ 1{,}6,\ 1{,}8)\).</li>
+    <li>\(g = y - t = (-0{,}6,\ 0{,}6,\ -1{,}2)\). \(L = \tfrac12(0{,}36+0{,}36+1{,}44) = 1{,}08\). Kayıp \(3\)'ten \(1{,}08\)'e düştü.</li>
+  </ul>
+
+  <h3>Adım 5: şimdi \(A\) da gradyan alır</h3>
+  <ul>
+    <li>\(B_1^\top g\): sütun 1: \(0{,}1(-0{,}6) + (-0{,}1)(0{,}6) + 0{,}2(-1{,}2) = -0{,}06-0{,}06-0{,}24 = -0{,}36\); sütun 2 aynı. Yani \(B_1^\top g = (-0{,}36,\ -0{,}36)\).</li>
+    <li>(4): \(\partial L/\partial A = s\,(B_1^\top g)\,x^\top = 2\cdot\begin{pmatrix}-0{,}36\\-0{,}36\end{pmatrix}(1\ 2\ 0\ 1) = \begin{pmatrix}-0{,}72&amp;-1{,}44&amp;0&amp;-0{,}72\\-0{,}72&amp;-1{,}44&amp;0&amp;-0{,}72\end{pmatrix}\). Üçüncü sütun \(x_3=0\) olduğu için sıfır.</li>
+    <li>(3): \(\partial L/\partial B = 2\,g\,h^\top = \begin{pmatrix}-1{,}2&amp;-1{,}2\\1{,}2&amp;1{,}2\\-2{,}4&amp;-2{,}4\end{pmatrix}\).</li>
+  </ul>
+
+  <h3>Adım 6: (5) ile çapraz denetim</h3>
+  <p>Tam ağırlık gradyanı \(\hat G = g\,x^\top\), \(3\times4\), rank 1 (tek örnek). (5): \(\partial L/\partial B = s\,\hat G A^\top\). \(\hat G A^\top = g\,(Ax)^\top = g\,h^\top\) (çünkü \(x^\top A^\top = (Ax)^\top\)) ve \(s\,g\,h^\top\) (3) ile aynıdır. Benzer: \(\partial L/\partial A = s\,B^\top\hat G = s\,B^\top g\,x^\top\), (4). Kod \(\hat G\)'yi gerçekten kurup \(s\,B^\top\hat G\) ve \(s\,\hat GA^\top\) ile autograd'ın aynı olduğunu denetler (<code>GEÇTİ</code>). LoRA bu \(\hat G\)'yi (\(3\times4\); gerçekte \(d\times k\)) hiç kurmaz.</p>
+</section>
+
+
+<section id="kod">
+  <h2>Kod: sıfırdan ve doğrulama</h2>
+  <p>Dosya: <code>asama-7/kod/0019_lora.py</code>. Çalıştırma: <code>python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe asama-7/kod/0019_lora.py &gt; asama-7/kod/cikti/0019_cikti.txt</code> (GPU kapısı ve kilidiyle). Tohum sabit; tek çalıştırma 10 dakikadan kısa. Ders 0018'in <code>0018_sft.py</code> dosyasını (SFT verisi, <code>sft_modeli</code>, <code>sft_egit</code>, <code>degerlendir</code>) ve onun içinden Ders 0008'in GPT'sini <em>içe aktarır</em>; bunları yeniden yazmaz. Sürümler: torch 2.15.0+cu132, transformers 5.23.0, peft 0.22.0.</p>
+  <p><strong>Yardımcı sınıf ve fonksiyonlar.</strong></p>
+  <ul>
+    <li><code>LoRALinear(taban, r, alpha, rslora)</code>: donuk <code>nn.Linear</code> ve \(A\) (<code>kaiming_uniform_(a=√5)</code>), \(B\) (sıfır). <code>olcek</code> özelliği \(\alpha/r\) ya da \(\alpha/\sqrt r\) verir. <code>delta()</code> \(sBA\); <code>birlestir()</code> ve <code>ayir()</code> ağırlığı yerinde değiştirir.</li>
+    <li><code>lora_uygula(model, hedefler, r, alpha, rslora)</code>: adı <code>hedefler</code> içinde olan her <code>nn.Linear</code>'ı sarar (birden çok hedef katman); kalan her parametreyi dondurur. GPT'de hedefler <code>W_qkv</code>, <code>W_o</code>, <code>W1</code>, <code>W3</code>, <code>W2</code>; Qwen'de yedi proje matrisi.</li>
+    <li><code>DoRALinear</code>: Bölüm 9'un (9) denklemi; yalnız ilklendirme ve gradyan denetimi için.</li>
+    <li><code>lora_sft(...)</code>: modeli kurar, LoRA uygular, Ders 0018'in <code>sft_egit</code>'iyle eğitir, <code>degerlendir</code> ile ölçer. <code>kes_degerlendir(...)</code>: öğrenilmiş \(\Delta W\)'yı rank \(r\)'ye keser, modele geri koyar, ölçer.</li>
+  </ul>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li><strong>A1</strong> Elle örnek: \(d=3\), \(k=4\), \(r=2\); (3), (4), (5) ve \(B=0\)'da \(\partial L/\partial A=0\) denetimi.</li>
+    <li><strong>A2</strong> Ders GPT'sine 30 adaptör: donuk parametrelerde gradyan yok; ilk adımda \(\partial L/\partial A\) tam sıfır; birleştirilmiş ağırlık aynı logit'i verir; birleştir + ayır sonrası \(W_0\) sapması.</li>
+    <li><strong>A3</strong> Parametre ve bellek: \(r(d+k)\) formülü, GPT-3 18M, Qwen ve 7B tablosu; ders GPT'sinde ağırlık, gradyan, \(m\) ve \(v\) baytlarının ve tepe belleğin ölçümü (tam ve LoRA).</li>
+    <li><strong>A4</strong> Çıkarım gecikmesi: \(4096\times4096\), \(r=16\), bf16; birleştirilmemiş ve birleştirilmiş katman.</li>
+    <li><strong>A5</strong> DoRA: ilklendirmede eşitlik, ayrışma kimliği, gradyan, satır normunun yalnız \(m\)'ye bağlılığı.</li>
+    <li><strong>A6</strong> Ölçek kuralı: \(d=k=512\); SGD ve Adam; \(\alpha/r\) ve \(\alpha/\sqrt r\); \(r=1\ldots256\).</li>
+    <li><strong>B1</strong> SFT'yi LoRA ile tekrarla: öğrenme oranı, rank ve ölçek kuralı taramaları; tam ince ayarın Ders 0018 sonucuyla aynı çıkması.</li>
+    <li><strong>B2</strong> LoRA \(\Delta W\) rankı, adaptör dosya boyu, tam ince ayar \(\Delta W\)'sının SVD'si, Eckart-Young denetimi, rank \(r\) kesme deneyi.</li>
+    <li><strong>B3</strong> İkinci adaptör; tek matriste 100 gidiş-dönüş (fp32 ve bf16); tüm modelde değiş tokuş.</li>
+    <li><strong>C</strong> Qwen2.5-0.5B-Instruct: PEFT ile aynı \(A\), \(B\) ve aynı girdi; adaptörlü ve birleştirilmiş logit karşılaştırması; rsLoRA ölçeği; bf16 tabanlı LoRA eğitim adımının tepe belleği.</li>
+  </ol>
+<pre><code>"""Ders 0019 — LoRA: düşük ranklı adaptörün türetmesi.
+
+Bölüm A (sıfırdan): LoRALinear (rsLoRA ölçeği, birden çok hedef katman), elle örnek, gradyan ve
+birleştirme doğrulaması, bellek ve parametre hesabı, birleştirmenin gecikmesi, adaptör değiş tokuşu,
+SVD ve Eckart-Young, DoRA ilklendirme denetimi.
+Bölüm B (deney): Ders 0018'in SFT'si (Ders 0008 GPT'si) LoRA ile tekrarlanır: öğrenme oranı, rank ve
+ölçek kuralı taraması.
+Bölüm C (kütüphane): Qwen2.5-0.5B-Instruct'ta kendi katmanımız ile PEFT sayısal karşılaştırması.
+
+Çalıştırma (GPU kapısıyla):
+  python araclar/gpu_calistir.py asama-7/.venv-gpu/Scripts/python.exe asama-7/kod/0019_lora.py &gt; asama-7/kod/cikti/0019_cikti.txt
+Tek bölüm için argüman: A, B ya da C. Tohum sabit; tek çalıştırma &lt; 10 dk.
+"""
+import math
+import os
+import platform
+import sys
+import time
+from importlib import import_module
+from pathlib import Path
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+import matplotlib
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+KOD = Path(__file__).resolve().parent
+CIKTI = KOD / "cikti"
+GECICI = KOD / "tmp0019"
+sys.path.insert(0, str(KOD))
+s18 = import_module("0018_sft")                    # Ders 0018: SFT verisi, eğitim ve ölçüm (Ders 0008 GPT'si)
+g = s18.g
+AYGIT = g.AYGIT
+baslik = g.baslik
+HEDEFLER = ("W_qkv", "W_o", "W1", "W3", "W2")      # GPT'nin bütün doğrusal katmanları (gömme ve norm hariç)
+
+
+def kontrol(ad, kosul):
+    print(f"{ad}: {'GEÇTİ' if kosul else 'KALDI'}")
+    assert kosul, ad
+
+
+# ================================================================ LoRA katmanı
+class LoRALinear(nn.Module):
+    """y = W0 x + s B A x. W0 (taban Linear) donuk. A: (r, k) Kaiming-uniform(a=sqrt(5)), B: (d, r) sıfır.
+    s = alpha / r (LoRA, denklem 3) ya da rslora=True ise alpha / sqrt(r)."""
+
+    def __init__(self, taban, r, alpha, rslora=False):
+        super().__init__()
+        self.taban = taban
+        for p in taban.parameters():
+            p.requires_grad_(False)
+        self.r, self.alpha, self.rslora, self.birlesti = r, alpha, rslora, False
+        self.A = nn.Parameter(torch.empty(r, taban.in_features, device=taban.weight.device))
+        nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
+        self.B = nn.Parameter(torch.zeros(taban.out_features, r, device=taban.weight.device))
+
+    @property
+    def olcek(self):
+        return self.alpha / math.sqrt(self.r) if self.rslora else self.alpha / self.r
+
+    def delta(self):
+        return self.olcek * (self.B @ self.A)                       # (d, k)
+
+    def forward(self, x):
+        y = self.taban(x)
+        if self.birlesti:
+            return y
+        h = F.linear(x, self.A.to(x.dtype))                         # (..., r)
+        return y + self.olcek * F.linear(h, self.B.to(x.dtype))
+
+    @torch.no_grad()
+    def birlestir(self):
+        if not self.birlesti:
+            self.taban.weight += self.delta().to(self.taban.weight.dtype)
+            self.birlesti = True
+
+    @torch.no_grad()
+    def ayir(self):
+        if self.birlesti:
+            self.taban.weight -= self.delta().to(self.taban.weight.dtype)
+            self.birlesti = False
+
+
+def lora_uygula(model, hedefler, r, alpha, rslora=False):
+    """Adı hedefler içinde olan her nn.Linear'ı LoRALinear ile sarar; kalan bütün parametreleri dondurur."""
+    for p in model.parameters():
+        p.requires_grad_(False)
+    sarilan = {}
+    for ad, ust in list(model.named_modules()):
+        for cocuk_ad, cocuk in list(ust.named_children()):
+            if cocuk_ad in hedefler and isinstance(cocuk, nn.Linear):
+                yeni = LoRALinear(cocuk, r, alpha, rslora)
+                setattr(ust, cocuk_ad, yeni)
+                sarilan[f"{ad}.{cocuk_ad}".lstrip(".")] = yeni
+    return sarilan
+
+
+def egitilebilir(model):
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+def toplam(model):
+    return sum(p.numel() for p in model.parameters())
+
+
+# ================================================================ A1. Elle örnek
+def a_elle_ornek():
+    baslik("A1. Elle örnek: d=3, k=4, r=2, alpha=4 (s = alpha/r = 2)")
+    dt = torch.float64
+    W0 = torch.tensor([[1, 0, 2, -1], [0, 1, 1, 0], [2, -1, 0, 1]], dtype=dt)
+    A = torch.tensor([[1, 0, 1, 0], [0, 1, 0, -1]], dtype=dt, requires_grad=True)
+    B = torch.zeros(3, 2, dtype=dt, requires_grad=True)
+    x = torch.tensor([1, 2, 0, 1], dtype=dt)
+    t = torch.tensor([1, 1, 3], dtype=dt)
+    s, eta = 2.0, 0.05
+    print("W0 =", W0.tolist())
+    print("A  =", A.tolist(), "; B = 0; x =", x.tolist(), "; hedef t =", t.tolist())
+
+    def ileri():
+        h = A @ x
+        y = W0 @ x + s * (B @ h)
+        return h, y, 0.5 * ((y - t) ** 2).sum()
+
+    h, y0, L0 = ileri()
+    print(f"adım 0: h = A x = {h.tolist()}; y = W0 x + s B h = {y0.tolist()}; L = 1/2 ||y - t||^2 = {L0.item():.4f}")
+    L0.backward()
+    g0 = (y0 - t).detach()
+    dB_el = s * torch.outer(g0, h.detach())
+    dA_el = s * (B.detach().T @ g0).unsqueeze(1) * x.unsqueeze(0)
+    print(f"  g = y - t = {g0.tolist()}")
+    print(f"  dL/dB = s g h^T = {dB_el.tolist()}  (autograd farkı {(dB_el - B.grad).abs().max().item():.1e})")
+    print(f"  dL/dA = s B^T g x^T = {dA_el.tolist()}  (B = 0 olduğu için; autograd {A.grad.abs().max().item():.1e})")
+    kontrol("B = 0 iken dL/dA tam sıfır, dL/dB sıfır değil", A.grad.abs().max().item() == 0 and B.grad.abs().max().item() &gt; 0)
+    with torch.no_grad():
+        B -= eta * B.grad
+        A -= eta * A.grad
+    print(f"  SGD (eta = {eta}): B1 = {B.tolist()}; A değişmedi")
+    A.grad = B.grad = None
+    h, y1, L1 = ileri()
+    print(f"adım 1: y = {[round(v, 4) for v in y1.tolist()]}; L = {L1.item():.4f}")
+    L1.backward()
+    g1 = (y1 - t).detach()
+    G = torch.outer(g1, x)                                            # dL/dW (tam ağırlığın gradyanı; saklanmaz)
+    print(f"  g = {[round(v, 4) for v in g1.tolist()]}; B1^T g = {[round(v, 4) for v in (B.detach().T @ g1).tolist()]}")
+    print(f"  dL/dA = s B^T g x^T = {[[round(v, 4) for v in r_] for r_ in A.grad.tolist()]}")
+    print(f"  dL/dB = s g h^T     = {[[round(v, 4) for v in r_] for r_ in B.grad.tolist()]}")
+    kontrol("dL/dA = s B^T G, dL/dB = s G A^T (G = g x^T)",
+            torch.allclose(A.grad, s * B.detach().T @ G) and torch.allclose(B.grad, s * G @ A.detach().T))
+    print(f"  G = dL/dW'nin rankı {torch.linalg.matrix_rank(G).item()} (tek örnek: g x^T); G'yi hiç oluşturmadan da hesaplanır")
+    dW = (s * B @ A).detach()
+    print(f"  Delta W = s B A = {[[round(v, 4) for v in r_] for r_ in dW.tolist()]}; rank {torch.linalg.matrix_rank(dW).item()}")
+
+
+# ================================================================ A2. Gradyan ve birleştirme
+def a_gradyan_birlestirme():
+    baslik("A2. Gradyan yalnız A ve B'ye akar; birleştirilmiş ağırlık aynı çıktıyı verir")
+    torch.manual_seed(0)
+    tok = s18.tokenizer_kur()
+    egit_l, _ = s18.veri_kur(tok)
+    egit = s18.ornekleri_kodla(tok, egit_l)
+    m = s18.sft_modeli(tok)
+    kopya = {k: v.clone() for k, v in m.state_dict().items()}
+    sar = lora_uygula(m, HEDEFLER, r=8, alpha=16)
+    print(f"sarılan katman sayısı {len(sar)} (6 blok x 5); toplam parametre {toplam(m):,}; eğitilebilir {egitilebilir(m):,}")
+    x, y = s18.toplu(egit, range(16))
+    _, kayip = m(x, y)
+    kayip.backward()
+    donuk_grad = [n for n, p in m.named_parameters() if not p.requires_grad and p.grad is not None]
+    ab = [(n, p) for n, p in m.named_parameters() if p.requires_grad]
+    kontrol("donuk parametrelerin hiçbirinde gradyan yok (W0, gömme, norm)", len(donuk_grad) == 0)
+    kontrol("eğitilebilir her parametre A ya da B", all(n.endswith(".A") or n.endswith(".B") for n, _ in ab))
+    gA = sum(p.grad.abs().sum().item() for n, p in ab if n.endswith(".A"))
+    gB = sum(p.grad.abs().sum().item() for n, p in ab if n.endswith(".B"))
+    print(f"ilk adım: toplam |dL/dA| = {gA:.1e}; toplam |dL/dB| = {gB:.4f}")
+    kontrol("B = 0 iken bütün dL/dA sıfır, dL/dB sıfır değil", gA == 0 and gB &gt; 0)
+    # birleştirme: B'yi sıfırdan farklı yap, çıktıyı karşılaştır
+    gen = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        for l in sar.values():
+            l.B.copy_(0.05 * torch.randn(l.B.shape, generator=gen).to(AYGIT))
+    m.eval()
+    xx, _ = s18.toplu(egit, range(32))
+    with torch.no_grad():
+        a = m(xx).float()
+        for l in sar.values():
+            l.birlestir()
+        b = m(xx).float()
+        fark_birlesik = (a - b).abs().max().item()
+        for l in sar.values():
+            l.ayir()
+        c = m(xx).float()
+    print(f"birleştirilmiş ve ayrı hesap logit farkı {fark_birlesik:.2e} (logit ölçeği {a.abs().max().item():.2f})")
+    kontrol("birleştirilmiş ağırlık aynı çıktıyı verir (fark &lt; 1e-3)", fark_birlesik &lt; 1e-3)
+    print(f"birleştir + ayır sonrası logit farkı {(a - c).abs().max().item():.2e}")
+    # W0 bit düzeyinde değişmedi mi (birleştir + ayır sonrası)
+    w0_fark = max((l.taban.weight - kopya[k_ + ".weight"]).abs().max().item() for k_, l in sar.items())
+    print(f"W0'ın en büyük sapması (birleştir + ayır sonrası) {w0_fark:.2e}")
+    del m
+    torch.cuda.empty_cache()
+
+
+# ================================================================ A3. Parametre ve bellek
+QWEN = dict(d=896, ff=4864, L=24, kv=128, P=494_032_768)
+
+
+def lora_param_hesap(boyutlar, r):
+    """boyutlar: [(d, k), ...] -&gt; r (d + k) toplamı."""
+    return sum(r * (d + k) for d, k in boyutlar)
+
+
+def a_bellek():
+    baslik("A3. Parametre ve bellek hesabı")
+    # 1. Elle formül: bir (d, k) matris için r (d + k)
+    print("tek matris: tam d*k, LoRA r (d + k); GPT-3 175B, d = 12288, r = 4: ", end="")
+    d = 12288
+    print(f"{d * d:,} -&gt; {4 * 2 * d:,} ({d * d / (4 * 2 * d):.0f} kat az)")
+    p_gpt3 = 2 * 96 * 4 * (2 * 12288)
+    print(f"GPT-3 175B, yalnız Wq ve Wv, r = 4, 96 katman: 2 * 96 * 4 * 24576 = {p_gpt3:,} (makale: 18M)")
+    kontrol("makalenin 18M bütçesi", abs(p_gpt3 - 18e6) / 18e6 &lt; 0.05)
+    print(f"  fp16 saklama {p_gpt3 * 2 / 2**20:.1f} MiB (makale: ~35MB); 175e9 * 2 B = {175e9 * 2 / 1e9:.0f} GB -&gt; {350e9 / (p_gpt3 * 2):.0f} kat küçük")
+
+    # 2. Ders GPT'si
+    m = s18.sft_modeli(s18.tokenizer_kur())
+    sar = lora_uygula(m, HEDEFLER, r=8, alpha=16)
+    boy = {k: tuple(l.taban.weight.shape) for k, l in sar.items()}
+    P = toplam(m) - egitilebilir(m)
+    Pl = egitilebilir(m)
+    print(f"ders GPT'si: katman boyutları (d, k): {sorted(set(boy.values()))}")
+    kontrol("egitilebilir = sum r (d + k)", Pl == lora_param_hesap(list(boy.values()), 8))
+    print(f"ders GPT'si r = 8: eğitilebilir {Pl:,} / toplam {toplam(m):,} = %{100 * Pl / toplam(m):.2f}")
+    del m
+
+    # 3. Qwen2.5-0.5B ve 7B sınıfı: formül ile
+    q = QWEN
+    qb = [(q["d"], q["d"]), (q["kv"], q["d"]), (q["kv"], q["d"]), (q["d"], q["d"]),
+          (q["ff"], q["d"]), (q["ff"], q["d"]), (q["d"], q["ff"])] * q["L"]
+    GiB = 2**30
+    print(f"\n{'model':&lt;28}{'r':&gt;4}{'eğitilebilir':&gt;16}{'oran':&gt;9}{'tam 16 B':&gt;12}{'LoRA, fp32 taban':&gt;18}{'LoRA, bf16 taban':&gt;18}")
+    satirlar = []
+    for ad, P_, boyutlar, rs in (
+            ("Qwen2.5-0.5B (7 matris)", q["P"], qb, (8, 16, 64)),
+            ("7B sınıfı, yalnız q ve v", 7_000_000_000, [(4096, 4096)] * 2 * 32, (4, 8, 16))):
+        for r in rs:
+            pl = lora_param_hesap(boyutlar, r)
+            tam = P_ * 16 / GiB
+            fp32 = (P_ * 4 + pl * 16) / GiB
+            bf16 = (P_ * 2 + pl * 16) / GiB
+            print(f"{ad:&lt;28}{r:&gt;4}{pl:&gt;16,}{100 * pl / P_:&gt;8.3f}%{tam:&gt;9.2f} GiB{fp32:&gt;15.2f} GiB{bf16:&gt;15.2f} GiB")
+            satirlar.append((ad, r, pl, tam, fp32, bf16))
+    kontrol("Qwen2.5-0.5B r = 16, 7 matris: 8 798 208 parametre (Ders 0018 B bölümü ile aynı)", lora_param_hesap(qb, 16) == 8_798_208)
+    print("(etkinleştirmeler ve geçici tamponlar bu sayılara girmez)")
+
+    # 4. Ölçüm: ders GPT'sinde bir eğitim adımının tepe belleği, tam ve LoRA
+    tok = s18.tokenizer_kur()
+    egit_l, _ = s18.veri_kur(tok)
+    egit = s18.ornekleri_kodla(tok, egit_l)
+    x, y = s18.toplu(egit, range(16))
+    print("\nölçüm (ders GPT'si, B = 16, bir AdamW adımı; MiB):")
+    sonuc = {}
+    for ad, r in (("tam ince ayar", None), ("LoRA r = 8", 8)):
+        m = s18.sft_modeli(tok)
+        if r:
+            lora_uygula(m, HEDEFLER, r=r, alpha=16)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        taban = torch.cuda.memory_allocated()
+        opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], lr=1e-4, fused=True)
+        for _ in range(2):
+            with torch.autocast(AYGIT, dtype=torch.bfloat16):
+                _, kayip = m(x, y)
+            opt.zero_grad(set_to_none=True)
+            kayip.backward()
+            opt.step()
+        torch.cuda.synchronize()
+        tepe = torch.cuda.max_memory_allocated()
+        durum = sum(t.numel() * t.element_size() for st in opt.state.values() for k, t in st.items() if k in ("exp_avg", "exp_avg_sq"))
+        grad = sum(p.grad.numel() * p.grad.element_size() for p in m.parameters() if p.grad is not None)
+        agirlik = sum(p.numel() * p.element_size() for p in m.parameters())
+        print(f"  {ad:&lt;14} ağırlık {agirlik / 2**20:7.1f} | gradyan {grad / 2**20:7.1f} | m ve v {durum / 2**20:7.1f} | tepe {tepe / 2**20:7.1f}")
+        sonuc[ad] = dict(agirlik=agirlik, grad=grad, durum=durum, tepe=tepe)
+        del m, opt
+    tam, lo = sonuc["tam ince ayar"], sonuc["LoRA r = 8"]
+    kontrol("LoRA'da m ve v, eğitilebilir parametre başına 8 bayt", lo["durum"] == 8 * Pl)
+    kontrol("LoRA'da gradyan, eğitilebilir parametre başına 4 bayt", lo["grad"] == 4 * Pl)
+    print(f"  tepe bellek oranı LoRA / tam = {lo['tepe'] / tam['tepe']:.2f} (ağırlıklar donuk ama etkinleştirmeler kalır)")
+    torch.cuda.empty_cache()
+    return satirlar
+
+
+# ================================================================ A4. Birleştirme ve gecikme
+def a_gecikme():
+    baslik("A4. Çıkarım: birleştirilmemiş ve birleştirilmiş katman gecikmesi (bf16, d = k = 4096, r = 16)")
+    torch.manual_seed(0)
+    d = 4096
+    taban = nn.Linear(d, d, bias=False).to(AYGIT, torch.bfloat16)
+    lo = LoRALinear(nn.Linear(d, d, bias=False).to(AYGIT, torch.bfloat16), 16, 32)
+    lo.taban.weight.data.copy_(taban.weight.data)
+    with torch.no_grad():
+        lo.B.copy_(0.02 * torch.randn_like(lo.B))
+    lo.A.data, lo.B.data = lo.A.data.to(torch.bfloat16), lo.B.data.to(torch.bfloat16)   # dağıtımda A, B de bf16
+    birl = nn.Linear(d, d, bias=False).to(AYGIT, torch.bfloat16)
+    birl.weight.data.copy_(taban.weight.data + lo.delta().to(torch.bfloat16))
+
+    def olc(f, x, n=200):
+        """5 turun en küçüğü (GPU başka işlerle paylaşılıyor); mikrosaniye."""
+        en_kucuk = float("inf")
+        with torch.no_grad():
+            for _ in range(20):
+                f(x)
+            for _ in range(5):
+                torch.cuda.synchronize()
+                a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                a.record()
+                for _ in range(n):
+                    f(x)
+                b.record()
+                torch.cuda.synchronize()
+                en_kucuk = min(en_kucuk, a.elapsed_time(b) / n * 1000)
+        return en_kucuk
+
+    print(f"{'girdi':&lt;22}{'taban':&gt;10}{'birleştirilmemiş':&gt;20}{'birleştirilmiş':&gt;18}{'ek (birl.siz)':&gt;16}")
+    for ad, shp in (("1 token (çözme)", (1, 1, d)), ("8 x 1", (8, 1, d)), ("1 x 512 (ön doldurma)", (1, 512, d)), ("8 x 512", (8, 512, d))):
+        x = torch.randn(shp, device=AYGIT, dtype=torch.bfloat16)
+        t0, t1, t2 = olc(taban, x), olc(lo, x), olc(birl, x)
+        print(f"{ad:&lt;22}{t0:&gt;8.1f} µs{t1:&gt;17.1f} µs{t2:&gt;15.1f} µs{100 * (t1 / t0 - 1):&gt;13.0f} %")
+    x = torch.randn(1, 4, d, device=AYGIT, dtype=torch.float32)
+    lo32 = LoRALinear(nn.Linear(d, d, bias=False).to(AYGIT), 16, 32)
+    with torch.no_grad():
+        lo32.B.copy_(0.02 * torch.randn_like(lo32.B))
+        a = lo32(x)
+        lo32.birlestir()
+        b = lo32(x)
+    print(f"float32 birleştirme farkı (aynı katman) {(a - b).abs().max().item():.2e}")
+    kontrol("float32'de birleştirilmiş ve birleştirilmemiş çıktı aynı (&lt; 1e-4)", (a - b).abs().max().item() &lt; 1e-4)
+    print("birleştirilmiş katman taban katmanla aynı şekil ve aynı işlem: ek gecikme tanımı gereği 0")
+
+
+# ================================================================ B3 (devam). Adaptör değiş tokuşu
+def a_degistokus(adaptor1, adaptor2):
+    baslik("B3 (devam). Çoklu adaptör: W0 + dW1 -&gt; W0 + dW2 değiş tokuşu, tek matris ve yuvarlama")
+    # adaptör: {ad: (A, B, s)}; tek matris üzerinde sayısal deney
+    ad = next(iter(adaptor1))
+    A1, B1, s1 = adaptor1[ad]
+    A2, B2, s2 = adaptor2[ad]
+    d1, d2 = (s1 * (B1 @ A1)).to(AYGIT), (s2 * (B2 @ A2)).to(AYGIT)
+    print(f"matris {ad}: {tuple(d1.shape)}; ||dW1||_F = {d1.norm():.4f}, ||dW2||_F = {d2.norm():.4f}, ||dW1 - dW2||_F = {(d1 - d2).norm():.4f}")
+    gen = torch.Generator().manual_seed(0)
+    W0 = (0.05 * torch.randn(d1.shape, generator=gen)).to(AYGIT)
+    for dt in (torch.float32, torch.bfloat16):
+        ideal1 = W0.to(dt) + d1.to(dt)
+        W = ideal1.clone()
+        for _ in range(100):
+            W = W - d1.to(dt) + d2.to(dt)                                   # 1 -&gt; 2
+            W = W - d2.to(dt) + d1.to(dt)                                   # 2 -&gt; 1
+        sapma = (W.float() - ideal1.float()).abs().max().item()
+        print(f"  {str(dt):&lt;16} 100 gidiş-dönüşten sonra W - (W0 + dW1) en büyük sapma {sapma:.2e} (|W0|_max = {W0.abs().max().item():.3f})")
+    W = (W0 + d1) - d1 + d2
+    fark = (W - (W0 + d2)).abs().max().item()
+    print(f"  float32 tek değiş tokuş: W0 + dW1 - dW1 + dW2 ile W0 + dW2 farkı {fark:.2e}")
+    kontrol("float32'de tek değiş tokuş farkı &lt; 1e-6", fark &lt; 1e-6)
+
+
+# ================================================================ B2 (devam). SVD ve Eckart-Young
+def a_svd(m_taban, m_tam, m_lora, sar):
+    baslik("B2 (devam). Öğrenilen dW'nin tekil değerleri ve Eckart-Young")
+    tum = {}
+    for ad, p in m_tam.named_parameters():
+        if p.dim() == 2 and any(ad.endswith(h + ".weight") for h in HEDEFLER):
+            tum[ad] = (p.detach().float().cpu() - m_taban.state_dict()[ad].float().cpu()).double()
+    print(f"tam ince ayar dW matrisi sayısı {len(tum)}")
+    rs = (1, 2, 4, 8, 16, 32)
+    gen = torch.Generator().manual_seed(0)
+    enerji, enerji_rast, ozel = {r: [] for r in rs}, {r: [] for r in rs}, {}
+    for ad, dW in tum.items():
+        sv = torch.linalg.svdvals(dW)
+        e = (sv ** 2).cumsum(0) / (sv ** 2).sum()
+        R = torch.randn(dW.shape, generator=gen, dtype=torch.float64)
+        sr = torch.linalg.svdvals(R)
+        er = (sr ** 2).cumsum(0) / (sr ** 2).sum()
+        for r in rs:
+            enerji[r].append(e[r - 1].item())
+            enerji_rast[r].append(er[r - 1].item())
+        ozel[ad] = (sv, sr)
+    print(f"{'r':&gt;4}{'dW enerji oranı (30 matris ort.)':&gt;36}{'en az':&gt;8}{'rastgele Gauss, aynı şekil':&gt;30}")
+    for r in rs:
+        print(f"{r:&gt;4}{np.mean(enerji[r]):&gt;36.3f}{np.min(enerji[r]):&gt;8.3f}{np.mean(enerji_rast[r]):&gt;30.3f}")
+    # Eckart-Young kimliği: ||dW - dW_r||_F^2 = sum_{i&gt;r} sigma_i^2
+    ad0 = "bloklar.2.ffn.W1.weight"
+    dW = tum[ad0]
+    U, S, Vh = torch.linalg.svd(dW, full_matrices=False)
+    print(f"\nEckart-Young denetimi, {ad0} {tuple(dW.shape)}:")
+    print(f"{'r':&gt;4}{'||dW - dW_r||_F^2':&gt;22}{'sum_(i&gt;r) sigma_i^2':&gt;24}{'||dW - dW_r||_2':&gt;20}{'sigma_(r+1)':&gt;14}")
+    tamam = True
+    for r in (1, 4, 8, 16):
+        dWr = (U[:, :r] * S[:r]) @ Vh[:r]
+        f2 = ((dW - dWr) ** 2).sum().item()
+        k2 = (S[r:] ** 2).sum().item()
+        sp = torch.linalg.matrix_norm(dW - dWr, ord=2).item()
+        print(f"{r:&gt;4}{f2:&gt;22.6f}{k2:&gt;24.6f}{sp:&gt;20.6f}{S[r].item():&gt;14.6f}")
+        tamam &amp;= abs(f2 - k2) &lt; 1e-9 * (1 + k2) and abs(sp - S[r].item()) &lt; 1e-9
+    kontrol("||dW - dW_r||_F^2 = sum_(i&gt;r) sigma_i^2 ve ||dW - dW_r||_2 = sigma_(r+1)", tamam)
+    # rastgele rank-r rakibi daha kötü mü (r = 8, 200 deneme)
+    r = 8
+    en_iyi = (S[r:] ** 2).sum().item()
+    kotu = 0
+    for _ in range(200):
+        Pq, _ = torch.linalg.qr(torch.randn(dW.shape[0], r, generator=gen, dtype=torch.float64))
+        hata = ((dW - Pq @ (Pq.T @ dW)) ** 2).sum().item()          # rastgele r boyutlu sütun uzayına izdüşüm
+        kotu += hata &gt;= en_iyi
+    kontrol("200 rastgele rank-8 izdüşüm SVD kesmesinden kötü ya da eşit", kotu == 200)
+    # kesilmiş dW ile tam model
+    print("\nöğrenilen dW'yi rank r'ye keserek modele geri koy (bütün 30 matris), sınama cevap kaybı:")
+    return tum, ozel, enerji, enerji_rast
+
+
+def kes_degerlendir(m_tam, m_taban, tum, r, tok, test, dogr):
+    """30 hedef matriste dW rank r'ye kesilir (r=None: kesme yok); gömme ve norm tam ince ayardaki gibi kalır."""
+    m = s18.sft_modeli(tok)
+    sd = {k: v.clone() for k, v in m_tam.state_dict().items()}
+    taban = m_taban.state_dict()
+    for ad, dW in tum.items():
+        if r is None:
+            dWr = dW
+        else:
+            U, S, Vh = torch.linalg.svd(dW, full_matrices=False)
+            dWr = (U[:, :r] * S[:r]) @ Vh[:r]
+        sd[ad] = taban[ad] + dWr.float().to(AYGIT)
+    m.load_state_dict(sd)
+    rr = s18.degerlendir(m, tok, test, dogr)
+    del m
+    return rr
+
+
+# ================================================================ A5. DoRA ilklendirme
+class DoRALinear(nn.Module):
+    """W' = m * (W0 + s B A) / ||W0 + s B A||_satır; çıktı y = x W'^T. m, taban satır normlarıyla başlar."""
+
+    def __init__(self, taban, r, alpha):
+        super().__init__()
+        self.lora = LoRALinear(taban, r, alpha)
+        self.m = nn.Parameter(taban.weight.detach().norm(dim=1).clone())
+
+    def forward(self, x):
+        W = self.lora.taban.weight + self.lora.delta()
+        return F.linear(x, self.m[:, None] * W / W.norm(dim=1, keepdim=True))
+
+
+def a_dora():
+    baslik("A5. DoRA fikri: büyüklük ve yön ayrımı (ilklendirme ve gradyan denetimi)")
+    torch.manual_seed(0)
+    d, k = 6, 5
+    lin = nn.Linear(k, d, bias=False).double()
+    x = torch.randn(4, k, dtype=torch.float64)
+    do = DoRALinear(lin, 2, 4).double()
+    y0 = lin(x)
+    y1 = do(x)
+    print(f"başlangıçta ||DoRA(x) - W0 x||_max = {(y0 - y1).abs().max().item():.1e}")
+    kontrol("DoRA ilklendirmesi modeli değiştirmez", (y0 - y1).abs().max().item() &lt; 1e-12)
+    W = lin.weight.detach()
+    m = W.norm(dim=1)
+    print(f"ayrışma: W = m * (W / ||W||): fark {(W - m[:, None] * W / W.norm(dim=1, keepdim=True)).abs().max().item():.1e}")
+    do(x).pow(2).sum().backward()
+    print(f"dL/dm var mı: {do.m.grad is not None}; dL/dA = {do.lora.A.grad.abs().sum().item():.2e}; dL/dB = {do.lora.B.grad.abs().sum().item():.2e}")
+    kontrol("B = 0 iken m ve B gradyan alır", do.m.grad.abs().sum() &gt; 0 and do.lora.B.grad.abs().sum() &gt; 0)
+    with torch.no_grad():
+        do.lora.B += 0.3
+    W2 = do.lora.taban.weight + do.lora.delta()
+    Wd = do.m[:, None] * W2 / W2.norm(dim=1, keepdim=True)
+    print(f"B değişince satır normları: önce {m.norm():.4f} -&gt; sonra {Wd.norm(dim=1).norm():.4f}; "
+          f"m değişmediği için satır normu m'de kalır: fark {(Wd.norm(dim=1) - m).abs().max().item():.1e}")
+    kontrol("DoRA'da satır normu yalnız m ile belirlenir (B'den bağımsız)", (Wd.norm(dim=1) - m).abs().max().item() &lt; 1e-12)
+
+
+# ================================================================ A6. Ölçek kuralı (alpha/r ve alpha/sqrt(r))
+def a_olcek():
+    baslik("A6. Ölçek kuralı: alpha/r ve alpha/sqrt(r), r büyürken ilk adımın kayıp düşüşü")
+    torch.manual_seed(0)
+    d = k = 512
+    N = 128
+    dt = torch.float64
+    W0 = torch.randn(d, k, dtype=dt) / math.sqrt(k)
+    X = torch.randn(N, k, dtype=dt)
+    T = torch.randn(N, d, dtype=dt)
+    alpha, eta = 16.0, 1e-4
+    rs = (1, 4, 16, 64, 256)
+    tohumlar = range(10)
+    print(f"d = k = {d}, N = {N}, alpha = {alpha}, eta = {eta}; B = 0'dan tek adım; 10 A örneğinin ortalaması")
+    print("ilk adımın kayıp düşüşü L(0) - L(1), L = ||Y - T||_F^2 / (2N); r = 1 değerine bölünmüş oran:")
+    print(f"{'r':&gt;5}{'SGD a/r':&gt;16}{'SGD a/sqrt(r)':&gt;18}{'Adam a/r':&gt;16}{'Adam a/sqrt(r)':&gt;18}{'|A_j|^2':&gt;10}")
+    sonuc = {}
+    for r in rs:
+        satir = []
+        for opt_ad in ("sgd", "adam"):
+            for kural in ("r", "sqrt"):
+                v = []
+                for ts in tohumlar:
+                    gen = torch.Generator().manual_seed(1000 * r + ts)
+                    bound = 1 / math.sqrt(k)                    # kaiming_uniform(a = sqrt(5)): U(-1/sqrt(k), 1/sqrt(k))
+                    A = (2 * torch.rand(r, k, generator=gen, dtype=dt) - 1) * bound
+                    s = alpha / r if kural == "r" else alpha / math.sqrt(r)
+                    Y = X @ W0.T                                # B = 0
+                    G = (Y - T).T @ X / N                       # dL/dW
+                    dB = s * G @ A.T
+                    B1 = -eta * dB if opt_ad == "sgd" else -eta * torch.sign(dB)
+                    Y1 = X @ (W0 + s * B1 @ A).T
+                    v.append(0.5 * (((Y - T) ** 2).sum() - ((Y1 - T) ** 2).sum()).item() / N)
+                satir.append(float(np.mean(v)))
+        sonuc[r] = satir
+        sonuc[r].append((A ** 2).sum(1).mean().item())
+    for r in rs:
+        o = [sonuc[r][j] / sonuc[1][j] for j in range(4)]
+        print(f"{r:&gt;5}{sonuc[r][0]:&gt;9.2e} ({o[0]:6.3f}){sonuc[r][1]:&gt;9.2e} ({o[1]:6.3f}){sonuc[r][2]:&gt;9.2e} ({o[2]:6.3f}){sonuc[r][3]:&gt;9.2e} ({o[3]:6.3f}){sonuc[r][4]:&gt;10.4f}")
+    o_sgd_r = sonuc[256][0] / sonuc[1][0]
+    o_sgd_s = sonuc[256][1] / sonuc[1][1]
+    o_ad_r = sonuc[256][2] / sonuc[1][2]
+    o_ad_s = sonuc[256][3] / sonuc[1][3]
+    print(f"r = 256 / r = 1: SGD a/r {o_sgd_r:.4f} (kuram 1/256 = {1 / 256:.4f}); SGD a/sqrt(r) {o_sgd_s:.3f} (kuram 1); "
+          f"Adam a/r {o_ad_r:.3f} (kuram 1); Adam a/sqrt(r) {o_ad_s:.2f} (kuram sqrt(256) = 16)")
+    kontrol("SGD: a/sqrt(r) ilk adım kayıp düşüşünü r'den bağımsız tutar (oran 0,8-1,25)", 0.8 &lt; o_sgd_s &lt; 1.25)
+    kontrol("SGD: a/r düşüşü 1/r ile küçültür (oran &lt; 0,01)", o_sgd_r &lt; 0.01)
+    kontrol("Adam: a/r düşüşü r'den bağımsız tutar (oran 0,8-1,25)", 0.8 &lt; o_ad_r &lt; 1.25)
+    kontrol("Adam: a/sqrt(r) düşüşü büyütür (oran &gt; 8)", o_ad_s &gt; 8)
+    return rs, sonuc
+
+
+# ================================================================ B. SFT deneyleri
+def lora_sft(tok, egit, test, dogr, r, alpha, lr, rslora=False, adim=500, hedef=HEDEFLER, tohum=0, egit_alt=None):
+    torch.manual_seed(tohum)
+    m = s18.sft_modeli(tok)
+    sar = lora_uygula(m, hedef, r, alpha, rslora)
+    t0 = time.time()
+    kayit = s18.sft_egit(m, egit_alt or egit, adim, lr=lr, tohum=tohum)
+    sure = time.time() - t0
+    rr = s18.degerlendir(m, tok, test, dogr)
+    rr.update(kayit=kayit, sure=sure, egitilebilir=egitilebilir(m), toplam=toplam(m))
+    return m, sar, rr
+
+
+def ozet_lora(ad, r_):
+    print(f"{ad:&lt;34s} toplama {r_['topla']:.2f} | tekrar {r_['tekrar']:.2f} | durdu {r_['durdu']:.2f} | "
+          f"sınama cevap kaybı {r_['cevap_kaybi']:.3f} | Shakespeare doğrulama kaybı {r_['shak']:.4f}")
+
+
+def b_deneyler():
+    baslik("B1. SFT'yi LoRA ile tekrarla (Ders 0018 düzeni: 500 adım, B = 16, maskeli kayıp)")
+    tok = s18.tokenizer_kur()
+    egit_l, test_l = s18.veri_kur(tok)
+    egit, test = s18.ornekleri_kodla(tok, egit_l), s18.ornekleri_kodla(tok, test_l)
+    dogr = np.memmap(CIKTI / "0008_dogrulama.bin", dtype=np.uint16, mode="r")
+    sonuc = {}
+    t0 = time.time()
+    m0 = s18.sft_modeli(tok)
+    sonuc["taban"] = s18.degerlendir(m0, tok, test, dogr)
+    ozet_lora("SFT öncesi (taban)", sonuc["taban"])
+
+    torch.manual_seed(0)
+    m_tam = s18.sft_modeli(tok)
+    kayit = s18.sft_egit(m_tam, egit, 500, lr=3e-4)
+    sonuc["tam"] = s18.degerlendir(m_tam, tok, test, dogr)
+    sonuc["tam"]["kayit"] = kayit
+    ozet_lora("tam ince ayar (lr 3e-4)", sonuc["tam"])
+    print(f"  (Ders 0018 çıktısındaki aynı satır: toplama 0.00 | tekrar 0.88 | sınama cevap kaybı 0.487)")
+
+    print("\n--- öğrenme oranı taraması (LoRA r = 8, alpha = 16, ölçek 2) ---")
+    lrler = [3e-4, 1e-3, 3e-3, 1e-2]
+    lr_sonuc = {}
+    for lr in lrler:
+        m, _, rr = lora_sft(tok, egit, test, dogr, 8, 16, lr)
+        ozet_lora(f"LoRA r=8 lr {lr:.0e}", rr)
+        lr_sonuc[lr] = rr
+        del m
+    en_iyi_lr = min(lrler, key=lambda l: lr_sonuc[l]["cevap_kaybi"])
+    print(f"en düşük sınama cevap kaybı: lr {en_iyi_lr:.0e}")
+
+    print(f"\n--- rank taraması (lr {en_iyi_lr:.0e}, alpha = 16 sabit, ölçek alpha/r) ---")
+    rank_sonuc = {}
+    ranklar = [1, 2, 4, 8, 16, 32, 64]
+    ana = None
+    for r in ranklar:
+        if r == 8:
+            m, sar, rr = lora_sft(tok, egit, test, dogr, 8, 16, en_iyi_lr)
+        else:
+            m, sar, rr = lora_sft(tok, egit, test, dogr, r, 16, en_iyi_lr)
+        rank_sonuc[r] = rr
+        ozet_lora(f"LoRA r={r}", rr)
+        print(f"{'':&lt;34s} eğitilebilir {rr['egitilebilir']:,} / {rr['toplam']:,} = %{100 * rr['egitilebilir'] / rr['toplam']:.2f}; eğitim {rr['sure']:.1f} sn")
+        if r == 8:
+            ana = (m, sar)
+        else:
+            del m
+
+    print(f"\n--- ölçek kuralı: alpha/r ve alpha/sqrt(r) (lr {en_iyi_lr:.0e}, alpha = 16) ---")
+    olcek_sonuc = {}
+    for r in (1, 4, 16, 64):
+        for ad, rs_ in (("a/r", False), ("a/sqrt(r)", True)):
+            if ad == "a/r":
+                rr = rank_sonuc[r]
+            else:
+                m, _, rr = lora_sft(tok, egit, test, dogr, r, 16, en_iyi_lr, rslora=True)
+                del m
+            olcek_sonuc[(r, ad)] = rr
+            print(f"r = {r:&lt;3d} ölçek {ad:&lt;10s} s = {16 / r if ad == 'a/r' else 16 / math.sqrt(r):6.3f} | tekrar {rr['tekrar']:.2f} | sınama cevap kaybı {rr['cevap_kaybi']:.3f} | Shakespeare {rr['shak']:.4f}")
+    print(f"toplam süre (B): {time.time() - t0:.0f} sn")
+    return dict(tok=tok, egit=egit, test=test, dogr=dogr, m0=m0, m_tam=m_tam, ana=ana, sonuc=sonuc,
+                lr_sonuc=lr_sonuc, rank_sonuc=rank_sonuc, olcek_sonuc=olcek_sonuc, lr=en_iyi_lr)
+
+
+def b_sonrasi(D):
+    """Ana LoRA modeli: dW rankı, SVD, kesme deneyi, adaptör boyutu ve değiş tokuş."""
+    tok, egit, test, dogr = D["tok"], D["egit"], D["test"], D["dogr"]
+    m_lora, sar = D["ana"]
+    baslik("B2. Öğrenilen dW'nin rankı, SVD ve adaptör dosyası")
+    # LoRA dW'si tam rank r mi
+    rk = []
+    for ad, l in sar.items():
+        sv = torch.linalg.svdvals(l.olcek * (l.B.detach().double() @ l.A.detach().double()))
+        rk.append(int((sv &gt; 1e-9 * sv[0]).sum().item()))
+    print(f"LoRA dW rankları (30 matris): en az {min(rk)}, en çok {max(rk)} (r = 8)")
+    kontrol("her LoRA dW'nin rankı en çok 8", max(rk) &lt;= 8)
+    # adaptör dosyası
+    GECICI.mkdir(exist_ok=True)
+    ad_dosya = GECICI / "0019_adaptor.pt"
+    tam_dosya = GECICI / "0019_tam.pt"
+    torch.save({k: (l.A.detach().cpu(), l.B.detach().cpu()) for k, l in sar.items()}, ad_dosya)
+    torch.save(D["m_tam"].state_dict(), tam_dosya)
+    print(f"adaptör dosyası {ad_dosya.stat().st_size / 2**20:.2f} MiB; tam model {tam_dosya.stat().st_size / 2**20:.2f} MiB; oran {tam_dosya.stat().st_size / ad_dosya.stat().st_size:.1f}")
+    ad_dosya.unlink()
+    tam_dosya.unlink()
+
+    # SVD
+    m0 = D["m0"]
+    tum, ozel, enerji, enerji_rast = a_svd(m0, D["m_tam"], m_lora, sar)
+    rr_tam = D["sonuc"]["tam"]
+    print(f"{'r':&gt;6}{'sınama cevap kaybı':&gt;22}{'tekrar':&gt;9}{'Shakespeare':&gt;14}")
+    kes = {}
+    for r in (1, 2, 4, 8, 16, 32, 64, None):
+        rr = kes_degerlendir(D["m_tam"], m0, tum, r, tok, test, dogr)
+        kes[r] = rr
+        print(f"{'tam' if r is None else r:&gt;6}{rr['cevap_kaybi']:&gt;22.3f}{rr['tekrar']:&gt;9.2f}{rr['shak']:&gt;14.4f}")
+    kontrol("kesmesiz (tam dW) sonuç tam ince ayar ile aynı (cevap kaybı farkı &lt; 1e-3)", abs(kes[None]["cevap_kaybi"] - rr_tam["cevap_kaybi"]) &lt; 1e-3)
+
+    # adaptör değiş tokuşu: 2. adaptör yalnız tekrar örneklerinde
+    baslik("B3. İkinci adaptör (yalnız 'tekrar' örnekleri) ve değiş tokuş")
+    tekrar = [o for o in egit if o["tur"] == "tekrar"]
+    m2, sar2, rr2 = lora_sft(tok, egit, test, dogr, 8, 16, D["lr"], adim=300, tohum=1, egit_alt=tekrar)
+    ozet_lora("adaptör 2 (tekrar, 300 adım)", rr2)
+    ozet_lora("adaptör 1 (hepsi, 500 adım)", D["rank_sonuc"][8])
+    ad = "bloklar.0.ffn.W1"
+    a1 = {ad: (sar[ad].A.detach().cpu(), sar[ad].B.detach().cpu(), sar[ad].olcek)}
+    a2 = {ad: (sar2[ad].A.detach().cpu(), sar2[ad].B.detach().cpu(), sar2[ad].olcek)}
+    a_degistokus(a1, a2)
+    # tüm model düzeyinde: adaptör 1 birleştir -&gt; ayır -&gt; adaptör 2 yerleştir ve birleştir
+    m_lora.eval()
+    m2.eval()
+    xx, _ = s18.toplu(egit, range(32))
+    with torch.no_grad():
+        ref1 = m_lora(xx).float()
+        ref2 = m2(xx).float()
+        for l in sar.values():
+            l.birlestir()
+        b1 = m_lora(xx).float()
+        for k_, l in sar.items():
+            l.ayir()
+            l.A.copy_(sar2[k_].A)
+            l.B.copy_(sar2[k_].B)
+            l.birlestir()
+        b2 = m_lora(xx).float()
+    print(f"adaptör 1: birleştirilmiş - ayrı logit farkı {(b1 - ref1).abs().max().item():.2e}")
+    print(f"iki adaptörün çıktısı birbirinden farklı: ||ref1 - ref2||_max = {(ref1 - ref2).abs().max().item():.2f}")
+    print(f"adaptör 1 birleştir -&gt; ayır -&gt; adaptör 2 birleştir: logit farkı (adaptör 2 ayrı model ile) {(b2 - ref2).abs().max().item():.2e}")
+    kontrol("değiş tokuş sonrası model, adaptör 2'nin kendi modeliyle aynı (&lt; 1e-3)", (b2 - ref2).abs().max().item() &lt; 1e-3)
+    del m2
+    return tum, ozel, enerji, enerji_rast, kes, rr2
+
+
+# ================================================================ C. Qwen ve PEFT
+def c_peft():
+    baslik("C. Qwen2.5-0.5B-Instruct: kendi LoRALinear'ımız ile PEFT sayısal karşılaştırması")
+    import peft
+    import transformers
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    print(f"transformers {transformers.__version__}, peft {peft.__version__}")
+    ad = "Qwen/Qwen2.5-0.5B-Instruct"
+    tok = AutoTokenizer.from_pretrained(ad)
+    ids = tok("LoRA adaptörü ağırlığa birleştirilir; the quick brown fox jumps over the lazy dog.", return_tensors="pt")["input_ids"].to(AYGIT)
+    HED = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    print(f"istem {ids.shape[1]} token")
+
+    def taban():
+        return AutoModelForCausalLM.from_pretrained(ad, dtype=torch.float32).to(AYGIT).eval()
+
+    # PEFT
+    base = taban()
+    with torch.no_grad():
+        l_taban = base(ids).logits.float().clone()
+    cfg = LoraConfig(r=16, lora_alpha=32, target_modules=HED, lora_dropout=0.0, init_lora_weights=True)
+    pm = get_peft_model(base, cfg).eval()
+    n_tr, n_top = pm.get_nb_trainable_parameters()
+    print(f"PEFT eğitilebilir parametre {n_tr:,} / {n_top:,} = %{100 * n_tr / n_top:.2f}")
+    kontrol("PEFT parametre sayısı = sum r (d + k) = 8 798 208", n_tr == 8_798_208)
+    with torch.no_grad():
+        l0 = pm(ids).logits.float()
+    print(f"başlangıç (B = 0): ||PEFT - taban||_max = {(l0 - l_taban).abs().max().item():.2e}")
+    kontrol("PEFT'te B = 0 iken çıktı tabanla aynı", (l0 - l_taban).abs().max().item() == 0)
+    gen = torch.Generator().manual_seed(0)
+    ab = {}
+    with torch.no_grad():
+        for n, mod in pm.named_modules():
+            if hasattr(mod, "lora_B") and "default" in getattr(mod, "lora_B", {}):
+                mod.lora_B["default"].weight.copy_(0.02 * torch.randn(mod.lora_B["default"].weight.shape, generator=gen).to(AYGIT))
+                key = n.replace("base_model.model.", "", 1)
+                ab[key] = (mod.lora_A["default"].weight.detach().clone(), mod.lora_B["default"].weight.detach().clone(), mod.scaling["default"])
+        l_peft = pm(ids).logits.float().clone()
+        merged = pm.merge_and_unload()
+        l_peft_birlesik = merged(ids).logits.float().clone()
+    print(f"adaptör sayısı {len(ab)}; PEFT ölçek (alpha/r) = {next(iter(ab.values()))[2]}")
+    print(f"PEFT adaptörlü ve PEFT birleştirilmiş logit farkı {(l_peft - l_peft_birlesik).abs().max().item():.2e} (logit ölçeği {l_peft.abs().max().item():.1f})")
+    del pm, merged, base
+    torch.cuda.empty_cache()
+
+    # Kendi katmanımız, aynı A ve B
+    base2 = taban()
+    sar = lora_uygula(base2, set(HED), 16, 32)
+    with torch.no_grad():
+        for k_, l in sar.items():
+            A, B, sc = ab[k_]
+            l.A.copy_(A)
+            l.B.copy_(B)
+        l_ben = base2(ids).logits.float()
+    f1 = (l_ben - l_peft).abs().max().item()
+    print(f"bizim LoRALinear ve PEFT logit farkı {f1:.2e}")
+    kontrol("bizim katman = PEFT (logit farkı &lt; 1e-3, fp32 TF32 kapalı)", f1 &lt; 1e-3)
+    with torch.no_grad():
+        for l in sar.values():
+            l.birlestir()
+        l_ben_b = base2(ids).logits.float()
+    f2 = (l_ben_b - l_peft_birlesik).abs().max().item()
+    print(f"bizim birleştirilmiş ve PEFT birleştirilmiş logit farkı {f2:.2e}")
+    kontrol("birleştirilmiş modeller aynı (&lt; 1e-3)", f2 &lt; 1e-3)
+    ols = {k_: l.olcek for k_, l in sar.items()}
+    print(f"ölçek: bizim {next(iter(ols.values()))}; en büyük sapma {max(abs(ols[k_] - ab[k_][2]) for k_ in ols):.1e}")
+    del base2, sar
+    torch.cuda.empty_cache()
+
+    # rsLoRA ve DoRA ölçeği: küçük oyuncak modülde
+    class Oyun(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(64, 48, bias=False)
+
+        def forward(self, x):
+            return self.fc(x)
+
+    print("\nrsLoRA ve ölçek: PEFT use_rslora ile bizim rslora=True")
+    for r in (4, 16, 64):
+        torch.manual_seed(0)
+        om = Oyun()
+        pm2 = get_peft_model(om, LoraConfig(r=r, lora_alpha=16, target_modules=["fc"], use_rslora=True, init_lora_weights=True))
+        sc = pm2.base_model.model.fc.scaling["default"]
+        bizim = LoRALinear(nn.Linear(64, 48, bias=False), r, 16, rslora=True).olcek
+        print(f"  r = {r:&lt;3d} PEFT ölçek {sc:.6f}; bizim {bizim:.6f}; alpha/sqrt(r) = {16 / math.sqrt(r):.6f}")
+        kontrol(f"rsLoRA ölçeği r = {r}", abs(sc - bizim) &lt; 1e-12)
+    del om
+
+
+def c_bellek():
+    """0.5B'de LoRA eğitim adımı: tepe bellek (bf16 taban). Önceki karşılaştırmanın artıkları temizlenir."""
+    import gc
+    from transformers import AutoModelForCausalLM
+    HED = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    ad = "Qwen/Qwen2.5-0.5B-Instruct"
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    sifir = torch.cuda.memory_allocated()
+    print(f"\nQwen2.5-0.5B bf16 taban + LoRA r = 16 (fp32 A, B): 3 eğitim adımı, B = 4, T = 128; başlangıç belleği {sifir / 2**20:.1f} MiB")
+    mq = AutoModelForCausalLM.from_pretrained(ad, dtype=torch.bfloat16).to(AYGIT)
+    lora_uygula(mq, set(HED), 16, 32)
+    agirlik_b = torch.cuda.memory_allocated() - sifir
+    opt = torch.optim.AdamW([p for p in mq.parameters() if p.requires_grad], lr=1e-4, fused=True)
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randint(0, 50000, (4, 128), generator=gen).to(AYGIT)
+    mq.train()
+    for _ in range(3):
+        kayip = mq(input_ids=x, labels=x).loss
+        opt.zero_grad(set_to_none=True)
+        kayip.backward()
+        opt.step()
+    torch.cuda.synchronize()
+    tepe = (torch.cuda.max_memory_allocated() - sifir) / 2**30
+    print(f"  yüklenen ağırlıklar {agirlik_b / 2**30:.2f} GiB; eğitim adımı tepe belleği {tepe:.2f} GiB (formül: ağırlık + 16 B x 8,8M = 1,05 GiB + etkinleştirmeler)")
+    kontrol("tepe bellek 6 GiB altında", tepe &lt; 6)
+    del mq, opt
+    torch.cuda.empty_cache()
+
+
+def c_qwen():
+    c_peft()
+    c_bellek()
+
+
+# ================================================================ Şekiller
+def ciz(satir_ol, olcek_rs, olcek_sonuc, D, svd):
+    tum, ozel, enerji, enerji_rast, kes, rr2 = svd
+    # 1. tekil değerler
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))
+    for ad, c in (("bloklar.2.ffn.W1.weight", "C0"), ("bloklar.3.attn.W_o.weight", "C1"), ("bloklar.1.attn.W_qkv.weight", "C2")):
+        sv, sr = ozel[ad]
+        ax[0].semilogy(np.arange(1, 65), sv[:64].numpy() / sv[0].item(), c, label=ad.replace("bloklar.", "blok ").replace(".weight", ""))
+        ax[0].semilogy(np.arange(1, 65), sr[:64].numpy() / sr[0].item(), c, ls=":", alpha=0.6)
+    ax[0].set_xlabel("sıra i"); ax[0].set_ylabel("sigma_i / sigma_1"); ax[0].set_title("tam ince ayar dW: tekil değerler (noktalı: Gauss)")
+    ax[0].legend(fontsize=7)
+    rs = sorted(enerji)
+    ax[1].plot(rs, [np.mean(enerji[r]) for r in rs], "o-", label="öğrenilen dW")
+    ax[1].plot(rs, [np.mean(enerji_rast[r]) for r in rs], "s--", label="rastgele Gauss")
+    ax[1].set_xscale("log", base=2); ax[1].set_xlabel("r"); ax[1].set_ylabel("ilk r tekil değerin enerji oranı"); ax[1].legend()
+    ax[1].set_title("enerji: sum_(i&lt;=r) sigma_i^2 / sum sigma_i^2")
+    ks = [r for r in kes if r is not None]
+    ax[2].plot(ks, [kes[r]["cevap_kaybi"] for r in ks], "o-", label="dW'yi rank r'ye kes")
+    ax[2].axhline(kes[None]["cevap_kaybi"], color="k", ls="--", label="tam ince ayar")
+    rk = D["rank_sonuc"]
+    ax[2].plot(list(rk), [rk[r]["cevap_kaybi"] for r in rk], "^-", label="LoRA (r ile eğitilmiş)")
+    ax[2].set_xscale("log", base=2); ax[2].set_yscale("log"); ax[2].set_xlabel("r"); ax[2].set_ylabel("sınama cevap kaybı"); ax[2].legend(fontsize=8)
+    ax[2].set_title("kesme ve doğrudan LoRA")
+    fig.tight_layout(); fig.savefig(CIKTI / "0019_tekil_degerler.png", dpi=110); plt.close(fig)
+    # 2. ölçek kuralı ve rank
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4.2))
+    for j, (ad, st) in enumerate((("SGD a/r", "o-"), ("SGD a/sqrt(r)", "s-"), ("Adam a/r", "o--"), ("Adam a/sqrt(r)", "s--"))):
+        ax[0].loglog(olcek_rs, [olcek_sonuc[r][j] for r in olcek_rs], st, label=ad)
+    ax[0].set_xlabel("r"); ax[0].set_ylabel("ilk adım kayıp düşüşü"); ax[0].legend(); ax[0].set_title("ilk adımın büyüklüğü ve ölçek kuralı")
+    ranklar = list(rk)
+    ax[1].plot(ranklar, [rk[r]["cevap_kaybi"] for r in ranklar], "o-", label="alpha/r")
+    sq = [(r, D["olcek_sonuc"][(r, "a/sqrt(r)")]["cevap_kaybi"]) for r in (1, 4, 16, 64)]
+    ax[1].plot([a for a, _ in sq], [b for _, b in sq], "s--", label="alpha/sqrt(r)")
+    ax[1].axhline(D["sonuc"]["tam"]["cevap_kaybi"], color="k", ls=":", label="tam ince ayar")
+    ax[1].set_xscale("log", base=2); ax[1].set_yscale("log"); ax[1].set_xlabel("r"); ax[1].set_ylabel("sınama cevap kaybı"); ax[1].legend()
+    ax[1].set_title("SFT: rank ve ölçek kuralı")
+    fig.tight_layout(); fig.savefig(CIKTI / "0019_olcek_rank.png", dpi=110); plt.close(fig)
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    CIKTI.mkdir(exist_ok=True)
+    GECICI.mkdir(exist_ok=True)
+    torch.manual_seed(0)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    parca = sys.argv[1] if len(sys.argv) &gt; 1 else "ABC"
+    import peft
+    print(f"Python {platform.python_version()}, torch {torch.__version__}, peft {peft.__version__}, aygıt {torch.cuda.get_device_name(0)}")
+    if "A" in parca:
+        a_elle_ornek()
+        a_gradyan_birlestirme()
+        satir = a_bellek()
+        a_gecikme()
+        a_dora()
+        olcek_rs, olcek_sonuc = a_olcek()
+    if "B" in parca:
+        D = b_deneyler()
+        svd = b_sonrasi(D)
+        if "A" in parca:
+            ciz(satir, olcek_rs, olcek_sonuc, D, svd)
+    if "C" in parca:
+        c_qwen()
+    print(f"\ntepe GPU belleği (süreç): {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+  <p><strong>Çıktı</strong> (bu makinede, RTX 5070 Ti; <code>asama-7/kod/cikti/0019_cikti.txt</code>):</p>
+<pre class="cikti"><code>Python 3.12.10, torch 2.15.0+cu132, peft 0.22.0, aygıt NVIDIA GeForce RTX 5070 Ti
+
+=== A1. Elle örnek: d=3, k=4, r=2, alpha=4 (s = alpha/r = 2) ===
+W0 = [[1.0, 0.0, 2.0, -1.0], [0.0, 1.0, 1.0, 0.0], [2.0, -1.0, 0.0, 1.0]]
+A  = [[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, -1.0]] ; B = 0; x = [1.0, 2.0, 0.0, 1.0] ; hedef t = [1.0, 1.0, 3.0]
+adım 0: h = A x = [1.0, 1.0]; y = W0 x + s B h = [0.0, 2.0, 1.0]; L = 1/2 ||y - t||^2 = 3.0000
+  g = y - t = [-1.0, 1.0, -2.0]
+  dL/dB = s g h^T = [[-2.0, -2.0], [2.0, 2.0], [-4.0, -4.0]]  (autograd farkı 0.0e+00)
+  dL/dA = s B^T g x^T = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]  (B = 0 olduğu için; autograd 0.0e+00)
+B = 0 iken dL/dA tam sıfır, dL/dB sıfır değil: GEÇTİ
+  SGD (eta = 0.05): B1 = [[0.1, 0.1], [-0.1, -0.1], [0.2, 0.2]]; A değişmedi
+adım 1: y = [0.4, 1.6, 1.8]; L = 1.0800
+  g = [-0.6, 0.6, -1.2]; B1^T g = [-0.36, -0.36]
+  dL/dA = s B^T g x^T = [[-0.72, -1.44, -0.0, -0.72], [-0.72, -1.44, -0.0, -0.72]]
+  dL/dB = s g h^T     = [[-1.2, -1.2], [1.2, 1.2], [-2.4, -2.4]]
+dL/dA = s B^T G, dL/dB = s G A^T (G = g x^T): GEÇTİ
+  G = dL/dW'nin rankı 1 (tek örnek: g x^T); G'yi hiç oluşturmadan da hesaplanır
+  Delta W = s B A = [[0.2, 0.2, 0.2, -0.2], [-0.2, -0.2, -0.2, 0.2], [0.4, 0.4, 0.4, -0.4]]; rank 1
+
+=== A2. Gradyan yalnız A ve B'ye akar; birleştirilmiş ağırlık aynı çıktıyı verir ===
+sarılan katman sayısı 30 (6 blok x 5); toplam parametre 11,330,304; eğitilebilir 313,344
+donuk parametrelerin hiçbirinde gradyan yok (W0, gömme, norm): GEÇTİ
+eğitilebilir her parametre A ya da B: GEÇTİ
+ilk adım: toplam |dL/dA| = 0.0e+00; toplam |dL/dB| = 2938.0972
+B = 0 iken bütün dL/dA sıfır, dL/dB sıfır değil: GEÇTİ
+birleştirilmiş ve ayrı hesap logit farkı 1.10e-05 (logit ölçeği 13.03)
+birleştirilmiş ağırlık aynı çıktıyı verir (fark &lt; 1e-3): GEÇTİ
+birleştir + ayır sonrası logit farkı 9.06e-06
+W0'ın en büyük sapması (birleştir + ayır sonrası) 7.45e-09
+
+=== A3. Parametre ve bellek hesabı ===
+tek matris: tam d*k, LoRA r (d + k); GPT-3 175B, d = 12288, r = 4: 150,994,944 -&gt; 98,304 (1536 kat az)
+GPT-3 175B, yalnız Wq ve Wv, r = 4, 96 katman: 2 * 96 * 4 * 24576 = 18,874,368 (makale: 18M)
+makalenin 18M bütçesi: GEÇTİ
+  fp16 saklama 36.0 MiB (makale: ~35MB); 175e9 * 2 B = 350 GB -&gt; 9272 kat küçük
+ders GPT'si: katman boyutları (d, k): [(384, 384), (384, 1024), (1024, 384), (1152, 384)]
+egitilebilir = sum r (d + k): GEÇTİ
+ders GPT'si r = 8: eğitilebilir 313,344 / toplam 11,330,304 = %2.77
+
+model                          r    eğitilebilir     oran    tam 16 B  LoRA, fp32 taban  LoRA, bf16 taban
+Qwen2.5-0.5B (7 matris)        8       4,399,104   0.890%     7.36 GiB           1.91 GiB           0.99 GiB
+Qwen2.5-0.5B (7 matris)       16       8,798,208   1.781%     7.36 GiB           1.97 GiB           1.05 GiB
+Qwen2.5-0.5B (7 matris)       64      35,192,832   7.124%     7.36 GiB           2.36 GiB           1.44 GiB
+7B sınıfı, yalnız q ve v       4       2,097,152   0.030%   104.31 GiB          26.11 GiB          13.07 GiB
+7B sınıfı, yalnız q ve v       8       4,194,304   0.060%   104.31 GiB          26.14 GiB          13.10 GiB
+7B sınıfı, yalnız q ve v      16       8,388,608   0.120%   104.31 GiB          26.20 GiB          13.16 GiB
+Qwen2.5-0.5B r = 16, 7 matris: 8 798 208 parametre (Ders 0018 B bölümü ile aynı): GEÇTİ
+(etkinleştirmeler ve geçici tamponlar bu sayılara girmez)
+
+ölçüm (ders GPT'si, B = 16, bir AdamW adımı; MiB):
+  tam ince ayar  ağırlık    42.0 | gradyan    42.0 | m ve v    84.1 | tepe   333.5
+  LoRA r = 8     ağırlık    43.2 | gradyan     1.2 | m ve v     2.4 | tepe   282.6
+LoRA'da m ve v, eğitilebilir parametre başına 8 bayt: GEÇTİ
+LoRA'da gradyan, eğitilebilir parametre başına 4 bayt: GEÇTİ
+  tepe bellek oranı LoRA / tam = 0.85 (ağırlıklar donuk ama etkinleştirmeler kalır)
+
+=== A4. Çıkarım: birleştirilmemiş ve birleştirilmiş katman gecikmesi (bf16, d = k = 4096, r = 16) ===
+girdi                      taban    birleştirilmemiş    birleştirilmiş   ek (birl.siz)
+1 token (çözme)           43.1 µs             81.9 µs           43.0 µs           90 %
+8 x 1                     21.7 µs             87.4 µs           23.3 µs          302 %
+1 x 512 (ön doldurma)    219.3 µs            242.2 µs          208.8 µs           10 %
+8 x 512                 1793.7 µs           2128.4 µs         1799.7 µs           19 %
+float32 birleştirme farkı (aynı katman) 7.15e-07
+float32'de birleştirilmiş ve birleştirilmemiş çıktı aynı (&lt; 1e-4): GEÇTİ
+birleştirilmiş katman taban katmanla aynı şekil ve aynı işlem: ek gecikme tanımı gereği 0
+
+=== A5. DoRA fikri: büyüklük ve yön ayrımı (ilklendirme ve gradyan denetimi) ===
+başlangıçta ||DoRA(x) - W0 x||_max = 1.1e-16
+DoRA ilklendirmesi modeli değiştirmez: GEÇTİ
+ayrışma: W = m * (W / ||W||): fark 5.6e-17
+dL/dm var mı: True; dL/dA = 0.00e+00; dL/dB = 1.69e+01
+B = 0 iken m ve B gradyan alır: GEÇTİ
+B değişince satır normları: önce 1.3307 -&gt; sonra 1.3307; m değişmediği için satır normu m'de kalır: fark 1.1e-16
+DoRA'da satır normu yalnız m ile belirlenir (B'den bağımsız): GEÇTİ
+
+=== A6. Ölçek kuralı: alpha/r ve alpha/sqrt(r), r büyürken ilk adımın kayıp düşüşü ===
+d = k = 512, N = 128, alpha = 16.0, eta = 0.0001; B = 0'dan tek adım; 10 A örneğinin ortalaması
+ilk adımın kayıp düşüşü L(0) - L(1), L = ||Y - T||_F^2 / (2N); r = 1 değerine bölünmüş oran:
+    r         SGD a/r     SGD a/sqrt(r)        Adam a/r    Adam a/sqrt(r)   |A_j|^2
+    1 7.77e-02 ( 1.000) 7.77e-02 ( 1.000) 5.01e-02 ( 1.000) 5.01e-02 ( 1.000)    0.3168
+    4 1.81e-02 ( 0.232) 7.22e-02 ( 0.929) 4.83e-02 ( 0.964) 9.65e-02 ( 1.925)    0.3276
+   16 4.69e-03 ( 0.060) 7.50e-02 ( 0.965) 4.94e-02 ( 0.986) 1.97e-01 ( 3.939)    0.3298
+   64 1.17e-03 ( 0.015) 7.49e-02 ( 0.964) 4.93e-02 ( 0.983) 3.94e-01 ( 7.861)    0.3337
+  256 2.92e-04 ( 0.004) 7.49e-02 ( 0.963) 4.93e-02 ( 0.983) 7.88e-01 (15.720)    0.3337
+r = 256 / r = 1: SGD a/r 0.0038 (kuram 1/256 = 0.0039); SGD a/sqrt(r) 0.963 (kuram 1); Adam a/r 0.983 (kuram 1); Adam a/sqrt(r) 15.72 (kuram sqrt(256) = 16)
+SGD: a/sqrt(r) ilk adım kayıp düşüşünü r'den bağımsız tutar (oran 0,8-1,25): GEÇTİ
+SGD: a/r düşüşü 1/r ile küçültür (oran &lt; 0,01): GEÇTİ
+Adam: a/r düşüşü r'den bağımsız tutar (oran 0,8-1,25): GEÇTİ
+Adam: a/sqrt(r) düşüşü büyütür (oran &gt; 8): GEÇTİ
+
+=== B1. SFT'yi LoRA ile tekrarla (Ders 0018 düzeni: 500 adım, B = 16, maskeli kayıp) ===
+SFT öncesi (taban)                 toplama 0.00 | tekrar 0.00 | durdu 0.00 | sınama cevap kaybı 9.640 | Shakespeare doğrulama kaybı 3.2828
+tam ince ayar (lr 3e-4)            toplama 0.00 | tekrar 0.88 | durdu 1.00 | sınama cevap kaybı 0.487 | Shakespeare doğrulama kaybı 5.8248
+  (Ders 0018 çıktısındaki aynı satır: toplama 0.00 | tekrar 0.88 | sınama cevap kaybı 0.487)
+
+--- öğrenme oranı taraması (LoRA r = 8, alpha = 16, ölçek 2) ---
+LoRA r=8 lr 3e-04                  toplama 0.04 | tekrar 0.00 | durdu 1.00 | sınama cevap kaybı 2.281 | Shakespeare doğrulama kaybı 3.7991
+LoRA r=8 lr 1e-03                  toplama 0.04 | tekrar 0.17 | durdu 1.00 | sınama cevap kaybı 1.396 | Shakespeare doğrulama kaybı 4.2037
+LoRA r=8 lr 3e-03                  toplama 0.04 | tekrar 0.75 | durdu 1.00 | sınama cevap kaybı 0.826 | Shakespeare doğrulama kaybı 5.3282
+LoRA r=8 lr 1e-02                  toplama 0.00 | tekrar 0.00 | durdu 1.00 | sınama cevap kaybı 4.440 | Shakespeare doğrulama kaybı 8.6385
+en düşük sınama cevap kaybı: lr 3e-03
+
+--- rank taraması (lr 3e-03, alpha = 16 sabit, ölçek alpha/r) ---
+LoRA r=1                           toplama 0.04 | tekrar 0.05 | durdu 1.00 | sınama cevap kaybı 1.957 | Shakespeare doğrulama kaybı 4.5555
+                                   eğitilebilir 39,168 / 11,056,128 = %0.35; eğitim 17.2 sn
+LoRA r=2                           toplama 0.04 | tekrar 0.28 | durdu 1.00 | sınama cevap kaybı 1.432 | Shakespeare doğrulama kaybı 4.6944
+                                   eğitilebilir 78,336 / 11,095,296 = %0.71; eğitim 19.9 sn
+LoRA r=4                           toplama 0.04 | tekrar 0.78 | durdu 1.00 | sınama cevap kaybı 0.939 | Shakespeare doğrulama kaybı 4.6944
+                                   eğitilebilir 156,672 / 11,173,632 = %1.40; eğitim 17.7 sn
+LoRA r=8                           toplama 0.04 | tekrar 0.75 | durdu 1.00 | sınama cevap kaybı 0.826 | Shakespeare doğrulama kaybı 5.3282
+                                   eğitilebilir 313,344 / 11,330,304 = %2.77; eğitim 25.2 sn
+LoRA r=16                          toplama 0.04 | tekrar 0.88 | durdu 1.00 | sınama cevap kaybı 0.737 | Shakespeare doğrulama kaybı 5.2198
+                                   eğitilebilir 626,688 / 11,643,648 = %5.38; eğitim 19.7 sn
+LoRA r=32                          toplama 0.04 | tekrar 0.90 | durdu 1.00 | sınama cevap kaybı 0.701 | Shakespeare doğrulama kaybı 5.3038
+                                   eğitilebilir 1,253,376 / 12,270,336 = %10.21; eğitim 17.5 sn
+LoRA r=64                          toplama 0.04 | tekrar 0.80 | durdu 1.00 | sınama cevap kaybı 0.795 | Shakespeare doğrulama kaybı 5.0035
+                                   eğitilebilir 2,506,752 / 13,523,712 = %18.54; eğitim 17.4 sn
+
+--- ölçek kuralı: alpha/r ve alpha/sqrt(r) (lr 3e-03, alpha = 16) ---
+r = 1   ölçek a/r        s = 16.000 | tekrar 0.05 | sınama cevap kaybı 1.957 | Shakespeare 4.5555
+r = 1   ölçek a/sqrt(r)  s = 16.000 | tekrar 0.05 | sınama cevap kaybı 1.957 | Shakespeare 4.5555
+r = 4   ölçek a/r        s =  4.000 | tekrar 0.78 | sınama cevap kaybı 0.939 | Shakespeare 4.6944
+r = 4   ölçek a/sqrt(r)  s =  8.000 | tekrar 0.72 | sınama cevap kaybı 0.917 | Shakespeare 5.4011
+r = 16  ölçek a/r        s =  1.000 | tekrar 0.88 | sınama cevap kaybı 0.737 | Shakespeare 5.2198
+r = 16  ölçek a/sqrt(r)  s =  4.000 | tekrar 0.50 | sınama cevap kaybı 1.294 | Shakespeare 8.5095
+r = 64  ölçek a/r        s =  0.250 | tekrar 0.80 | sınama cevap kaybı 0.795 | Shakespeare 5.0035
+r = 64  ölçek a/sqrt(r)  s =  2.000 | tekrar 0.00 | sınama cevap kaybı 3.404 | Shakespeare 8.7842
+toplam süre (B): 344 sn
+
+=== B2. Öğrenilen dW'nin rankı, SVD ve adaptör dosyası ===
+LoRA dW rankları (30 matris): en az 8, en çok 8 (r = 8)
+her LoRA dW'nin rankı en çok 8: GEÇTİ
+adaptör dosyası 1.21 MiB; tam model 42.04 MiB; oran 34.7
+
+=== B2 (devam). Öğrenilen dW'nin tekil değerleri ve Eckart-Young ===
+tam ince ayar dW matrisi sayısı 30
+   r    dW enerji oranı (30 matris ort.)   en az    rastgele Gauss, aynı şekil
+   1                               0.096   0.037                         0.007
+   2                               0.159   0.070                         0.015
+   4                               0.239   0.122                         0.029
+   8                               0.341   0.204                         0.056
+  16                               0.479   0.317                         0.108
+  32                               0.649   0.482                         0.202
+
+Eckart-Young denetimi, bloklar.2.ffn.W1.weight (1024, 384):
+   r     ||dW - dW_r||_F^2     sum_(i&gt;r) sigma_i^2     ||dW - dW_r||_2   sigma_(r+1)
+   1              4.793092                4.793092            0.511074      0.511074
+   4              4.157071                4.157071            0.359260      0.359260
+   8              3.676633                3.676633            0.321272      0.321272
+  16              2.969218                2.969218            0.269844      0.269844
+||dW - dW_r||_F^2 = sum_(i&gt;r) sigma_i^2 ve ||dW - dW_r||_2 = sigma_(r+1): GEÇTİ
+200 rastgele rank-8 izdüşüm SVD kesmesinden kötü ya da eşit: GEÇTİ
+
+öğrenilen dW'yi rank r'ye keserek modele geri koy (bütün 30 matris), sınama cevap kaybı:
+     r    sınama cevap kaybı   tekrar   Shakespeare
+     1                 3.414     0.00        3.6691
+     2                 2.992     0.00        3.8621
+     4                 2.694     0.00        4.0757
+     8                 1.813     0.07        4.6934
+    16                 0.802     0.65        5.0015
+    32                 0.541     0.80        5.5944
+    64                 0.499     0.85        5.7418
+   tam                 0.487     0.88        5.8248
+kesmesiz (tam dW) sonuç tam ince ayar ile aynı (cevap kaybı farkı &lt; 1e-3): GEÇTİ
+
+=== B3. İkinci adaptör (yalnız 'tekrar' örnekleri) ve değiş tokuş ===
+adaptör 2 (tekrar, 300 adım)       toplama 0.00 | tekrar 0.50 | durdu 1.00 | sınama cevap kaybı 2.724 | Shakespeare doğrulama kaybı 4.9515
+adaptör 1 (hepsi, 500 adım)        toplama 0.04 | tekrar 0.75 | durdu 1.00 | sınama cevap kaybı 0.826 | Shakespeare doğrulama kaybı 5.3282
+
+=== B3 (devam). Çoklu adaptör: W0 + dW1 -&gt; W0 + dW2 değiş tokuşu, tek matris ve yuvarlama ===
+matris bloklar.0.ffn.W1: (1024, 384); ||dW1||_F = 6.1676, ||dW2||_F = 4.5892, ||dW1 - dW2||_F = 7.3773
+  torch.float32    100 gidiş-dönüşten sonra W - (W0 + dW1) en büyük sapma 1.49e-06 (|W0|_max = 0.233)
+  torch.bfloat16   100 gidiş-dönüşten sonra W - (W0 + dW1) en büyük sapma 2.34e-02 (|W0|_max = 0.233)
+  float32 tek değiş tokuş: W0 + dW1 - dW1 + dW2 ile W0 + dW2 farkı 2.98e-08
+float32'de tek değiş tokuş farkı &lt; 1e-6: GEÇTİ
+adaptör 1: birleştirilmiş - ayrı logit farkı 7.63e-06
+iki adaptörün çıktısı birbirinden farklı: ||ref1 - ref2||_max = 13.54
+adaptör 1 birleştir -&gt; ayır -&gt; adaptör 2 birleştir: logit farkı (adaptör 2 ayrı model ile) 1.24e-05
+değiş tokuş sonrası model, adaptör 2'nin kendi modeliyle aynı (&lt; 1e-3): GEÇTİ
+
+=== C. Qwen2.5-0.5B-Instruct: kendi LoRALinear'ımız ile PEFT sayısal karşılaştırması ===
+transformers 5.23.0, peft 0.22.0
+istem 24 token
+PEFT eğitilebilir parametre 8,798,208 / 502,830,976 = %1.75
+PEFT parametre sayısı = sum r (d + k) = 8 798 208: GEÇTİ
+başlangıç (B = 0): ||PEFT - taban||_max = 0.00e+00
+PEFT'te B = 0 iken çıktı tabanla aynı: GEÇTİ
+adaptör sayısı 168; PEFT ölçek (alpha/r) = 2.0
+PEFT adaptörlü ve PEFT birleştirilmiş logit farkı 1.35e-04 (logit ölçeği 21.3)
+bizim LoRALinear ve PEFT logit farkı 0.00e+00
+bizim katman = PEFT (logit farkı &lt; 1e-3, fp32 TF32 kapalı): GEÇTİ
+bizim birleştirilmiş ve PEFT birleştirilmiş logit farkı 0.00e+00
+birleştirilmiş modeller aynı (&lt; 1e-3): GEÇTİ
+ölçek: bizim 2.0; en büyük sapma 0.0e+00
+
+rsLoRA ve ölçek: PEFT use_rslora ile bizim rslora=True
+  r = 4   PEFT ölçek 8.000000; bizim 8.000000; alpha/sqrt(r) = 8.000000
+rsLoRA ölçeği r = 4: GEÇTİ
+  r = 16  PEFT ölçek 4.000000; bizim 4.000000; alpha/sqrt(r) = 4.000000
+rsLoRA ölçeği r = 16: GEÇTİ
+  r = 64  PEFT ölçek 2.000000; bizim 2.000000; alpha/sqrt(r) = 2.000000
+rsLoRA ölçeği r = 64: GEÇTİ
+
+Qwen2.5-0.5B bf16 taban + LoRA r = 16 (fp32 A, B): 3 eğitim adımı, B = 4, T = 128; başlangıç belleği 208.7 MiB
+  yüklenen ağırlıklar 0.96 GiB; eğitim adımı tepe belleği 2.53 GiB (formül: ağırlık + 16 B x 8,8M = 1,05 GiB + etkinleştirmeler)
+tepe bellek 6 GiB altında: GEÇTİ
+
+tepe GPU belleği (süreç): 2.74 GiB</code></pre>
+  <figure>
+    <img src="../kod/cikti/0019_tekil_degerler.png" alt="Tekil değerler, enerji oranı ve rank kesme deneyi" style="max-width:100%">
+    <figcaption>Şekil 4. Sol: tam ince ayarın \(\Delta W\)'sının tekil değerleri (\(\sigma_i/\sigma_1\), mantıksal eksen) ve aynı şekilli Gauss matrisler (noktalı). Orta: ilk \(r\) tekil değerin enerji oranı. Sağ: \(\Delta W\)'yı rank \(r\)'ye kesmek ile LoRA'yı doğrudan rank \(r\) ile eğitmek arasındaki fark (sınama cevap kaybı; kesikli çizgi: tam ince ayar).</figcaption>
+  </figure>
+  <figure>
+    <img src="../kod/cikti/0019_olcek_rank.png" alt="Ölçek kuralı ve rank taraması" style="max-width:100%">
+    <figcaption>Şekil 5. Sol: \(d=k=512\) oyuncak problemde \(B=0\)'dan bir adımın kayıp düşüşü (SGD ve Adam; \(\alpha/r\) ve \(\alpha/\sqrt r\)). Sağ: SFT'de rank ve ölçek kuralı (aynı öğrenme oranı \(3\cdot10^{-3}\)).</figcaption>
+  </figure>
+  <p><strong>Çıktıyı oku.</strong></p>
+  <ul>
+    <li><strong>A1.</strong> Elle hesap kodla aynı: \(h=(1,1)\), \(y=(0,2,1)\), \(L=3\); \(\partial L/\partial B\) elle ve autograd'da aynı (fark \(0\)); \(B=0\) iken \(\partial L/\partial A\) sıfır. Bir SGD adımından sonra \(L=1{,}08\), \(\partial L/\partial A = (-0{,}72,\,-1{,}44,\,0,\,-0{,}72)\) satırları. \(\Delta W\)'nin rankı 1.</li>
+    <li><strong>A2.</strong> 30 adaptör, 313 344 eğitilebilir parametre. Donuk hiçbir parametrede gradyan yok. İlk adımda toplam \(|\partial L/\partial A| = 0\), toplam \(|\partial L/\partial B| = 2938{,}1\). Birleştirilmiş ve ayrı hesap logit farkı \(1{,}1\cdot10^{-5}\); birleştir + ayır sonrası \(W_0\) sapması \(7{,}5\cdot10^{-9}\).</li>
+    <li><strong>A3.</strong> Formüller ölçümle tutar: GPT-3 için \(18\,874\,368\) (makale 18M); Qwen \(r=16\) için \(8\,798\,208\) (PEFT'le aynı). Ders GPT'sinde LoRA'da gradyan tam \(4\,P_L\) bayt, \(m\) ve \(v\) tam \(8\,P_L\) bayt. Durum belleği (gradyan, \(m\), \(v\)) \(126{,}1\) MiB'tan \(3{,}6\) MiB'a iner; ama tepe bellek yalnız \(333{,}5\)'ten \(282{,}6\) MiB'a (oran \(0{,}85\)): etkinleştirmeler ve donuk ağırlıklar kalır.</li>
+    <li><strong>A4.</strong> Gecikme tablosu, birleştirilmemiş katmanın küçük girdide göreli olarak çok daha pahalı olduğunu gösterir (üç ayrı çekirdek ve bir toplama): tek token'da \(43{,}1\to81{,}9\) µs (\(+90\%\)), sekiz tek-token'lık batch'te \(21{,}7\to87{,}4\) µs (\(+302\%\)), \(8\times512\) token'da \(+19\%\). Mutlak ek süre küçüktür (en çok yaklaşık \(0{,}3\) ms) ama çözme döngüsünde her katmanda ve her adımda tekrarlanır. Birleştirilmiş katman tabanla aynı işlemdir (\(43{,}0\) ve \(43{,}1\) µs). Her süre 5 turun en küçüğüdür; GPU başka işlerle paylaşıldığı için bir önceki çalıştırmada birleştirilmiş katmanda \(66{,}7\) µs gibi gürültülü bir değer de görüldü. float32'de birleştirme farkı \(7{,}2\cdot10^{-7}\).</li>
+    <li><strong>A5.</strong> DoRA ilklendirmede \(W_0x\) ile aynı (fark \(10^{-16}\)). \(B=0\) iken \(\partial L/\partial A=0\) ve \(\partial L/\partial B\neq0\), \(\partial L/\partial m\ne0\). \(B\) değişince satır normları değişmez (\(m\)'de kalır).</li>
+    <li><strong>A6.</strong> \(r=256\)'ya karşı \(r=1\): SGD \(\alpha/r\) \(0{,}0038\) (kuram \(1/256\)); SGD \(\alpha/\sqrt r\) \(0{,}963\); Adam \(\alpha/r\) \(0{,}983\); Adam \(\alpha/\sqrt r\) \(15{,}72\) (kuram 16). Kuram tablosu Bölüm 4'te.</li>
+    <li><strong>B1.</strong> Tam ince ayar Ders 0018'in sonucunu tekrar eder (tekrar \(0{,}88\), cevap kaybı \(0{,}487\)). LoRA \(r=8\): \(3\cdot10^{-4}\) (tam ince ayarın öğrenme oranı) cevap kaybı \(2{,}281\), tekrar \(0{,}00\); \(3\cdot10^{-3}\) cevap kaybı \(0{,}826\), tekrar \(0{,}75\); \(10^{-2}\) dağılır (\(4{,}440\)). LoRA'nın öğrenme oranı tam ince ayarınkinin yaklaşık 10 katı olmalı.</li>
+    <li><strong>B1, rank.</strong> Cevap kaybı \(r=1\): \(1{,}957\); 2: \(1{,}432\); 4: \(0{,}939\); 8: \(0{,}826\); 16: \(0{,}737\); 32: \(0{,}701\); 64: \(0{,}795\). Rank arttıkça düşer, \(r=32\) sonrası düzleşir ve \(r=64\)'te biraz çıkar (tek tohum; gürültü olabilir). Tam ince ayar \(0{,}487\): LoRA bu görevde tam ince ayara ulaşmaz. \(r=16\)'da eğitilebilir parametre \(\%5{,}38\), tekrar doğruluğu \(0{,}88\) (tam ince ayarla aynı). Toplama hâlâ öğrenilmedi (0,04); Ders 0018'deki veri dengesi ve bütçe sorunu geçerli.</li>
+    <li><strong>B1, unutma.</strong> Shakespeare doğrulama kaybı: taban \(3{,}2828\); tam ince ayar \(5{,}8248\); LoRA \(r=8\) \(5{,}3282\); \(r=1\) \(4{,}5555\). LoRA bu denemede daha az unuttu; en az \(r=1\)'de (\(4{,}5555\)), ama rank ile düzgün bir sıra yok (\(r=64\): \(5{,}0035\), \(r=8\): \(5{,}3282\)). Tek görev ve tek tohum.</li>
+    <li><strong>B1, ölçek kuralı.</strong> Aynı öğrenme oranında \(\alpha/\sqrt r\): \(r=4\) benzer (tekrar \(0{,}72\) ile \(0{,}78\)); \(r=16\)'da tekrar \(0{,}50\) (\(\alpha/r\)'de \(0{,}88\)); \(r=64\)'te \(0{,}00\) (\(0{,}80\)). Ölçek \(s\) \(16/\sqrt{r}\) olunca Adam'da etkin adım \(\propto s\,r\) büyür (\(r=64\): \(128\), \(\alpha/r\)'de \(16\)). Yani <em>aynı</em> öğrenme oranında \(\alpha/\sqrt r\) bu kurulumda kötü; kuram bunu öngörür. Öğrenme oranını \(\alpha/\sqrt r\) ile yeniden ayarlamak ölçülmedi.</li>
+    <li><strong>B2.</strong> Her LoRA \(\Delta W\)'sının sayısal rankı tam 8. Adaptör dosyası \(1{,}21\) MiB, tam model \(42{,}04\) MiB (34,7 kat). Tam ince ayarın \(\Delta W\)'sında ilk 8 tekil değerin enerji oranı ortalama \(0{,}341\) (en az \(0{,}204\)); aynı şekilli Gauss matriste \(0{,}056\). Yani yapı var ama <em>çok düşük ranklı değil</em>: \(r=16\)'da \(0{,}479\), \(r=32\)'de \(0{,}649\). Eckart-Young kimliği 4 rank için 6 hane tutar. Rastgele 200 rank-8 izdüşümün hepsi SVD kesmesinden kötü ya da eşit.</li>
+    <li><strong>B2, kesme.</strong> \(\Delta W\)'yı \(r\)'ye kesince cevap kaybı: \(r=8\) \(1{,}813\); 16: \(0{,}802\); 32: \(0{,}541\); 64: \(0{,}499\); kesmesiz \(0{,}487\). Aynı rankta doğrudan eğitilen LoRA'da \(r=8\) \(0{,}826\), \(r=16\) \(0{,}737\). LoRA'nın küçük rankta kesmeden çok daha iyi olması beklenen sonuçtur: LoRA kaybı doğrudan en küçükler, kesme ise \(\|\Delta W_{\text{tam}}-\cdot\|\)'ı. Kayıp için gereken kısım ilk 16-32 tekil yönde toplanıyor.</li>
+    <li><strong>B3.</strong> Tek matriste 100 gidiş-dönüşten (200 değiş tokuş) sonra en büyük sapma fp32'de \(1{,}5\cdot10^{-6}\), bf16'da \(2{,}3\cdot10^{-2}\) (\(|W_0|_{\max}=0{,}233\)). Tüm modelde adaptör 1'den 2'ye değiş tokuş, adaptör 2'nin kendi modeliyle \(1{,}2\cdot10^{-5}\) içinde aynı; iki adaptörün çıktıları birbirinden \(13{,}5\)'e kadar ayrışır.</li>
+    <li><strong>C.</strong> PEFT: \(8\,798\,208\) eğitilebilir parametre; \(B=0\) iken çıktı tabanla bit düzeyinde aynı (fark \(0\)). Bizim <code>LoRALinear</code> ile PEFT'in logit'i aynı (fark \(0\)), birleştirilmişte de. rsLoRA ölçeği \(r=4,16,64\) için PEFT ile aynı. PEFT'in adaptörlü ve birleştirilmiş logit farkı \(1{,}4\cdot10^{-4}\) (ölçek \(21\)): fp32 toplama sırası. bf16 tabanlı Qwen2.5-0.5B ve \(r=16\) adaptörle 3 eğitim adımında (\(B=4\), \(T=128\)) yüklenen ağırlıklar \(0{,}96\) GiB (formülün \(0{,}92\) GiB'ı ile \(0{,}04\) GiB adaptör), tepe bellek \(2{,}53\) GiB (başlangıçtaki \(208{,}7\) MiB artık çıkarılmıştır). Fark etkinleştirmeler ve \(151\,936\) satırlık çıkış logit'leridir; 6 GiB sınırının altında.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: A ve B'yi ikisini birden sıfırlamak (ya da ikisini rastgele)</span>Belirti: eğitim kaybı hiç düşmez (ikisi de sıfır) ya da model ilk adımda bozulur (ikisi de rastgele). Neden: \(\partial L/\partial B = s\hat GA^\top\) ve \(\partial L/\partial A = sB^\top\hat G\) (5). İkisi sıfırsa iki gradyan da sıfırdır. İkisi rastgeleyse \(BA\neq0\) ve başlangıç davranışı kaybolur. Ölçüm: elle örnekte \(B=0\) iken \(\partial L/\partial A\) tam sıfır; ders GPT'sinde ilk adımda toplam \(|\partial L/\partial A|=0\), \(|\partial L/\partial B|=2938{,}1\). Düzeltme: \(A\) rastgele, \(B=0\).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Tam ince ayarın öğrenme oranını LoRA'ya taşımak</span>Belirti: kayıp yavaş düşer, görev öğrenilmez. Neden: adaptör yolu \(\Delta W = sBA\)'yı iki küçük matrisle kurar; birinci adımda yalnız \(B\) hareket eder ve etkin adım \(s\) ile ölçeklenir (Bölüm 4). Ölçüm: aynı \(r=8\), \(\alpha=16\); \(\eta=3\cdot10^{-4}\) (tam ince ayarın değeri): tekrar \(0{,}00\), cevap kaybı \(2{,}281\); \(\eta=3\cdot10^{-3}\): \(0{,}75\) ve \(0{,}826\); \(\eta=10^{-2}\): dağılır. Düzeltme: LoRA için öğrenme oranını 10 kat civarında artırarak tara.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Rank ve ölçek kuralını optimizasyon algoritmasını düşünmeden değiştirmek</span>Belirti: \(r\)'yi büyütünce aynı öğrenme oranı bir yerde dağılır ya da öğrenme durur. Neden: ilk adım etkisi SGD'de \(s^2r\), Adam'da \(s\,r\) ile orantılı. Ölçüm: \(r=1\)'den 256'ya SGD \(\alpha/r\) adımı \(0{,}0038\) katına düşürür; Adam \(\alpha/\sqrt r\) \(15{,}7\) katına çıkarır. SFT'de aynı öğrenme oranıyla \(\alpha/\sqrt r\), \(r=64\)'te tekrar doğruluğunu \(0{,}80\)'den \(0{,}00\)'a düşürdü. Düzeltme: ölçek kuralını değiştirince öğrenme oranını yeniden tara; rank karşılaştırmasında kuralı sabit tut.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Birleştirilmiş katmanı bir daha adaptörle toplamak ya da bf16'da değiş tokuşu birikimli yapmak</span>Belirti: çıktı birleştirmeden sonra bozuk (adaptör iki kez sayılır: \(W_0+2\Delta W\)) ya da çok değiş tokuştan sonra yavaş yavaş bozulur. Neden: \(W=W_0+\Delta W\) olduktan sonra adaptör yolu açık kalırsa \(\Delta W\) iki kez eklenir (kodda <code>birlesti</code> bayrağı bunu önler). Çıkarma ve toplama her seferinde yuvarlar. Ölçüm: tek matriste 200 değiş tokuştan sonra fp32'de \(1{,}5\cdot10^{-6}\), bf16'da \(2{,}3\cdot10^{-2}\) sapma. Düzeltme: \(W_0\)'ı ayrı sakla; her değişimde \(W_0+\Delta W_{\text{yeni}}\)'yi baştan kur; birleştirdikten sonra adaptör yolunu kapat.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Rankı körlemesine büyütmek</span>Belirti: parametre ve dosya boyu artar, doğruluk artmaz. Neden: \(\Delta W\)'nın kayıp için gereken kısmı sınırlı sayıda yönde toplanır. Ölçüm: \(r=32\) cevap kaybı \(0{,}701\), \(r=64\) \(0{,}795\) (tek tohum); \(r=64\)'te eğitilebilir parametre \(\%18{,}5\). Makale de \(r=8\)'den \(r=64\)'e iyileşme göstermez (Tablo 6). Düzeltme: küçük rankla başla, doğrulama eğrisi düzleşince dur; farkı gürültüden ayırmak için birden çok tohum çalıştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Bellek kazancını etkinleştirmeler dahil beklemek</span>Belirti: LoRA'ya geçtin ama bellek yarıya inmedi. Neden: tasarruf gradyan ve eniyileyici durumundadır; etkinleştirmeler ve donuk ağırlık kalır, gradyan \(W_0\) üzerinden geriye akar. Ölçüm: ders GPT'sinde durum belleği \(126{,}1\to3{,}6\) MiB, tepe bellek \(333{,}5\to282{,}6\) MiB (\(0{,}85\)). Düzeltme: etkinleştirme belleği için gradyan kontrol noktası, daha küçük batch ya da nicemlenmiş taban (Ders 0020).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Gömme, norm ve özel token satırlarının donuk kaldığını unutmak</span>Belirti: sohbet şablonunun yeni token'ları ince ayarda hiç değişmez; ya da ince ayarlı modelin çıkış katmanı beklenmedik biçimde "öğrenmiyor". Neden: <code>lora_uygula</code> yalnız hedef <code>Linear</code> katmanlarını eğitir; gömme tablosu, normlar ve bağlı çıkış matrisi donuk kalır. Bizim GPT'de özel token satırları ortalama + gürültü ile ilklenmiş ve donuktu; model yine de görevi öğrendi (\(r\ge4\)'te tekrar doğruluğu \(0{,}75\)-\(0{,}90\)), ama bunun yeni token'ların donuk kalmasına rağmen olduğu <em>ölçülmedi</em> (donuk/eğitilen karşılaştırması yok). Düzeltme: yeni token ekliyorsan gömme ve çıkış satırlarını da eğit (PEFT'te <code>modules_to_save</code>).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru. <span id="puan"></span></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Bir LoRA katmanında \(s=0{,}5\), \(B\neq0\). Tek örnek için \(g=\partial L/\partial y=(2,\,-4)^\top\) ve \(h=Ax=(3,\,1)^\top\). \(\partial L/\partial B\) nedir?</p>
+    <button>\(\begin{pmatrix}6&amp;2\\-12&amp;-4\end{pmatrix}\)</button>
+    <button>\(\begin{pmatrix}3&amp;1\\-6&amp;-2\end{pmatrix}\)</button>
+    <button>\(\begin{pmatrix}3&amp;-6\\1&amp;-2\end{pmatrix}\)</button>
+    <button>\(\begin{pmatrix}0&amp;0\\0&amp;0\end{pmatrix}\)</button>
+    <p class="aciklama">Doğru: \(\partial L/\partial B = s\,g\,h^\top = 0{,}5\begin{pmatrix}2\\-4\end{pmatrix}(3\ \ 1) = \begin{pmatrix}3&amp;1\\-6&amp;-2\end{pmatrix}\) (denklem 3). İlk seçenek \(s\) çarpanını unutur. Üçüncü seçenek devriktir; \(B\) \(d\times r\) olduğundan gradyanı da \(d\times r\)'dir. Sıfır matris yalnız \(g=0\) ya da \(h=0\) ise çıkar; \(\partial L/\partial B\) için \(B\)'nin sıfır olması gerekmez (sıfır olan \(\partial L/\partial A\)'dır, \(B=0\) iken).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. \(W_0 \in \mathbb{R}^{4096\times4096}\) matrisine \(r=8\) LoRA koyuyorsun. Adaptör parametre sayısı ve tam matrise oranı nedir?</p>
+    <button>\(65\,536\); yaklaşık \(\%0{,}39\)</button>
+    <button>\(32\,768\); yaklaşık \(\%0{,}20\)</button>
+    <button>\(131\,072\); yaklaşık \(\%0{,}78\)</button>
+    <button>\(8\cdot4096^2\); yaklaşık \(\%800\)</button>
+    <p class="aciklama">Doğru: \(r(d+k) = 8\cdot8192 = 65\,536\); tam matris \(4096^2 = 16\,777\,216\); oran \(0{,}0039\). \(32\,768\) yalnız \(rd\) ya da \(rk\) (tek ince matris). \(131\,072\), \(r=16\) içindir. Dördüncü seçenek çarpımı \(r\,d\,k\) sanır; \(B\) ve \(A\) ayrı saklanır, \(BA\) çarpımı saklanmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">3. Adaptör 1'i \(W\)'ye birleştirdin (\(W = W_0 + s_1B_1A_1\)) ve sunucuda yalnız \(W\) var. Görev 2'ye geçmek için en güvenli yol hangisidir?</p>
+    <button>\(W \leftarrow W + s_2B_2A_2\)</button>
+    <button>\(W \leftarrow W - s_1B_1A_1\) ve bf16'da bırak; adaptör 2 aktif katman olarak eklensin</button>
+    <button>\(W_0\)'ı ayrı sakla; \(W \leftarrow W_0 + s_2B_2A_2\) olarak baştan kur</button>
+    <button>\(B_2A_2\)'yi \(W_0\)'a çarp</button>
+    <p class="aciklama">Doğru: \(W_0\)'ı saklamak yuvarlama birikimini önler. Birinci seçenek iki adaptörü üst üste koyar (\(\Delta W_1+\Delta W_2\)). İkincisi bf16'da çıkarmanın hatasını birikimli bırakır (kodda 200 değiş tokuştan sonra bf16 sapması fp32'den çok büyük). Dördüncü seçenek anlamsızdır: \(\Delta W\) toplanır, çarpılmaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. SGD ile eğitiyorsun, \(\alpha\) sabit, ölçek \(s=\alpha/r\). \(r\)'yi 4'ten 16'ya çıkarırsan ilk adımın birinci derece kayıp düşüşü (\(\propto s^2 r\)) kaç katına çıkar?</p>
+    <button>4 katına</button>
+    <button>1/16'sına iner</button>
+    <button>Değişmez</button>
+    <button>1/4'üne iner</button>
+    <p class="aciklama">Doğru: \(s^2 r = \alpha^2/r\); \(r\) 4 katına çıkınca düşüş 1/4'üne iner. Kodda \(r=1\) ile \(r=256\) arasında oran \(0{,}0038\) ölçüldü (kuram \(1/256=0{,}0039\)). Değişmez cevabı Adam içindir: Adam'da düşüş \(\propto s\,r = \alpha\), yani \(\alpha/r\) ile sabittir (ölçüm: \(0{,}983\)). Bu yüzden optimizasyon algoritmasını bilmeden "ölçek doğru" demek yetmez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Öğrenilmiş \(\Delta W\)'nin tekil değerleri \((4,\,3,\,2,\,1)\) ve sonrası sıfır. En iyi rank-2 yaklaşımın Frobenius hatası \(\|\Delta W-\Delta W_2\|_F\) nedir?</p>
+    <button>\(\sqrt5 \approx 2{,}24\) ve spektral hata \(3\)</button>
+    <button>\(\sqrt5 \approx 2{,}24\); spektral hata \(2\)</button>
+    <button>\(5\); spektral hata \(5\)</button>
+    <button>\(2\); spektral hata \(\sqrt5\)</button>
+    <p class="aciklama">Doğru: Eckart-Young (8). Frobenius hatasının karesi \(\sigma_3^2+\sigma_4^2 = 4+1 = 5\); hata \(\sqrt5\). Spektral hata \(\sigma_3 = 2\). Birinci seçenek spektral hatayı \(\sigma_2\) alır. Üçüncüsü kareyi karekökle karıştırır. Dördüncüsü iki hatanın rollerini değiştirir. Enerji oranı: \((16+9)/30 = 0{,}83\).</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle gradyan.</strong> \(d=2\), \(k=3\), \(r=1\), \(s=1\), \(W_0=0\). \(B=(1,\,-1)^\top\), \(A=(1\ \ 0\ \ 1)\), \(x=(2,\,1,\,0)^\top\), hedef \(t=(3,\,1)^\top\), \(L=\tfrac12\|y-t\|^2\). \(\partial L/\partial B\) ve \(\partial L/\partial A\)'yı bul.
+      <details><summary>Cevap</summary>
+      <p>\(h = Ax = 1\cdot2+0\cdot1+1\cdot0 = 2\). \(y = W_0x + s\,Bh = (2,\,-2)\). \(g = y-t = (-1,\,-3)\). (3): \(\partial L/\partial B = s\,g\,h^\top = (-1\cdot2,\ -3\cdot2)^\top = (-2,\,-6)^\top\) (\(2\times1\)). \(B^\top g = 1\cdot(-1) + (-1)(-3) = 2\). (4): \(\partial L/\partial A = s\,(B^\top g)\,x^\top = 2\cdot(2,\,1,\,0) = (4,\,2,\,0)\) (\(1\times3\)). Kontrol (5): \(\hat G = g\,x^\top\); \(s\,B^\top\hat G = (B^\top g)\,x^\top\), aynı.</p></details></li>
+    <li><strong>Bellek bütçesi.</strong> 7 milyar parametreli bir model: \(d=4096\), ara boyut 11008, 32 katman, dikkatte \(q,k,v,o\) hepsi \(4096\times4096\), FFN'de gate ve up \(11008\times4096\), down \(4096\times11008\). Yedi matrisin hepsine \(r=16\) LoRA koyuyorsun. Adaptör parametre sayısını ve bf16 donuk ağırlık (2 bayt) + fp32 adaptör ve AdamW (16 bayt) ile etkinleştirmeler hariç belleği GiB olarak hesapla. Tam ince ayarın 16 bayt/parametre değeriyle karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>Katman başına: dört dikkat matrisi \(4\cdot r(4096+4096) = 4\cdot8192r\); FFN'in üç matrisi \(3\cdot r(11008+4096) = 3\cdot15104r\). Toplam \(78\,080\,r\). \(r=16\): \(1\,249\,280\); 32 katman: \(39\,976\,960\) (\(\approx 40{,}0\) milyon, \(\%0{,}57\)). Bellek: \(7\cdot10^9\cdot2 = 14\cdot10^9\) B \(= 13{,}04\) GiB; adaptör \(16\cdot39{,}98\cdot10^6 = 6{,}40\cdot10^8\) B \(= 0{,}60\) GiB; toplam \(13{,}63\) GiB. Tam ince ayar \(7\cdot10^9\cdot16 = 104{,}3\) GiB. Oran yaklaşık \(7{,}7\). Etkinleştirmeler her iki durumda eklenir; eğitim 24 GiB'lık bir kartın sınırına yakın olur.</p></details></li>
+    <li><strong>DoRA büyüklük ve yön.</strong> Bir çıkış biriminin satırı \(W_{i,:} = (3,\,4)\), \(m_i=5\). \(sBA\) bu satıra \((0,\,1)\) ekliyor. LoRA ve DoRA ile yeni satırı ve normunu hesapla (\(m_i\) öğrenilmedi, 5 kaldı).
+      <details><summary>Cevap</summary>
+      <p>LoRA: \((3,\,5)\), norm \(\sqrt{34} = 5{,}831\). DoRA (9): yön \((3,5)/5{,}831 = (0{,}5145,\,0{,}8575)\); \(m_i\) ile çarp: \((2{,}572,\,4{,}287)\), norm \(5\). LoRA'da değişim yönü ve büyüklüğü birlikte oynatır; DoRA'da büyüklük \(m_i\)'de kalır, yalnız yön değişir. \(m_i\) da öğrenilirse büyüklük ayrıca ayarlanır. DoRA'nın bunun doğrulukta işe yaradığı bu derste ölçülmedi.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "LoRA'yı sıfırdan türetmek: \(\partial L/\partial A\), \(\partial L/\partial B\) ve ölçek". Üç şekil: (1) Şekil 1 gibi \(W_0 + BA\) bloku; (2) \(\alpha/r\) ile \(\alpha/\sqrt r\) için ilk adım kayıp düşüşünün \(r\)'ye karşı grafiği; (3) tekil değer spektrumu ve rastgele matris karşılaştırması.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><strong>LoRA</strong> — Hu ve ark., "LoRA: Low-Rank Adaptation of Large Language Models" (arXiv 2106.09685). §2 (denklem 1 ve 2: tam ince ayar ve \(\Delta\Phi(\Theta)\)), §4.1 (denklem 3, \(\alpha/r\) ölçeği, ilklendirme, ek gecikme yok, görev değiştirme), §4.2 (bellek ve depolama: 1,2 TB \(\to\) 350 GB, 10 000 kat, %25 hız; çoklu görev sınırı), §7.1 ve Tablo 5 (hangi matrisler), §7.2 ve Tablo 6 (rank), §7.3 (\(\Delta W\) ve \(W\)).</li>
+    <li><strong>Eckart-Young-Mirsky</strong> — Aşama 1, Ders 0002 ve MML Teorem 4.25 (spektral norm; Bölüm 8, denklem 8).</li>
+  </ul>
+  <p>Kaynak notunda indirilmeyen, adla anılanlar: rsLoRA (\(\alpha/\sqrt r\) ölçeği), DoRA ve içsel boyut makalesi (Aghajanyan ve ark. 2020) bu derste yalnız fikir olarak geçer; makale metinleri okunmadı. rsLoRA için burada verilen şey kendi türetmemiz ve ölçümümüzdür (tek adım). PEFT sürümü koddan okunmuştur (peft 0.22.0).</p>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 19, şu adımı anlamadım". Bölüm 3'ü (gradyan türetmesini) kâğıtta bir kez kendin yaz; elle örnekle karşılaştır.</p>
+</section>
+
+</main>
+</body>
+</html>
