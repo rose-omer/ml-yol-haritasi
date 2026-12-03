@@ -1,0 +1,835 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 26 — Video üretimi: zamansal dikkat ve video difüzyonu</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0025-lora-uretken-ince-ayar.html">← LoRA ile üretken modelde ince ayar</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0027-nerf-hacimsel-goruntuleme.html">NeRF: hacimsel görüntüleme türetmesi →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 26 / 30</p>
+  <h1>Video üretimi: zamansal dikkat ve video difüzyonu</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> videoyu \(B\times F\times C\times H\times W\) tensörü olarak kurar ve bayt, token, dikkat matrisi maliyetini sayarsın; tam 3B dikkatin maliyetini \(4Nd^2+2N^2d\) olarak türetir, ayrıştırılmış uzay-zaman dikkatinin dikkat terimini \((F+S)/(FS)\) oranına indirdiğini ve iki dikkat katmanının tek tam katmandan ne zaman ucuz olduğunu (\(N>2d+S+F\)) çıkarırsın; ayrıştırılmış bloğun maskeli tam dikkatle eşdeğerliğini ve iki adımda tam alıcı alanı kazandığını <code>einops</code> yeniden şekillendirmeleriyle, elle ve kodla sınarsın; zamansal konumun neden gerektiğini (konumsuz dikkat kare sırasına kördür), sin-cos konumun iç çarpımının yalnız fark \(f-g\)'ye bağlı olduğunu türetirsin; görüntü modelini videoya şişirmeyi (sıfır kapılı zamansal bloklar) kimlik testiyle doğrular, gradyanın kapıdan başlayıp açıldığını gösterirsin; zamansal sıkıştıran nedensel 3B kodlayıcıda \(T'=1+(F-1)/4\) ve ilk karenin ayrı kodlanması kuralını bağımlılık matrisiyle gösterirsin; Video Diffusion Models'in yeniden kurma yönlendirmesini (7) türetir, Stable Video Diffusion'ın görüntüden videoya koşullandırmasını ve doğrusal artan yönlendirmesini açıklarsın; titreme, nesne kaybolması ve kimlik kayması gibi tutarsızlıkları ölçer, FVD'nin kare tabanlı FID'in göremediği zaman bozulmasını yakaladığını sentetik hareketli rakam videolarında gösterirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ön koşul: Ders 19, Ders 20, Ders 25. Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (<a href="0019-latent-difuzyon-otokodlayici.html">Ders 19</a>): Stable Diffusion VAE'si 8× uzamsal sıkıştırır ve 4 kanal üretir. \(512\times512\times3\) görüntü kaç sayıya iner? Oran nedir?</summary>
+  <p>\(64\times64\times4=16\,384\) sayı. Girdi \(512\cdot512\cdot3=786\,432\) sayı. Oran \(786\,432/16\,384=48\). Bu derste aynı fikir zamana da uzanır: video kodlayıcısı kare sayısını da sıkıştırır (bölüm 9).</p></details>
+  <details><summary>Soru 2 (<a href="0020-dit-yama-tokenlari-kosullandirma.html">Ders 20</a>): DiT'te \(I\times I\) gizil, yama \(p\) ise kaç token vardır? Tek dikkat katmanının skor matrisi kaç girdi taşır?</summary>
+  <p>\(T=(I/p)^2\) token. Skor matrisi \(T^2\) girdi. \(I=64\), \(p=2\): \(T=1024\), \(T^2=1\,048\,576\). Dikkat maliyeti token sayısının karesiyle büyür: bu dersin bütün sorusu budur, çünkü video token sayısını \(F\) kat çoğaltır.</p></details>
+  <details><summary>Soru 3 (<a href="0020-dit-yama-tokenlari-kosullandirma.html">Ders 20</a>, <a href="0025-lora-uretken-ince-ayar.html">Ders 25</a>): adaLN-Zero bloğunda kapı sıfırken blok neden kimliktir? Adım 0'da kapı ve dikkat ağırlığı gradyan alır mı?</summary>
+  <p>\(x\leftarrow x+g\,F(x)\) ve \(g=0\) ise çıktı \(x\). \(\partial L/\partial g=(\partial L/\partial h)^\top F(x)\neq0\) (kapı gradyan alır), \(\partial L/\partial W_F=g\cdot(\dots)=0\) (dikkat ağırlıkları almaz). LoRA'daki \(B=0\) ile aynı kalıptır: sıfır çarpan eklenen dalı kapatır, ama kendi gradyanı akar. Bölüm 7'de zamansal blokları bu kalıpla ekleyeceksin.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Görüntü modelin var. Video istiyorsun. Üç engel çıkar:</p>
+  <ul>
+    <li><strong>Boyut.</strong> 5 saniyelik, 24 kare/sn, \(576\times1024\) bir video 121 kare ve \(214{,}1\) milyon sayıdır (uint8 \(204{,}2\) MiB). Tek görüntünün 121 katı. Gizil uzayda (8× uzamsal, 4 kanal) \(4{,}46\) milyon sayıya iner; yine de görüntü gizilinin 121 katıdır (çıktı 1).</li>
+    <li><strong>Dikkat maliyeti.</strong> Tüm uzay-zaman tokenlarına tek dikkat uygularsan \(N=F\cdot S\) token için skor matrisi \(N^2\) büyür. Çıktı 4: zamansal sıkıştırma sonrası \(F'=31\), \(S=2304\) (yama 2) için \(N=71\,424\); tam dikkat matrisi bir kafa için fp16 ile \(9{,}50\) GiB. Aynı iş için ayrıştırılmış dikkat \(0{,}31\) GiB.</li>
+    <li><strong>Zamansal tutarlılık.</strong> Her kareyi ayrı üreten bir görüntü modeli kareler arasında uyum kurmaz: nesne titrer, kaybolur, kimlik değiştirir. Kare tabanlı ölçütler (FID) bunu görmez; çünkü her kare tek başına gayet iyi olabilir. Bölüm 13'te bunu sayıyla göstereceksin: kareleri karıştırılmış gerçek videoda FID-kare \(2{,}63\) aynı kalır, FVD \(53{,}38\)'den \(6207{,}10\)'a fırlar.</li>
+  </ul>
+  <p>Cevap iki parçadır: (i) mimaride zamanı ayrı bir eksen olarak ele al (zamansal dikkat), (ii) hazır bir görüntü modelinden başla ve zamansal katmanları ekleyerek şişir (inflation). Bu ders ikisini türetir, sonra sentetik hareketli rakam videolarında dört modeli eğitip karşılaştırır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir kareli kâğıdın üstüne yan yana dizilmiş \(F\) kareyi düşün. Tam dikkat, \(F\cdot S\) hücrenin her birinin hepsiyle konuşmasıdır: herkes herkesle. Ayrıştırılmış dikkat konuşmayı iki tura böler. Birinci turda her kare kendi içinde konuşur (uzay: "bu karede neresi neye benziyor"). İkinci turda her piksel konumu kendi geçmişi ve geleceğiyle konuşur (zaman: "bu konumda sonraki karede ne olacak"). İki turdan sonra her hücre her hücreden haber almıştır; ama yalnız \(F\,S^2+S\,F^2\) çift konuşmuş olur, \((FS)^2\) değil.</p>
+
+<figure>
+<svg viewBox="0 0 760 300" role="img" aria-label="Video tensörünün iki görünümü: uzay görünümünde her kare ayrı bir dizi, zaman görünümünde her konum için kareler boyunca bir dizi">
+<defs>
+<marker id="ok26a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text class="kucuk soluk" x="10" y="16">(a) uzay görünümü: "(b f) (h w) c", dizi uzunluğu S = H W</text>
+<g>
+<rect class="kutu zemin1" x="30" y="30" width="80" height="80" rx="3"/><text x="70" y="124" text-anchor="middle" class="kucuk">kare 0</text>
+<rect class="kutu zemin1" x="130" y="30" width="80" height="80" rx="3"/><text x="170" y="124" text-anchor="middle" class="kucuk">kare 1</text>
+<rect class="kutu zemin1" x="230" y="30" width="80" height="80" rx="3"/><text x="270" y="124" text-anchor="middle" class="kucuk">kare 2</text>
+<rect class="kutu zemin1" x="330" y="30" width="80" height="80" rx="3"/><text x="370" y="124" text-anchor="middle" class="kucuk">kare 3</text>
+</g>
+<g class="soluk">
+<path class="cizgi" d="M30,60 L110,60 M30,80 L110,80 M50,30 L50,110 M70,30 L70,110 M90,30 L90,110"/>
+<path class="cizgi" d="M130,60 L210,60 M130,80 L210,80 M150,30 L150,110 M170,30 L170,110 M190,30 L190,110"/>
+<path class="cizgi" d="M230,60 L310,60 M230,80 L310,80 M250,30 L250,110 M270,30 L270,110 M290,30 L290,110"/>
+<path class="cizgi" d="M330,60 L410,60 M330,80 L410,80 M350,30 L350,110 M370,30 L370,110 M390,30 L390,110"/>
+</g>
+<text class="kucuk" x="430" y="64">her kare kendi içinde dikkat alır (kare = batch ekseni)</text>
+<text class="kucuk soluk" x="430" y="82">maliyet terimi: F · S² · d</text>
+<text class="kucuk soluk" x="10" y="160">(b) zaman görünümü: "(b h w) f c", dizi uzunluğu F</text>
+<g>
+<rect class="kutu zemin3" x="30" y="174" width="80" height="80" rx="3"/>
+<rect class="kutu zemin3" x="130" y="174" width="80" height="80" rx="3"/>
+<rect class="kutu zemin3" x="230" y="174" width="80" height="80" rx="3"/>
+<rect class="kutu zemin3" x="330" y="174" width="80" height="80" rx="3"/>
+</g>
+<g class="soluk">
+<path class="cizgi" d="M30,204 L110,204 M30,224 L110,224 M50,174 L50,254 M70,174 L70,254 M90,174 L90,254"/>
+<path class="cizgi" d="M130,204 L210,204 M130,224 L210,224 M150,174 L150,254 M170,174 L170,254 M190,174 L190,254"/>
+<path class="cizgi" d="M230,204 L310,204 M230,224 L310,224 M250,174 L250,254 M270,174 L270,254 M290,174 L290,254"/>
+<path class="cizgi" d="M330,204 L410,204 M330,224 L410,224 M350,174 L350,254 M370,174 L370,254 M390,174 L390,254"/>
+</g>
+<circle cx="60" cy="214" r="5" class="d2"/><circle cx="160" cy="214" r="5" class="d2"/><circle cx="260" cy="214" r="5" class="d2"/><circle cx="360" cy="214" r="5" class="d2"/>
+<path class="cizgi" d="M65,214 L155,214 M165,214 L255,214 M265,214 L355,214" marker-end="url(#ok26a)"/>
+<text class="kucuk" x="430" y="214">her konum, kareler boyunca dikkat alır (konum = batch ekseni)</text>
+<text class="kucuk soluk" x="430" y="232">maliyet terimi: S · F² · d</text>
+<text class="kucuk soluk" x="10" y="284">Turuncu noktalar aynı (h, w) konumudur. Tam dikkat: F S token birbiriyle konuşur, F² S² çift.</text>
+</svg>
+<figcaption>Şekil 1. Ayrıştırılmış uzay-zaman dikkati (2204.03458 §3). Tensör \(B\times F\times H\times W\times C\) iki biçimde yeniden şekillenir. Uzay görünümünde kareler batch eksenine gider; zaman görünümünde piksel konumları batch eksenine gider. İki görünüm de <code>einops.rearrange</code> ile elde edilir (bölüm 5).</figcaption>
+</figure>
+
+  <p>İkinci fikir şişirmedir. Elinde güçlü bir görüntü modeli var; sıfırdan video modeli eğitmek yerine her uzay bloğunun ardına zamansal blok eklersin. Yeni bloğun kapısı sıfırdır: model başlangıçta eski görüntü modelidir ve her kareyi bağımsız üretir. Eğitim kapıyı açar, kareler birbirine bağlanır. Şekil 2 bu yapıyı gösterir.</p>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Şişirilmiş video bloğu: donuk ya da ince ayarlı uzay bloğu, ardından sıfır kapılı zamansal blok; kapı sıfırken çıktı görüntü modeliyle aynıdır">
+<defs>
+<marker id="ok26b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text class="kucuk soluk" x="10" y="16">Şişirilmiş video bloğu (tekrar eden M çift)</text>
+<circle cx="40" cy="120" r="12" class="d1"/><text x="40" y="124" text-anchor="middle" class="kucuk">z</text>
+<path class="cizgi" d="M52,120 L90,120" marker-end="url(#ok26b)"/>
+<rect class="kutu zemin1" x="92" y="86" width="150" height="68" rx="4"/><text x="167" y="108" text-anchor="middle">uzay bloğu</text><text class="kucuk soluk" x="167" y="126" text-anchor="middle">"(b f) s d": kare başına</text><text class="kucuk soluk" x="167" y="142" text-anchor="middle">görüntü modelinden</text>
+<path class="cizgi" d="M242,120 L290,120" marker-end="url(#ok26b)"/>
+<rect class="kutu zemin3" x="292" y="86" width="170" height="68" rx="4"/><text x="377" y="108" text-anchor="middle">zamansal blok (yeni)</text><text class="kucuk soluk" x="377" y="126" text-anchor="middle">"(b s) f d": konum başına</text><text class="kucuk soluk" x="377" y="142" text-anchor="middle">kapı g = 0 ile başlar</text>
+<path class="cizgi" d="M462,120 L510,120" marker-end="url(#ok26b)"/>
+<circle cx="526" cy="120" r="12" class="d2"/><text x="526" y="124" text-anchor="middle" class="kucuk">z′</text>
+<text class="kucuk soluk" x="560" y="108">z′ = z + g F(z)</text>
+<text class="kucuk soluk" x="560" y="126">g = 0 ⇒ z′ = z:</text>
+<text class="kucuk soluk" x="560" y="144">kareler bağımsız</text>
+<path class="cizgi" d="M377,86 L377,50 L377,50" />
+<text class="kucuk" x="300" y="44">sin-cos zamansal konum yalnız buraya girer</text>
+<text class="kucuk soluk" x="10" y="200">∂L/∂g ≠ 0 (kapı öğrenir), ∂L/∂W_dikkat = 0 (adım 0): Ders 24 ve 25'teki sıfır başlatma kalıbı.</text>
+<text class="kucuk soluk" x="10" y="220">Açılınca zamansal dikkat kareleri bağlar; uzay bloğu dondurulabilir (yalnız zamansal eğitim) ya da ince ayar yapılır.</text>
+</svg>
+<figcaption>Şekil 2. Görüntü modelini videoya şişirme. Zamansal blok uzay bloğunun ardına eklenir; adaLN-Zero kapısı sıfırdır (Ders 20), bu yüzden başlangıçta model her kareyi bağımsız üretir. Zamansal konum yalnız zamansal bloğun girdisine eklenir (bölüm 7 ve kodun hata gösterimi).</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim ve kaynak.</strong> Ana kaynak: Ho ve ark., <em>Video Diffusion Models</em> (2204.03458; VDM): (1) ileri süreç, (2) kayıp, (6) sınıflandırıcısız yönlendirme, (7)-(8) yeniden kurma yönlendirmesi, §3 mimari. İkincil: Blattmann ve ark., <em>Stable Video Diffusion</em> (2311.15127; SVD) §2-§4 ve Ek D. Denklem numaraları bu iki makaledendir. Zaman kuralı: bu ders Ders 21'deki akış eşlemesini kullanır, \(t=0\) veri ve \(t=1\) gürültüdür: \(x_t=(1-t)x_0+t\epsilon\), hedef \(v=\epsilon-x_0\). VDM (1)'deki \(q(z_t\mid x)=\mathcal N(\alpha_t x,\sigma_t^2 I)\) ile eşleme \(\alpha_t=1-t\), \(\sigma_t=t\). Simgeler: \(F\) kare sayısı, \(H,W\) yükseklik ve genişlik, \(S\) bir karedeki token sayısı, \(N=F\cdot S\) toplam token, \(d\) genişlik. Sora, CogVideoX, HunyuanVideo ve Wan 2.1 kaynak notunda indirilmediği için yalnız adlarıyla ve kavramsal olarak anılır; onlar için sayı ya da denklem numarası verilmez.</p>
+
+  <h3>1. Video için difüzyon: yalnız ağ değişir (VDM §2-§3, (1)-(2))</h3>
+  <ol class="adim">
+    <li><strong>Veri.</strong> Bir video \(x\in\mathbb R^{F\times H\times W\times C}\); batch ile \(B\times F\times C\times H\times W\). Eleman sayısı \(D=F\,H\,W\,C\). \(F=25\), \(576\times1024\), \(C=3\): \(44{,}2\) milyon (çıktı 1).</li>
+    <li><strong>İleri süreç.</strong> (1) eleman eleman Gauss'tur: \(q(z_t\mid x)=\mathcal N(\alpha_t x,\sigma_t^2 I)\). Kareler arasında bağ kurulmaz; gürültü her piksel ve her kare için bağımsızdır.</li>
+    <li><strong>Kayıp.</strong> (2) \(\mathbb E_{\epsilon,t}[w(\lambda_t)\|\hat x_\theta(z_t)-x\|_2^2]\): görüntüdekiyle aynı, norm \(D\) elemanın hepsi üzerinde. VDM pratikte \(\epsilon\)-tahmini kullanır. Bu derste akış eşlemesi: \(\|v_\theta(x_t,t)-(\epsilon-x_0)\|^2\).</li>
+    <li><strong>Sonuç.</strong> Difüzyon kuramı değişmez. Yalnız \(\hat x_\theta\)'nın mimarisi \(F\times H\times W\times C\) tensörünü işleyebilmelidir ve token sayısı \(F\) kat artar. Aşağıdaki bütün türetmeler bu mimari maliyetle ilgilidir.</li>
+  </ol>
+
+  <h3>2. Tam 3B dikkatin maliyeti</h3>
+  <ol class="adim">
+    <li><strong>Token sayısı.</strong> Gizil \(F'\times h\times w\), yama \(p\): \(S=(h/p)(w/p)\), \(N=F'S\). Örnek: 576×1024 görüntü, 8× kodlayıcı: \(72\times128\); \(p=2\): \(S=36\cdot64=2304\).</li>
+    <li><strong>Çarpma-toplama (MAC).</strong> Dikkat katmanında \(W_Q,W_K,W_V,W_O\): \(4Nd^2\). Skorlar \(QK^\top\): \(N^2d\). Ağırlıklı toplam \(AV\): \(N^2d\). Toplam
+      \[ \mathrm{MAC}_{\text{tam}}=4Nd^2+2N^2d. \quad (\mathrm{G1}) \]
+      FLOP bunun iki katıdır. (softmax ve LayerNorm yok sayılır; kodda <code>FlopCounterMode</code> yalnız matris çarpımlarını sayar.)</li>
+    <li><strong>Doğrulama.</strong> \((F,H,W,d)=(8,6,6,32)\): \(N=288\); \(4\cdot288\cdot1024+2\cdot288^2\cdot32=1\,179\,648+5\,308\,416=6\,488\,064\) MAC, \(12\,976\,128\) FLOP. Sayaç: \(12\,976\,128\) (çıktı 4). Beş yapılandırmada formül ve sayaç aynıdır.</li>
+    <li><strong>Bellek.</strong> Skor matrisi kafa başına \(N^2\) eleman; fp16'da \(2N^2\) bayt. \(N=71\,424\): \(2\cdot71\,424^2/2^{30}=9{,}50\) GiB (çıktı 4). Flash tipi çekirdekler matrisi saklamaz ve belleği doğrusallaştırır; FLOP aynı kalır.</li>
+  </ol>
+
+  <h3>3. Ayrıştırılmış uzay-zaman dikkati (VDM §3)</h3>
+  <ol class="adim">
+    <li><strong>Yapı.</strong> VDM her 2B evrişimi \(1\times3\times3\) uzay-yalnız evrişime çevirir, uzay dikkatini kare başına uygular (kare ekseni batch) ve her uzay dikkati bloğunun ardına zaman dikkati koyar (uzay ekseni batch).</li>
+    <li><strong>Uzay adımı.</strong> \(F\) bağımsız dizi, her biri \(S\) uzunluğunda: \(4Nd^2+2FS^2d\).</li>
+    <li><strong>Zaman adımı.</strong> \(S\) bağımsız dizi, her biri \(F\) uzunluğunda: \(4Nd^2+2SF^2d\).</li>
+    <li><strong>İkisinin toplamı.</strong>
+      \[ \mathrm{MAC}_{\text{ayr}}=8Nd^2+2FS^2d+2SF^2d. \quad (\mathrm{G2}) \]
+      Dikkat (skor + toplam) terimlerinin oranı: \(\dfrac{FS^2+SF^2}{(FS)^2}=\dfrac{FS(S+F)}{F^2S^2}=\dfrac{S+F}{FS}=\dfrac1F+\dfrac1S\) (G3). \(F=3\), \(S=4\): \(84/144=0{,}5833=1/3+1/4\) (çıktı 2, elle). \(F=31\), \(S=2304\): \(0{,}0327\). Tam dikkat terimi \(N^2\)'yle, ayrıştırılmış terim \(N(S+F)\)'yle büyür. \(F\) sabitken ikincisi \(N\)'ye doğrusaldır; \(S\) sabitken \(N^2/S+NS\) olur, yani yine karesel ama katsayı \(1/S\) kat küçüktür.</li>
+    <li><strong>Adil karşılaştırma.</strong> (G2) iki dikkat katmanıdır, (G1) tek. Farkı \(N\) cinsinden yaz: \(\mathrm{MAC}_{\text{ayr}}-\mathrm{MAC}_{\text{tam}}=4Nd^2+2dN(S+F)-2dN^2=2dN\,[\,2d+S+F-N\,]\). Dolayısıyla
+      \[ \mathrm{MAC}_{\text{ayr}}<\mathrm{MAC}_{\text{tam}}\iff N>2d+S+F. \quad (\mathrm{G4}) \]
+      Oran kapalı biçimde \(\dfrac{4d+S+F}{2d+N}\) (G5); \(S+F\le2FS\) olduğundan her zaman \(\le2\) (G6). Tek görüntü (\(F=1\), \(N=S\)): \(S>2d+S+1\) asla; ayrıştırılmış hâl pahalıdır, oran \(1{,}500\) (çıktı 4). \(F'=7\), \(S=2304\), \(d=1152\): \(N=16\,128>2\cdot1152+2304+7=4615\) doğru; oran \(0{,}375\). \(F'=31\): \(0{,}094\). İki <em>tam</em> blokla karşılaştırınca (aynı parametre sayısı) oran yarıya iner: görüntüde \(0{,}750\), \(F'=7\) için \(0{,}188\), \(F'=31\) için \(0{,}047\) (çıktı 4, "oran(2 tam)").</li>
+    <li><strong>Küçük örnek, eşik.</strong> \((F,H,W,d)=(2,2,2,8)\): \(N=8\), \(2d+S+F=16+4+2=22\), \(N<22\): tam ucuz (\(6144<9728\)). \((4,4,4,16)\): \(N=64>32+16+4=52\): ayrıştırılmış ucuz (\(344\,064<393\,216\)). İkisi de çıktı 4'te.</li>
+  </ol>
+
+  <h3>4. Alıcı alan: iki adımda her token her tokene ulaşır</h3>
+  <ol class="adim">
+    <li><strong>Maskeler.</strong> \(F\,S\) token için uzay dikkati, "aynı kare" maskesi \(M_s\) olan tam dikkattir; zaman dikkati "aynı konum" maskesi \(M_t\) olan tam dikkattir. İzinli çift sayıları \(FS^2\) ve \(SF^2\) (kodda \(F=4,S=15\): \(900\) ve \(240\); farklar \(8{,}9\cdot10^{-16}\) ve \(6{,}7\cdot10^{-16}\)).</li>
+    <li><strong>İki adım.</strong> Bilgi \((f,s)\to(f,r)\) uzay adımıyla, \((f,r)\to(g,r)\) zaman adımıyla akar. Erişim matrisi \(M_tM_s>0\): doluluk \(1{,}000\); ters sıra da \(1{,}000\). İki uzay adımı: \(1/F=0{,}250\), yani kareler arası bilgi hiç akmaz.</li>
+    <li><strong>Elle örnek, Jacobian.</strong> Yalnız uzay adımında kare 0 çıktıları kare 1 girdilerine bağımsızdır (Jacobian bloğu tam sıfır). Uzay + zaman: en küçük \(|\partial y/\partial x|=0{,}0266>0\) (çıktı 2).</li>
+    <li><strong>Bedel.</strong> Ayrıştırılmış dikkat <em>aynı işlev değildir</em>: 2×2 örnekte tam dikkat \([[1{,}44511;\,0{,}75];[0{,}75;\,1{,}82201]]\), ayrıştırılmış \([[0{,}87871;\,1{,}48858];[0{,}8835;\,1{,}88587]]\). Alıcı alan eşit, ifade gücü eşit değil: iki adımlı yol, doğrudan her çifti ağırlıklandıramaz.</li>
+  </ol>
+
+  <h3>5. <code>einops</code> yeniden şekillendirmeleri</h3>
+  <ol class="adim">
+    <li><strong>Uzay görünümü.</strong> <code>rearrange(x, "b f h w c -> (b f) (h w) c")</code>: \((B F,\,HW,\,C)\). \(x[b,f,h,w]\) satır \(bF+f\), konum \(hW+w\) olur.</li>
+    <li><strong>Zaman görünümü.</strong> <code>rearrange(x, "b f h w c -> (b h w) f c")</code>: \((BHW,\,F,\,C)\). \(x[b,f,h,w]\) satır \((bH+h)W+w\), konum \(f\) olur. İkisinin gidiş-dönüş farkı \(0\); indeks kontrolü <code>True</code> (çıktı 3).</li>
+    <li><strong>Tuzak.</strong> \(x\) bellekte \((b,f,h,w,c)\) sırasındadır. <code>x.reshape(B*H*W, F, C)</code> aynı şekli üretir ama \(F\) ekseni bellekte \(H W\)'den önce gelir; sonuç yanlış bir görünümdür ve hata vermez. Kodda şekil doğru görünümle aynıdır (\((30,4,6)\)), en büyük fark \(5{,}07\); ilk satırın \(F\) ekseni \((-2{,}31;\,-0{,}62;\,1{,}14;\,-1{,}26)\) kare 0-3 değildir (çıktı 3). Her zaman <code>rearrange</code> kullan.</li>
+  </ol>
+
+  <h3>6. Zamansal konum kodlaması</h3>
+  <ol class="adim">
+    <li><strong>Konum olmadan dikkat sırayı bilmez.</strong> \(P\) bir permütasyon matrisi, \(X\in\mathbb R^{F\times d}\) olsun. Dikkat \(\mathrm{softmax}(XX^\top/\sqrt d)X\); \(X\to PX\) için \(PX(PX)^\top=P(XX^\top)P^\top\), softmax satır bazlıdır: çıktı \(P\cdot\)çıktı olur. Yani kareleri karıştırırsan çıktı aynı biçimde karışır. Kodda fark \(4{,}4\cdot10^{-16}\) (çıktı 5). Zaman akışının "ileri mi geri mi" olduğunu ağ ancak konumdan öğrenir.</li>
+    <li><strong>Sin-cos konum.</strong> Ders 20'deki \(\mathrm{PE}(f)=[\sin(\omega_kf)\,;\,\cos(\omega_kf)]_k\), \(\omega_k=10000^{-k/(d/2)}\). İç çarpım: \(\mathrm{PE}(f)\cdot\mathrm{PE}(g)=\sum_k[\sin\omega_kf\sin\omega_kg+\cos\omega_kf\cos\omega_kg]=\sum_k\cos(\omega_k(f-g))\), çünkü \(\cos(a-b)=\cos a\cos b+\sin a\sin b\). Yalnız fark \(f-g\)'ye bağlıdır. Kod: en büyük fark \(1{,}4\cdot10^{-14}\); \(\mathrm{PE}(f)\cdot\mathrm{PE}(f)=d/2=32\); köşegenler boyunca salınım \(2{,}1\cdot10^{-14}\).</li>
+    <li><strong>Ama çıktı yine mutlak konuma bağlıdır.</strong> Girdiye eklenen konumla \((x+\mathrm{PE})(x+\mathrm{PE})^\top\) çapraz terimler \(x_f\cdot\mathrm{PE}(g)\) içerir; bunlar farka değil mutlak \(g\)'ye bağlıdır. Kod: aynı 4 kare klip başında ya da 10. kareden başlarsa çıktı farkı \(2{,}440\).</li>
+    <li><strong>Bağıl konum.</strong> VDM her zamansal dikkat bloğunda bağıl konum gömmesi kullanır (Shaw ve ark. tarzı): skor \(q_f\cdot k_g/\sqrt d+b_{f-g}\). Skor yalnız \(f-g\)'ye bağlıdır; klibin mutlak başlangıcına gerek yoktur. VDM'e göre amaç, mutlak bir video zamanı gerektirmeden kare sırasını ayırt etmektir. Kodda fark \(0\) (çıktı 5). Bu derste deney, sin-cos mutlak konum kullanır (basitlik için); VDM'den farkı derste açıkça yazılır.</li>
+  </ol>
+
+  <h3>7. Görüntü modelini videoya şişirme (SVD §2; Align your Latents)</h3>
+  <ol class="adim">
+    <li><strong>Fikir.</strong> SVD §2: önceden eğitilmiş metinden görüntüye modele "her uzay evrişim ve dikkat katmanından sonra" zamansal evrişim ve dikkat katmanları eklenir (Blattmann ve ark. 2023 tasarımı; SVD'nin kaynak listesinde 2304.08818). Yalnız zamansal katmanları eğiten çalışmalardan farklı olarak SVD <em>tüm modeli</em> ince ayar yapar.</li>
+    <li><strong>Kimlik.</strong> Zamansal blok \(z'=z+g\,F_t(z)\) biçimindedir; \(g=0\) iken \(z'=z\) ve model her kareyi bağımsız işler. Bu, Ders 20'deki adaLN-Zero kapısıdır; kodda <code>DiTBlok</code> aynen kullanılır. (Align your Latents'ın ayrıntıları, örneğin zamansal ve uzay çıktısını karıştırma biçimi, kaynak notunda olmadığı için burada verilmez; kapı yerine adaLN-Zero kullanmak bu dersin seçimidir.)</li>
+    <li><strong>Gradyan açılması.</strong> \(L\) kayıp, \(h=z+gF_t(z)\) ve \(r=\partial L/\partial h\) olsun. \(\partial L/\partial g=r^\top F_t(z)\neq0\); \(\partial L/\partial W_t=g\,(\dots)=0\). Kapı bir adım güncellenince dikkat ağırlıkları gradyan almaya başlar. Ders 24 (sıfır evrişim) ve 25 (\(B=0\)) ile aynı kalıp. Elle (alıştırma 3): \(x=1\), \(F_t=wx\), \(w=0{,}5\), \(g=0\), \(y=2\): \(\partial L/\partial g=-0{,}5\), \(\partial L/\partial w=0\).</li>
+    <li><strong>Test.</strong> Kodda önce kare-kare model \(A\) eğitilir, sonra uzay bloklarının ağırlıkları şişirilmiş modele kopyalanır. Kapılar sıfırken \(|A(x)-\text{şişirilmiş}(x)|\) en büyük farkı TF32 kapalıyken \(2{,}2\cdot10^{-5}\) (çıktının en büyük değeri \(5{,}23\)); TF32 açıkken \(1{,}2\cdot10^{-2}\) (çıktı 7). Fark TF32'nin 10 bitlik mantisinden gelir: \(z+\mathrm{PE}-\mathrm{PE}\) artığı, matris çarpımı girdilerinin yuvarlanışını değiştirir. Ders 25'teki merge testinin aynı tuzağıdır. Adım 0 gradyan normları: kapı üreten ağırlık sıfırdan büyük, zamansal dikkat \(qkv\) ve MLP tam \(0\).</li>
+    <li><strong>Tuzak.</strong> Zamansal konumu uzay akışının girişine eklersen, uzay blokları \(A\)'nın hiç görmediği bir girdi alır ve kimlik bozulur: fark \(4{,}975\) (çıktı 7'de hata gösterimi). Konum yalnız zamansal bloğun girdisine eklenir ve çıktıdan çıkarılır; akış değişmez.</li>
+  </ol>
+
+  <h3>8. Görüntü ve video ile ortak eğitim (VDM §3, §4.3.1)</h3>
+  <ol class="adim">
+    <li><strong>Maskeleme.</strong> Zamansal dikkat bloğunda dikkat matrisini birim matrise sabitlersen her kare yalnız kendine bakar. VDM'e göre dikkat matrisi, her sorgu ve anahtar vektörünü kendi zaman adımıyla eşleştirir. Model böylece bağımsız görüntülerde de çalışır.</li>
+    <li><strong>Karışık batch.</strong> VDM §4.3.1: her videonun sonuna rastgele bağımsız görüntü kareleri eklenir ve zamansal dikkat video kareleriyle her görüntü karesi arasında karışmayacak biçimde maskelenir.</li>
+    <li><strong>Sayı.</strong> VDM Tablo 4 (metinden videoya, 16×64×64): ek görüntü karesi \(0\) iken FVD \(202{,}28\); \(4\) iken \(68{,}11\); \(8\) iken \(57{,}84\) (makalenin her hücredeki ilk sayısı). VDM bunu, ek bağımsız kareler gradyan varyansını düşürür ama video amacına bir miktar yanlılık getirir diye açıklar.</li>
+    <li><strong>Neden iş görür.</strong> \(F=1\) video bir görüntüdür; görüntü verisi çok daha boldur. SVD'nin üç aşaması (görüntü ön eğitimi, video ön eğitimi, yüksek kaliteli ince ayar; §3) bu fikrin ölçeklenmiş hâlidir.</li>
+  </ol>
+
+  <h3>9. Zamansal sıkıştıran nedensel 3B VAE</h3>
+  <ol class="adim">
+    <li><strong>Neden zamanı da sıkıştır.</strong> Gizil kare sayısı \(F'\) dikkat maliyetinde karesel ya da doğrusaldır (G1, G2); \(F\to F/4\) maliyeti belirgin düşürür. 121 kare 4× sıkıştırmayla 31 olur.</li>
+    <li><strong>Nedensel evrişim.</strong> Zamanda çekirdek \(k_t\) ise sola \(k_t-1\) sıfır dolgu yaparsın: çıktı \(j\), girdi \(\{js-k_t+1,\dots,js\}\) karelerine bakar (adım \(s\)). Geleceği görmez.</li>
+    <li><strong>Çıktı uzunluğu.</strong> Dolgulu uzunluk \(F+k_t-1\); çıktı \(\lfloor(F+k_t-1-k_t)/s\rfloor+1=\lfloor(F-1)/s\rfloor+1\). İki aşama \(s=2\): \(F=1+4m\) için \(1+m\). Kod: \(F=1\to1\), \(5\to2\), \(9\to3\), \(25\to7\), \(121\to31\); hepsi \(1+(F-1)/4\) (çıktı 6).</li>
+    <li><strong>İlk kare ayrıdır.</strong> Çıktı 0 yalnız girdi 0'a bakar: \(\mathrm{enc}(\text{video})[0]=\mathrm{enc}(\text{ilk kare})[0]\) (fark \(1{,}4\cdot10^{-17}\)). Bu yüzden bir görüntü \(F=1\) video olarak aynı kodlayıcıdan geçer ve görüntü-video ortak eğitimi (bölüm 8) aynı gizil uzayda yürür. Bağımlılık matrisi (satır çıktı, sütun girdi karesi): nedensel olanda çıktı 0 yalnız \(\{0\}\), çıktı 1 \(\{0,\dots,4\}\), çıktı 2 hepsine; nedensel olmayanda çıktı 0 kareler \(0\)-\(7\)'ye bakar (çıktı 6).</li>
+    <li><strong>Sıkıştırma.</strong> Uzay 8×8, zaman 4×, kanal \(3\to4\): \(F=25\), \(576\times1024\): \(44{,}2\text{ M}/(7\cdot4\cdot72\cdot128)=171{,}4\); \(F=121\): \(187{,}4\) (çıktı 6). Açık ağırlıklı video modellerinin çoğu bu yapıda (zamanda 4×, uzayda 8×, ilk kare ayrı) kodlayıcılar kullanır; ayrıntıları kaynak notunda olmadığı için bu derste doğrulanmaz. Kodlayıcı ağırlıkları <em>eğitilmedi</em>, yalnız yapı sınanır.</li>
+  </ol>
+
+  <h3>10. Uzay-zaman yamaları ve video DiT</h3>
+  <ol class="adim">
+    <li><strong>Yama.</strong> Ders 20'nin yaması \(p\times p\)'dir. Video için \(p_t\times p\times p\) yama alınabilir; token sayısı \(N=(F'/p_t)(h/p)(w/p)\). OpenAI'ın Sora teknik yazısı (2024) videoyu "uzay-zaman yamaları" belirteçlerine böler; bu derste yazı indirilmediği için ayrıntı verilmez.</li>
+    <li><strong>Dikkat seçenekleri.</strong> Tüm \(N\) token üzerinde tam dikkat (G1; kodda model \(D\)) ya da dönüşümlü uzay ve zaman blokları (G2; kodda model \(C\)). Parametre sayıları aynıdır: iki durumda da \(2M\) blok. Fark yalnız dikkatin kapsadığı kümedir.</li>
+    <li><strong>Kodda.</strong> \(p_t=1\), \(p=4\): her kare \(S=25\) token, \(N=200\) token/video. Bu küçük ölçekte tam dikkat ucuzdur; maliyet farkı kod bölümü 8'de blok düzeyinde ölçülür.</li>
+  </ol>
+
+  <h3>11. Açık ağırlıklı video modelleri</h3>
+  <ol class="adim">
+    <li><strong>Stable Video Diffusion (2023, SVD §4).</strong> Temel: SD 2.1; gürültü takvimi EDM'ye çevrilir, yüksek çözünürlükte "daha çok gürültüye" kaydırılır (§4.1). Eğitim: 14 kare \(256\times384\) 150 bin yineleme, sonra \(320\times576\) 100 bin yineleme (§4.1); yüksek kalite ince ayarı \(576\times1024\) (§4.2). Üç aşama: görüntü ön eğitimi, video ön eğitimi, yüksek kaliteli video ince ayarı (§3). Kare hızına mikro-koşullandırma (§2).</li>
+    <li><strong>Metinden videoya sıfır atış.</strong> SVD Tablo 2, UCF-101 FVD: CogVideo (EN) \(701{,}59\), Make-A-Video \(367{,}23\), Video LDM \(550{,}61\), PYOCO \(355{,}20\), SVD \(242{,}02\) (düşük iyi; makalenin literatür sayıları).</li>
+    <li><strong>CogVideoX (2024), HunyuanVideo (2024), Wan 2.1 (2025).</strong> Açık ağırlıklı video DiT'leridir; kaynak notunda bulunmadığı için bu derste yalnız adla anılır. Mimari ayrıntı ya da sayı verilmez.</li>
+  </ol>
+
+  <h3>12. Görüntüden videoya koşullandırma, yönlendirme, uzatma</h3>
+  <ol class="adim">
+    <li><strong>İki yol (SVD §4.3, Ek D.4).</strong> (i) Metin gömmesi yerine koşul karesinin CLIP görüntü gömmesi çapraz dikkate verilir. (ii) Koşul karesinin gürültü eklenmiş (\(\log\sigma\sim\mathcal N(-3{,}0;\,0{,}5^2)\)) VAE ortalaması zaman ekseninde kopyalanıp UNet girdisine kanal ekseninde eklenir.</li>
+    <li><strong>Sınıflandırıcısız yönlendirme.</strong> VDM (6): \(\tilde\epsilon_\theta(z_t,c)=(1+w)\epsilon_\theta(z_t,c)-w\,\epsilon_\theta(z_t)\). Diffusers'taki <code>guidance_scale</code> \(s=1+w\) (Ders 14). SVD sabit ölçeğin eserlere yol açtığını yazar: çok az yönlendirme koşul karesiyle tutarsız, çok fazla yönlendirme aşırı doygun üretir. Çözüm: ölçeği kare ekseninde doğrusal artır (D.4.1): \(s_f=s_{\min}+(s_{\max}-s_{\min})\,f/(F-1)\), \(f=0,\dots,F-1\). İlk kare koşul karesine yakın kalır, sonraki kareler güçlenir. (\(s_{\min}\) ve \(s_{\max}\) değerleri bu derste verilmez; kaynağın Şekil 15 kodundadır.)</li>
+    <li><strong>Uzatma: yeniden kurma yönlendirmesi (VDM §3.1).</strong> Amaç \(p_\theta(x_b\mid x_a)\) (\(x_a\) önceki kareler). Yer değiştirme yöntemi \(z^a_s\)'yi \(q(z^a_s\mid x_a)\)'dan çeker; ama \(z^b\) \(\mathbb E[x_b\mid z_t]\) yönünde güncellenirken gereken \(\mathbb E[x_b\mid z_t,x_a]\)'dır. Fark, skor cinsinden \(\mathbb E[x_b\mid z_t,x_a]=\mathbb E[x_b\mid z_t]+(\sigma_t^2/\alpha_t)\,\nabla_{z^b_t}\ln q(x_a\mid z_t)\).</li>
+    <li><strong>Gauss yaklaşımı.</strong> \(q(x_a\mid z_t)\approx\mathcal N(\hat x^a_\theta(z_t),\,(\sigma_t^2/\alpha_t^2)I)\). Log'un gradyanı \(-\dfrac{\alpha_t^2}{2\sigma_t^2}\nabla\|x_a-\hat x^a_\theta\|^2\). Çarpan \(\sigma_t^2/\alpha_t\) ile:
+      \[ \tilde x^b_\theta(z_t)=\hat x^b_\theta(z_t)-\frac{w_r\,\alpha_t}{2}\,\nabla_{z^b_t}\|x_a-\hat x^a_\theta(z_t)\|_2^2. \quad (7) \]
+      \(w_r\) yönlendirme ağırlığıdır; VDM \(w_r>1\)'in kaliteyi artırma eğiliminde olduğunu bildirir. Süperçözünürlük için aynı yöntem (8): \(\hat x^a\) yüksek çözünürlüklü çıktının türevlenebilir küçültülmüşüdür.</li>
+    <li><strong>Eğitim maliyeti.</strong> VDM yalnız 16 karelik klipler eğitir (§3.1); uzun video bu kısıtla otoregresif ya da kare atlamalı uzatmayla üretilir. SVD kamera hareketi için zamansal dikkat bloklarına rank 16 LoRA eğitir (D.4.2; Ders 25).</li>
+  </ol>
+
+  <h3>13. Zamansal tutarlılık ve FVD</h3>
+  <ol class="adim">
+    <li><strong>Hata türleri.</strong> Titreme (kareler arası parıltı ya da yer değiştirme), nesne kaybolması (bir kare boşalır), kimlik kayması (rakam kareler arasında değişir), hız tutarsızlığı. Kodda dördünü ölçeriz: merkez izinin doğrusal uyum artığı (RMS, piksel), kaybolma oranı, 2B sınıflandırıcı tahmininin kareler boyunca sabitliği (kimlik tutarlılığı), ve hareket kuralına uyum.</li>
+    <li><strong>FVD.</strong> VDM §4: FVD (Unterthiner ve ark.) FID'dir (Ders 1), ancak öznitelikler video sınıflandırıcısı I3D'den alınır. \(\mathrm{FVD}=\|\mu_1-\mu_2\|^2+\mathrm{Tr}(\Sigma_1+\Sigma_2-2(\Sigma_1\Sigma_2)^{1/2})\). VDM, BAIR'de FVD'yi \(256\) değerlendirme örneğine karşı \(100\times256\) üretilen örnekle hesaplar. Kinetics-600'de örnekleri değiştirmeli seçip gerçek ve üretilen için farklı tohum kullanınca FVD'nin \(16{,}2\)'den \(16{,}9\)'a çıktığını bildirir (§4): ölçüt, protokole duyarlıdır.</li>
+    <li><strong>Neden kare tabanlı ölçüt yetmez.</strong> Karelerin sırası karıştırılan gerçek video, her kareye tek tek bakan bir ölçüt için aynı dağılımdır. Kodda: kare öznitelikleri ortalamasıyla FID-kare \(2{,}63\) aynı kalır; 3B özniteliklerle FVD \(53{,}38\)'den \(6207{,}10\)'a çıkar (çıktı 7). Ardışık kareler arası öznitelik kosinüsü \(0{,}989\)'dan \(0{,}973\)'e düşer: ince, ama FVD kadar keskin değil.</li>
+    <li><strong>Sınırlar.</strong> Bu derste FVD'nin yerine geçen "mini-FVD"nin öznitelikleri kendi küçük 3B sınıflandırıcımızdan gelir (hız sınıfını öğrenir); değerler gerçek FVD ile karşılaştırılamaz. 32 boyutlu özniteliklerle küçük örnekte (\(N=512\)) yukarı yanlıdır: gerçek-gerçek tabanı sıfır değildir. Zaman tersine çevrilmiş videoda (hız kümesi simetrik) FVD yalnız \(120{,}05\)'tir; ölçüt, simetrik bir dağılımda yönü ayırt edemez.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Her ara sayı kodun 2. bölümünde yazdırılır (çıktı 2). \(F=2\) kare, \(S=2\) token, \(d=1\); \(Q=K=V=x\) (öğrenilmiş izdüşüm yok). Değerler: kare 0 \(=(1;\,0)\), kare 1 \(=(0;\,2)\). \(d=1\) olduğundan \(\sqrt d=1\).</p>
+  <ol class="adim">
+    <li><strong>Uzay adımı, kare 0.</strong> Skorlar \(x_ix_j\): \(\begin{pmatrix}1&0\\0&0\end{pmatrix}\). Satır 1: \(\mathrm{softmax}(1,0)=(e/(1+e),\,1/(1+e))=(0{,}7311;\,0{,}2689)\); çıktı \(0{,}7311\cdot1+0{,}2689\cdot0=0{,}73106\). Satır 2: \(\mathrm{softmax}(0,0)=(0{,}5;\,0{,}5)\); çıktı \(0{,}5\).</li>
+    <li><strong>Uzay adımı, kare 1.</strong> Skorlar \(\begin{pmatrix}0&0\\0&4\end{pmatrix}\). Satır 1: \((0{,}5;\,0{,}5)\), çıktı \(0{,}5\cdot0+0{,}5\cdot2=1{,}0\). Satır 2: \(\mathrm{softmax}(0,4)=(0{,}0180;\,0{,}9820)\), çıktı \(0{,}9820\cdot2=1{,}96403\). Uzay çıktısı: kare 0 \(=(0{,}73106;\,0{,}5)\), kare 1 \(=(1{,}0;\,1{,}96403)\).</li>
+    <li><strong>Zaman adımı, konum 0.</strong> Dizi \((0{,}73106;\,1{,}0)\). Skorlar \(\begin{pmatrix}0{,}53445&0{,}73106\\0{,}73106&1{,}0\end{pmatrix}\); ağırlıklar \((0{,}4510;\,0{,}5490)\) ve \((0{,}43317;\,0{,}56683)\). Çıktılar: \(0{,}4510\cdot0{,}73106+0{,}5490\cdot1=0{,}87871\); \(0{,}43317\cdot0{,}73106+0{,}56683=0{,}8835\).</li>
+    <li><strong>Zaman adımı, konum 1.</strong> Dizi \((0{,}5;\,1{,}96403)\). Skorlar \(\begin{pmatrix}0{,}25&0{,}98201\\0{,}98201&3{,}8574\end{pmatrix}\); ağırlıklar \((0{,}32475;\,0{,}67525)\) ve \((0{,}05338;\,0{,}94662)\). Çıktılar \(1{,}48858\) ve \(1{,}88587\). Sonuç \(z=\begin{pmatrix}0{,}87871&1{,}48858\\0{,}8835&1{,}88587\end{pmatrix}\).</li>
+    <li><strong>Tam dikkat aynı dört token üzerinde.</strong> Çıktı \(\begin{pmatrix}1{,}44511&0{,}75\\0{,}75&1{,}82201\end{pmatrix}\): ayrıştırılmış sonuçtan farklı (bölüm 4, madde 4).</li>
+    <li><strong>Sayım.</strong> Skor girdileri: tam \((FS)^2=16\); uzay \(FS^2=8\); zaman \(SF^2=8\); toplam \(16\) (bu küçük örnekte tasarruf yok: \(N=4<2d+S+F=6\), (G4) sağlanmıyor). \(F=3\), \(S=4\): tam \(144\), uzay \(48\), zaman \(36\), ayrıştırılmış \(84\); oran \(0{,}5833=1/F+1/S\).</li>
+    <li><strong>Alıcı alan.</strong> Yalnız uzay adımının Jacobian'ı blok köşegen: \(\begin{pmatrix}1{,}1243&0{,}0723\\0{,}5&0{,}75\end{pmatrix}\) ve \(\begin{pmatrix}1{,}5&0{,}5\\0{,}0527&1{,}1233\end{pmatrix}\); kare 0 çıktıları kare 1 girdilerinden bağımsız. İki adımdan sonra en küçük \(|\partial z/\partial x|=0{,}0266\).</li>
+  </ol>
+</section>
+
+<section id="kod">
+  <h2>Kod</h2>
+  <p>Dosya: <code>asama-6/kod/0026_video_difuzyonu.py</code>. Tohum sabit. GPU kuralı: <code>gpu_calistir.py</code> ile. Tam çalıştırma 465 saniye sürdü (aşağıdaki çıktının son satırı). GPU belleği: bölüm 8'in ölçtüğü en büyük tepe \(4281\) MiB (\(4{,}18\) GiB, tam dikkat, \(F=32\)). Eğitim bölümlerinin tepe belleği ayrıca ölçülmedi (model 1,8 milyon parametre, batch 128 × 200 token; çıktıdaki "tepe GPU belleği (tüm betik)" satırı bölüm 8 her yapılandırmada sayacı sıfırladığı için yalnız son ölçümü, \(0{,}31\) GiB, gösterir).</p>
+<pre><code>asama-5/.venv-gpu/Scripts/python.exe araclar/gpu_calistir.py asama-5/.venv-gpu/Scripts/python.exe -X utf8 asama-6/kod/0026_video_difuzyonu.py &gt; asama-6/kod/cikti/0026_cikti.txt</code></pre>
+  <p><strong>Ortam.</strong> Python: <code>asama-5/.venv-gpu</code> (torch 2.15.0+cu132, einops 0.8.2, Matplotlib; RTX 5070 Ti). Ders 0018'den <code>baslik</code>, <code>tohum_sabitle</code>; Ders 0020'den <code>DiTBlok</code> (adaLN-Zero), <code>yamala</code>, <code>yama_geri</code>, <code>sincos_1d</code>, <code>sincos_2d</code> içe aktarılır (yeniden yazılmadı). Ders 0001'in FID formülü kısa bir <code>frechet</code> işleviyle yeniden yazıldı, çünkü 0001 betiği içe aktarılınca bütün deneylerini koşturur. Çıktının ilk satırı: <code>torch 2.15.0+cu132, cihaz cuda, NVIDIA GeForce RTX 5070 Ti</code>. İndirilen ağırlık yoktur; bütün modeller bu dosyada sıfırdan eğitilir. SVD ve diğer açık ağırlıklı video modellerinin ağırlıkları indirilmedi ve çalıştırılmadı (ağırlık ve GPU gereksinimi): bu derste çalıştırılan her sayı küçük, kendi eğittiğimiz modelden ya da formülden gelir.</p>
+  <p><strong>Deney.</strong> Veri: MNIST rakamları \(12\times12\)'ye alan örneklemesiyle küçültülür, \(20\times20\) tuvalde sabit tamsayı hızla (\(v_x,v_y\in\{-1,0,1\}\) piksel/kare) 8 kare boyunca kayar ve tuvalin içinde kalır. Bu gerçek video değildir; zamansal tutarlılığı kesin ölçmek için seçilmiştir (doğru hareket bilinir: merkez izi doğrudur). Dört model, ortak tohum ve ortak hiper-parametre (d = 128, 4 kafa, yama 4, \(S=25\) token/kare, uzay bloğu \(M=3\), akış eşlemesi, Adam \(10^{-3}\), batch 128, Euler 30 adım):</p>
+  <ul>
+    <li><strong>A kare-kare.</strong> Zamansal blok yok: 3 uzay bloğu. Video, bağımsız kareler olarak eğitilir ve üretilir (görüntü modelinin videoya kareler arası bağ kurmadan uygulanması). 1500 adım.</li>
+    <li><strong>B ve B' şişirilmiş.</strong> A'nın ağırlıkları kopyalanır, her uzay bloğunun ardına sıfır kapılı zamansal blok eklenir (bölüm 7). B: yalnız zamansal bloklar eğitilir (uzay, giriş, çıkış donuk); B': tüm ağırlıklar ince ayar (SVD tarzı). 1500 adım.</li>
+    <li><strong>C ayrıştırılmış, sıfırdan.</strong> 3 uzay + 3 zamansal blok, ilk adımdan. 3000 adım.</li>
+    <li><strong>D tam 3B, sıfırdan.</strong> 6 blok, hepsi 200 tokenın tamamına dikkat eder; zamansal sin-cos konum girişe eklenir. 3000 adım. C ile aynı parametre sayısı (1 818 256).</li>
+  </ul>
+  <p>Toplam adım B ve B' için \(1500+1500=3000\), yani C ve D ile eşit. Ölçütler (hepsi kendi küçük ağlarımızla; Inception ya da I3D değil): merkez izinin doğrusal uyum artığı, kaybolma oranı, hareket kuralına uyum (eğim tamsayıya \(<0{,}25\) yakın, artık \(<0{,}3\) piksel, kaybolma yok), 2B rakam sınıflandırıcısının kareler boyunca sabitliği, ardışık karelerin öznitelik kosinüsü, FID-kare (kare öznitelikleri ortalaması, Fréchet), mini-FVD (hız sınıflandırıcısının 3B öznitelikleri, Fréchet).</p>
+  <p><strong>Bölümler.</strong></p>
+  <ol>
+    <li>Veri şekli ve maliyet sayıları.</li>
+    <li>Elle örnek (float64): \(F=2\), \(S=2\), \(d=1\); uzay, zaman, tam dikkat; alıcı alan Jacobian'ı.</li>
+    <li><code>einops</code> testleri; ayrıştırılmış dikkat = maskeli tam dikkat; erişim matrisleri; <code>reshape</code> tuzağı.</li>
+    <li>FLOP: formül, <code>FlopCounterMode</code> doğrulaması, büyük yapılandırmalar.</li>
+    <li>Zamansal konum: permütasyon eşdeğerliği, sin-cos iç çarpımı, bağıl yanlılık.</li>
+    <li>Nedensel 3B kodlayıcı (yapı testi): şekil, ilk kare, bağımlılık matrisi, sıkıştırma oranı.</li>
+    <li>Deney: eğitim, şişirme kimliği, gradyan, ölçütler.</li>
+    <li>Blok düzeyinde süre ve bellek ölçümü.</li>
+  </ol>
+
+  <h3>Ham dikkat ve maliyet formülleri</h3>
+<pre><code>def ham_dikkat(x, maske=None):
+    &quot;&quot;&quot;Q = K = V = x, tek kafa, öğrenilmiş izdüşüm yok: (..., n, d) -&gt; (..., n, d). Maske: True = izin var.&quot;&quot;&quot;
+    s = x @ x.transpose(-1, -2) / math.sqrt(x.shape[-1])
+    if maske is not None:
+        s = s.masked_fill(~maske, float(&quot;-inf&quot;))
+    return torch.softmax(s, dim=-1) @ x
+
+
+def mac_tam(f, s, d):
+    n = f * s
+    return 4 * n * d * d + 2 * n * n * d
+
+
+def mac_ayrik(f, s, d):
+    n = f * s
+    return 8 * n * d * d + 2 * f * s * s * d + 2 * s * f * f * d</code></pre>
+
+  <h3>Ayrıştırılmış dikkat testleri (bölüm 3)</h3>
+<pre><code>def bolum3():
+    baslik(&quot;3. einops testleri ve ayrıştırılmış dikkat = maskeli tam dikkat (float64)&quot;)
+    tohum_sabitle(0)
+    B, Fk, Hh, Ww, C = 2, 4, 3, 5, 6
+    x = torch.randn(B, Fk, Hh, Ww, C, dtype=torch.float64)
+    S = Hh * Ww
+    xs = rearrange(x, &quot;b f h w c -&gt; (b f) (h w) c&quot;)
+    xt = rearrange(x, &quot;b f h w c -&gt; (b h w) f c&quot;)
+    print(f&quot;x şekli {tuple(x.shape)}; uzay görünümü {tuple(xs.shape)} = (B F, H W, C); zaman görünümü {tuple(xt.shape)} = (B H W, F, C)&quot;)
+    geri_s = rearrange(xs, &quot;(b f) (h w) c -&gt; b f h w c&quot;, b=B, f=Fk, h=Hh)
+    geri_t = rearrange(xt, &quot;(b h w) f c -&gt; b f h w c&quot;, b=B, h=Hh, w=Ww)
+    print(f&quot;gidiş-dönüş farkı: uzay {float((geri_s - x).abs().max()):.1e}; zaman {float((geri_t - x).abs().max()):.1e}&quot;)
+    # elle indeksleme ile karşılaştırma
+    b, f, h, w = 1, 2, 1, 3
+    print(f&quot;indeks kontrolü: xs[b F + f, h W + w] == x[b, f, h, w]: {bool(torch.equal(xs[b * Fk + f, h * Ww + w], x[b, f, h, w]))}; &quot;
+          f&quot;xt[(b H + h) W + w, f] == x[b, f, h, w]: {bool(torch.equal(xt[(b * Hh + h) * Ww + w, f], x[b, f, h, w]))}&quot;)
+    yanlis = x.reshape(B * S, Fk, C)                       # reshape ile &#x27;zaman görünümü&#x27;: (b f h w c) belleğinde f ekseni h w&#x27;den önce gelir
+    print(f&quot;hata gösterimi: x.reshape(B H W, F, C) şekli {tuple(yanlis.shape)} = doğru zaman görünümüyle aynı; &quot;
+          f&quot;değerler farklı: en büyük fark {float((yanlis - xt).abs().max()):.2f}; yanlis[0, :, 0] = {np.round(yanlis[0, :, 0].numpy(), 2).tolist()} &quot;
+          f&quot;(kare 0..3 değil, bellekte ardışık değerler)&quot;)
+    # uzay dikkati = aynı kare maskesiyle tam dikkat
+    xf = rearrange(x, &quot;b f h w c -&gt; b (f h w) c&quot;)
+    kare = torch.arange(Fk).repeat_interleave(S)
+    konum = torch.arange(S).repeat(Fk)
+    m_uzay = kare[:, None] == kare[None, :]
+    m_zaman = konum[:, None] == konum[None, :]
+    yu = rearrange(ham_dikkat(xs), &quot;(b f) (h w) c -&gt; b (f h w) c&quot;, b=B, f=Fk, h=Hh)
+    yz = rearrange(ham_dikkat(xt), &quot;(b h w) f c -&gt; b (f h w) c&quot;, b=B, h=Hh, w=Ww)
+    print(f&quot;uzay dikkati - maskeli tam dikkat (aynı kare): {float((yu - ham_dikkat(xf, m_uzay)).abs().max()):.1e}&quot;)
+    print(f&quot;zaman dikkati - maskeli tam dikkat (aynı konum): {float((yz - ham_dikkat(xf, m_zaman)).abs().max()):.1e}&quot;)
+    print(f&quot;tam dikkat maskesi: izinli çift sayısı (F S)^2 = {(Fk * S) ** 2}; uzay maskesi {int(m_uzay.sum())} = F S^2 = {Fk * S * S}; zaman maskesi {int(m_zaman.sum())} = S F^2 = {S * Fk * Fk}&quot;)
+    # iki adımın erişimi: boolean matris çarpımı
+    erisim = (m_zaman.double() @ m_uzay.double()) &gt; 0
+    print(f&quot;iki adımlı erişim (zaman maskesi x uzay maskesi): doluluk {float(erisim.double().mean()):.3f} (1 = her token her tokene ulaşır)&quot;)
+    sira_yok = (m_uzay.double() @ m_uzay.double()) &gt; 0
+    print(f&quot;uzay-uzay iki adım: doluluk {float(sira_yok.double().mean()):.3f} (= 1/F = {1 / Fk:.3f}: kareler arası bilgi akmaz)&quot;)
+    # tek adımlı çapraz kontrol: zaman -&gt; uzay sırası da tam erişim
+    print(f&quot;zaman-uzay sırası: doluluk {float(((m_uzay.double() @ m_zaman.double()) &gt; 0).double().mean()):.3f}&quot;)</code></pre>
+
+  <h3>Zamansal blok ve model (şişirmeye uygun)</h3>
+<pre><code>class VideoModel(nn.Module):
+    &quot;&quot;&quot;kip: &#x27;kare&#x27; (zamansal blok yok), &#x27;ayrik&#x27; (uzay bloğu + zaman bloğu), &#x27;tam&#x27; (tüm tokenlar üzerinde 2M blok).&quot;&quot;&quot;
+
+    def __init__(self, kip, d=D, bas=BAS, m=M):
+        super().__init__()
+        self.kip, self.d = kip, d
+        self.pos_girise = False                              # yalnız hata gösterimi için: konumu artık akışa ekle
+        self.h = KENAR // YAMA
+        self.S = self.h * self.h
+        self.giris = nn.Linear(YAMA * YAMA, d)
+        self.register_buffer(&quot;pos_s&quot;, torch.tensor(sincos_2d(d, self.h), dtype=torch.float32))
+        self.register_buffer(&quot;pos_t&quot;, torch.tensor(sincos_1d(d, np.arange(NF)), dtype=torch.float32))
+        self.zaman = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
+        self.uzay = nn.ModuleList([DiTBlok(d, bas, &quot;adaln_sifir&quot;) for _ in range(m if kip != &quot;tam&quot; else 2 * m)])
+        self.zblok = nn.ModuleList([DiTBlok(d, bas, &quot;adaln_sifir&quot;) for _ in range(m)]) if kip == &quot;ayrik&quot; else nn.ModuleList()
+        self.cik_n = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)
+        self.cik = nn.Linear(d, YAMA * YAMA)
+        self.register_buffer(&quot;omega&quot;, torch.tensor(1.0 / 10000 ** (np.arange(d // 2) / (d / 2.0)), dtype=torch.float32))
+        self.baslat()
+
+    def baslat(self):
+        &quot;&quot;&quot;Ders 0020&#x27;deki DiT ilklemesi: xavier, sapma 0, adaLN-Zero kapıları (satır 2 ve 5) 0, son katman 0.&quot;&quot;&quot;
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                nn.init.zeros_(m.bias)
+        nn.init.normal_(self.zaman[0].weight, std=0.02)
+        nn.init.normal_(self.zaman[2].weight, std=0.02)
+        for b in list(self.uzay) + list(self.zblok):
+            d = b.mod[1].weight.shape[1]
+            for a in (2, 5):
+                nn.init.zeros_(b.mod[1].weight[a * d:(a + 1) * d])
+                nn.init.zeros_(b.mod[1].bias[a * d:(a + 1) * d])
+        nn.init.zeros_(self.cik.weight)
+        nn.init.zeros_(self.cik.bias)
+
+    def forward(self, x, t):                                # x: (B, F, H, W); t: (B,)
+        B, Fk = x.shape[:2]
+        z = yamala(x.reshape(B * Fk, 1, KENAR, KENAR), YAMA)          # (B F, S, p^2)
+        z = self.giris(z) + self.pos_s
+        z = rearrange(z, &quot;(b f) s d -&gt; b f s d&quot;, b=B)
+        if self.kip == &quot;tam&quot; or self.pos_girise:
+            z = z + self.pos_t[None, :, None, :]
+        a = (1000.0 * t)[:, None] * self.omega[None]
+        c = self.zaman(torch.cat([torch.sin(a), torch.cos(a)], dim=1))
+        if self.kip == &quot;tam&quot;:
+            z = rearrange(z, &quot;b f s d -&gt; b (f s) d&quot;)
+            for blok in self.uzay:
+                z = blok(z, c)
+            z = rearrange(z, &quot;b (f s) d -&gt; b f s d&quot;, f=Fk)
+        else:
+            cf, cs = c.repeat_interleave(Fk, 0), c.repeat_interleave(self.S, 0)
+            for i, blok in enumerate(self.uzay):
+                zf = blok(rearrange(z, &quot;b f s d -&gt; (b f) s d&quot;), cf)
+                z = rearrange(zf, &quot;(b f) s d -&gt; b f s d&quot;, b=B)
+                if self.kip == &quot;ayrik&quot;:
+                    # zamansal konum yalnız bu bloğun girdisine eklenir, artık akışa girmez (şişirme kimliği bozulmasın)
+                    pe = self.pos_t[None, :, None, :].expand(B, Fk, self.S, self.d)
+                    zt = self.zblok[i](rearrange(z + pe, &quot;b f s d -&gt; (b s) f d&quot;), cs)
+                    z = rearrange(zt, &quot;(b s) f d -&gt; b f s d&quot;, b=B) - pe
+        z = self.cik(self.cik_n(rearrange(z, &quot;b f s d -&gt; (b f) s d&quot;)))
+        return yama_geri(z, YAMA, 1).reshape(B, Fk, KENAR, KENAR)</code></pre>
+
+  <h3>Nedensel 3B evrişim (bölüm 6)</h3>
+<pre><code>class Nedensel3B(nn.Module):
+    &quot;&quot;&quot;Zamanda yalnız geçmişe bakan 3B evrişim: zamanda sola kt - 1 sıfır dolgu; uzayda &#x27;same&#x27;.&quot;&quot;&quot;
+
+    def __init__(self, cin, cout, kt, st, sh, nedensel=True):
+        super().__init__()
+        self.kt, self.nedensel = kt, nedensel
+        self.conv = nn.Conv3d(cin, cout, (kt, 3, 3), stride=(st, sh, sh), padding=(0, 1, 1))
+
+    def forward(self, x):                                  # x: (B, C, F, H, W)
+        if self.nedensel:
+            x = F.pad(x, (0, 0, 0, 0, self.kt - 1, 0))
+        else:
+            sol = (self.kt - 1) // 2
+            x = F.pad(x, (0, 0, 0, 0, sol, self.kt - 1 - sol))
+        return self.conv(x)
+
+
+def kodlayici(nedensel=True):
+    return nn.Sequential(
+        Nedensel3B(1, 8, 3, 2, 2, nedensel), nn.SiLU(),
+        Nedensel3B(8, 16, 3, 2, 2, nedensel), nn.SiLU(),
+        Nedensel3B(16, 4, 3, 1, 2, nedensel)).double()</code></pre>
+
+  <h3>Veri, eğitim, ölçütler (bölüm 7)</h3>
+<pre><code>def video_uret(rakam, gen):
+    &quot;&quot;&quot;Sabit hızlı hareketli rakam: (B, 1, 12, 12) -&gt; video (B, NF, 20, 20) [-1, 1], hız sınıfı (B,).&quot;&quot;&quot;
+    B = rakam.shape[0]
+    aralik = KENAR - RAKAM                                  # 0..8
+    vx = torch.randint(-1, 2, (B,), generator=gen, device=rakam.device)
+    vy = torch.randint(-1, 2, (B,), generator=gen, device=rakam.device)
+
+    def baslangic(v):
+        u = torch.rand(B, generator=gen, device=rakam.device)
+        top = (aralik - (NF - 1)) + 1                       # v = 0 olmayan: iki başlangıç
+        s_pos = torch.where(v &gt; 0, (u * 2).long(), (aralik - (u * 2).long()))
+        s_sifir = (u * (aralik + 1)).long().clamp(max=aralik)
+        return torch.where(v == 0, s_sifir, s_pos)
+    x0, y0 = baslangic(vx), baslangic(vy)
+    kanvas = torch.zeros(B, NF, KENAR, KENAR, device=rakam.device)
+    ar = torch.arange(RAKAM, device=rakam.device)
+    bi = torch.arange(B, device=rakam.device)
+    for t in range(NF):
+        r = (y0 + vy * t)[:, None] + ar[None]
+        c = (x0 + vx * t)[:, None] + ar[None]
+        kanvas[bi[:, None, None], t, r[:, :, None], c[:, None, :]] = rakam[:, 0]
+    return kanvas * 2 - 1, (vx + 1) * 3 + (vy + 1)
+
+
+def egit(model, uretec, adim, ad, egitilen=None):
+    &quot;&quot;&quot;Akış eşleme: x_t = (1 - t) x_0 + t eps, hedef v = eps - x_0 (t = 0 veri, t = 1 gürültü).&quot;&quot;&quot;
+    model.to(CIHAZ).train()
+    ps = [p for p in model.parameters() if p.requires_grad] if egitilen is None else egitilen
+    opt = torch.optim.Adam(ps, lr=LR)
+    ema = copy.deepcopy(model).eval()
+    for p in ema.parameters():
+        p.requires_grad_(False)
+    t0 = time.time()
+    son = 0.0
+    for i in range(1, adim + 1):
+        for g in opt.param_groups:
+            g[&quot;lr&quot;] = LR * min(1.0, i / 100) * (1 - 0.9 * i / adim)     # ısınma + doğrusal azalma (son lr = 0,1 LR)
+        x0 = uretec()
+        t = torch.rand(x0.shape[0], device=CIHAZ)
+        eps = torch.randn_like(x0)
+        xt = (1 - t)[:, None, None, None] * x0 + t[:, None, None, None] * eps
+        kayip = F.mse_loss(model(xt, t), eps - x0)
+        opt.zero_grad(set_to_none=True)
+        kayip.backward()
+        torch.nn.utils.clip_grad_norm_(ps, 1.0)
+        opt.step()
+        with torch.no_grad():
+            for pe, pm in zip(ema.parameters(), model.parameters()):
+                pe.lerp_(pm, 1 - EMA)
+            for be, bm in zip(ema.buffers(), model.buffers()):
+                be.copy_(bm)
+        son = 0.98 * son + 0.02 * kayip.item() if i &gt; 1 else kayip.item()
+    gecen = time.time() - t0
+    print(f&quot;  [{ad}] {adim} adım, {gecen:.0f} sn ({1000 * gecen / max(adim, 1):.0f} ms/adım), son kayıp (üstel ort.) {son:.4f}, &quot;
+          f&quot;eğitilen parametre {sum(p.numel() for p in ps)} / toplam {parametre(model)}&quot;, flush=True)
+    return ema, 1000 * gecen / max(adim, 1)
+
+
+def olcutler(v, a2, a3, referans):
+    &quot;&quot;&quot;v: (N, F, H, W) [-1, 1]. Döndürür: sözlük.&quot;&quot;&quot;
+    m = ((v + 1) / 2).clamp(0, 1)
+    kutle = m.sum(dim=(2, 3))                              # (N, F)
+    xs = torch.arange(KENAR, device=v.device).float()
+    cx = (m.sum(2) * xs).sum(-1) / (kutle + 1e-6)
+    cy = (m.sum(3) * xs).sum(-1) / (kutle + 1e-6)
+    t = torch.arange(NF, device=v.device).float()
+    A = torch.stack([t, torch.ones_like(t)], 1)            # (F, 2)
+    P = torch.linalg.pinv(A)                               # (2, F)
+    sonuc = {}
+    res = []
+    egim = []
+    for c in (cx, cy):
+        kat = c @ P.T                                      # (N, 2): eğim, kesim
+        res.append(((c - kat @ A.T) ** 2).mean(1))
+        egim.append(kat[:, 0])
+    sonuc[&quot;merkez_izi_rms&quot;] = float(torch.sqrt((res[0] + res[1]) / 2).mean())
+    ey = torch.stack(egim, 1)
+    kay = kutle.min(1).values &lt; 0.5 * kutle.median(1).values
+    rms_v = torch.sqrt((res[0] + res[1]) / 2)
+    uyum = ((ey - ey.round()).abs().amax(1) &lt; 0.25) &amp; (ey.abs().amax(1) &lt; 1.25) &amp; (rms_v &lt; 0.3) &amp; ~kay
+    sonuc[&quot;hiz_uyumu&quot;] = float(uyum.float().mean())
+    sonuc[&quot;kaybolma&quot;] = float(kay.float().mean())
+    tah = a2(v.reshape(-1, 1, KENAR, KENAR))[0].argmax(1).reshape(-1, NF)
+    sonuc[&quot;kimlik_tutarliligi&quot;] = float((tah == tah[:, :1]).all(1).float().mean())
+    sonuc[&quot;kare_farki&quot;] = float((v[:, 1:] - v[:, :-1]).abs().mean())
+    pf = a2(v.reshape(-1, 1, KENAR, KENAR))[1].reshape(-1, NF, 32)
+    sonuc[&quot;oz_benz&quot;] = float(F.cosine_similarity(pf[:, 1:], pf[:, :-1], dim=-1).mean())
+    f2, f3 = ozellik(a2, a3, v)
+    mu2, S2 = istatistik(f2)
+    mu3, S3 = istatistik(f3)
+    sonuc[&quot;fid_kare&quot;] = frechet(mu2, S2, referans[&quot;mu2&quot;], referans[&quot;S2&quot;])
+    sonuc[&quot;fvd&quot;] = frechet(mu3, S3, referans[&quot;mu3&quot;], referans[&quot;S3&quot;])
+    return sonuc</code></pre>
+
+  <h3>Çıktı 1: veri şekli ve maliyet</h3>
+<pre class="cikti">======================================================================
+1. Video verisinin şekli ve maliyeti
+======================================================================
+kısa klip          F= 25 H=576 W=1024: piksel     44.2 M sayı (uint8    42.2 MiB); kare-başına 8x gizil (4 kanal)   0.92 M sayı (fp16    1.8 MiB)
+5 sn, 24 kare/sn   F=121 H=576 W=1024: piksel    214.1 M sayı (uint8   204.2 MiB); kare-başına 8x gizil (4 kanal)   4.46 M sayı (fp16    8.5 MiB)
+5 sn, 720p         F=121 H=720 W=1280: piksel    334.5 M sayı (uint8   319.0 MiB); kare-başına 8x gizil (4 kanal)   6.97 M sayı (fp16   13.3 MiB)
+B = 1, tek video. Bir görüntü F = 1 kareli videodur: aynı şekil, aynı kod yolu.</pre>
+  <p><strong>Okuma.</strong> 121 karelik \(576\times1024\) video \(214{,}1\) milyon sayıdır; 8× uzamsal sıkıştırmayla bile \(4{,}46\) milyon (tek görüntünün \(121\) katı).</p>
+
+  <h3>Çıktı 2: elle örnek</h3>
+<pre class="cikti">======================================================================
+2. Elle örnek (float64): F = 2 kare, S = 2 token, d = 1, Q = K = V = x
+======================================================================
+x[f, s]: kare 0 = [1, 0]; kare 1 = [0, 2]
+  uzay, kare 0: skorlar =
+[[1. 0.]
+ [0. 0.]]
+    ağırlıklar =
+[[0.7311 0.2689]
+ [0.5    0.5   ]]
+  uzay, kare 1: skorlar =
+[[0. 0.]
+ [0. 4.]]
+    ağırlıklar =
+[[0.5   0.5  ]
+ [0.018 0.982]]
+  uzay çıktısı y[f, s] = [[0.73106, 0.5], [1.0, 1.96403]]
+  zaman, konum 0: skorlar =
+[[0.53445 0.73106]
+ [0.73106 1.     ]]
+    ağırlıklar =
+[[0.451   0.549  ]
+ [0.43317 0.56683]]
+  zaman, konum 1: skorlar =
+[[0.25    0.98201]
+ [0.98201 3.8574 ]]
+    ağırlıklar =
+[[0.32475 0.67525]
+ [0.05338 0.94662]]
+  zaman çıktısı z[f, s] = [[0.87871, 1.48858], [0.8835, 1.88587]]
+  tam 3B dikkat (4 token birlikte) çıktısı = [[1.44511, 0.75], [0.75, 1.82201]]
+  skor girdileri: tam (F S)^2 = 16; uzay F S^2 = 8; zaman S F^2 = 8; ayrıştırılmış toplam = 16
+  F = 3, S = 4 için: tam 144; uzay 3*16 = 48; zaman 4*9 = 36; ayrıştırılmış 84; oran 84/144 = 0.5833; 1/F + 1/S = 0.5833
+  Jacobian |dy[f,s] / dx[g,r]| (satır = (f,s), sütun = (g,r)), yalnız uzay adımı:
+[[1.1243 0.0723 0.     0.    ]
+ [0.5    0.75   0.     0.    ]
+ [0.     0.     1.5    0.5   ]
+ [0.     0.     0.0527 1.1233]]
+  uzay + zaman: en küçük |girdi| = 0.026554535098065643 (0&#x27;dan büyük: her çıktı her girdiye bağlı)
+  yalnız uzay: kare 0 çıktıları kare 1 girdilerinden bağımsız mı:  True</pre>
+  <p><strong>Okuma.</strong> Sayılar "Elle örnek" bölümündeki adımlarla aynıdır. Ayrıştırılmış ve tam dikkat çıktıları farklıdır; yalnız uzay adımının Jacobian'ı blok köşegendir; uzay + zaman sonrası en küçük girdi \(0{,}0266\)'dır.</p>
+
+  <h3>Çıktı 3: einops ve maske eşdeğerliği</h3>
+<pre class="cikti">======================================================================
+3. einops testleri ve ayrıştırılmış dikkat = maskeli tam dikkat (float64)
+======================================================================
+x şekli (2, 4, 3, 5, 6); uzay görünümü (8, 15, 6) = (B F, H W, C); zaman görünümü (30, 4, 6) = (B H W, F, C)
+gidiş-dönüş farkı: uzay 0.0e+00; zaman 0.0e+00
+indeks kontrolü: xs[b F + f, h W + w] == x[b, f, h, w]: True; xt[(b H + h) W + w, f] == x[b, f, h, w]: True
+hata gösterimi: x.reshape(B H W, F, C) şekli (30, 4, 6) = doğru zaman görünümüyle aynı; değerler farklı: en büyük fark 5.07; yanlis[0, :, 0] = [-2.31, -0.62, 1.14, -1.26] (kare 0..3 değil, bellekte ardışık değerler)
+uzay dikkati - maskeli tam dikkat (aynı kare): 8.9e-16
+zaman dikkati - maskeli tam dikkat (aynı konum): 6.7e-16
+tam dikkat maskesi: izinli çift sayısı (F S)^2 = 3600; uzay maskesi 900 = F S^2 = 900; zaman maskesi 240 = S F^2 = 240
+iki adımlı erişim (zaman maskesi x uzay maskesi): doluluk 1.000 (1 = her token her tokene ulaşır)
+uzay-uzay iki adım: doluluk 0.250 (= 1/F = 0.250: kareler arası bilgi akmaz)
+zaman-uzay sırası: doluluk 1.000</pre>
+  <p><strong>Okuma.</strong> Gidiş-dönüş farkı tam sıfır; indeks formülleri doğru. Uzay ve zaman dikkati, maskeli tam dikkatle \(10^{-15}\) içinde aynı: ayrıştırılmış blok, tam dikkatin özel bir maskesidir. <code>reshape</code> doğru şekli verir ama yanlış görünümdür (fark \(5{,}07\)).</p>
+
+  <h3>Çıktı 4: FLOP</h3>
+<pre class="cikti">======================================================================
+4. FLOP: formül, FlopCounterMode doğrulaması, büyük yapılandırmalar
+======================================================================
+Formül (MAC = çarpma-toplama; FLOP = 2 MAC): tam blok 4 N d^2 + 2 N^2 d, N = F S; ayrıştırılmış çift (uzay + zaman) 8 N d^2 + 2 F S^2 d + 2 S F^2 d.
+(F, H, W, d)         formül FLOP  sayaç FLOP   tam: formül / sayaç   ayrıştırılmış: formül / sayaç
+( 2,2,2, 8)  tam       6144 /       6144  ayrıştırılmış       9728 /       9728
+( 4,4,4,16)  tam     393216 /     393216  ayrıştırılmış     344064 /     344064
+( 8,6,6,32)  tam   12976128 /   12976128  ayrıştırılmış    6340608 /    6340608
+(16,4,4,32)  tam   10485760 /   10485760  ayrıştırılmış    5242880 /    5242880
+( 5,7,3,24)  tam    1542240 /    1542240  ayrıştırılmış    1229760 /    1229760
+formül ve sayaç her yapılandırmada eşit mi: True
+
+Büyük yapılandırmalar (YALNIZ FORMÜL; d = 1152 (DiT-XL genişliği), 8x gizil, yama 2, blok başına):
+ad                             F    S     N      tam GFLOP  ayrıştırılmış GFLOP  oran(1 tam)  oran(2 tam)   dikkat matrisi (tam, fp16, kafa başı)   uzay+zaman matrisleri
+görüntü 576x1024                     1  2304   2304        48.9            73.4   1.500       0.750          0.01 GiB        0.01 GiB
+25 kare, zamansal sıkıştırma yok    25  2304  57600     15899.8          1841.2   0.116       0.058          6.18 GiB        0.25 GiB
+25 kare, 4x sıkıştırma (F&#x27; = 7)      7  2304  16128      1369.8           514.2   0.375       0.188          0.48 GiB        0.07 GiB
+121 kare, 4x sıkıştırma (F&#x27; = 31)   31  2304  71424     24265.5          2285.1   0.094       0.047          9.50 GiB        0.31 GiB
+121 kare, 720p, 4x (F&#x27; = 31)        31  3600 111600     58575.5          4236.9   0.072       0.036         23.20 GiB        0.75 GiB
+Yalnız dikkat matrisi terimi (N^2 d ve F S^2 d + S F^2 d) için oran = (F + S)/(F S) = 1/F + 1/S:
+  25 kare, zamansal sıkıştırma yok  : 1/F + 1/S = 0.0404
+  25 kare, 4x sıkıştırma (F&#x27; = 7)   : 1/F + 1/S = 0.1433
+  121 kare, 4x sıkıştırma (F&#x27; = 31) : 1/F + 1/S = 0.0327
+  121 kare, 720p, 4x (F&#x27; = 31)      : 1/F + 1/S = 0.0325</pre>
+  <p><strong>Okuma.</strong> Beş yapılandırmada formül ve <code>FlopCounterMode</code> birebir eşit. Tek görüntüde ayrıştırılmış çift \(1{,}5\) kat pahalıdır, 25 kareli videoda \(0{,}116\), 31 gizil karede \(0{,}094\). Tam dikkat matrisi 71 424 tokenda kafa başına \(9{,}50\) GiB; ayrıştırılmış matrisler toplam \(0{,}31\) GiB. Büyük yapılandırma satırları ölçüm değil formüldür.</p>
+
+  <h3>Çıktı 5: zamansal konum</h3>
+<pre class="cikti">======================================================================
+5. Zamansal konum kodlaması (float64)
+======================================================================
+konumsuz zamansal dikkat: ham_dikkat(x[perm]) - ham_dikkat(x)[perm] = 4.4e-16  (permütasyon eşdeğer: kare sırasını bilmez)
+sin-cos konumla: aynı fark = 1.988  (artık eşdeğer değil: sıra bilgisi var)
+PE(f).PE(g) = sum_k cos(w_k (f - g)): en büyük fark 1.4e-14; PE(f).PE(f) = 32.0 = d/2
+PE(f).PE(g), f = 5, g = 0..11: [23.504, 23.934, 25.587, 28.304, 30.917, 32.0, 30.917, 28.304, 25.587, 23.934, 23.504, 23.559]
+G&#x27;nin her köşegeninde (f - g sabit) en büyük salınım: 2.1e-14
+aynı 4 kare, klip başlangıcı 0 ya da 10: girdiye eklenen sin-cos ile çıktı farkı 2.440 (çapraz terim x.PE farka bağlı değil); bağıl yanlılık b[f - g] ile 0.0e+00 (skor yalnız f - g&#x27;ye bağlı)</pre>
+  <p><strong>Okuma.</strong> Konumsuz dikkat permütasyon eşdeğer; sin-cos eklenince değil. İç çarpım \(\sum_k\cos(\omega_k(f-g))\), yalnız farka bağlı (köşegen salınımı \(10^{-14}\)). Ama girdiye eklenen konumda çıktı yine mutlak başlangıca bağlı (\(2{,}440\)); bağıl yanlılıkta değil.</p>
+
+  <h3>Çıktı 6: nedensel 3B kodlayıcı</h3>
+<pre class="cikti">======================================================================
+6. Nedensel 3B evrişim kodlayıcı (yapı testi; ağırlıklar rastgele, eğitilmedi)
+======================================================================
+F =   1 -&gt; gizil şekli (1, 4, 1, 4, 4); 1 + (F - 1)/4 = 1
+F =   5 -&gt; gizil şekli (1, 4, 2, 4, 4); 1 + (F - 1)/4 = 2
+F =   9 -&gt; gizil şekli (1, 4, 3, 4, 4); 1 + (F - 1)/4 = 3
+F =  13 -&gt; gizil şekli (1, 4, 4, 4, 4); 1 + (F - 1)/4 = 4
+F =  25 -&gt; gizil şekli (1, 4, 7, 4, 4); 1 + (F - 1)/4 = 7
+F = 121 -&gt; gizil şekli (1, 4, 31, 4, 4); 1 + (F - 1)/4 = 31
+ilk kare ayrı kodlanır: enc(video)[0] - enc(yalnız ilk kare)[0] = 1.4e-17  (F = 1 ise T&#x27; = 1: görüntü de aynı kodlayıcıdan geçer)
+bağımlılık: satır = çıktı kare j&#x27;, sütun = girdi kare j (1 = girdideki bozulma çıktıyı değiştirir)
+nedensel:
+[[1 0 0 0 0 0 0 0 0]
+ [1 1 1 1 1 0 0 0 0]
+ [1 1 1 1 1 1 1 1 1]]
+nedensel olmayan (&#x27;same&#x27; dolgu):
+[[1 1 1 1 1 1 1 1 0]
+ [1 1 1 1 1 1 1 1 1]
+ [0 1 1 1 1 1 1 1 1]]
+F = 25, 576x1024: kod çözülen gizil T&#x27; = 7, sayı oranı 171.4 (uzay 8x8, zaman 4x, kanal 3 -&gt; 4)
+F = 121, 576x1024: kod çözülen gizil T&#x27; = 31, sayı oranı 187.4 (uzay 8x8, zaman 4x, kanal 3 -&gt; 4)</pre>
+  <p><strong>Okuma.</strong> \(T'=1+(F-1)/4\) her \(F\) için. İlk gizil kare yalnız ilk kareden gelir (fark \(10^{-17}\)). Nedensel olanda bağımlılık matrisi alt üçgen ve çıktı \(j'\) en çok girdi \(4j'\)'ye kadar bakar; nedensel olmayanda çıktı 0 neredeyse bütün klibe bakar. Ağırlıklar eğitilmedi: bu bir yapı ve sıkıştırma testidir, yeniden kurma kalitesi hakkında bir şey söylemez.</p>
+
+  <h3>Çıktı 7: deney</h3>
+<pre class="cikti">======================================================================
+7. Deney: sentetik hareketli MNIST (8 kare, 20x20, sabit tamsayı hız)
+======================================================================
+Veri: rakam 12x12 (MNIST, alan örneklemesi), tuval 20x20, 8 kare, hız (vx, vy) in {-1, 0, 1}^2 piksel/kare, tuvalin içinde kalır.
+Model: d = 128, 4 kafa, yama 4 (S = 25 token/kare, N = 200 token/video), uzay bloğu 3; kayıp akış eşleme (t = 0 veri, t = 1 gürültü), Euler 30 adım, batch 128, Adam 0.001 (100 adım ısınma, sonra doğrusal azalma).
+Ölçüt ağları: 2B rakam sınıflandırıcısı test doğruluğu 0.947 (kare 3); 3B hız sınıflandırıcısı (9 sınıf) 1.000
+
+Eğitim:
+  [A kare-kare (zamansal blok yok)] 1500 adım, 35 sn (24 ms/adım), son kayıp (üstel ort.) 0.1460, eğitilen parametre 927760 / toplam 927760
+  şişirme: A&#x27;nın 41 tensörü aktarıldı; yeni (zamansal) tensör sayısı 30; beklenmeyen 0
+  kimlik testi (zamansal kapı = 0, zamansal konum zamansal bloğun girdisinde): |A(x) - şişirilmiş(x)| en büyük: TF32 kapalı 2.2e-05; TF32 açık 1.2e-02; çıktının en büyük mutlak değeri 5.23
+  hata gösterimi: zamansal konum uzay akışının girişine eklenirse (kapı yine 0): |A(x) - şişirilmiş(x)| = 4.975 (A&#x27;nın gördüğü girdi değişti)
+  adım 0 gradyan normları, zamansal blok 0: kapı üreten mod.1 ağırlığı 1.890e-02 (sıfır olmayan); dikkat qkv 0.000e+00, MLP 0.000e+00 (kapı sıfır -&gt; sıfır)
+  [B şişirilmiş, yalnız zamansal bloklar eğitilir] 1500 adım, 61 sn (41 ms/adım), son kayıp (üstel ort.) 0.1163, eğitilen parametre 890496 / toplam 1818256
+  [B&#x27; şişirilmiş, tüm ağırlıklar ince ayar] 1500 adım, 70 sn (46 ms/adım), son kayıp (üstel ort.) 0.1093, eğitilen parametre 1818256 / toplam 1818256
+  [C ayrıştırılmış, sıfırdan] 3000 adım, 138 sn (46 ms/adım), son kayıp (üstel ort.) 0.1014, eğitilen parametre 1818256 / toplam 1818256
+  [D tam 3B dikkat, sıfırdan] 3000 adım, 132 sn (44 ms/adım), son kayıp (üstel ort.) 0.0809, eğitilen parametre 1818256 / toplam 1818256
+  parametre sayıları: A 927760; ayrıştırılmış 1818256; tam 3B 1818256
+
+Ölçütler (N_gerçek = 1000 referans; üretilen N = 512; FID-kare ve FVD: 32 boyutlu öznitelik, küçük örnekte yukarı yanlı)
+satır                                merkez-izi-RMS  hız-uyumu  kaybolma  kimlik-tut.  ardışık-kos.  kare-farkı  FID-kare     FVD
+gerçek (2. yarı)                            0.002      1.000     0.000       0.911        0.989      0.072      2.63     53.38
+gerçek, kareler karıştırılmış               1.607      0.118     0.000       0.911        0.973      0.111      2.63   6207.10
+gerçek, kareler tersine                     0.002      1.000     0.000       0.911        0.989      0.072      2.63    120.05
+gerçek, her karede ayrı rakam               1.999      0.000     0.309       0.000        0.642      0.147    241.46   4118.90
+A kare-kare                                 1.780      0.000     0.170       0.000        0.819      0.137    485.84   6407.29
+B şişirilmiş (yalnız zamansal)              0.405      0.094     0.008       0.004        0.881      0.071    399.16   1624.97
+B&#x27; şişirilmiş (hepsi)                       0.360      0.148     0.002       0.002        0.878      0.068    384.61   1671.83
+C ayrıştırılmış (sıfırdan)                  0.286      0.207     0.000       0.004        0.893      0.065    354.36   1477.61
+D tam 3B (sıfırdan)                         0.204      0.863     0.000       0.100        0.903      0.063    337.08   2198.14
+süre/adım (ms, batch 128): A 24; B 41; B&#x27; 46; C 46; D 44</pre>
+
+<figure>
+<img src="../kod/cikti/0026_ornekler.png" alt="Gerçek iki video ve beş modelin ürettiği ikişer video; satır başına sekiz kare" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Gerçek iki hareketli rakam videosu (üstte) ve her modelin ürettiği ikişer video (aynı gürültü tohumu 7). A kare-kare: kareler arasında hiçbir bağ yok, her kare başka bir leke. B, B', C, D: kareler arasında bütünlük var (aynı leke biçimi kayarak ve değişerek sürer); ama rakamlar tanınır bir şekilde oturmamış: üretim kalitesi düşük (kısa eğitim, küçük model).</figcaption>
+</figure>
+
+<figure>
+<img src="../kod/cikti/0026_olcut.png" alt="Dokuz satır için merkez izi RMS, kimlik tutarlılığı ve mini-FVD çubuk grafikleri" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Ölçütler (çıktı 7). Merkez izi RMS ve mini-FVD zamansal modelleri kare-kare modelden net ayırır. Kimlik tutarlılığı panelinde üretilen satırlar sıfıra yakındır: üretilen rakamlar sınıflandırıcıya "rakam" gibi görünmediğinden bu ölçüt burada ayırt edici değildir (gerçek videoda \(0{,}911\)).</figcaption>
+</figure>
+
+  <p><strong>Okuma.</strong></p>
+  <ul>
+    <li><strong>Şişirme kimliği.</strong> Kapılar sıfırken şişirilmiş model kare-kare modelle TF32 kapalıyken \(2{,}2\cdot10^{-5}\) içinde aynıdır (çıktı en çok \(5{,}23\)); TF32 açıkken fark \(1{,}2\cdot10^{-2}\). Zamansal konum uzay akışının girişine eklenseydi fark \(4{,}975\) olurdu. Adım 0'da kapıyı üreten ağırlığın gradyan normu \(1{,}890\cdot10^{-2}\), zamansal <code>qkv</code> ve MLP gradyanı tam \(0\).</li>
+    <li><strong>Zamansal katman şart.</strong> A (bağımsız kareler): merkez izi RMS \(1{,}780\) piksel, kaybolma oranı (bir karenin boşalması) \(0{,}170\), hız uyumu \(0\). Aynı ölçütlerle "her karede ayrı rakam"lı gerçek video RMS \(1{,}999\): A, bağımsız kareler kadar tutarsız. Zamansal modeller RMS'i \(0{,}204\)-\(0{,}405\)'e indirir; kaybolma \(\le0{,}008\). Ardışık kosinüs \(0{,}819\to0{,}878\)-\(0{,}903\) (gerçek \(0{,}989\)). Bağımsız kareli videoda \(0{,}642\), A'da \(0{,}819\): A'nın kareleri benzer lekeler olduğu için kosinüs yüksek kalır; bu ölçüt tek başına yetmez.</li>
+    <li><strong>Yalnız zamansal katmanları eğitmek yeter mi?</strong> B (890 496 eğitilen parametre) ile B' (tüm 1 818 256): RMS \(0{,}405\) ve \(0{,}360\), FVD \(1624{,}97\) ve \(1671{,}83\), FID-kare \(399{,}16\) ve \(384{,}61\). Yakın. Uzayı donuk tutmak bu küçük kurulumda pek şey kaybettirmez; ince ayar RMS ve FID-kare'de biraz iyi.</li>
+    <li><strong>Şişirme mi, sıfırdan mı?</strong> Aynı toplam adımda (3000) C (sıfırdan) RMS \(0{,}286\), FVD \(1477{,}61\), FID-kare \(354{,}36\) ile B ve B'den biraz iyidir. Şişirmenin asıl avantajı bu deneyde sınanmadı: burada video verisi sınırsız ve sentetik; gerçekte görüntü verisi video verisinden çok boldur ve şişirme bu bolluğu devreye sokar (SVD §3, üç aşama).</li>
+    <li><strong>Tam 3B ile ayrıştırılmış.</strong> D en iyi hız uyumuna (\(0{,}863\), C'de \(0{,}207\)) ve en düşük RMS'e (\(0{,}204\)) sahip; ama mini-FVD'si C'den kötü (\(2198{,}14\) ve \(1477{,}61\)) ve FID-kare iyi (\(337{,}08\)). İki ölçüt çelişir. Olası bir neden: zamansal dikkat yalnız <em>aynı konuma</em> bakar; nesne kareler arasında kayınca aynı hücre başka bir şeyi görür ve uyumu iki adımda (uzay sonra zaman, birkaç katman boyunca) kurmak gerekir. Tam dikkat, kayan nesneyi doğrudan eşleyebilir. Bu açıklama ayrıca sınanmadı.</li>
+    <li><strong>Süre.</strong> Bu ölçekte (\(N=200\)) adım süreleri A \(24\), B \(41\), B' \(46\), C \(46\), D \(44\) ms: tam dikkat ucuz, fark yok. Maliyet farkı büyük \(N\)'de ortaya çıkar (çıktı 8).</li>
+    <li><strong>Güven.</strong> Her model tek tohumla bir kez eğitildi, \(N=512\) örnekle ölçüldü; hata çubuğu yok. A ile geri kalanlar arasındaki büyük fark güvenilir; B, B', C arasındaki küçük farklar ve FVD ile hız uyumunun çelişkisi yorumlanmamalıdır. Ölçütlerin hepsi kendi küçük ağlarımızdan geldiği için ölçekleri makale FVD/FID değerleriyle karşılaştırılamaz.</li>
+    <li><strong>Üretim kalitesi.</strong> FID-kare gerçekte \(2{,}63\), üretilen modellerde \(337\)-\(486\): rakamlar iyi oturmamış (Şekil 3). Bu dersin iddiası kare kalitesi değil, <em>zamansal tutarlılık</em> farkıdır. Kimlik tutarlılığı ölçütü bu yüzden ayırt edici değil (\(\le0{,}100\)).</li>
+    <li><strong>Ölçütlerin duyarlılığı.</strong> Kareleri karıştırılmış gerçek video: FID-kare \(2{,}63\) (aynı), FVD \(53{,}38\to6207{,}10\), RMS \(1{,}607\). Kareleri tersine çevrilmiş gerçek video: FVD \(120{,}05\), RMS \(0{,}002\), hız uyumu \(1{,}000\): hız kümesi simetrik olduğundan tersine çevrilmiş video da geçerli bir videodur; ölçütler yönü ayırt etmez ve etmemeli. Her karede ayrı rakam: FID-kare \(241{,}46\) (rakam kimliği tutarsız), RMS \(1{,}999\).</li>
+  </ul>
+
+<figure>
+<img src="../kod/cikti/0026_maliyet.png" alt="Sol: ayrıştırılmış ve tam blok FLOP oranı kare sayısına göre; sağ: tek bloğun tepe belleği, tam ve ayrıştırılmış" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. Sol: iki ayrıştırılmış dikkat katmanının tek tam katmana oranı (formül, \(d=1152\)); \(F\) arttıkça oran düşer; kesikli çizgi \(2\): oran bu sınırı aşamaz (iki katmanın projeksiyon maliyeti tek katmanın iki katıdır; bölüm 3, (G6): \(S+F\le2FS\)). Sağ: tek blok ileri + geri, tepe bellek (ölçüm; \(S=256\), \(d=256\), ham matris çarpımı).</figcaption>
+</figure>
+
+  <h3>Çıktı 8: blok düzeyinde ölçüm ve toplam</h3>
+<pre class="cikti">======================================================================
+8. Blok düzeyinde süre ve tepe bellek (tek blok, d = 256, 4 kafa, S = 256, B = 1, ham matris çarpımlı dikkat)
+======================================================================
+F    N      tam ms   tam tepe MiB   ayrıştırılmış (uzay+zaman) ms   tepe MiB   süre oranı
+ 2    512      2.2          173                    2.9          171       0.74
+ 4   1024      3.1          201                    3.4          180       0.93
+ 8   2048      2.7          400                    3.4          200       0.80
+16   4096      9.1         1181                    4.4          238       2.06
+32   8192     33.5         4281                    3.3          317      10.17
+tepe GPU belleği (tüm koşu, şimdiye dek): 0.31 GiB
+
+tepe GPU belleği (tüm betik): 0.31 GiB
+toplam süre: 465 sn</pre>
+  <p><strong>Okuma.</strong> \(F=32\) (\(N=8192\)): tam dikkat \(33{,}5\) ms ve \(4281\) MiB; ayrıştırılmış çift \(3{,}3\) ms ve \(317\) MiB (süre oranı \(10{,}17\), bellek oranı \(13{,}5\)). Küçük \(F\)'de (\(2\)-\(8\)) ayrıştırılmış çift yavaştır (\(0{,}74\)-\(0{,}93\)): iki blok, iki çekirdek çağrısı ve bellek hareketi, FLOP kazancını yutar. (G4) FLOP eşiğini verir, süre eşiğini değil. Ölçüm tek blok, \(B=1\), 5 yineleme ortalamasıdır.</p>
+
+  <h3>Yorum</h3>
+  <ul>
+    <li><strong>Kanıtlananlar.</strong> Ayrıştırılmış dikkatin maskeli tam dikkat olduğu (\(10^{-15}\)); iki adımda tam alıcı alan; FLOP formüllerinin sayaçla birebir uyumu (beş yapılandırma); (G4) eşiği iki örnekte; <code>einops</code> görünümlerinin indeks formülleri; sin-cos iç çarpımının yalnız farka bağlılığı; nedensel 3B kodlayıcıda \(T'=1+(F-1)/4\) ve ilk karenin ayrı kodlanması; sıfır kapılı şişirmenin kimliği (TF32 kapalı) ve adım-0 gradyan deseni; kare-kare modelin tutarsızlığı ve zamansal blokların bunu düzeltmesi (büyük fark); FID-kare'nin kare sırasına kör, FVD'nin kör olmadığı; \(F=32\)'de tam dikkatin \(10\) kat süre ve \(13{,}5\) kat bellek farkı.</li>
+    <li><strong>Kanıtlanmayanlar.</strong> Şişirmenin sıfırdan eğitimden üstünlüğü (burada tersi çıktı; veri sınırsız); tam 3B dikkatin ayrıştırılmış dikkate kalite üstünlüğü (hız uyumu evet, FVD hayır; tek tohum); zamansal dikkatin aynı konuma baktığı için kayan nesneyi zor eşlediği açıklaması; bağıl konum gömmesinin (VDM) sin-cos konumdan iyi olduğu (deneyde yalnız sin-cos kullanıldı). Gerçek FVD (I3D) hesaplanmadı.</li>
+    <li><strong>Eksikler.</strong> Gerçek video verisi, gerçek VAE ile gizil video difüzyonu, SVD'nin ya da başka açık video modellerinin ağırlıklarıyla çıkarım, görüntüden videoya koşullandırma ve doğrusal artan yönlendirmenin eğitimi ve çalıştırılması, yeniden kurma yönlendirmesi (7), 3B VAE'nin eğitimi, nedensel evrişimle birlikte uçtan uca gizil video modeli çalıştırılmadı. İlgili bölümler türetme ve sayım düzeyindedir.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Zamansal konumu uzay akışına eklemek ve şişirmenin kimliğini sanmak</span>Belirti: kapılar sıfır, ama şişirilmiş model kare-kare modelden farklı çıktı verir; ince ayar baştan bozuk başlar. Neden: konum, uzay bloklarının girdisine karışır ve onlar bunu hiç görmemiştir. Kodda zamansal konum girişe eklenirse fark \(4{,}975\) (çıktı 7); yalnız zamansal bloğun girdisine eklenip çıktıdan çıkarılınca \(2{,}2\cdot10^{-5}\) (TF32 kapalı). Ek tuzak: TF32 açıkken aynı test \(1{,}2\cdot10^{-2}\) verir; "kimlik yok" diye yanlış sonuç çıkar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Video kalitesini yalnız kare tabanlı FID ile ölçmek</span>Belirti: FID iyi, ama video titrer ya da kareler birbirini tutmaz. Neden: FID kareleri ayrı ayrı değerlendirir; sıra bilgisi yoktur. Kodda kareleri karıştırılmış gerçek video: FID-kare \(2{,}63\) (aynı), FVD \(53{,}38\to6207{,}10\). Kareleri bağımsız üretilmiş bir model (A) FVD \(6407{,}29\) alır. Çare: zaman öznitelikli ölçüt (FVD), merkez izi gibi göreve özgü ölçütler ve bakarak inceleme.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Zaman görünümünü <code>reshape</code> ile kurmak</span>Belirti: kod çalışır, şekil doğrudur, ama kareler karışmıştır; kayıp düşer ve çıktı garip. Neden: \((B,F,H,W,C)\) bellek sırasında \(F\) ekseni \(H\,W\)'den önce gelir; <code>reshape</code> \(F\)'yi yan yana duran piksellere böler. Kodda en büyük fark \(5{,}07\); ilk satırın "kare ekseni" \((-2{,}31;\,-0{,}62;\,1{,}14;\,-1{,}26)\), yani aynı karedeki komşu pikseller. Çare: <code>rearrange(x, "b f h w c -> (b h w) f c")</code> ve gidiş-dönüş testi.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Zamansal dikkate konum vermemek</span>Belirti: model "yaklaşan" ile "uzaklaşan" nesneyi ayırt edemez; kareler karışık da olsa aynı çıktıyı verir. Neden: konumsuz dikkat permütasyon eşdeğerdir. Kodda \(4{,}4\cdot10^{-16}\) (çıktı 5). Ayrıca konum eklense de ölçütün yönü ayırt etmesi beklenmez (tersine çevrilmiş videoda FVD yalnız \(120{,}05\), simetrik hız kümesi). Çare: zamansal bloğa sin-cos ya da bağıl konum ver; yönün önemli olduğu bir görevde ayrıca yön ölçütü ekle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Ayrıştırılmış dikkatin her zaman ucuz olduğunu sanmak</span>Belirti: küçük \(N\)'de ayrıştırılmış blok daha yavaş. Neden: iki dikkat katmanı iki katı doğrusal izdüşüm ister: \(8Nd^2\). Eşik \(N>2d+S+F\) (G4). Tek görüntüde (\(F=1\)) oran \(1{,}500\); \(F=2\)-\(8\) bloklarda ölçülen süre oranı \(0{,}74\)-\(0{,}93\); \(F=32\)'de \(10{,}17\). Küçük videoda tam dikkat ya da tek blok yeterli olabilir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Tam 3B dikkatin belleğini hesaba katmamak</span>Belirti: uzun videoda ya da yüksek çözünürlükte bellek taşar. Neden: skor matrisi \(N^2\). \(F'=31\), \(S=2304\) için kafa başı \(9{,}50\) GiB (fp16, formül); ölçüm: \(N=8192\) bloğu \(4281\) MiB, ayrıştırılmış \(317\) MiB. Flash dikkat bellek eğrisini doğrusallaştırır ama FLOP aynı kalır: (G1) ve (G2) hâlâ geçerlidir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: İlk kareyi ayrı kodladığını sanıp nedensel olmayan kodlayıcı kullanmak</span>Belirti: görüntü ve video aynı gizil uzayda değil; ortak eğitim bozulur. Neden: "same" dolgulu zamansal evrişimde çıktı 0 gelecekteki karelere de bakar. Kodda nedensel olmayan kodlayıcıda çıktı 0 kareler \(0\)-\(7\)'ye bağımlı; nedensel olanda yalnız kare \(0\)'a (çıktı 6). Çare: zamanda sola dolgu ve \(T'=1+(F-1)/4\).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Zamansal dikkatin kayan nesneyi doğrudan eşleyeceğini sanmak</span>Belirti: nesne konum değiştirdikçe ayrıştırılmış model hareket kuralını yakalayamaz. Neden: zamansal dikkat <em>aynı</em> \((h,w)\) hücresinin kareler boyunca dizisine bakar. Kodda hız uyumu: ayrıştırılmış C \(0{,}207\), tam 3B D \(0{,}863\) (olası neden; ayrıca sınanmadı). Gerçek modellerde bu, hareket ve kamera kaymasının dikkatli ele alınmasını ister; uzay-zaman yamaları ve tam 3B dikkat (bölüm 10) bir çözüm yönüdür.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 9: Görüntüden videoya yönlendirmede sabit ölçek</span>Belirti: koşul karesiyle tutarsızlık (ölçek küçük) ya da aşırı doygunluk (ölçek büyük). Neden: SVD'ye göre tek bir ölçek her kare için uygun değildir; ölçeği kare ekseni boyunca küçükten büyüğe doğrusal artırmak yardımcı olur (Ek D.4.1). Bu derste eğitilmedi ve ölçülmedi; makalenin bildirimidir.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Elle örnekte (\(F=2\), \(S=2\), \(d=1\), \(Q=K=V=x\), kare 1 \(=(0;\,2)\)) uzay adımında kare 1'in ikinci tokenının çıktısı kaçtır?</p>
+    <button>\(1{,}0\)</button>
+    <button>\(1{,}96403\)</button>
+    <button>\(0{,}98201\)</button>
+    <button>\(2{,}0\)</button>
+    <p class="aciklama">Doğru: skorlar \((0\cdot2,\,2\cdot2)=(0,4)\); softmax \((0{,}0180;\,0{,}9820)\); çıktı \(0{,}0180\cdot0+0{,}9820\cdot2=1{,}96403\). Birinci seçenek aynı karenin birinci tokenının çıktısıdır (\(0{,}5\cdot0+0{,}5\cdot2\)). Üçüncü seçenek ağırlıktır, çıktı değil. Dördüncü seçenek karıştırmanın hiç olmadığı durumdur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. \(F=16\), \(S=1024\), \(d=1024\) için ayrıştırılmış dikkat çifti (iki katman) tek tam 3B dikkat katmanına göre MAC cinsinden ne kadardır?</p>
+    <button>Yaklaşık \(0{,}0635\) kat: yalnız dikkat terimi oranı \(1/F+1/S\) tüm maliyete eşittir</button>
+    <button>Yaklaşık \(1{,}44\) kat: iki katman olduğu için pahalıdır</button>
+    <button>Yaklaşık \(0{,}139\) kat: iki tam katmanla kıyas</button>
+    <button>Yaklaşık \(0{,}279\) kat: \(N=16\,384>2d+S+F=3088\) olduğundan ucuzdur</button>
+    <p class="aciklama">Doğru: \(N=16\,384\). Tam: \(4Nd^2+2N^2d\). Ayrıştırılmış: \(8Nd^2+2FS^2d+2SF^2d\). Oran \(0{,}2786\). Birinci seçenek yalnız dikkat terimini (\(1/16+1/1024=0{,}0635\)) alır; projeksiyon terimi \(8Nd^2\)'yi unutur. İkinci seçenek (G4) eşiğini ters yorumlar. Üçüncü seçenek (\(0{,}139=0{,}2786/2\)) iki <em>tam</em> katmanla orandır, soru tek katmanı sorar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Nedensel 4× zamansal sıkıştıran 3B kodlayıcı, ilk kare ayrı kodlanmak üzere \(F=65\) kareli videoya uygulanıyor. Kaç gizil kare üretir?</p>
+    <button>\(17\)</button>
+    <button>\(16\)</button>
+    <button>\(16{,}25\) (kesirli)</button>
+    <button>\(13\)</button>
+    <p class="aciklama">Doğru: \(T'=1+(F-1)/4=1+64/4=17\) (çıktı 6'da \(F=25\to7\), \(F=121\to31\) aynı kural). İkinci seçenek ilk karenin ayrı kodlandığını unutur: \(64/4=16\) yalnız sonraki kareleri sayar, ilk kare \(+1\) ekler. Üçüncü seçenek kesirli kare olamaz. Dördüncü seçenek 5× sıkıştırma (\(65/5\)) varsayar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. Kareleri karıştırılmış gerçek videoda FID-kare \(2{,}63\) (karıştırılmamış gerçekle aynı), mini-FVD \(53{,}38\to6207{,}10\). En doğru yorum?</p>
+    <button>Kareler bozulmuştur, bu yüzden her iki ölçüt de bozulmayı yakalamalıydı; FID-kare hatalıdır</button>
+    <button>FVD yalnız kare kalitesini ölçer, bu yüzden büyük değer çıkmıştır</button>
+    <button>FID-kare her kareye ayrı bakar ve karıştırma kare dağılımını değiştirmez; FVD zaman öznitelikleri içerir ve sırayı yakalar</button>
+    <button>İki ölçüt de aynı bilgiyi taşır; fark rastgele gürültüdür</button>
+    <p class="aciklama">Doğru: karıştırılan karelerin her biri hâlâ gerçek bir kare; kare tabanlı ölçüt aynı kalır. FVD'nin 3B öznitelikleri hareket tutarlılığına duyarlıdır. Birinci seçenek yanlış: kareler bozulmadı, sıraları bozuldu. İkinci seçenek ters. Dördüncü seçenek yanlış: gerçek-gerçek tabanı \(53{,}38\)'dir; \(6207{,}10\) bunun yüz katından fazladır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Şişirilmiş modelde zamansal blok kapısı sıfırken adım 0 gradyanları için hangisi doğrudur (çıktı 7)?</p>
+    <button>Zamansal <code>qkv</code> ve kapı üreten ağırlık gradyan alır, çünkü zamansal blok çıktıya katılır</button>
+    <button>Kapı üreten ağırlığın gradyanı sıfırdan büyük (\(1{,}890\cdot10^{-2}\)); zamansal <code>qkv</code> ve MLP gradyanı tam sıfırdır</button>
+    <button>Hiçbir zamansal parametre gradyan almaz; model hiç öğrenemez</button>
+    <button>Yalnız uzay bloklarının ağırlıkları gradyan alır</button>
+    <p class="aciklama">Doğru: \(\partial L/\partial g=r^\top F_t(z)\neq0\); \(\partial L/\partial W_t=g\cdot(\dots)=0\). Birinci seçenek <code>qkv</code> için yanlış. Üçüncü seçenek yanlış: kapı bir adım sonra açılır ve dikkat ağırlıkları gradyan almaya başlar. Dördüncü seçenek yanlış: uzay blokları da gradyan alır (tüm ağırlıkları eğiten B' modelinde; yalnız zamansal blokları eğiten B modelinde uzay donuktur), ama bu sorunun konusu zamansal blok.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Eşik ve oran.</strong> \(d=768\), \(S=1024\), \(F=16\) için tam 3B dikkat katmanı ile ayrıştırılmış çiftin MAC'ını, oranı ve (G4) eşiğini hesapla. Skor matrisi belleği (fp16, kafa başı) kaç GiB?
+      <details><summary>Cevap</summary>
+      <p>\(N=16\,384\). Tam: \(4Nd^2+2N^2d=4\cdot16\,384\cdot768^2+2\cdot16\,384^2\cdot768=3{,}866\cdot10^{10}+4{,}123\cdot10^{11}=4{,}510\cdot10^{11}\) MAC, yani \(901{,}9\) GFLOP. Ayrıştırılmış: \(8Nd^2+2FS^2d+2SF^2d=7{,}731\cdot10^{10}+2{,}577\cdot10^{10}+4{,}0\cdot10^{8}=1{,}035\cdot10^{11}\) MAC, yani \(207{,}0\) GFLOP. Oran \(0{,}2295\); iki tam katmanla oran \(0{,}1147\). Eşik \(2d+S+F=1536+1024+16=2576\); \(N>2576\), ayrıştırılmış ucuz. Bellek: tam \(2N^2/2^{30}=0{,}5\) GiB; ayrıştırılmış \((FS^2+SF^2)\cdot2/2^{30}=0{,}0317\) GiB.</p></details></li>
+    <li><strong>Nedensel VAE ve token sayısı.</strong> \(F=33\), \(480\times832\) video; zamanda 4×, uzayda 8× sıkıştıran nedensel 3B kodlayıcı (kanal \(3\to4\)); sonra yama \(p=2\), \(p_t=1\). \(T'\), gizil boyut, \(S\), \(N\) ve sayı sıkıştırma oranı kaçtır? \(d=1152\) için ayrıştırılmış dikkat tek tam katmandan ucuz mu?
+      <details><summary>Cevap</summary>
+      <p>\(T'=1+(33-1)/4=9\). Gizil kare \(60\times104\times4\). \(S=(60/2)(104/2)=30\cdot52=1560\); \(N=9\cdot1560=14\,040\). Oran \(33\cdot3\cdot480\cdot832/(9\cdot4\cdot60\cdot104)=39\,536\,640/224\,640=176{,}0\). (G4): \(2d+S+F'=2304+1560+9=3873<14\,040\): ayrıştırılmış çift tek tam katmandan ucuz.</p></details></li>
+    <li><strong>Kapı gradyanı.</strong> Skaler zamansal "blok": \(h=x+g\,a\), \(a=wx\). \(x=1\), \(w=0{,}5\), \(g=0\), hedef \(y=2\), \(L=\tfrac12(h-y)^2\), SGD \(\eta=0{,}1\). Adım 0'da \(\partial L/\partial g\) ve \(\partial L/\partial w\) kaçtır? Bir adım sonra \(g\), \(h\), yeni \(\partial L/\partial w\)?
+      <details><summary>Cevap</summary>
+      <p>\(a=0{,}5\), \(h=1\), \(h-y=-1\). \(\partial L/\partial g=(h-y)\,a=-0{,}5\); \(\partial L/\partial w=(h-y)\,g\,x=0\). Güncelleme: \(g=0-0{,}1\cdot(-0{,}5)=0{,}05\); \(w\) aynı. \(h=1+0{,}05\cdot0{,}5=1{,}025\); \(h-y=-0{,}975\). Yeni \(\partial L/\partial w=(-0{,}975)\cdot0{,}05\cdot1=-0{,}04875\): artık sıfırdan farklı. Ders 24 ve 25'teki aynı açılma, burada zamansal blok için.</p></details></li>
+  </ol>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 26, şu adımı anlamadım". Elle örnekte uzay ve zaman adımlarını kâğıtta kendin yap: hangi adımda kare 1'in bilgisi kare 0'ın çıktısına girer? Ders 27'de uzay üç boyutlu olur: NeRF, görüntülerden bir sahneyi hacimsel olarak kurar ve aynı "uzay + ışın boyunca birleştirme" ilkesini kullanır.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2204.03458">Ho, Salimans, Gritsenko, Chan, Norouzi, Fleet — Video Diffusion Models (2022)</a> — §2 ((1) ileri süreç, (2) kayıp, (6) sınıflandırıcısız yönlendirme), §3 (3B U-Net, uzay-yalnız evrişim, zamansal dikkat, bağıl konum gömmesi), §3.1 (yeniden kurma yönlendirmesi, (7)-(8)), §4 (FVD ölçütü, Tablo 4: ortak görüntü-video eğitimi).</li>
+    <li><a href="https://arxiv.org/abs/2311.15127">Blattmann ve ark. — Stable Video Diffusion: Scaling Latent Video Diffusion Models to Large Datasets (2023)</a> — §2 (zamansal katmanlar, tüm modelin ince ayarı, mikro-koşullandırma), §3 (üç eğitim aşaması), §4.1 (EDM takvimi ve gürültü kaydırma), §4.3 ve Ek D.4 (görüntüden videoya koşullandırma, doğrusal artan yönlendirme, kamera LoRA'sı), Tablo 2 (UCF-101 FVD).</li>
+    <li>Yazılım: PyTorch 2.15 (<code>torch.utils.flop_counter.FlopCounterMode</code>), einops 0.8.2, Matplotlib; Ders 0018 ve 0020 kodu (<code>DiTBlok</code>, <code>sincos_1d</code>, <code>sincos_2d</code>, <code>yamala</code>).</li>
+  </ul>
+  <p>Align your Latents (2023), Sora teknik yazısı (2024), CogVideoX (2024), HunyuanVideo (2024), Wan 2.1 (2025), I3D ve FVD'nin özgün makalesi bu derste kaynak notunda olmadığı için yalnız adlarıyla ve kavramsal olarak anılır; denklem ve sayfa numarası verilmez. Mini-FVD, mini-FID-kare, hareket kuralına uyum ölçütü, sıfır kapılı şişirme (adaLN-Zero ile), sentetik hareketli MNIST deneyi ve bölüm 8'in blok ölçümü bu dersin kendi yapılarıdır: makalelerdeki sayılarla karşılaştırılamaz. Uzay-zaman ayrıştırması, şişirme ve FVD'nin fikri kaynağa aittir; kodlardaki seçimler (sin-cos mutlak konum, akış eşlemesi, yama 4) bu dersindir.</p>
+</section>
+
+<nav class="alt">
+  <a href="0025-lora-uretken-ince-ayar.html">← LoRA ile üretken modelde ince ayar</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0027-nerf-hacimsel-goruntuleme.html">NeRF: hacimsel görüntüleme türetmesi →</a>
+</nav>
+
+</main>
+</body>
+</html>
