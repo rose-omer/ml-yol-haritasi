@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 13 — ONNX Runtime ve yürütme sağlayıcıları</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0012-onnx-disa-aktarma-grafik.html">← ONNX dışa aktarma ve hesap grafı</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0014-tensorrt-motor-derleme.html">TensorRT motoru: derleme ve katman füzyonu →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 13 / 31</p>
+  <h1>ONNX Runtime ve yürütme sağlayıcıları</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir <code>InferenceSession</code>'ın yaşam döngüsünü (kurma, ısınma, kararlı koşu) ve oturum seçeneklerini yönetirsin; üç grafik eniyileme düzeyinin grafta ne değiştirdiğini düğüm sayısıyla ölçer, eniyilenmiş modeli diske yazarsın; yürütme sağlayıcılarının öncelik sırasını, düğüm bölümlemesini ve CPU'ya düşmeyi profil günlüğünden okursun; <code>IOBinding</code> ile kopyayı ölçer, iş parçacığı ayarlarını Amdahl yasasıyla yorumlarsın; <code>quantize_static</code> ile bir kalibrasyon okuyucusu yazar, QDQ ve QOperator biçimlerini doğruluk ve gecikmeyle karşılaştırırsın; TensorRT sağlayıcısının bu makinede neden yüklenmediğini okur, eşdeğer yolu TensorRT Python API ile ölçersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0012): bir ONNX grafında düğüm, başlatıcı ve değer bilgisi ne işe yarar? Dinamik batch grafikte nasıl görünür?</summary>
+  <p>Düğüm bir operatör çağrısıdır (<code>op_type</code>, girdi adları, çıktı adları). Başlatıcı ağırlık gibi sabit tensördür. Değer bilgisi ara tensörün türünü ve şeklini taşır. Dinamik batch, ilk boyutun sayı yerine sembol (<code>'batch'</code>) olmasıdır. Bu derste ONNX Runtime bu grafı <em>yeniden yazar</em>: düğümleri kaldırır, birleştirir, başka bir sağlayıcıya atar. Girdi ve çıktı adları aynı kalır.</p></details>
+  <details><summary>Soru 2 (Ders 0006 ve 0007): afin nicemlemede \(s\) ve \(z\) aralıktan nasıl çıkar? Kalibrasyon neyi seçer?</summary>
+  <p>\(q = \mathrm{clip}(\mathrm{round}(x/s) + z, q_{min}, q_{max})\), \(\hat x = s(q - z)\) (Jacob ve ark. 2018, denklem 1: \(r = S(q-Z)\)). \(s = (x_{max} - x_{min})/(q_{max} - q_{min})\). Kalibrasyon, etkinleştirme tensörlerinin \([x_{min}, x_{max}]\) aralığını örnek veriden seçer (MinMax, entropi, yüzdelik). Bu derste aynı seçimi ONNX Runtime'ın kalibratörü yapar; sonucu elle hesapla doğrularız.</p></details>
+  <details><summary>Soru 3 (Ders 0003): ana bellekten GPU belleğine kopya hangi hattan geçer? GPU bellek bant genişliğiyle kıyası nedir?</summary>
+  <p>PCIe hattından. RTX 5070 Ti'nin GPU belleği 896 GB/s verir (Blackwell white paper, Ders 0001 notu); PCIe bu değerin çok altındadır. Bu yüzden her koşuda girdiyi ana bellekten kopyalamak, çıktıyı geri almak bir maliyettir. <code>IOBinding</code> bu maliyeti ölçülebilir ve kaçınılabilir yapar; Bölüm 8'de ölçeriz.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>ONNX dosyası (Ders 0012) bir <em>sözleşmedir</em>: hangi hesabın yapılacağını söyler, nasıl yapılacağını söylemez. Nasıl yapılacağını çalışma zamanı seçer. ONNX Runtime üç karar verir: (1) grafı yeniden yazar (eniyileme düzeyleri); (2) her düğümü bir <strong>yürütme sağlayıcısına</strong> (execution provider, EP) atar; (3) tensörleri hangi bellekte tutacağını belirler. Üç karar da gecikmeyi değiştirir ve üçü de sessizce yanlış gidebilir.</p>
+  <ul>
+    <li><strong>Sessiz CPU'ya düşme.</strong> İstediğin sağlayıcı yüklenemezse ya da bir düğümün çekirdeği yoksa ORT hata vermez; işi CPU'ya verir. "GPU'da koşuyor" sanırsın, yarısı CPU'dadır. Bu derste hem bir düğümün düşmesini hem de bir sağlayıcının hiç yüklenmemesini ölçeriz.</li>
+    <li><strong>Taşınmaz eniyileme.</strong> Diske yazılan eniyilenmiş model, onu üreten makinenin CPU özelliklerine bağlı olabilir.</li>
+    <li><strong>Doğruluk ve hız ayrı eksenler.</strong> INT8 modelin doğruluğu aynı kalabilir, hızı ise biçime (QDQ ya da QOperator) ve etkinleştirme türüne (uint8 ya da int8) göre 5 kat değişebilir. Bölüm 5 çıktısı bunu ölçer.</li>
+  </ul>
+  <p>İkinci neden maliyet bütçesidir. Bir görüntü hattında (Ders 0005'teki profil gibi) modelin koşusu toplam sürenin parçasıdır; kopya, ön işleme ve oturum kurma geri kalanı. Hangi parçanın büyük olduğunu bilmeden eniyileme yapılmaz. Bu ders ölçüm düzenini kurar: önce profil günlüğü, sonra karar.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir oturum kurulurken ONNX Runtime sırayla üç iş yapar. Önce <strong>temel</strong> eniyilemeleri çalıştırır (sabit katlama, gereksiz düğüm silme). Sonra sağlayıcıları <em>öncelik sırasıyla</em> gezer ve her biri grafın hangi düğümlerini üstlenebileceğini bildirir (<code>GetCapability</code>). Bir düğümü ilk talep eden sağlayıcı alır; kimsenin almadığını CPU alır. Üstlenilen bölgelerde sağlayıcıya özgü eniyilemeler (<strong>genişletilmiş</strong> füzyon, <strong>düzen</strong> dönüşümü) çalışır. Şekil 1 bu akışı gösterir.</p>
+<figure>
+<svg viewBox="0 0 720 230" role="img" aria-label="ONNX Runtime oturum kurma hattı: temel eniyileme, sağlayıcı bölümleme, genişletilmiş ve düzen eniyilemesi, koşu">
+<defs>
+<marker id="ok13a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="cizgi" x="10" y="20" width="110" height="60" rx="5" fill="none"/>
+<text class="kucuk" x="65" y="46" text-anchor="middle">model.onnx</text>
+<text class="kucuk soluk" x="65" y="64" text-anchor="middle">122 düğüm</text>
+<rect class="cizgi" x="150" y="20" width="130" height="60" rx="5" fill="none"/>
+<text class="kucuk" x="215" y="42" text-anchor="middle">1. Temel</text>
+<text class="kucuk soluk" x="215" y="60" text-anchor="middle">sabit katlama,</text>
+<text class="kucuk soluk" x="215" y="73" text-anchor="middle">kimlik silme</text>
+<rect class="cizgi" x="310" y="20" width="150" height="60" rx="5" fill="none"/>
+<text class="kucuk" x="385" y="42" text-anchor="middle">2. Bölümleme</text>
+<text class="kucuk soluk" x="385" y="60" text-anchor="middle">EP öncelik sırası:</text>
+<text class="kucuk soluk" x="385" y="73" text-anchor="middle">ilk talep eden alır</text>
+<rect class="cizgi" x="490" y="20" width="130" height="60" rx="5" fill="none"/>
+<text class="kucuk" x="555" y="42" text-anchor="middle">3. Genişletilmiş</text>
+<text class="kucuk soluk" x="555" y="60" text-anchor="middle">füzyon + düzen</text>
+<text class="kucuk soluk" x="555" y="73" text-anchor="middle">(sağlayıcıya özgü)</text>
+<rect class="cizgi" x="650" y="20" width="60" height="60" rx="5" fill="none"/>
+<text class="kucuk" x="680" y="55" text-anchor="middle">koşu</text>
+<path class="cizgi" d="M120,50 L148,50 M280,50 L308,50 M460,50 L488,50 M620,50 L648,50" marker-end="url(#ok13a)"/>
+<rect class="cizgi" x="310" y="110" width="68" height="44" rx="4" fill="none"/>
+<text class="kucuk" x="344" y="130" text-anchor="middle">CUDA</text>
+<text class="kucuk soluk" x="344" y="145" text-anchor="middle">1. öncelik</text>
+<rect class="cizgi" x="390" y="110" width="68" height="44" rx="4" fill="none"/>
+<text class="kucuk" x="424" y="130" text-anchor="middle">CPU</text>
+<text class="kucuk soluk" x="424" y="145" text-anchor="middle">son çare</text>
+<path class="cizgi" d="M344,110 L360,82 M424,110 L410,82" marker-end="url(#ok13a)"/>
+<text class="kucuk" x="40" y="130">Sağlayıcı listesi sıralıdır:</text>
+<text class="kucuk soluk" x="40" y="148">["CUDAExecutionProvider", "CPUExecutionProvider"]</text>
+<text class="kucuk soluk" x="40" y="176">CUDA'nın çekirdeği olmayan düğüm CPU'ya düşer; iki bölge</text>
+<text class="kucuk soluk" x="40" y="192">arasındaki her tensör için bellek kopyası eklenir.</text>
+<text class="kucuk soluk" x="40" y="214">Eniyilenmiş modeli diske yazmak 1 ve 3'ü bir kez yapıp saklar.</text>
+</svg>
+<figcaption>Şekil 1. Oturum kurma hattı. Temel eniyileme bölümlemeden önce, genişletilmiş füzyon ve düzen dönüşümü bölümlemeden sonra çalışır (ONNX Runtime belgesi, graph optimizations sayfası). Bölümleme, sağlayıcı listesinin sırasını izler.</figcaption>
+</figure>
+  <p>İkinci sezgi <strong>kopya</strong> üzerinedir. Varsayılan <code>run</code> çağrısı girdiyi ana bellekten GPU'ya taşır, hesaplar, çıktıyı geri getirir. <code>IOBinding</code> girdiyi ve çıktıyı GPU belleğinde tutar; ardışık çağrılar arasında (örneğin bir ön işleme çekirdeğinden doğrudan modele) kopya sıfırlanır. Şekil 2 iki yolu yan yana koyar.</p>
+<figure>
+<svg viewBox="0 0 720 210" role="img" aria-label="run ile IOBinding arasında veri yolu farkı">
+<defs>
+<marker id="ok13b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="14" y="22">session.run(numpy)</text>
+<rect class="cizgi" x="14" y="32" width="120" height="40" rx="4" fill="none"/><text class="kucuk" x="74" y="56" text-anchor="middle">numpy (ana bellek)</text>
+<rect class="cizgi" x="214" y="32" width="120" height="40" rx="4" fill="none"/><text class="kucuk" x="274" y="56" text-anchor="middle">girdi (GPU)</text>
+<rect class="cizgi" x="414" y="32" width="120" height="40" rx="4" fill="none"/><text class="kucuk" x="474" y="56" text-anchor="middle">model (GPU)</text>
+<rect class="cizgi" x="590" y="32" width="116" height="40" rx="4" fill="none"/><text class="kucuk" x="648" y="56" text-anchor="middle">numpy (çıktı)</text>
+<path class="cizgi" d="M134,52 L212,52 M334,52 L412,52 M534,52 L588,52" marker-end="url(#ok13b)"/>
+<text class="kucuk soluk" x="173" y="45" text-anchor="middle">H2D</text>
+<text class="kucuk soluk" x="561" y="45" text-anchor="middle">D2H</text>
+<text x="14" y="112">run_with_iobinding</text>
+<rect class="cizgi" x="14" y="122" width="120" height="40" rx="4" fill="none"/><text class="kucuk" x="74" y="146" text-anchor="middle">OrtValue (GPU)</text>
+<rect class="cizgi" x="414" y="122" width="120" height="40" rx="4" fill="none"/><text class="kucuk" x="474" y="146" text-anchor="middle">model (GPU)</text>
+<rect class="cizgi" x="590" y="122" width="116" height="40" rx="4" fill="none"/><text class="kucuk" x="648" y="146" text-anchor="middle">OrtValue (GPU)</text>
+<path class="cizgi" d="M134,142 L412,142 M534,142 L588,142" marker-end="url(#ok13b)"/>
+<text class="kucuk soluk" x="273" y="135" text-anchor="middle">kopya yok</text>
+<text class="kucuk soluk" x="14" y="190">Çıktıyı ana belleğe yalnız gerektiğinde al (io.copy_outputs_to_cpu()).</text>
+</svg>
+<figcaption>Şekil 2. <code>run(numpy)</code> her çağrıda iki yönlü kopya yapar (H2D: ana bellekten cihaza, D2H: cihazdan ana belleğe). <code>IOBinding</code> girdi ve çıktıyı GPU belleğinde bağlar; kopyanın ne zaman yapılacağı çağıranındır. Ölçüm Bölüm 8'dedir.</figcaption>
+</figure>
+  <p>Üçüncü sezgi nicemleme biçimidir. <strong>QOperator</strong> biçimi <code>Conv</code> düğümünü <code>QLinearConv</code> ile değiştirir: tek düğüm hem nicemleme parametrelerini hem tamsayı evrişimi taşır. <strong>QDQ</strong> biçimi orijinal <code>Conv</code>'u olduğu gibi bırakır, girdisine <code>QuantizeLinear → DequantizeLinear</code> çifti, ağırlığına <code>DequantizeLinear</code> ekler. Çalışma zamanı bu kalıbı tanıyıp tamsayı çekirdeğine çevirebilir ya da (TensorRT gibi) Q/DQ çiftlerini kendi nicemleme bilgisi olarak okuyabilir. Şekil 3 iki biçimi çizer.</p>
+<figure>
+<svg viewBox="0 0 720 200" role="img" aria-label="QDQ ve QOperator biçimleri">
+<defs>
+<marker id="ok13c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="14" y="20">FP32 grafı</text>
+<rect class="cizgi" x="14" y="30" width="60" height="34" rx="4" fill="none"/><text class="kucuk" x="44" y="52" text-anchor="middle">x (FP32)</text>
+<rect class="cizgi" x="104" y="30" width="80" height="34" rx="4" fill="none"/><text class="kucuk" x="144" y="52" text-anchor="middle">Conv</text>
+<rect class="cizgi" x="214" y="30" width="60" height="34" rx="4" fill="none"/><text class="kucuk" x="244" y="52" text-anchor="middle">y (FP32)</text>
+<path class="cizgi" d="M74,47 L102,47 M184,47 L212,47" marker-end="url(#ok13c)"/>
+<text x="14" y="102">QDQ</text>
+<rect class="cizgi" x="14" y="112" width="60" height="34" rx="4" fill="none"/><text class="kucuk" x="44" y="134" text-anchor="middle">x</text>
+<rect class="cizgi" x="94" y="112" width="70" height="34" rx="4" fill="none"/><text class="kucuk" x="129" y="134" text-anchor="middle">Quantize</text>
+<rect class="cizgi" x="184" y="112" width="80" height="34" rx="4" fill="none"/><text class="kucuk" x="224" y="134" text-anchor="middle">Dequantize</text>
+<rect class="cizgi" x="284" y="112" width="60" height="34" rx="4" fill="none"/><text class="kucuk" x="314" y="134" text-anchor="middle">Conv</text>
+<path class="cizgi" d="M74,129 L92,129 M164,129 L182,129 M264,129 L282,129" marker-end="url(#ok13c)"/>
+<text class="kucuk soluk" x="314" y="168" text-anchor="middle">W: DequantizeLinear (INT8 başlatıcı)</text>
+<text x="400" y="102">QOperator</text>
+<rect class="cizgi" x="400" y="112" width="60" height="34" rx="4" fill="none"/><text class="kucuk" x="430" y="134" text-anchor="middle">x</text>
+<rect class="cizgi" x="480" y="112" width="70" height="34" rx="4" fill="none"/><text class="kucuk" x="515" y="134" text-anchor="middle">Quantize</text>
+<rect class="cizgi" x="570" y="112" width="100" height="34" rx="4" fill="none"/><text class="kucuk" x="620" y="134" text-anchor="middle">QLinearConv</text>
+<path class="cizgi" d="M460,129 L478,129 M550,129 L568,129" marker-end="url(#ok13c)"/>
+<text class="kucuk soluk" x="540" y="168" text-anchor="middle">tek düğüm: x, W, y için s ve z içinde</text>
+<text class="kucuk soluk" x="14" y="190">QDQ'da nicemleme "bilgi" olarak grafta durur; çalışma zamanı kalıbı tamsayı çekirdeğine çevirir ya da çevirmez.</text>
+</svg>
+<figcaption>Şekil 3. QDQ ve QOperator biçimi. Bölüm 5 çıktısındaki op sayıları: QDQ'da 74 <code>DequantizeLinear</code> ve 32 <code>QuantizeLinear</code> (ResNet-18, 20 evrişim); QOperator'da 20 <code>QLinearConv</code> ve 8 <code>QLinearAdd</code>.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(V\): graf düğümleri; \(E_1,\dots,E_m\): sağlayıcı listesi (öncelik sırasıyla). \(C_i\subseteq V\): \(E_i\)'nin üstlenebileceği düğümler. \(t_v\): düğüm \(v\)'nin süresi. \(b_{uv}\): \(u\)'dan \(v\)'ye giden tensörün bayt sayısı. \(B\): kopya hattının bant genişliği, \(L\): kopya başına sabit gecikme. \(s, z\): nicemleme adımı ve sıfır noktası. \(p\): iş parçacığı sayısı. Kaynaklar: ONNX Runtime belgesi (<code>https://onnxruntime.ai/docs</code>: graph optimizations, execution providers, IOBinding ve quantization sayfaları; bu sayfalar derste okundu, sayfa adresleri kaynak bölümünde), Jacob ve ark. 2018 (<code>1712.05877</code>, §2.1-2.2, denklem 1-6), Krishnamoorthi 2018 (<code>1806.08342</code>, kanal başına nicemleme). Sürüm numaraları kurulu paketlerden okundu: onnxruntime-gpu 1.32.0, onnx 1.23.2, torch 2.15.0+cu132, TensorRT 11.5.0.63.</p>
+
+  <h3>1. Eniyileme bir yeniden yazımdır</h3>
+  <p>Bir eniyileme kuralı, grafın bir alt grafını anlamca eşdeğer, daha ucuz bir alt grafla değiştirir. İki tür kural işimizi görür.</p>
+  <ol class="adim">
+    <li><strong>Sabit katlama.</strong> Bir düğümün bütün girdileri başlatıcıysa çıktısı derleme sırasında hesaplanır ve yeni bir başlatıcı olur. Elle örnek: \(c = 2\cdot3 = 6\); <code>Mul(c1, c2)</code> düğümü silinir, \(c\) sabit olur.</li>
+    <li><strong>Füzyon.</strong> Ardışık düğümler tek çekirdeğe birleşir. Ara tensör ana belleğe yazılıp geri okunmaz. Tasarruf, ara tensör \(t\) için \(2\,|t|\) bayttır (bir yazma, bir okuma). ResNet-50'nin ilk evrişim çıktısı \((64,112,112)\) FP32 ise \(|t| = 64\cdot112\cdot112\cdot4 = 3\,211\,264\) bayttır; <code>Conv+Relu</code> füzyonu örnek başına \(6\,422\,528\) bayt trafiği kaldırır.</li>
+  </ol>
+  <p>Düzeyler birikimlidir: temel &sub; genişletilmiş &sub; düzen. ONNX Runtime belgesine göre temel düzey sabit katlama, gereksiz düğüm silme (<code>Identity</code>) ve anlamı koruyan füzyonları (örneğin <code>Conv+Mul</code>, <code>Conv+BatchNorm</code>) içerir; genişletilmiş düzey <code>GEMM+etkinleştirme</code>, <code>MatMul+Add</code>, <code>Conv+etkinleştirme</code> füzyonlarını CPU'da yapar; düzen düzeyi CPU'da NCHWc veri düzenine geçer. Hangi dönüşümün hangi modelde gerçekten çalıştığını belgeden değil <em>düğüm sayısından</em> okuruz. Tutarlılık denetimi, ResNet-50 için: 53 <code>Conv</code> ve 49 <code>Relu</code> var; genişletilmiş düzeyde 33 <code>FusedConv</code> + 20 <code>Conv</code> kalır, 49 − 33 = 16 <code>Relu</code> kalır (kalan 16, artık toplamasından sonra gelenlerdir). Düğüm sayısı \(122 - 33 = 89\). Çıktı bunu birebir verir (Bölüm 3).</p>
+
+  <h3>2. Bölümleme: ilk talep eden alır</h3>
+  <p>Her düğüm için atama \(\mathrm{ata}(v) = \min\{i : v \in C_i\}\) olur; CPU listenin sonundadır ve çekirdeği olan her düğümü üstlenir. Toplam süre, düğüm sürelerinin ve <em>sağlayıcı sınırlarını geçen</em> kenarların kopya maliyetinin toplamıdır:</p>
+  \[ T \;=\; \sum_{v\in V} t_v \;+\; \sum_{(u,v):\ \mathrm{ata}(u)\ne \mathrm{ata}(v)} \Big( L + \frac{b_{uv}}{B} \Big). \]
+  <p>Bu yüzden tek bir CPU'ya düşen düğüm, çevresinde iki kopya (içeri ve dışarı) ekler. Düğüm CPU'da ucuz olsa bile \(L\) ve \(b/B\) terimi toplamı büyütebilir. Bölüm 7'de bunu gerçek bir zincirde (Relu → <code>Unique</code> → Relu) profil günlüğünden okuyacağız.</p>
+
+  <h3>3. <code>run</code> ile <code>IOBinding</code> arasındaki fark</h3>
+  <p>Girdiyi ana bellekte veren bir <code>run</code> çağrısının süresi</p>
+  \[ T_{run} = T_{H2D} + T_{hes} + T_{D2H},\qquad T_{H2D} = L + \frac{b_{gir}}{B_{H2D}},\quad T_{D2H} = L + \frac{b_{cik}}{B_{D2H}}. \]
+  <p>IOBinding girdi ve çıktıyı GPU'da bağlarsa \(T_{run}\to T_{hes}\) olur (kopya çağıranın seçimindedir). Elle sayı: batch 32, \(3\times224\times224\) FP32 girdi \(= 32\cdot3\cdot224\cdot224\cdot4 = 19\,267\,584\) bayt \(= 18{,}375\) MiB. Çıktı \(32\cdot1000\cdot4 = 128\,000\) bayttır; yani kopya yükünün \(\%99{,}3\)'ü girdidedir. Batch 1'de girdi \(602\,112\) bayttır. Kazanç \(T_{H2D}+T_{D2H}\) kadar olabilir; \(T_{hes}\) büyükse (ResNet-50, batch 32) bu terim toplamda küçük kalır. Bölüm 8 bu tahmini ölçümle karşılaştırır.</p>
+
+  <h3>4. İş parçacığı: Amdahl yasası</h3>
+  <p>Hesabın paralelleşebilen oranı \(f\) ise \(p\) iş parçacığıyla hızlanma</p>
+  \[ S(p) = \frac{T(1)}{T(p)} = \frac{1}{(1-f) + f/p}. \]
+  <p>Ölçülen: \(T(1) = 151{,}4\) ms, \(T(2) = 71{,}5\) ms, \(T(4) = 61{,}5\) ms, \(T(8) = 37{,}4\) ms. Hızlanmalar \(S(2) = 2{,}12\), \(S(4) = 2{,}46\), \(S(8) = 4{,}05\). \(S(2)\) doğrusal sınırın (2) üstündedir: Amdahl modelinde bu değer olanaksızdır (gerçekte önbellek etkisi doğrusal üstü hızlanma verebilir; burada daha olası neden ölçüm gürültüsüdür: başka süreçler, ısı, çekirdek paylaşımı). \(f\)'yi en büyük \(p\)'den çözmek gürültüye en az duyarlı seçimdir: \(f = (1 - 1/S(8))/(1 - 1/8) = 0{,}861\). Bu \(f\) ile \(S(2) = 1/((1-f) + f/2) = 1{,}75\) ve \(S(4) = 2{,}82\). Yasa yönü ve büyüklük sırasını verir (hızlanma \(p\)'nin altında kalır); tek bir ölçümle sayıyı tutturmaz. <code>inter_op_num_threads</code> yalnız <code>execution_mode = ORT_PARALLEL</code> ile devreye girer ve birbirinden bağımsız düğümleri eşzamanlı koşturur. ResNet büyük ölçüde bir zincir olduğundan kazanç beklenmez; çıktı da bunu gösterir (ardışık \(p=4\): 61,5 ms; paralel \(p=4\), inter 2: 68,2 ms, inter 4: 61,5 ms).</p>
+
+  <h3>5. Afin nicemleme ve tamsayı evrişim</h3>
+  <p>Jacob ve ark. 2018 denklem (1): \(r = S(q - Z)\). Ters yön: \(q = \mathrm{clip}(\mathrm{round}(r/S) + Z,\ q_{min},\ q_{max})\). Aralık \([r_{min}, r_{max}]\) ve \(b\) bit için</p>
+  \[ s = \frac{r_{max} - r_{min}}{q_{max} - q_{min}},\qquad z = \mathrm{round}\!\Big(q_{min} - \frac{r_{min}}{s}\Big). \]
+  <p>Yuvarlama hatası, aralık içindeki her \(r\) için \(|r - \hat r| \le s/2\) olur (\(z\) yuvarlaması aralığın uçlarını en çok \(s/2\) kaydırabilir; elle örnekte uç değerlerde \(0{,}0039 = s/4\) görülür). Simetrik biçimde \(z = 0\) ve \(s = \max|r|/q_{max}\).</p>
+  <p>İki nicemlenmiş matrisin çarpımı (Jacob ve ark. denklem 2-5): \(r_\alpha = S_\alpha(q_\alpha - Z_\alpha)\) yazılıp \(r_3 = r_1 r_2\) açılırsa</p>
+  \[ q_3^{(i,k)} = Z_3 + M \sum_{j=1}^{N} \big(q_1^{(i,j)} - Z_1\big)\big(q_2^{(j,k)} - Z_2\big),\qquad M = \frac{S_1 S_2}{S_3}. \]
+  <p>Toplamın içi tamsayıdır (int32 birikim); tek gerçek sayı \(M\)'dir. Makale \(M\)'nin hep \((0,1)\) aralığında çıktığını gözlemler ve \(M = 2^{-n}M_0\), \(M_0\in[0{,}5, 1)\) biçiminde, sabit noktalı çarpma ve bit kaydırmayla uygular (denklem 6). Varsayımsal bir sayıyla: \(S_1 = 0{,}016141\), \(S_2 = 0{,}01\), \(S_3 = 0{,}05\) ise \(M = 0{,}003228 = 2^{-8}\cdot0{,}8264\): \(n=8\), \(M_0 = 0{,}8264\). Bu çevrim kanal başına ağırlık ölçeğiyle (\(S_2\) kanal başına bir değer) kanal başına bir \(M\) üretir; Krishnamoorthi 2018 ağırlıkta kanal başına, etkinleştirmede katman başına nicemlemeyi önerir.</p>
+  <p><strong>Yuvarlama kuralı.</strong> ONNX <code>QuantizeLinear</code> en yakın çifte yuvarlar (\(2{,}5\to2\), \(3{,}5\to4\), \(0{,}5\to0\)). <code>floor(x + 0{,}5)</code> farklıdır (\(2{,}5\to3\)). Elle yazılan bir nicemleyiciyle ORT çıktısı bu yüzden yarım noktalarda ayrışır; Bölüm 2 çıktısı iki kuralı yan yana verir.</p>
+
+  <h3>6. Kalibrasyon okuyucusu</h3>
+  <p><code>quantize_static</code>, <code>CalibrationDataReader</code> alt sınıfından bir nesne ister. Sözleşme iki yöntemdir: <code>get_next()</code> bir <code>{girdi_adı: dizi}</code> sözlüğü döner, veri bitince <code>None</code>; <code>rewind()</code> başa sarar. Kalibratör modeli bu verilerle FP32 koşturur, her nicemlenecek tensörün aralığını toplar (MinMax: en küçük ve en büyük; entropi: histogramdan KL en küçük eşik; yüzdelik: kuyruk atma) ve \(s, z\)'yi yukarıdaki formülle üretir. Elle doğrulama için aynı aralığı kalibrasyon verisinden okuyup formüle koyarız (Bölüm 5 son satır).</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Altı düğümlü bir ağ: \(y = \mathrm{ReLU}(xW + b)\cdot(c_1c_2)\), girdi \(x\) şekli \((N,4)\). Düğümler: <code>Identity → MatMul → Add → Relu</code>, ayrıca <code>Mul(c1, c2) → c</code> ve son <code>Mul(r, c)</code>. Ağırlıklar:</p>
+  \[ W = \begin{pmatrix}1&amp;0&amp;2\\0&amp;1&amp;1\\1&amp;1&amp;0\\0&amp;2&amp;1\end{pmatrix},\quad b = (0{,}5,\ -1,\ 0),\quad c_1 = 2,\ c_2 = 3. \]
+  <h3>Adım 1: ileri geçiş, \(x = (1, 2, 3, 4)\)</h3>
+  <ul>
+    <li><code>MatMul</code>: \(xW = (1\cdot1+2\cdot0+3\cdot1+4\cdot0,\ 1\cdot0+2\cdot1+3\cdot1+4\cdot2,\ 1\cdot2+2\cdot1+3\cdot0+4\cdot1) = (4,\ 13,\ 8)\).</li>
+    <li><code>Add</code>: \((4{,}5,\ 12,\ 8)\). <code>Relu</code>: aynı (hepsi pozitif).</li>
+    <li>Sabit: \(c = 2\cdot3 = 6\). Çıktı: \(6\cdot(4{,}5,\ 12,\ 8) = (27,\ 72,\ 48)\).</li>
+  </ul>
+  <h3>Adım 2: \(x = (-1, 0, 1, -2)\)</h3>
+  <ul>
+    <li>\(xW = (-1+0+1+0,\ 0+0+1-4,\ -2+0+0-2) = (0,\ -3,\ -4)\); \(+b = (0{,}5,\ -4,\ -4)\); <code>Relu</code>: \((0{,}5,\ 0,\ 0)\); çıktı \((3,\ 0,\ 0)\).</li>
+  </ul>
+  <p>Kod çıktısı (Bölüm 1): <code>[[27.0, 72.0, 48.0], [3.0, 0.0, 0.0]]</code>. Beş eniyileme düzeyinin hepsinde <code>elle hesapla eşit=True</code>: eniyileme sonucu değiştirmez.</p>
+  <h3>Adım 3: düzeyler grafı nasıl küçültür</h3>
+  <ul>
+    <li><strong>Temel:</strong> <code>Identity</code> silinir (−1); <code>Mul(c1, c2)</code> katlanır, \(c = 6\) yeni başlatıcıdır (−1); <code>MatMul + Add</code> tek <code>Gemm</code> olur (−1). Altı düğüm üç olur: <code>['Gemm', 'Relu', 'Mul']</code>. Başlatıcılar: \(W, b, c\) (3; \(c_1, c_2\) gitti). Not: Bölüm 1'de belge MatMul+Add füzyonunu genişletilmiş düzeye yazar; bu kurulumda (1.32.0) ölçüm onu temel düzeyde gösterir. Düzeyin sınırını belge değil düğüm sayısı belirler.</li>
+    <li><strong>Genişletilmiş:</strong> <code>Gemm + Relu</code> tek <code>FusedGemm</code> olur: iki düğüm, <code>['FusedGemm', 'Mul']</code>. Ara tensör \(a\) (\(2\times3\) FP32, 24 bayt) artık yazılmaz.</li>
+    <li><strong>Düzen ve Tümü:</strong> bu küçük grafta genişletilmiş düzeyden farklı bir şey yapmaz; NCHWc dönüşümü evrişim ister (ResNet-50'de görülür: Bölüm 3).</li>
+  </ul>
+  <h3>Adım 4: nicemleme parametreleri, aralık \([-1, 3]\)</h3>
+  <ul>
+    <li><strong>uint8, asimetrik:</strong> \(s = 4/255 = 0{,}015686\); \(z = \mathrm{round}(0 + 1/s) = \mathrm{round}(63{,}75) = 64\).</li>
+    <li>\(x = 0{,}5\): \(q = \mathrm{round}(0{,}5/0{,}015686) + 64 = \mathrm{round}(31{,}875) + 64 = 32 + 64 = 96\). Geri: \(\hat x = 0{,}015686\cdot(96-64) = 0{,}5020\).</li>
+    <li>\(x = 2{,}9\): \(q = \mathrm{round}(184{,}875) + 64 = 185 + 64 = 249\); \(\hat x = 0{,}015686\cdot185 = 2{,}9020\).</li>
+    <li>\(x = -1\): \(q = \mathrm{round}(-63{,}75) + 64 = -64 + 64 = 0\); \(\hat x = 0{,}015686\cdot(0 - 64) = -1{,}0039\). Hata \(0{,}0039 = s/4\) (\(z\) yuvarlaması: \(63{,}75\to64\)).</li>
+    <li><strong>int8, simetrik:</strong> \(s = 3/127 = 0{,}023622\), \(z = 0\). \(x=0{,}5\to\mathrm{round}(21{,}17) = 21\); \(x=-1\to\mathrm{round}(-42{,}33) = -42\); \(x = 2{,}9\to\mathrm{round}(122{,}77) = 123\).</li>
+  </ul>
+  <p>Kod çıktısı (Bölüm 2): <code>q(u8) = [0, 64, 96, 249, 255]</code> ve <code>q(s8) = [-42, 0, 21, 123, 127]</code>; ORT'nin <code>QuantizeLinear</code>/<code>DequantizeLinear</code> düğümleri elle sonuçla eşit. Yarım noktalarda (\(x/s = 0{,}5;\ 1{,}5;\ 2{,}5;\ 3{,}5;\ -0{,}5\)) ORT \([0, 2, 2, 4, 0]\) verir; <code>floor(x+0,5)</code> \([1, 2, 3, 4, 0]\) verir.</p>
+  <h3>Adım 5: tamsayı çarpım, \(x = (1;\ 2)\), \(w = (0{,}5;\ 0{,}25)^\top\), \(b = 0{,}1\)</h3>
+  <ul>
+    <li>Gerçek: \(y = 1\cdot0{,}5 + 2\cdot0{,}25 = 1\); biasla \(1{,}1\).</li>
+    <li>\(s_x = 0{,}02\Rightarrow q_x = (50, 100)\); \(s_w = 0{,}005\Rightarrow q_w = (100, 50)\); \(s_y = 0{,}01\).</li>
+    <li>int32 birikim: \(50\cdot100 + 100\cdot50 = 10\,000\).</li>
+    <li>\(M = s_xs_w/s_y = 0{,}02\cdot0{,}005/0{,}01 = 0{,}01\). \(q_y = \mathrm{round}(0{,}01\cdot10\,000) = 100\Rightarrow \hat y = 1{,}00\).</li>
+    <li>Bias int32 ve ölçeği \(s_xs_w = 10^{-4}\): \(q_b = 0{,}1/10^{-4} = 1000\). Birikim \(11\,000\Rightarrow q_y = 110\Rightarrow\hat y = 1{,}10\).</li>
+    <li>Sabit nokta: \(M = 0{,}01 = 2^{-6}\cdot0{,}64\) (\(n=6\), \(M_0=0{,}64\)); \(M_0\) int32 \(=\mathrm{round}(2^{31}\cdot0{,}64) = 1\,374\,389\,535\ (\ge 2^{30})\). \(11\,000\cdot M_0^{int}/2^{31} = 7040\); \(7040/2^6 = 110\).</li>
+  </ul>
+  <p>Kod çıktısı (Bölüm 10): <code>q_y = 100</code> (ORT <code>QLinearMatMul</code> ile elle aynı), bias'lı <code>110</code>, sabit nokta yolu <code>7040 → 110</code>.</p>
+  <h3>Adım 6: kalibrasyondan \(s, z\) (ResNet-18, CIFAR-10 girdisi)</h3>
+  <p>Girdi normalizasyonu \((p/255 - \mu)/\sigma\) ile yapıldığından aralık uçları kanal başına \(-\mu/\sigma\) ve \((1-\mu)/\sigma\)'dır. En küçük: \(-0{,}4914/0{,}2470 = -1{,}9895\). En büyük: \((1-0{,}4822)/0{,}2435 = 2{,}1265\). int8 asimetrik: \(s = (2{,}1265 + 1{,}9895)/255 = 4{,}1160/255 = 0{,}016141\); \(z = \mathrm{round}(-128 - (-1{,}9895)/0{,}016141) = \mathrm{round}(-128 + 123{,}26) = \mathrm{round}(-4{,}74) = -5\). ORT'nin ürettiği ilk <code>QuantizeLinear</code>: \(s = 0{,}016141\), \(z = -5\), tür <code>int8</code> (Bölüm 5 son iki satır). Eşit.</p>
+  <h3>Adım 7: kopya tahmini (IOBinding)</h3>
+  <p>Batch 32 girdisi \(19\,267\,584\) bayt. Bölüm 8'de ölçülen H2D hızı \(\approx 8{,}5\) GB/s ise \(T_{H2D} = 19{,}27\times10^{6}/8{,}5\times10^{9} = 2{,}27\) ms tahmin edilir; ölçülen 2,28 ms. (Hız ölçümün kendisinden çıktığı için bu bir doğrulama değil, tutarlılık denetimidir; bağımsız doğrulama batch 8 ve batch 1 satırlarıdır: \(4{,}59\) MiB / \(0{,}38\) ms \(= 12{,}6\) GB/s, \(0{,}57\) MiB / \(0{,}08\) ms \(\approx 8\) GB/s: küçük kopyada sabit gecikme \(L\) görünür.) Çıktı yalnız \(128\,000\) bayttır; D2H ihmal edilir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: oturum, sağlayıcı, IOBinding, nicemleme</h2>
+  <p>Dosya: <code>asama-8/kod/0013_onnx_runtime.py</code>. Beş aşama vardır; her aşama ayrı bir süreçtir ve tek çalıştırması 10 dakikanın altında kalacak biçimde bölündü. Çalıştırma (cwd = <code>asama-8</code>):</p>
+<pre><code>.venv-gpu\Scripts\python.exe -X utf8 kod\0013_onnx_runtime.py --asama cpu    # Bölüm 1-4
+.venv-gpu\Scripts\python.exe -X utf8 kod\0013_onnx_runtime.py --asama nic    # Bölüm 5
+.venv-gpu\Scripts\python.exe -X utf8 kod\0013_onnx_runtime.py --asama ek     # Bölüm 10
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0013_onnx_runtime.py --asama gpu    # Bölüm 6-9
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0013_onnx_runtime.py --asama gpu2   # Bölüm 11
+.venv-gpu\Scripts\python.exe -X utf8 kod\0013_onnx_runtime.py --asama sekil  # şekiller</code></pre>
+  <p>GPU kullanan iki aşama <code>gpu_calistir.py</code> ile koşar (tek GPU süreci, bellek kapısı). Aşamalar sayıları <code>.denetim/0013_sonuc.json</code> dosyasına yazar; <code>sekil</code> aşaması bu dosyadan üç şekli çizer. Bu sayfadaki <code>cikti</code> blokları aşama çıktılarının dosyadaki hâlidir (<code>kod/cikti/0013_cikti.txt</code>, bölüm numarası sırasıyla birleştirilmiş). <code>gpu</code> aşamasının ilk koşusundaki üç satır (CPU'ya düşme yasağının çakışma iletisi ve ORT'nin okunaksız stderr satırları) kodun sonraki hâlinde Bölüm 11'e taşındığı için bu dosyadan çıkarıldı. Gecikme sayıları medyandır; bu makinede aynı anda başka işler koşar, CPU süreleri bu yüzden gürültülüdür.</p>
+
+  <h3>Bölüm 1-2: elle model, düzeyler, nicemleme sayıları</h3>
+<pre><code>dug = [
+    helper.make_node(&quot;Identity&quot;, [&quot;x&quot;], [&quot;xi&quot;], name=&quot;kimlik&quot;),
+    helper.make_node(&quot;MatMul&quot;, [&quot;xi&quot;, &quot;W&quot;], [&quot;m&quot;], name=&quot;matmul&quot;),
+    helper.make_node(&quot;Add&quot;, [&quot;m&quot;, &quot;b&quot;], [&quot;a&quot;], name=&quot;ekle&quot;),
+    helper.make_node(&quot;Relu&quot;, [&quot;a&quot;], [&quot;r&quot;], name=&quot;relu&quot;),
+    helper.make_node(&quot;Mul&quot;, [&quot;c1&quot;, &quot;c2&quot;], [&quot;c&quot;], name=&quot;sabit_carp&quot;),
+    helper.make_node(&quot;Mul&quot;, [&quot;r&quot;, &quot;c&quot;], [&quot;y&quot;], name=&quot;olcekle&quot;),
+]
+gr = helper.make_graph(dug, &quot;kucuk&quot;, [helper.make_tensor_value_info(&quot;x&quot;, F32, [&quot;N&quot;, 4])],
+                       [helper.make_tensor_value_info(&quot;y&quot;, F32, [&quot;N&quot;, 3])],
+                       initializer=[numpy_helper.from_array(W, &quot;W&quot;), numpy_helper.from_array(b, &quot;b&quot;),
+                                    numpy_helper.from_array(np.array(c1), &quot;c1&quot;),
+                                    numpy_helper.from_array(np.array(c2), &quot;c2&quot;)])
+kucuk = helper.make_model(gr, opset_imports=[helper.make_opsetid(&quot;&quot;, 17)])
+kucuk.ir_version = 9
+checker.check_model(kucuk)
+onnx.save(kucuk, g(&quot;kucuk.onnx&quot;))</code></pre>
+<pre><code>lo, hi = -1.0, 3.0
+s_u8 = (hi - lo) / 255
+z_u8 = int(round(0 - lo / s_u8))
+s_s8 = max(abs(lo), abs(hi)) / 127
+print(f&quot;aralık [{lo}, {hi}]: uint8 asimetrik s=(hi-lo)/255={s_u8:.6f} z=round(-lo/s)={z_u8}&quot;)
+print(f&quot;                    int8 simetrik  s=max|x|/127={s_s8:.6f} z=0&quot;)
+xs = np.array([-1.0, 0.0, 0.5, 2.9, 3.0], dtype=np.float32)
+q_u8 = np.clip(np.round(xs / s_u8) + z_u8, 0, 255)
+xh_u8 = s_u8 * (q_u8 - z_u8)
+y4 = lambda v: [float(f&quot;{u:.4f}&quot;) for u in v]
+print(&quot;x      =&quot;, y4(xs))
+print(&quot;q(u8)  =&quot;, q_u8.astype(int).tolist(), &quot; x^ =&quot;, y4(xh_u8),
+      &quot; max|x-x^| =&quot;, f&quot;{np.abs(xs - xh_u8).max():.6f}&quot;, f&quot;(s/2={s_u8 / 2:.6f})&quot;)
+q_s8 = np.clip(np.round(xs / s_s8), -128, 127)
+xh_s8 = s_s8 * q_s8
+print(&quot;q(s8)  =&quot;, q_s8.astype(int).tolist(), &quot; x^ =&quot;, y4(xh_s8),
+      &quot; max|x-x^| =&quot;, f&quot;{np.abs(xs - xh_s8).max():.6f}&quot;, f&quot;(s/2={s_s8 / 2:.6f})&quot;)
+# ONNX Runtime&#x27;ın QuantizeLinear/DequantizeLinear&#x27;ı ile doğrula
+ql = helper.make_graph(
+    [helper.make_node(&quot;QuantizeLinear&quot;, [&quot;x&quot;, &quot;s&quot;, &quot;z&quot;], [&quot;q&quot;]), helper.make_node(&quot;DequantizeLinear&quot;, [&quot;q&quot;, &quot;s&quot;, &quot;z&quot;], [&quot;xh&quot;])],
+    &quot;qdq&quot;, [helper.make_tensor_value_info(&quot;x&quot;, F32, [5])],
+    [helper.make_tensor_value_info(&quot;q&quot;, TensorProto.UINT8, [5]), helper.make_tensor_value_info(&quot;xh&quot;, F32, [5])],
+    initializer=[numpy_helper.from_array(np.float32(s_u8), &quot;s&quot;), numpy_helper.from_array(np.uint8(z_u8), &quot;z&quot;)])
+qm = helper.make_model(ql, opset_imports=[helper.make_opsetid(&quot;&quot;, 19)])
+qm.ir_version = 9
+checker.check_model(qm)
+onnx.save(qm, g(&quot;ql.onnx&quot;))
+qo, xo = oturum_ac(g(&quot;ql.onnx&quot;)).run(None, {&quot;x&quot;: xs})
+print(&quot;ORT q(u8) =&quot;, qo.astype(int).tolist(), &quot; x^ =&quot;, y4(xo),
+      &quot; elle ile eşit:&quot;, bool(np.array_equal(qo, q_u8.astype(np.uint8)) and np.allclose(xo, xh_u8, atol=1e-6)))</code></pre>
+<pre class="cikti"><code>=== 1. Elle örnek: grafik eniyileme düzeyleri (küçük model) ===
+elle: x@W+b = [[4.5, 12.0, 8.0], [0.5, -4.0, -4.0]]  relu*(2*3) = [[27.0, 72.0, 48.0], [3.0, 0.0, 0.0]]
+orijinal: 6 düğüm [&#x27;Identity&#x27;, &#x27;MatMul&#x27;, &#x27;Add&#x27;, &#x27;Relu&#x27;, &#x27;Mul&#x27;, &#x27;Mul&#x27;]
+ORT_DISABLE_ALL     : 6 düğüm [&#x27;Identity&#x27;, &#x27;MatMul&#x27;, &#x27;Add&#x27;, &#x27;Relu&#x27;, &#x27;Mul&#x27;, &#x27;Mul&#x27;]  initializer=4  elle hesapla eşit=True
+ORT_ENABLE_BASIC    : 3 düğüm [&#x27;Gemm&#x27;, &#x27;Relu&#x27;, &#x27;Mul&#x27;]  initializer=3  elle hesapla eşit=True
+ORT_ENABLE_EXTENDED : 2 düğüm [&#x27;FusedGemm&#x27;, &#x27;Mul&#x27;]  initializer=3  elle hesapla eşit=True
+ORT_ENABLE_LAYOUT   : 2 düğüm [&#x27;FusedGemm&#x27;, &#x27;Mul&#x27;]  initializer=3  elle hesapla eşit=True
+ORT_ENABLE_ALL      : 2 düğüm [&#x27;FusedGemm&#x27;, &#x27;Mul&#x27;]  initializer=3  elle hesapla eşit=True
+
+=== 2. Elle örnek: nicemleme parametreleri ===
+aralık [-1.0, 3.0]: uint8 asimetrik s=(hi-lo)/255=0.015686 z=round(-lo/s)=64
+                    int8 simetrik  s=max|x|/127=0.023622 z=0
+x      = [-1.0, 0.0, 0.5, 2.9, 3.0]
+q(u8)  = [0, 64, 96, 249, 255]  x^ = [-1.0039, 0.0, 0.502, 2.902, 2.9961]  max|x-x^| = 0.003922 (s/2=0.007843)
+q(s8)  = [-42, 0, 21, 123, 127]  x^ = [-0.9921, 0.0, 0.4961, 2.9055, 3.0]  max|x-x^| = 0.007874 (s/2=0.011811)
+ORT q(u8) = [0, 64, 96, 249, 255]  x^ = [-1.0039, 0.0, 0.502, 2.902, 2.9961]  elle ile eşit: True
+yuvarlama x/s = [0.5, 1.5, 2.5, 3.5, -0.5] -&gt; ORT q = [0, 2, 2, 4, 0] | floor(x+0,5) = [1, 2, 3, 4, 0] | np.round = [0, 2, 2, 4, 0]</code></pre>
+
+  <h3>Bölüm 3: ResNet-50 üzerinde düzeyler, diske yazma</h3>
+  <p>Bir oturum kurmanın çekirdeği <code>oturum_ac</code>'tır; <code>optimized_model_filepath</code> oturum kurulurken eniyilenmiş grafı diske yazar.</p>
+<pre><code>def oturum_ac(yol, duzey=None, saglayici=CPU, **secenek):
+    so = ort.SessionOptions()
+    if duzey is not None:
+        so.graph_optimization_level = duzey
+    for k, v in secenek.items():
+        setattr(so, k, v)
+    return ort.InferenceSession(str(yol), so, providers=saglayici)</code></pre>
+<pre><code>yol = g(f&quot;resnet50_{ad}.onnx&quot;)
+olus = []
+for _ in range(3):
+    b0 = time.perf_counter()
+    s = oturum_ac(yol50, d, intra_op_num_threads=4, optimized_model_filepath=yol)
+    olus.append(time.perf_counter() - b0)
+m = onnx.load(yol)
+ops = op_say(m)
+s = oturum_ac(yol50, d, intra_op_num_threads=4)
+gec = medyan_ms(lambda: s.run(None, {&quot;girdi&quot;: rn_x1}), tekrar=15)
+fark = float(np.abs(s.run(None, {&quot;girdi&quot;: rn_x1})[0] - ref).max())
+tablo3[ad] = {&quot;dugum&quot;: len(m.graph.node), &quot;gecikme&quot;: gec, &quot;olusturma&quot;: statistics.median(olus)}
+ilk = &quot;, &quot;.join(f&quot;{k}={v}&quot; for k, v in ops.most_common(5))
+print(f&quot;{ad:20s}: düğüm={len(m.graph.node):3d}  oturum kurma={statistics.median(olus):.2f} sn  &quot;
+      f&quot;batch=1 medyan={gec:6.1f} ms  max|fark|={fark:.1e}  dosya={os.path.getsize(yol) / 2**20:.1f} MiB  [{ilk}]&quot;)</code></pre>
+<pre class="cikti"><code>=== 3. ResNet-50: eniyileme düzeyleri ===
+model: 97.6 MiB, ONNX Runtime 1.32.0
+ORT_DISABLE_ALL     : düğüm=122  oturum kurma=0.21 sn  batch=1 medyan=  19.6 ms  max|fark|=0.0e+00  dosya=97.6 MiB  [Conv=53, Relu=49, Add=16, MaxPool=1, ReduceMean=1]
+ORT_ENABLE_BASIC    : düğüm=122  oturum kurma=0.19 sn  batch=1 medyan=  24.4 ms  max|fark|=0.0e+00  dosya=97.6 MiB  [Conv=53, Relu=49, Add=16, MaxPool=1, ReduceMean=1]
+ORT_ENABLE_EXTENDED : düğüm= 89  oturum kurma=0.22 sn  batch=1 medyan=  22.7 ms  max|fark|=0.0e+00  dosya=97.4 MiB  [FusedConv=33, Conv=20, Add=16, Relu=16, MaxPool=1]
+ORT_ENABLE_LAYOUT   : düğüm= 58  oturum kurma=0.29 sn  batch=1 medyan=  14.8 ms  max|fark|=1.9e-06  dosya=97.4 MiB  [Conv=53, MaxPool=1, ReorderOutput=1, ReduceMean=1, Reshape=1]
+ORT_ENABLE_ALL      : düğüm= 58  oturum kurma=0.30 sn  batch=1 medyan=  14.4 ms  max|fark|=1.9e-06  dosya=97.4 MiB  [Conv=53, MaxPool=1, ReorderOutput=1, ReduceMean=1, Reshape=1]
+EXTENDED çıktısı DISABLE_ALL ile yüklenince: kurma 0.06 sn (ham model EXTENDED ile 0.06 sn); çıktı eşit=True</code></pre>
+  <p>Düğüm sayıları ilk bölümdeki kuralı doğrular: temel düzey ResNet-50'de bir şey değiştirmez (122), çünkü graf zaten sabit katlanmış ve evrişimin ardından <code>Mul</code> ya da <code>BatchNorm</code> yok (Ders 0012: katlanmış). Genişletilmiş düzey 33 <code>Conv + Relu</code> çiftini <code>FusedConv</code> yapar (122 → 89). Düzen düzeyi CPU'da NCHWc veri düzenine geçer (89 → 58; <code>ReorderOutput</code> belirir) ve evrişim çıktısına Relu ve Add'i katar. Sayısal fark: genişletilmiş düzeyde 0, düzende en çok \(1{,}9\times10^{-6}\) (sıra değişen toplamalar). Gecikme sütunu gürültülüdür: temel düzey, grafı hiç değiştirmediği hâlde (122 düğüm) <code>DISABLE_ALL</code>'dan yavaş görünür (24,4 ms, 19,6 ms); aynı graf için bu fark gürültüdür. Düzen düzeyi ise iki ölçümde de belirgin en düşük çıkar (14,8 ve 14,4 ms; yaklaşık 1,4 kat). Diske yazılan modelin yeniden yüklenmesi (<code>DISABLE_ALL</code>) kurma süresini ve çıktıyı korur (son satır).</p>
+
+  <h3>Bölüm 4: iş parçacığı ayarları</h3>
+<pre><code>for intra in (1, 2, 4, 8):
+    s = oturum_ac(yol50, intra_op_num_threads=intra, inter_op_num_threads=1,
+                  execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL)
+    t = medyan_ms(lambda: s.run(None, {&quot;girdi&quot;: rn_x4}), tekrar=7, isinma=2)
+    tablo4[f&quot;intra{intra}&quot;] = t
+    print(f&quot;intra_op={intra} inter_op=1 SEQUENTIAL: medyan {t:7.1f} ms  (örnek başına {t / 4:6.1f} ms)&quot;)
+for inter in (2, 4):
+    s = oturum_ac(yol50, intra_op_num_threads=4, inter_op_num_threads=inter,
+                  execution_mode=ort.ExecutionMode.ORT_PARALLEL)
+    t = medyan_ms(lambda: s.run(None, {&quot;girdi&quot;: rn_x4}), tekrar=7, isinma=2)
+    tablo4[f&quot;par{inter}&quot;] = t
+    print(f&quot;intra_op=4 inter_op={inter} PARALLEL  : medyan {t:7.1f} ms  (örnek başına {t / 4:6.1f} ms)&quot;)</code></pre>
+<pre class="cikti"><code>=== 4. İş parçacığı ayarları (ResNet-50, CPU, batch 4) ===
+mantıksal çekirdek sayısı: 16
+intra_op=1 inter_op=1 SEQUENTIAL: medyan   151.4 ms  (örnek başına   37.9 ms)
+intra_op=2 inter_op=1 SEQUENTIAL: medyan    71.5 ms  (örnek başına   17.9 ms)
+intra_op=4 inter_op=1 SEQUENTIAL: medyan    61.5 ms  (örnek başına   15.4 ms)
+intra_op=8 inter_op=1 SEQUENTIAL: medyan    37.4 ms  (örnek başına    9.4 ms)
+intra_op=4 inter_op=2 PARALLEL  : medyan    68.2 ms  (örnek başına   17.0 ms)
+intra_op=4 inter_op=4 PARALLEL  : medyan    61.5 ms  (örnek başına   15.4 ms)</code></pre>
+
+  <h3>Bölüm 5: nicemleme, kalibrasyon okuyucusu</h3>
+  <p>Okuyucu sözleşmesi iki yöntemdir. Kalibrasyon için eğitim kümesinden tohumlu 200 örnek seçilir; test kümesine dokunulmaz.</p>
+<pre><code>class CifarOkuyucu(CalibrationDataReader):
+    &quot;&quot;&quot;get_next: {girdi_adı: dizi} sözlüğü, veri bitince None; rewind: başa sar.&quot;&quot;&quot;
+
+    def __init__(self, n=200, bs=10):
+        idx = np.random.default_rng(0).choice(len(Xtr), n, replace=False)
+        self.kumeler = [norm(Xtr[idx[i:i + bs]]) for i in range(0, n, bs)]
+        self.it = iter(self.kumeler)
+
+    def get_next(self):
+        k = next(self.it, None)
+        return None if k is None else {&quot;girdi&quot;: k}
+
+    def rewind(self):</code></pre>
+<pre><code>for fmt, akt in ((QuantFormat.QDQ, QuantType.QInt8), (QuantFormat.QDQ, QuantType.QUInt8),
+                 (QuantFormat.QOperator, QuantType.QUInt8)):
+    for yad, y in YONTEM:
+        if (fmt == QuantFormat.QOperator or akt == QuantType.QUInt8) and yad != &quot;MinMax&quot;:
+            continue
+        yol = g(f&quot;r18_{fmt.name}_{akt.name}_{yad}.onnx&quot;)
+        b0 = time.perf_counter()
+        sessiz(quantize_static, g(&quot;r18_on.onnx&quot;), yol, CifarOkuyucu(), quant_format=fmt, per_channel=True,
+               activation_type=akt, weight_type=QuantType.QInt8, calibrate_method=y)</code></pre>
+<pre class="cikti"><code>=== 5. ONNX Runtime ile nicemleme: ResNet-18, CIFAR-10 ===
+test (10000, 3, 32, 32), kalibrasyon: eğitim kümesinden 200 örnek (tohum 0), 10&#x27;ar örneklik 20 küme
+FP32: doğruluk %91.11  dosya 42.62 MiB
+      CPU gecikme: batch 1 2.41 ms, batch 64 94.0 ms
+--- quantize_static (per_channel=True, ağırlık int8) ---
+QDQ       act=QInt8  MinMax    : doğruluk %91.15  argmax FP32 ile aynı %99.58  ort|Δlogit|=0.069  kalibrasyon+yazma 1.2 sn  dosya 10.77 MiB
+                                   batch 1 2.94 ms  batch 64 125.2 ms  [DequantizeLinear=74, QuantizeLinear=32, Conv=20, Add=8]
+QDQ       act=QInt8  Entropy   : doğruluk %91.15  argmax FP32 ile aynı %99.58  ort|Δlogit|=0.069  kalibrasyon+yazma 3.7 sn  dosya 10.77 MiB
+                                   batch 1 3.09 ms  batch 64 127.8 ms  [DequantizeLinear=74, QuantizeLinear=32, Conv=20, Add=8]
+QDQ       act=QInt8  Percentile: doğruluk %91.18  argmax FP32 ile aynı %99.57  ort|Δlogit|=0.067  kalibrasyon+yazma 3.7 sn  dosya 10.77 MiB
+                                   batch 1 2.74 ms  batch 64 118.9 ms  [DequantizeLinear=74, QuantizeLinear=32, Conv=20, Add=8]
+QDQ       act=QUInt8 MinMax    : doğruluk %91.17  argmax FP32 ile aynı %99.56  ort|Δlogit|=0.069  kalibrasyon+yazma 1.2 sn  dosya 10.77 MiB
+                                   batch 1 0.59 ms  batch 64 25.5 ms  [DequantizeLinear=74, QuantizeLinear=32, Conv=20, Add=8]
+QOperator act=QUInt8 MinMax    : doğruluk %91.17  argmax FP32 ile aynı %99.56  ort|Δlogit|=0.069  kalibrasyon+yazma 1.2 sn  dosya 10.71 MiB
+                                   batch 1 0.53 ms  batch 64 24.8 ms  [QLinearConv=20, QLinearAdd=8, QuantizeLinear=1, QLinearGlobalAveragePool=1]
+--- quantize_dynamic ---
+dinamik (yalnız ilk 1000 test örneği): doğruluk %91.10  aynı örneklerde FP32 %91.20  argmax FP32 ile aynı %99.70  ort|Δlogit|=0.064  dosya 10.71 MiB
+         batch 1 47.30 ms  batch 64 3009.1 ms  [Mul=42, Add=29, Cast=21, Reshape=20, ConvInteger=20]
+QDQ ilk QuantizeLinear: girdi=&#x27;girdi&#x27; s=0.016141 z=-5 tür=int8
+elle: kalibrasyon girdisi min=-1.9895 max=2.1265 -&gt; s=(max-min)/255=0.016141  z=round(-128-min/s)=-5</code></pre>
+<figure>
+<img src="../kod/cikti/0013_nicemleme.png" alt="ResNet-18 CIFAR-10: nicemleme yöntemlerine göre doğruluk ve CPU gecikmesi" style="max-width:100%;height:auto">
+<figcaption>Şekil 6. ResNet-18, CIFAR-10. Sol: doğruluk (eksen kısaltılmıştır; farklar 0,1 puan mertebesinde). Sağ: CPU gecikmesi, batch 64, log ölçek. <code>QDQ_QInt8</code> FP32'den yavaş, <code>QUInt8</code> ve QOperator yaklaşık 4 kat hızlı, dinamik 30 kat yavaştır.</figcaption>
+</figure>
+  <p><strong>Ne ölçüldü, ne ölçülmedi.</strong> Doğruluk farkı bu modelde ve bu kalibrasyonla ihmal edilir düzeydedir (%91,11 → %91,15-91,18; 10 000 örnekte \(\pm0{,}3\) puan örnekleme belirsizliği dolayısıyla "kazanç" yorumu yapılmaz). Ders 0007'de aynı ağın PTQ'su PyTorch'ta yapılmıştı; burada ONNX Runtime'ın kalibratörleri (MinMax, entropi, yüzdelik) aynı sonucu verdi, çünkü ResNet-18'in 8 bit'e dayanıklılığı yüksektir. Hız tarafında üç şey çıktı: (1) <code>QDQ</code> + <code>uint8</code> etkinleştirme ve <code>QOperator</code> + <code>uint8</code> FP32'den yaklaşık 4 kat hızlı; (2) <code>QDQ</code> + <code>int8</code> etkinleştirme FP32'den <em>yavaş</em>; (3) <code>quantize_dynamic</code> bu CNN'de FP32'den yaklaşık 20 (batch 1) ile 32 (batch 64) kat yavaş (<code>ConvInteger</code> + her çağrıda <code>DynamicQuantizeLinear</code>). ONNX Runtime belgesi S8S8 + QDQ'yu varsayılan ve dengeli diye önerir ve S8S8 + QOperator'ın x86-64'te yavaş olacağını söyler; bu makinede QDQ'nun S8 etkinleştirmesi de yavaş çıktı. Nedeni (hangi komut kümesi, hangi çekirdek) bu derste ayrıca ölçülmedi; hedef donanımda iki türü de ölç.</p>
+
+  <h3>Bölüm 10: tamsayı çarpım, elle ve ORT ile</h3>
+<pre><code>x = np.array([[1.0, 2.0]], dtype=np.float32)
+w = np.array([[0.5], [0.25]], dtype=np.float32)
+b_ = 0.1
+s_x, s_w, s_y = 0.02, 0.005, 0.01
+qx = np.round(x / s_x).astype(np.int8)
+qw = np.round(w / s_w).astype(np.int8)
+acc = int((qx.astype(np.int32) @ qw.astype(np.int32))[0, 0])
+M = s_x * s_w / s_y
+print(f&quot;gerçek: y = x@w = {float((x @ w)[0, 0]):.4f}, bias ile {float((x @ w)[0, 0]) + b_:.4f}&quot;)
+print(f&quot;q_x={qx.ravel().tolist()} (s_x={s_x}), q_w={qw.ravel().tolist()} (s_w={s_w}), int32 birikim = {acc}&quot;)
+print(f&quot;M = s_x*s_w/s_y = {M:.6f}  -&gt;  q_y = round(M*birikim) = {int(round(M * acc))}  -&gt;  y^ = {int(round(M * acc)) * s_y:.4f}&quot;)
+qb = int(round(b_ / (s_x * s_w)))
+acc_b = acc + qb
+print(f&quot;bias int32: q_b = round(b/(s_x*s_w)) = {qb}; birikim+bias = {acc_b}  -&gt;  q_y = {int(round(M * acc_b))}  -&gt;  y^ = {int(round(M * acc_b)) * s_y:.4f}&quot;)
+n = 0
+M0 = M
+while M0 &lt; 0.5:
+    M0 *= 2
+    n += 1
+M0i = int(round(M0 * 2**31))
+y1 = (acc_b * M0i + 2**30) &gt;&gt; 31
+y2 = (y1 + (1 &lt;&lt; (n - 1))) &gt;&gt; n
+print(f&quot;M = 2^-n * M0: n={n}, M0={M0:.4f}, M0 int32 = {M0i} (&gt;= 2^30: {M0i &gt;= 2**30}); &quot;
+      f&quot;sabit nokta: (birikim*M0i + 2^30)&gt;&gt;31 = {y1}, sonra {n} bit kaydırma (yuvarlamalı) = {y2}&quot;)
+qm = helper.make_model(helper.make_graph(
+    [helper.make_node(&quot;QLinearMatMul&quot;, [&quot;a&quot;, &quot;sa&quot;, &quot;za&quot;, &quot;b&quot;, &quot;sb&quot;, &quot;zb&quot;, &quot;sy&quot;, &quot;zy&quot;], [&quot;y&quot;])], &quot;qmm&quot;,
+    [helper.make_tensor_value_info(&quot;a&quot;, TensorProto.INT8, [1, 2])], [helper.make_tensor_value_info(&quot;y&quot;, TensorProto.INT8, [1, 1])],
+    initializer=[numpy_helper.from_array(np.float32(s_x), &quot;sa&quot;), numpy_helper.from_array(np.int8(0), &quot;za&quot;),
+                 numpy_helper.from_array(qw, &quot;b&quot;), numpy_helper.from_array(np.float32(s_w), &quot;sb&quot;),
+                 numpy_helper.from_array(np.int8(0), &quot;zb&quot;), numpy_helper.from_array(np.float32(s_y), &quot;sy&quot;),
+                 numpy_helper.from_array(np.int8(0), &quot;zy&quot;)]), opset_imports=[helper.make_opsetid(&quot;&quot;, 17)])
+qm.ir_version = 9
+checker.check_model(qm)
+onnx.save(qm, g(&quot;qlinearmatmul.onnx&quot;))
+qy = oturum_ac(g(&quot;qlinearmatmul.onnx&quot;)).run(None, {&quot;a&quot;: qx})[0]
+print(f&quot;ORT QLinearMatMul (bias&#x27;sız): q_y = {int(qy[0, 0])}  (elle: {int(round(M * acc))})&quot;)</code></pre>
+<pre class="cikti"><code>=== 10. Elle örnek: tamsayı çarpım ve sabit noktalı çarpan M ===
+gerçek: y = x@w = 1.0000, bias ile 1.1000
+q_x=[50, 100] (s_x=0.02), q_w=[100, 50] (s_w=0.005), int32 birikim = 10000
+M = s_x*s_w/s_y = 0.010000  -&gt;  q_y = round(M*birikim) = 100  -&gt;  y^ = 1.0000
+bias int32: q_b = round(b/(s_x*s_w)) = 1000; birikim+bias = 11000  -&gt;  q_y = 110  -&gt;  y^ = 1.1000
+M = 2^-n * M0: n=6, M0=0.6400, M0 int32 = 1374389535 (&gt;= 2^30: True); sabit nokta: (birikim*M0i + 2^30)&gt;&gt;31 = 7040, sonra 6 bit kaydırma (yuvarlamalı) = 110
+ORT QLinearMatMul (bias&#x27;sız): q_y = 100  (elle: 100)</code></pre>
+
+  <h3>Bölüm 6: sağlayıcılar, yaşam döngüsü, düğüm ataması</h3>
+  <p>Düğüm ataması profil günlüğünden okunur: <code>enable_profiling</code> açılır, her düğüm olayının <code>args["provider"]</code> alanı o düğümü koşturan sağlayıcıyı verir.</p>
+<pre><code>def profilden_atama(yol, saglayici, feeds, secenek=None):
+    &quot;&quot;&quot;Profil günlüğünden her düğümün hangi sağlayıcıda koştuğunu oku: {sağlayıcı: sayı}, {(op, sağlayıcı): sayı}.&quot;&quot;&quot;
+    so = ort.SessionOptions()
+    so.enable_profiling = True
+    so.profile_file_prefix = g(&quot;profil&quot;)
+    s = ort.InferenceSession(str(yol), so, providers=saglayici, provider_options=secenek)
+    s.run(None, feeds)
+    s.run(None, feeds)
+    f = s.end_profiling()
+    olay = json.load(open(f))
+    os.remove(f)
+    dugum = [e for e in olay if e.get(&quot;cat&quot;) == &quot;Node&quot; and e[&quot;name&quot;].endswith(&quot;_kernel_time&quot;)]
+    # iki koşu: ikinci koşu = son yarı
+    dugum = dugum[len(dugum) // 2:]
+    sag = collections.Counter(e[&quot;args&quot;].get(&quot;provider&quot;) for e in dugum)
+    opsag = collections.Counter((e[&quot;args&quot;].get(&quot;op_name&quot;), e[&quot;args&quot;].get(&quot;provider&quot;)) for e in dugum)
+    return s, sag, opsag</code></pre>
+<pre class="cikti"><code>=== 6. Sağlayıcılar ve düğüm ataması ===
+onnxruntime 1.32.0, cihaz=GPU, torch 2.15.0+cu132
+kurulu sağlayıcılar: [&#x27;TensorrtExecutionProvider&#x27;, &#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+OpenVINOExecutionProvider istendi; oturumun sağlayıcıları: [&#x27;CPUExecutionProvider&#x27;]
+yaşam döngüsü (CUDA, ResNet-50, batch 1): oturum kurma 505 ms | ilk üç koşu 946.7, 11.2, 5.1 ms | kararlı medyan 4.80 ms
+CUDA sağlayıcı seçeneklerinden: {&#x27;device_id&#x27;: &#x27;0&#x27;, &#x27;arena_extend_strategy&#x27;: &#x27;kNextPowerOfTwo&#x27;, &#x27;cudnn_conv_algo_search&#x27;: &#x27;EXHAUSTIVE&#x27;, &#x27;gpu_mem_limit&#x27;: &#x27;18446744073709551615&#x27;, &#x27;use_tf32&#x27;: &#x27;1&#x27;, &#x27;do_copy_in_default_stream&#x27;: &#x27;1&#x27;}
+cudnn_conv_algo_search=EXHAUSTIVE: kurma + ilk koşu     179 ms | kararlı batch 1 4.80 ms
+cudnn_conv_algo_search=HEURISTIC : kurma + ilk koşu     168 ms | kararlı batch 1 5.22 ms
+cudnn_conv_algo_search=DEFAULT   : kurma + ilk koşu     349 ms | kararlı batch 1 10.85 ms
+oturum sağlayıcıları: [&#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+ResNet-50, CUDA önce, CPU sonra; profil günlüğünden düğüm ataması: {&#x27;CUDAExecutionProvider&#x27;: 122}
+   Conv               CUDAExecutionProvider    53
+   Relu               CUDAExecutionProvider    49
+   Add                CUDAExecutionProvider    16
+   MaxPool            CUDAExecutionProvider    1
+   ReduceMean         CUDAExecutionProvider    1
+   Reshape            CUDAExecutionProvider    1
+   Gemm               CUDAExecutionProvider    1</code></pre>
+  <p>Üç bulgu. (1) <strong>İlk koşu pahalıdır</strong>: kurma 505 ms, ilk koşu 946,7 ms, üçüncü 5,1 ms, kararlı 4,80 ms. Bu yüzden her ölçüm ısınma ister. (2) <strong>Kurulu olmayan sağlayıcı sessizce atlanır</strong>: <code>OpenVINOExecutionProvider</code> istendi, hata gelmedi, oturum <code>['CPUExecutionProvider']</code> ile açıldı (bu pakette OpenVINO sağlayıcısı yok; Ders 0017 OpenVINO'yu doğrudan kullanır). (3) <strong>ResNet-50'nin 122 düğümünün 122'si CUDA'da</strong> koşar; CUDA sağlayıcısında düğüm sayısı CPU'daki gibi 58'e inmedi (Bölüm 3'teki füzyonlar CPU'ya özgüdür). <code>cudnn_conv_algo_search</code> tablosunu dikkatli oku: ilk oturumda ilk koşu 946,7 ms'ydi; sonraki üç oturumun "kurma + ilk koşu" süreleri aynı süreçte ölçüldüğünden 0,17-0,35 s çıktı. Süreç içi önbellek bu farkın makul bir açıklamasıdır ama bu derste ayrı sınanmadı. Kararlı gecikme sütunu geçerlidir: <code>DEFAULT</code> bu modelde \(10{,}85\) ms ile <code>EXHAUSTIVE</code>'in (4,80 ms) iki katından yavaş.</p>
+
+  <h3>Bölüm 7: desteklenmeyen düğüm CPU'ya düşer</h3>
+<pre><code>n1 = helper.make_node(&quot;Relu&quot;, [&quot;x&quot;], [&quot;xr&quot;], name=&quot;relu_once&quot;)
+n2 = helper.make_node(d.op_type, [&quot;xr&quot;], [&quot;u&quot;], name=&quot;cpu_dugumu&quot;)
+n3 = helper.make_node(&quot;Cast&quot;, [&quot;u&quot;], [&quot;uf&quot;], to=F32, name=&quot;cast&quot;) if ad == &quot;NonZero&quot; else None
+sonra = helper.make_node(&quot;Relu&quot;, [&quot;uf&quot; if n3 else &quot;u&quot;], [&quot;y&quot;], name=&quot;relu_sonra&quot;)
+dugumler = [n1, n2] + ([n3] if n3 else []) + [sonra]
+zm = helper.make_model(helper.make_graph(dugumler, &quot;zincir&quot;, [vi(&quot;x&quot;, F32, [8])], [vi(&quot;y&quot;, F32, [None])]),
+                       opset_imports=[helper.make_opsetid(&quot;&quot;, 17)])
+zm.ir_version = 9
+onnx.save(zm, g(&quot;zincir.onnx&quot;))
+fe = {&quot;x&quot;: np.array([3, -1, 3, 2, 0, 2, 5, -4], dtype=np.float32)}
+s, sag, opsag = profilden_atama(g(&quot;zincir.onnx&quot;), CUDA, fe)</code></pre>
+<pre class="cikti"><code>=== 7. Desteklenmeyen düğümün CPU&#x27;ya düşmesi ===
+tek düğümlü model Relu       -&gt; koşan sağlayıcı: [&#x27;CUDA&#x27;]
+tek düğümlü model Round      -&gt; koşan sağlayıcı: [&#x27;CUDA&#x27;]
+tek düğümlü model Mod        -&gt; koşan sağlayıcı: [&#x27;CUDA&#x27;]
+tek düğümlü model Einsum     -&gt; koşan sağlayıcı: [&#x27;CUDA&#x27;]
+tek düğümlü model NonZero    -&gt; koşan sağlayıcı: [&#x27;CUDA&#x27;]
+tek düğümlü model Unique     -&gt; koşan sağlayıcı: [&#x27;CPU&#x27;]
+tek düğümlü model Det        -&gt; koşan sağlayıcı: [&#x27;CPU&#x27;]
+tek düğümlü model Bernoulli  -&gt; koşan sağlayıcı: [&#x27;CUDA&#x27;]
+CUDA kernel&#x27;i olmayıp CPU&#x27;ya düşen: [&#x27;Unique&#x27;, &#x27;Det&#x27;]
+zincir Relu -&gt; Unique -&gt; Relu: ağ girdisi [3.0, -1.0, 3.0, 2.0, 0.0, 2.0, 5.0, -4.0] -&gt; çıktı [0.0, 2.0, 3.0, 5.0]
+   MemcpyFromHost         CUDAExecutionProvider
+   MemcpyToHost           CUDAExecutionProvider
+   Relu                   CUDAExecutionProvider
+   Unique                 CPUExecutionProvider</code></pre>
+  <p>Sekiz tek düğümlü modelden ikisinin (<code>Unique</code>, <code>Det</code>) CUDA çekirdeği yoktur; <code>NonZero</code>, <code>Einsum</code>, <code>Mod</code>, <code>Round</code> ve <code>Bernoulli</code> CUDA'da koşar. (<code>Bernoulli</code> işlev olarak açılır ve parçaları CUDA'dadır.) Bu sekiz satır bir <em>operatör desteği tablosu</em> değildir: ONNX Runtime belgesi sağlayıcı başına operatör tabloları yayımlar (bu derste okunmadı) ve tablo bir sürüme aittir. Ölçüm, tabloyu okurken yapılması gerekeni gösterir: kendi modelinin düğümlerini kendi sağlayıcı sürümünle dene. Eksik operatör için çözüm yolları: (1) operatörü grafikte desteklenen operatörlerle yeniden yaz (Ders 0012'deki graphsurgeon); (2) kütüphane içi bir eşdeğerle değiştir; (3) özel operatör yaz ve kaydet (<code>register_custom_ops_library</code>; Ders 0016'da TensorRT eklentisi); (4) CPU'ya düşmeyi bilerek kabul et ve Memcpy maliyetini ölç. Zincirde araya <code>MemcpyFromHost</code> ve <code>MemcpyToHost</code> düğümleri girer: Bölüm 2'deki sınır maliyeti.</p>
+
+  <h3>Bölüm 8: IOBinding</h3>
+<pre><code>xg = ort.OrtValue.ortvalue_from_numpy(X, &quot;cuda&quot;, 0)
+io_ = s.io_binding()
+io_.bind_ortvalue_input(&quot;girdi&quot;, xg)
+io_.bind_output(&quot;logit&quot;, &quot;cuda&quot;, 0)
+
+def kos():
+    s.run_with_iobinding(io_)
+    io_.synchronize_outputs()
+t_io = medyan_ms(kos, tekrar=30)
+esit = bool(np.array_equal(io_.copy_outputs_to_cpu()[0], yaz))</code></pre>
+<pre class="cikti"><code>=== 8. IOBinding ===
+batch  1: girdi   0.57 MiB | run(numpy)    4.67 ms | IOBinding(GPU girdi+çıktı)    4.20 ms | fark   0.46 ms | ölçülen H2D  0.08 ms ( 8.0 GB/s) + D2H  0.01 ms | çıktı birebir eşit=True
+batch  8: girdi   4.59 MiB | run(numpy)    5.81 ms | IOBinding(GPU girdi+çıktı)    5.05 ms | fark   0.76 ms | ölçülen H2D  0.38 ms (12.6 GB/s) + D2H  0.03 ms | çıktı birebir eşit=True
+batch 32: girdi  18.38 MiB | run(numpy)   21.07 ms | IOBinding(GPU girdi+çıktı)   17.63 ms | fark   3.44 ms | ölçülen H2D  2.28 ms ( 8.5 GB/s) + D2H  0.05 ms | çıktı birebir eşit=True</code></pre>
+  <p>Batch 32'de fark \(3{,}44\) ms (21,07 \(\to\) 17,63 ms). Ölçülen H2D \(2{,}28\) ms (\(19\,267\,584\) bayt / 2,28 ms \(\approx 8{,}5\) GB/s) ve D2H 0,05 ms; ikisinin toplamı 2,33 ms. Matematik bölümündeki tahmin (\(T_{H2D} = b/B\)) bu yüzden farkın büyük kısmını açıklar; kalan \(1{,}11\) ms ORT'nin kopya yolundaki ek işlerdir (ara tampon, eşzamanlama) ve ayrı ölçülmedi. Batch 1'de fark 0,46 ms, toplam gecikmenin \(\%10\)'i; batch 32'de \(\%16\)'i. Girdi büyüdükçe mutlak kazanç büyür; ResNet-50 gibi hesabı ağır bir modelde göreli kazanç küçük kalır. IOBinding'in asıl değeri hat üzerinde ortaya çıkar: ön işleme çekirdeği çıktısını zaten GPU'da üretiyorsa kopya sıfır olur. Çıktılar birebir eşit: <code>copy_outputs_to_cpu()</code> sonucu <code>run</code> sonucuyla aynı.</p>
+<figure>
+<img src="../kod/cikti/0013_iobinding.png" alt="run(numpy) ile IOBinding gecikmesi, batch 1, 8 ve 32" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. ResNet-50, CUDA sağlayıcısı, 30 ölçümün medyanı. IOBinding'de girdi ve çıktı GPU'dadır; fark kopya ve ilgili eşzamanlama maliyetidir.</figcaption>
+</figure>
+
+  <h3>Bölüm 9: CPU, CUDA ve TensorRT</h3>
+  <p>ONNX Runtime'ın TensorRT sağlayıcısı bu makinede yüklenmedi (Bölüm 11'de ayrıntı). TensorRT'yi doğrudan Python API ile çalıştırdık: FP32 ONNX, güçlü tipli ağ (TensorRT 11'de varsayılan; <code>STRONGLY_TYPED</code> bayrağı açık çıktı), tek optimizasyon profili (min 1, opt 8, max 32). <code>trtexec</code> bu makinede yok; ayrıntı Ders 0014'tedir.</p>
+<pre><code>gunluk = trt.Logger(trt.Logger.ERROR)
+plan_yol = GECICI / &quot;0013_resnet50.plan&quot;
+b0 = time.perf_counter()
+yapici = trt.Builder(gunluk)
+ag = yapici.create_network()
+ayr = trt.OnnxParser(ag, gunluk)
+if not ayr.parse_from_file(str(yol50)):
+    raise SystemExit(&quot;; &quot;.join(str(ayr.get_error(i)) for i in range(ayr.num_errors)))
+cfg = yapici.create_builder_config()
+cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 &lt;&lt; 30)
+prof = yapici.create_optimization_profile()
+prof.set_shape(&quot;girdi&quot;, (1, 3, 224, 224), (8, 3, 224, 224), (32, 3, 224, 224))
+cfg.add_optimization_profile(prof)
+plan = yapici.build_serialized_network(ag, cfg)</code></pre>
+<pre class="cikti"><code>=== 9. CPU, CUDA, TensorRT karşılaştırması ve motor önbelleği ===
+CPU (intra_op=8, FP32): batch 1 9.8 ms, batch 32 327.2 ms
+CUDA (FP32): batch  1    4.69 ms  max|fark| CPU&#x27;ya göre 8.2e-03  argmax eşit=True
+CUDA (FP32): batch 32   21.37 ms  max|fark| CPU&#x27;ya göre 9.0e-03  argmax eşit=True
+*************** EP Error ***************
+EP Error N:\_work\1\s\onnxruntime\python\onnxruntime_pybind_state.cc:729 onnxruntime::python::RegisterTensorRTPluginsAsCustomOps Please install TensorRT libraries as mentioned in the GPU requirements page, make sure they&#x27;re in the PATH or LD_LIBRARY_PATH, and that your GPU is supported.
+ when using [(&#x27;TensorrtExecutionProvider&#x27;, {&#x27;trt_engine_cache_enable&#x27;: True, &#x27;trt_engine_cache_path&#x27;: &#x27;C:\\iyex\\githup\\ml-yol-haritasi\\asama-8\\.denetim\\0013_trt_onbellek&#x27;, &#x27;trt_profile_min_shapes&#x27;: &#x27;girdi:1x3x224x224&#x27;, &#x27;trt_profile_opt_shapes&#x27;: &#x27;girdi:8x3x224x224&#x27;, &#x27;trt_profile_max_shapes&#x27;: &#x27;girdi:32x3x224x224&#x27;}), &#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+Falling back to [&#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;] and retrying.
+****************************************
+TensorRT sağlayıcısı istendi; oturumun gerçek sağlayıcıları: [&#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+TensorRT Python API 11.5.0.63
+güçlü tipli ağ=True  katman=126  derleme 52.0 sn  plan dosyası 97.7 MiB
+aynı planı diskten yükleme (TRT sağlayıcısındaki &#x27;motor önbelleği&#x27;nin yaptığı iş) 0.09 sn -&gt; derlemeden 598 kat hızlı
+TensorRT API (FP32 ağ, GPU&#x27;da girdi/çıktı): batch  1    2.87 ms  max|fark| CPU&#x27;ya göre 1.0e-02  argmax eşit=True
+TensorRT API (FP32 ağ, GPU&#x27;da girdi/çıktı): batch 32   11.47 ms  max|fark| CPU&#x27;ya göre 1.2e-02  argmax eşit=True
+
+şekiller: 0013_saglayici_gecikme.png, 0013_iobinding.png, 0013_nicemleme.png</code></pre>
+<figure>
+<img src="../kod/cikti/0013_saglayici_gecikme.png" alt="ResNet-50 gecikmesi: CPU, CUDA, CUDA IOBinding, TensorRT API, batch 1 ve 32" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. ResNet-50 gecikmesi (log ölçek). CPU sütunu 8 iş parçacığı, numpy girdi. CUDA iki sütun: <code>run(numpy)</code> ve IOBinding. TensorRT sütunu GPU'da girdi ve çıktıyla ölçüldü; adil karşılaştırma IOBinding sütunuyladır.</figcaption>
+</figure>
+  <p>Sayıları oku. Batch 1'de CUDA CPU'dan \(9{,}8/4{,}69 = 2{,}1\) kat, batch 32'de \(327{,}2/21{,}37 = 15{,}3\) kat (IOBinding ile \(18{,}6\) kat) hızlıdır: GPU büyük batch'te yatırımını geri öder. Aynı koşullarda (girdi GPU'da) TensorRT, CUDA sağlayıcısından batch 1'de \(4{,}20/2{,}87 = 1{,}46\), batch 32'de \(17{,}63/11{,}47 = 1{,}54\) kat hızlıdır. Bu bir hata ölçütü değildir: üç yolun çıktısı CPU FP32'ye göre \(\le 1{,}2\times10^{-2}\) mutlak farkla ve her iki batch için argmax eşitliğiyle uyuşur. CUDA ve TensorRT farkı TF32 kaynaklı olabilir (<code>use_tf32 = 1</code> seçeneği açık; TensorRT'nin FP32 ağda TF32 kullanıp kullanmadığı bu derste okunmadı); farkın kaynağı ayrı ölçülmedi. Argmax karşılaştırması gürültü girdisiyle yapıldığı için zayıf bir sınamadır; görev doğruluğu Bölüm 5'teki gibi gerçek veriyle ölçülmelidir.</p>
+  <p><strong>Motor önbelleği.</strong> TensorRT'nin motor derlemesi 52,0 sn sürdü; aynı planı diskten yüklemek 0,09 sn (598 kat hızlı), plan dosyası 97,7 MiB. ONNX Runtime'ın TensorRT sağlayıcısındaki <code>trt_engine_cache_enable</code> tam olarak bu işi otomatikleştirir: ilk oturumda derler ve önbelleğe yazar, sonrakilerde yükler. Bu makinede sağlayıcı yüklenmediği için o seçeneğin kendisi sınanmadı; yalnız gerekçesi (derleme süresi / yükleme süresi) ölçüldü. Önbellek motoru GPU modeline ve TensorRT sürümüne bağlıdır (Ders 0014).</p>
+
+  <h3>Bölüm 11: CPU'ya düşmeyi yasaklamak ve TensorRT sağlayıcısının yüklenmemesi</h3>
+<pre><code>so = ort.SessionOptions()
+so.add_session_config_entry(&quot;session.disable_cpu_ep_fallback&quot;, &quot;1&quot;)
+try:
+    ort.InferenceSession(zincir, so, providers=[&quot;CUDAExecutionProvider&quot;])
+    print(&quot;  + session.disable_cpu_ep_fallback=1: oturum açıldı&quot;)
+except Exception as e:
+    print(&quot;  + session.disable_cpu_ep_fallback=1 -&gt;&quot;, type(e).__name__, &quot;:&quot;, str(e).replace(&quot;\n&quot;, &quot; &quot;)[:300])
+so = ort.SessionOptions()
+
+s_trt, hata = stderr_yakala(lambda: ort.InferenceSession(
+    yol50, providers=[&quot;TensorrtExecutionProvider&quot;, &quot;CUDAExecutionProvider&quot;, &quot;CPUExecutionProvider&quot;]))
+print(&quot;TensorRT sağlayıcısı istendi; oturumun gerçek sağlayıcıları:&quot;, s_trt.get_providers())
+hata = hata.replace(chr(0), &quot;&quot;)        # ORT stderr&#x27;e UTF-16 yazar</code></pre>
+<pre class="cikti"><code>=== 11. CPU&#x27;ya düşmeyi yasaklama; TensorRT sağlayıcısı yükleme hatası ===
+Relu -&gt; Unique -&gt; Relu, providers=[&#x27;CUDAExecutionProvider&#x27;] (CPU listede yok): oturum sağlayıcıları [&#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+  CPU listede açıkça var + session.disable_cpu_ep_fallback=1 -&gt; InvalidArgument : [ONNXRuntimeError] : 2 : INVALID_ARGUMENT : Conflicting session configuration: explicitly added the CPU EP to the session, but also disabled fallback to the CPU EP via session configuration options.
+  + session.disable_cpu_ep_fallback=1 -&gt; Fail : [ONNXRuntimeError] : 1 : FAIL : This session contains graph nodes that are assigned to the default CPU EP, but fallback to CPU EP has been explicitly disabled by the user.
+ResNet-50 + aynı bayrak: oturum açıldı, sağlayıcılar [&#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+*************** EP Error ***************
+EP Error N:\_work\1\s\onnxruntime\python\onnxruntime_pybind_state.cc:729 onnxruntime::python::RegisterTensorRTPluginsAsCustomOps Please install TensorRT libraries as mentioned in the GPU requirements page, make sure they&#x27;re in the PATH or LD_LIBRARY_PATH, and that your GPU is supported.
+ when using [&#x27;TensorrtExecutionProvider&#x27;, &#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+Falling back to [&#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;] and retrying.
+****************************************
+TensorRT sağlayıcısı istendi; oturumun gerçek sağlayıcıları: [&#x27;CUDAExecutionProvider&#x27;, &#x27;CPUExecutionProvider&#x27;]
+ORT iletisi (stderr): onnxruntime_providers_tensorrt.dll bağımlılık olarak nvinfer_10.dll istiyor, bulunamadı
+kurulu TensorRT DLL&#x27;i: [&#x27;nvinfer_11.dll&#x27;]</code></pre>
+  <p>Üç bulgu. (1) <strong>CPU her zaman listededir.</strong> <code>providers=['CUDAExecutionProvider']</code> ile açılan oturum <code>['CUDAExecutionProvider', 'CPUExecutionProvider']</code> bildirir: ORT, CPU'yu örtük olarak ekler. (2) <strong>CPU'ya düşme hata yapılabilir.</strong> <code>session.disable_cpu_ep_fallback = 1</code> ile <code>Relu → Unique → Relu</code> modeli "This session contains graph nodes that are assigned to the default CPU EP" hatasıyla açılmaz; ResNet-50 aynı bayrakla açılır, yani 122 düğümün hiçbiri CPU'ya düşmemiştir (Bölüm 6 ile tutarlı). CPU'yu listeye <em>açıkça</em> yazarsan bayrak onunla çakışır (<code>InvalidArgument: Conflicting session configuration</code>): CPU'ya düşmeyi yasaklamak için CPU'yu yazma. (3) <strong>TensorRT sağlayıcısı kurulu görünür, yüklenmez.</strong> <code>get_available_providers()</code> TensorRT'yi listeler; oturum kurulurken ORT sağlayıcı DLL'inin <code>nvinfer_10.dll</code> bağımlılığını bulamadığını bildirir ("EP Error"), sağlayıcıyı listeden düşürür ve oturumu <code>['CUDAExecutionProvider', 'CPUExecutionProvider']</code> ile açar. Bu makinede kurulu TensorRT paketi 11.5.0.63'tür ve DLL'i <code>nvinfer_11.dll</code>'dir. Yani bu ORT sürümünün TensorRT sağlayıcısı bu TensorRT sürümüyle çalışmaz. TensorRT 10 kütüphanelerini ayrıca kurmak ya da TensorRT 11'e uygun bir ORT yapısı beklemek çözümdür; ikisi de bu derste denenmedi (ikisi de yeni paket indirmeyi gerektirir). Bu yüzden Bölüm 9'da TensorRT Python API ile ölçtük.
+</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: İstenen sağlayıcının yüklendiğini varsaymak</span>Belirti: kod <code>providers=["TensorrtExecutionProvider", "CUDAExecutionProvider", ...]</code> diyor, hata yok, ama gecikme TensorRT'ye benzemiyor. Neden: bu makinede <code>get_available_providers()</code> TensorRT'yi listeler, ama sağlayıcı DLL'i <code>nvinfer_10.dll</code> ister, kurulu TensorRT 11.5'tir (<code>nvinfer_11.dll</code>); ORT "EP Error" yazıp listeden düşürür ve oturum <code>['CUDAExecutionProvider', 'CPUExecutionProvider']</code> ile açılır. Kurulu olmayan <code>OpenVINOExecutionProvider</code> için hata bile gelmez (oturum <code>['CPUExecutionProvider']</code>). Düzeltme: oturum kurulduktan sonra <code>session.get_providers()</code>'ı denetle ve beklenenle karşılaştır; ölçüm raporuna yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Tek düğümün CPU'ya düştüğünü fark etmemek</span>Belirti: model "GPU'da" ama gecikme beklenenden yüksek. Neden: <code>Unique</code> ve <code>Det</code> gibi bir düğümün CUDA çekirdeği yoktur; ORT onu CPU'ya atar ve sınırlara <code>MemcpyFromHost</code>/<code>MemcpyToHost</code> ekler (Bölüm 7). Düzeltme: profil günlüğünden düğüm başına <code>provider</code> alanını say. CPU'ya düşmeyi hata saymak istiyorsan <code>session.disable_cpu_ep_fallback = 1</code> kullan ve sağlayıcı listesine CPU'yu <em>yazma</em>: CPU listede açıkça varsa bayrakla çakışır (Bölüm 11 çıktısı).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Ölçüme ısınmadan başlamak</span>Belirti: ResNet-50 CUDA, batch 1: "946,7 ms". Neden: ilk koşuda cuDNN algoritma araması (varsayılan <code>EXHAUSTIVE</code>) ve bellek ayırma yapılır; üçüncü koşu 5,1 ms, kararlı değer 4,80 ms (Bölüm 6). Düzeltme: en az 3 ısınma koşusu at, sonra medyan al; başlangıç gecikmesi ayrı bir sayıdır, ayrı raporla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Eniyilenmiş modeli en yüksek düzeyle yazıp başka makineye götürmek</span>Belirti: ORT, <code>ORT_ENABLE_ALL</code> ile yazarken "model donanıma özgü eniyilemeler içerebilir" uyarısı basar. Neden: düzen düzeyi NCHWc ve CPU'ya özgü çekirdek adları ekler (Bölüm 3: <code>ReorderOutput</code>; ONNX Runtime belgesi: AVX2 ile eniyilenmiş model AVX2 ister, GPU için eniyilenmiş model yalnız CPU'lu makinede koşmaz). Düzeltme: taşınacak dosyayı <code>ORT_ENABLE_EXTENDED</code> ile yaz ya da hedef makinede yaz; dosyayı yüklerken <code>DISABLE_ALL</code> kullan.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: INT8 modelin hızlı olacağını varsaymak</span>Belirti: nicemlenmiş model FP32'den yavaş. Neden: bu makinede QDQ + <code>int8</code> etkinleştirme batch 64'te 125,2 ms ile FP32'den (94,0 ms) yavaştı; aynı model QDQ + <code>uint8</code> ile 25,5 ms oldu. <code>quantize_dynamic</code> bu CNN'de batch 1'de 47,3 ms (FP32: 2,41 ms): <code>ConvInteger</code> ve her çağrıda etkinleştirme nicemlemesi. Düzeltme: CNN'de <code>quantize_static</code> kullan; hedef donanımda <code>QuantType</code> ve <code>QuantFormat</code> kombinasyonlarını ölç; doğruluğu ve gecikmeyi birlikte raporla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: IOBinding'de eşzamanlamayı atlamak</span>Belirti: IOBinding ile ölçülen süre gerçekçi olmayacak kadar küçük olabilir. Neden: çıktı GPU'da kaldığı için çağrının dönmesi çıktının hazır olduğunu garanti etmeyebilir; zamanlayıcıyı eşzamanlamadan durdurursan yalnız kuyruğa atmayı ölçersin. Bu derste eşzamanlamasız ölçüm denenmedi; önlem olarak her ölçüm <code>io.synchronize_outputs()</code> ile biter ve <code>copy_outputs_to_cpu()</code> çıktısı <code>run</code> çıktısıyla karşılaştırıldı (Bölüm 8: birebir eşit). Düzeltme: zamanlamayı eşzamanlamadan sonra durdur.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Yarım noktalarda elle nicemleyiciyi ORT ile eşit sanmak</span>Belirti: kendi yazdığın <code>floor(x/s + 0,5)</code> nicemleyicisi ORT'den farklı \(q\) üretir. Neden: ONNX <code>QuantizeLinear</code> en yakın çifte yuvarlar: \(2{,}5\to2\), \(3{,}5\to4\) (Bölüm 2: ORT <code>[0, 2, 2, 4, 0]</code>, <code>floor</code> yolu <code>[1, 2, 3, 4, 0]</code>). Düzeltme: <code>np.round</code> (aynı kural) kullan ya da doğrudan ORT'nin düğümüyle karşılaştır.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Bir modelin %90'ı paralelleşebilir (\(f = 0{,}9\)). Amdahl yasasına göre 8 iş parçacığıyla hızlanma yaklaşık nedir?</p>
+    <button>8</button>
+    <button>7,2</button>
+    <button>4,7</button>
+    <button>9</button>
+    <p class="aciklama">Doğru: \(S = 1/((1-0{,}9) + 0{,}9/8) = 1/(0{,}1 + 0{,}1125) = 1/0{,}2125 \approx 4{,}7\). 8 doğrusal hızlanmadır (\(f=1\)); 7,2 \(f\)'yi payla çarpmaktır (\(0{,}9\cdot8\)); 9 sınırı aşar (\(S\le 1/(1-f) = 10\), ama \(p=8\) ile 8'i bile geçemez).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Bir etkinleştirme tensörünün aralığı \([-2, 6]\). uint8 asimetrik nicemlemede \(s\) ve \(z\) nedir?</p>
+    <button>\(s = 8/255 \approx 0{,}0314\), \(z = 64\)</button>
+    <button>\(s = 8/255\), \(z = 128\)</button>
+    <button>\(s = 6/127\), \(z = 0\)</button>
+    <button>\(s = 8/256\), \(z = 85\)</button>
+    <p class="aciklama">Doğru: \(s = (6-(-2))/255 = 0{,}031373\); \(z = \mathrm{round}(0 - (-2)/s) = \mathrm{round}(63{,}75) = 64\). \(z = 128\) aralık \([-4, 4]\)'e (simetrik uint8) karşılık gelir. \(6/127\), \(z=0\) simetrik int8'in \(\max|x| = 6\) için değeridir; \([-2,6]\) aralığının sol ucunu \(-6\)'ya kadar harcar. Payda \(255\)'tir (\(2^8-1\) aralık), 256 değil.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">3. ResNet-50, batch 16, \(3\times224\times224\) FP32 girdi, ana bellekten GPU'ya kopya hattı ölçülen \(\approx 8\) GB/s. Yalnız girdi kopyası ne kadar sürer?</p>
+    <button>0,15 ms</button>
+    <button>1,2 ms</button>
+    <button>12 ms</button>
+    <button>120 ms</button>
+    <p class="aciklama">Doğru: girdi \(16\cdot3\cdot224\cdot224\cdot4 = 9\,633\,792\) bayt; \(9\,633\,792/(8\times10^9) = 1{,}2\) ms. 0,15 ms baytı yanlış sayar ya da \(10^{10}\) GB/s varsayar; 12 ve 120 ms bir ve iki basamak fazla. Bölüm 8'de batch 32 için ölçülen H2D 2,28 ms'dir (\(19{,}27\) MB \(\Rightarrow 8{,}5\) GB/s): batch 16 tahmini bununla uyumlu.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(s_x = 0{,}04\), \(s_w = 0{,}002\), \(s_y = 0{,}02\) için Jacob ve ark.'nın çarpanı \(M = S_1S_2/S_3\) normalize biçimde \(M = 2^{-n}M_0\), \(M_0\in[0{,}5, 1)\) olarak yazılırsa \(n\) ve \(M_0\) nedir?</p>
+    <button>\(n = 5\), \(M_0 = 0{,}128\)</button>
+    <button>\(n = 6\), \(M_0 = 0{,}256\)</button>
+    <button>\(n = 8\), \(M_0 = 1{,}024\)</button>
+    <button>\(n = 7\), \(M_0 = 0{,}512\)</button>
+    <p class="aciklama">Doğru: \(M = 0{,}04\cdot0{,}002/0{,}02 = 0{,}004\). \(0{,}004\cdot2^7 = 0{,}512\in[0{,}5,1)\); yani \(n = 7\), \(M_0 = 0{,}512\). Diğerlerinde \(M_0\) aralığın dışındadır (0,128 ve 0,256 küçük, 1,024 büyük). int32 temsil: \(\mathrm{round}(2^{31}\cdot0{,}512) = 1\,099\,511\,628 \ge 2^{30}\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Sağlayıcı listesi <code>["CUDAExecutionProvider", "CPUExecutionProvider"]</code>. Graf Relu → Unique → Relu; yalnız <code>Unique</code>'in CUDA çekirdeği yok. Sağlayıcı sınırını geçen kenar sayısı kaç, araya hangi düğümler girer?</p>
+    <button>0; hiçbir düğüm girmez, ORT çekirdeği CPU'da çalıştırır ve çıktıyı doğrudan verir</button>
+    <button>2; <code>MemcpyToHost</code> ve <code>MemcpyFromHost</code></button>
+    <button>1; yalnız <code>MemcpyToHost</code></button>
+    <button>3; her düğümün girdisine bir kopya</button>
+    <p class="aciklama">Doğru: Relu(CUDA) → Unique(CPU) kenarı ve Unique(CPU) → Relu(CUDA) kenarı iki sağlayıcı sınırıdır; ilkine <code>MemcpyToHost</code>, ikincisine <code>MemcpyFromHost</code> girer (Bölüm 7 çıktısı: profilde ikisi de görünür). Aynı sağlayıcıdaki ardışık düğümler arasında kopya yoktur; bu yüzden 3 yanlış. 0 ve 1 sınırı saymaz ya da dönüş kenarını unutur.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Yarım noktada yuvarlama.</strong> Simetrik int8 nicemleme, aralık \([-6, 3]\) (yani \(\max|x| = 6\)). \(x = 3\) için \(s\), \(q\), \(\hat x\) ve hata nedir?
+      <details><summary>Cevap</summary>
+      <p>\(s = 6/127 = 0{,}047244\). \(x/s = 3\cdot127/6 = 63{,}5\): tam yarım nokta. En yakın çifte yuvarlama: \(q = 64\) (63 değil). \(\hat x = 64\cdot0{,}047244 = 3{,}0236\); hata \(0{,}0236 = s/2\), sınırın üst ucu. <code>floor(x/s + 0,5)</code> de 64 verirdi; ama \(x = 2{,}5\cdot s\) gibi \(x/s=2{,}5\) noktalarında iki kural ayrışır (Bölüm 2). Kodla sınamak için <code>QuantizeLinear</code> modelini \(s = 6/127\) ile kur.</p></details></li>
+    <li><strong>Füzyon trafiği.</strong> ResNet-50'nin ilk evrişim çıktısı \((64, 112, 112)\) FP32. Batch 8'de <code>Conv+Relu</code> füzyonu kaç bayt bellek trafiği kaldırır? GPU belleği 896 GB/s ise bu trafik kaç ms eder? Sonucu kararlı gecikmeyle (batch 8: Bölüm 8, \(5{,}05\) ms IOBinding) kıyasla.
+      <details><summary>Cevap</summary>
+      <p>Ara tensör: \(8\cdot64\cdot112\cdot112\cdot4 = 25\,690\,112\) bayt. Yazma + okuma: \(2\times\) = \(51\,380\,224\) bayt. \(51\,380\,224/(896\times10^9) = 5{,}7\times10^{-5}\) s \(= 0{,}057\) ms. Bu, \(5{,}05\) ms'nin \(\%1{,}1\)'idir. Tek füzyonun kazancı küçüktür; 33 evrişim ve diğer ara tensörler boyunca birikir ve çekirdek başlatma yükü de kalkar. Gerçek kazancı bu hesap değil, füzyonlu/füzyonsuz ölçüm verir.</p></details></li>
+    <li><strong>Amdahl'ı ters çöz.</strong> Bölüm 4 çıktısındaki \(T(1)\) ve \(T(8)\) değerlerinden paralel oranı \(f\)'yi bul; \(T(2)\)'yi tahmin et ve ölçülenle karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>\(S(8) = T(1)/T(8) = 151{,}4/37{,}4 = 4{,}048\). \(f = (1 - 1/4{,}048)/(1 - 1/8) = 0{,}7530/0{,}875 = 0{,}8605\). Tahmin: \(S(2) = 1/(0{,}1395 + 0{,}4303) = 1{,}755\), yani \(T(2) \approx 86{,}3\) ms; ölçülen 71,5 ms. Fark \(\%21\). Bu makinede ölçülen \(S(2) = 2{,}12\) doğrusal sınırı aşar; tahmin ile ölçüm arasındaki fark yasanın değil ölçümün sınırıdır. Çözüm: tekrar sayısını artır, makinede başka iş koşmuyorken ölç.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "ONNX Runtime 'GPU'da koşuyor' demek yetmez: <code>get_providers()</code> ve profil günlüğü". Üç şekil: (1) Şekil 1 gibi oturum kurma hattı ve sağlayıcı bölümlemesi; (2) <code>Relu → Unique → Relu</code> zincirinde Memcpy düğümleri; (3) Şekil 5 gibi CPU / CUDA / IOBinding / TensorRT gecikme sütunları.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://onnxruntime.ai/docs">ONNX Runtime belgesi</a>: bu derste okunan sayfalar <a href="https://onnxruntime.ai/docs/performance/model-optimizations/graph-optimizations.html">graph optimizations</a> (düzeyler, çevrimdışı mod, donanım uyarısı), <a href="https://onnxruntime.ai/docs/execution-providers/">execution providers</a> (öncelik listesi, <code>GetCapability</code>), <a href="https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html">IOBinding</a> ve <a href="https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html">quantization</a> (QDQ ve QOperator, S8S8 önerisi, dinamik ve statik fark). Sürüm numarası kurulu paketten okundu: onnxruntime-gpu 1.32.0. Belge cümlelerinin her biri bu makinede ayrıca sınanmadı; sınanan ve belgeyle ayrışan nokta QDQ + int8'in yavaş çıkmasıdır (Bölüm 5).</li>
+    <li><a href="https://onnx.ai">ONNX belgesi</a>: <code>QuantizeLinear</code>, <code>DequantizeLinear</code>, <code>QLinearMatMul</code> operatörleri; yuvarlama kuralı ve çıktı türleri bu makinede onnx 1.23.2 ve ONNX Runtime ile çalıştırılarak doğrulandı (Bölüm 2 ve 10).</li>
+    <li>Jacob ve ark., Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference, 2018 (<code>1712.05877</code>): §2.1 denklem (1), §2.2 denklem (2)-(6), tamsayı çarpım ve \(M = S_1S_2/S_3\); bias'ın int32 olması §2.4 (metin <code>kaynaklar/metin/</code> altında).</li>
+    <li>Krishnamoorthi, Quantizing deep convolutional networks for efficient inference: A whitepaper, 2018 (<code>1806.08342</code>): ağırlıkta kanal başına, etkinleştirmede katman başına nicemleme önerisi.</li>
+    <li><a href="https://docs.nvidia.com/deeplearning/tensorrt/">TensorRT Developer Guide ve Python API</a>: bu derste yalnız <code>Builder</code>, <code>OnnxParser</code>, <code>build_serialized_network</code>, <code>Runtime</code>, <code>execute_async_v3</code> çağrıları kullanıldı; sürüm (11.5.0.63) ve <code>STRONGLY_TYPED</code> bayrağı paketten okundu. Belge gövdesi bu derste okunmadı; ayrıntı Ders 0014'tedir.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 13, şu adımı anlamadım". Her ölçümü kendi makinende yeniden üret; sayılar sabit tohumla değişmez, süreler değişir.</p>
+</section>
+
+<nav class="alt">
+  <a href="0012-onnx-disa-aktarma-grafik.html">← ONNX dışa aktarma ve hesap grafı</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0014-tensorrt-motor-derleme.html">TensorRT motoru: derleme ve katman füzyonu →</a>
+</nav>
+
+</main>
+</body>
+</html>

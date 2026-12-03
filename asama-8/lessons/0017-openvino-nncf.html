@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 17 — OpenVINO ve NNCF</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0016-tensorrt-eklenti.html">← TensorRT eklentisi yazmak</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0018-torch-export-executorch.html">torch.export, AOTInductor ve ExecuTorch →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 17 / 31</p>
+  <h1>OpenVINO ve NNCF</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> OpenVINO'nun yerini (Intel CPU, tümleşik GPU, NPU; bu makinede AMD CPU ve iki GPU) ve ara gösterimi (IR: <code>.xml</code> ve <code>.bin</code>) anlatırsın; YOLO11n'i <code>ovc</code> ve <code>openvino.convert_model</code> ile çevirir, sonucu PyTorch ve ONNX Runtime ile karşılaştırırsın; <code>Core</code>, <code>compile_model</code>, cihaz adları ve <code>AUTO</code> ile çalışırsın; <code>PrePostProcessor</code> ile renk sırası, ölçek ve düzeni modele gömersin; <code>nncf.quantize</code> ile PTQ yapar, ön ayarın (preset) ve <code>ignored_scope</code>'un doğruluğa etkisini ölçersin; <code>quantize_with_accuracy_control</code> ile doğruluk denetimli nicemlemeyi çalıştırırsın; <code>LATENCY</code> ve <code>THROUGHPUT</code> modlarını, akış sayısını ve <code>AsyncInferQueue</code>'yu Little yasasıyla açıklarsın; kaldırılan <code>create_compressed_model</code> API'sini bulursun; OpenVINO ile TensorRT'yi adil karşılaştırmanın ölçütlerini yazarsın.</p>
+</header>
+
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0006): afin nicemlemede \(q\) ve \(\hat x\) nasıl hesaplanır; simetrik nicemlemede \(z\) kaç olur?</summary>
+  <p>\(q = \mathrm{clip}(\mathrm{round}(x/s) + z,\; q_{min},\; q_{max})\) ve \(\hat x = s\,(q - z)\) (Jacob ve ark., Denk. 1). Simetrik nicemlemede \(z = 0\). Bu derste NNCF'in ağırlıklar için simetrik, <code>MIXED</code> önayarında etkinleştirmeler için asimetrik şemayı seçtiğini kaynak koddan okursun.</p></details>
+  <details><summary>Soru 2 (Ders 0007): PTQ'da kalibrasyon kümesi ne işe yarar ve hangi hata türü onu bozar?</summary>
+  <p>Kalibrasyon kümesi etkinleştirme aralıklarını (\(s\) ve \(z\)) belirler. Gerçek dağılımı temsil etmezse aralıklar yanlış çıkar. Bu derste kalibrasyon COCO128'den, doğrulama COCO val2017'den gelir; iki küme ayrıdır.</p></details>
+  <details><summary>Soru 3 (Ders 0012 ve 0014): ONNX dosyası hedef çalışma zamanına giderken ne olur?</summary>
+  <p>Çalışma zamanı grafı kendi operatörlerine çevirir ve kaynaştırır (TensorRT'de plan; ONNX Runtime'da yürütme sağlayıcısı). OpenVINO'da karşılığı IR'dir ve cihaza özgü derleme <code>compile_model</code> ile yapılır. Bu derste ONNX düğümü 355, OpenVINO grafı 552 düğüm çıkar; fark sabitlerden gelir (H2).</p></details>
+</section>
+
+
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Bir görüntü işleme hattı her zaman NVIDIA GPU'da çalışmaz. Kamera kenar kutusunda, ofis bilgisayarında ya da GPU'suz sunucuda çıkarım CPU'da yapılır. OpenVINO bu durumda iki işi birlikte yapar: modeli cihaza göre derler ve INT8 çekirdeklerini kullanır. NNCF modeli INT8'e nicelemenin aracıdır. Bu derste bir YOLO11n modelini (\(2{,}6\) milyon parametre) baştan sona götürürsün. Ölçülen sayılar (AMD Ryzen 7 9700X, 16 mantıksal çekirdek; makine başka işlerle paylaşılıyor):</p>
+  <ul>
+    <li><strong>Boyut:</strong> IR <code>.bin</code> dosyası FP32'de \(10{,}08\) MiB, INT8'de \(2{,}65\) MiB: \(3{,}80\) kat küçük (N, H4).</li>
+    <li><strong>Doğruluk (mAP@0,5:0,95, 400 val görüntüsü):</strong> FP32 \(0{,}4359\). Düz INT8 (<code>PERFORMANCE</code>) \(0{,}3697\) (\(-0{,}066\)). Baş kısmını nicelemeden çıkarınca (<code>MIXED</code> ve <code>ignored_scope</code>) \(0{,}4333\) (\(-0{,}0026\)).</li>
+    <li><strong>Gecikme (batch 1, LATENCY):</strong> p50 FP32 \(35{,}2\) ms, INT8 \(19{,}0\) ms (\(1{,}86\) kat). Aynı kodun üç koşusunda oran \(1{,}77\), \(2{,}15\) ve \(1{,}86\) çıktı.</li>
+    <li><strong>Verim (THROUGHPUT, <code>AsyncInferQueue</code>):</strong> FP32 \(79{,}4\) FPS, INT8 \(145{,}1\) FPS. Akış sayısı 1'den 16'ya çıkınca INT8 \(62{,}7\)'den \(218{,}7\) FPS'e gider (B4).</li>
+    <li><strong>İlk tuzak:</strong> bu CPU'da OpenVINO'nun varsayılan <code>INFERENCE_PRECISION_HINT</code> değeri <code>bfloat16</code>'dır. "FP32" derlenen model aslında bf16 çalışır: çıktı SQNR'si \(124{,}1\) dB yerine \(40{,}5\) dB olur (H6).</li>
+  </ul>
+  <p class="kutu uyari"><span class="etiket">Ölçüm uyarısı</span>Bu makinede başka oturumlar CPU kullanıyor. Aynı ölçüm turunda en küçük çağrı ile p50 arasında 2 ile 5 kat fark var (B2: \(7{,}45\) ve \(35{,}24\) ms). Mutlak milisaniyeleri değil, sıralamayı ve oranları yorumla. Ölçüm protokolü: FP32 ve INT8 çağrıları turlara serpiştirilir, p50 ve p95 raporlanır, <code>benchmark_app</code> ile çapraz denetim yapılır.</p>
+</section>
+
+
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>OpenVINO'nun üç kavramı vardır. <strong>IR</strong>: modelin <code>.xml</code> (graf) ve <code>.bin</code> (ağırlık) dosyası; cihazdan bağımsızdır. <strong>Derleme</strong>: <code>core.compile_model(model, cihaz, ipuçları)</code> grafı seçilen cihaza ve ipuçlarına göre kaynaştırır. <strong>İstek</strong>: <code>infer_request</code> bir çıkarımın durumunu taşır; eşzamanlı çağırırsan gecikmeyi, çok isteği aynı anda başlatırsan verimi ölçersin. Şekil 1 hattı gösterir.</p>
+<figure>
+<svg viewBox="0 0 740 250" role="img" aria-label="OpenVINO hattı: PyTorch ve ONNX modeli ovc ile IR dosyasına, NNCF ile INT8 IR'ye, compile_model ile cihaza, sonra eşzamanlı ya da eşzamansız çıkarım">
+<defs><marker id="ok17a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="cizgi" x="10" y="20" width="110" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="65" y="42" text-anchor="middle">yolo11n.pt</text><text class="kucuk soluk" x="65" y="60" text-anchor="middle">PyTorch</text>
+<line class="cizgi" x1="120" y1="48" x2="140" y2="48" marker-end="url(#ok17a)"/>
+<rect class="cizgi" x="142" y="20" width="110" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="197" y="42" text-anchor="middle">ONNX, opset 17</text><text class="kucuk soluk" x="197" y="60" text-anchor="middle">10,21 MiB</text>
+<line class="cizgi" x1="252" y1="48" x2="272" y2="48" marker-end="url(#ok17a)"/>
+<rect class="zemin2" x="274" y="20" width="130" height="56" rx="5"/>
+<text class="kucuk" x="339" y="40" text-anchor="middle">ovc / convert_model</text><text class="kucuk soluk" x="339" y="58" text-anchor="middle">IR: .xml + .bin</text>
+<line class="cizgi" x1="404" y1="48" x2="424" y2="48" marker-end="url(#ok17a)"/>
+<rect class="zemin3" x="426" y="20" width="140" height="56" rx="5"/>
+<text class="kucuk" x="496" y="40" text-anchor="middle">nncf.quantize</text><text class="kucuk soluk" x="496" y="58" text-anchor="middle">128 kalibrasyon görüntüsü</text>
+<line class="cizgi" x1="566" y1="48" x2="586" y2="48" marker-end="url(#ok17a)"/>
+<rect class="zemin2" x="588" y="20" width="142" height="56" rx="5"/>
+<text class="kucuk" x="659" y="40" text-anchor="middle">PrePostProcessor</text><text class="kucuk soluk" x="659" y="58" text-anchor="middle">u8, NHWC, BGR girdi</text>
+<line class="cizgi" x1="659" y1="76" x2="659" y2="108" marker-end="url(#ok17a)"/>
+<rect class="zemin3" x="560" y="110" width="170" height="56" rx="5"/>
+<text class="kucuk" x="645" y="130" text-anchor="middle">core.compile_model</text><text class="kucuk soluk" x="645" y="148" text-anchor="middle">CPU, GPU.N, AUTO + ipuçları</text>
+<line class="cizgi" x1="560" y1="138" x2="520" y2="138" marker-end="url(#ok17a)"/>
+<rect class="cizgi" x="330" y="106" width="190" height="64" rx="5" fill="none"/>
+<text class="kucuk" x="425" y="126" text-anchor="middle">LATENCY: infer() eşzamanlı</text>
+<text class="kucuk" x="425" y="146" text-anchor="middle">THROUGHPUT: AsyncInferQueue</text>
+<text class="kucuk soluk" x="425" y="162" text-anchor="middle">NUM_STREAMS istek yanında</text>
+<text class="kucuk soluk" x="10" y="210">Dolgulu kutu: bu derste ölçülen ya da değiştirilen adım. Boş kutu: girdi ve çalışma biçimi.</text>
+<text class="kucuk soluk" x="10" y="228">Dönüşüm (H), gömme (P), nicemleme (N, D), çalıştırma (B, C): Bölüm kod çıktısındaki etiketler.</text>
+</svg>
+<figcaption>Şekil 1. Bu dersin hattı. Dönüşüm, nicemleme ve ön işleme modeli değiştirir; <code>compile_model</code> ve çıkarım modeli değiştirmez. <code>PrePostProcessor.build()</code> modeli yerinde değiştirir (Hata 4).</figcaption>
+</figure>
+  <p>İkinci sezgi akış sayısıdır. Tek bir çıkarım CPU'nun bütün çekirdeklerini dolduramaz: küçük katmanlarda iş parçacıkları bekler. Akış (stream) CPU'yu gruplara böler; her grup kendi isteğini çalıştırır. <code>LATENCY</code> tek akış ve fiziksel çekirdek sayısı kadar iş parçacığı seçti (8 iş parçacığı, B1). <code>THROUGHPUT</code> 4 akış ve 16 iş parçacığı seçti (B3). Şekil 2 akış sayısına göre FPS'i gösterir: akış sayısı arttıkça verim artar, ama her istek daha geç biter.</p>
+<figure>
+<svg viewBox="0 0 700 260" role="img" aria-label="NUM_STREAMS taraması: FP32 ve INT8 modelinin akış sayısına göre FPS değeri">
+<line class="cizgi" x1="60" y1="210" x2="690" y2="210"/>
+<text class="kucuk soluk" x="10" y="20">FPS (batch 1, CPU)</text>
+<rect class="zemin2 cizgi" x="70" y="191.0" width="44" height="19.0"/><text class="kucuk" x="92" y="186.0" text-anchor="middle">28</text><rect class="zemin3 cizgi" x="120" y="167.0" width="44" height="43.0"/><text class="kucuk" x="142" y="162.0" text-anchor="middle">63</text><text class="kucuk" x="117" y="226" text-anchor="middle">1 akış</text><rect class="zemin2 cizgi" x="190" y="182.8" width="44" height="27.2"/><text class="kucuk" x="212" y="177.8" text-anchor="middle">40</text><rect class="zemin3 cizgi" x="240" y="152.7" width="44" height="57.3"/><text class="kucuk" x="262" y="147.7" text-anchor="middle">84</text><text class="kucuk" x="237" y="226" text-anchor="middle">2 akış</text><rect class="zemin2 cizgi" x="310" y="175.4" width="44" height="34.6"/><text class="kucuk" x="332" y="170.4" text-anchor="middle">50</text><rect class="zemin3 cizgi" x="360" y="118.9" width="44" height="91.1"/><text class="kucuk" x="382" y="113.9" text-anchor="middle">133</text><text class="kucuk" x="357" y="226" text-anchor="middle">4 akış</text><rect class="zemin2 cizgi" x="430" y="161.9" width="44" height="48.1"/><text class="kucuk" x="452" y="156.9" text-anchor="middle">70</text><rect class="zemin3 cizgi" x="480" y="79.5" width="44" height="130.5"/><text class="kucuk" x="502" y="74.5" text-anchor="middle">190</text><text class="kucuk" x="477" y="226" text-anchor="middle">8 akış</text><rect class="zemin2 cizgi" x="550" y="157.5" width="44" height="52.5"/><text class="kucuk" x="572" y="152.5" text-anchor="middle">77</text><rect class="zemin3 cizgi" x="600" y="60.0" width="44" height="150.0"/><text class="kucuk" x="622" y="55.0" text-anchor="middle">219</text><text class="kucuk" x="597" y="226" text-anchor="middle">16 akış</text>
+<rect class="zemin2 cizgi" x="450" y="14" width="14" height="14"/><text class="kucuk" x="470" y="26">FP32</text>
+<rect class="zemin3 cizgi" x="520" y="14" width="14" height="14"/><text class="kucuk" x="540" y="26">INT8 (varyant C)</text>
+<text class="kucuk soluk" x="10" y="250">Her sütun: iki denemenin iyisi, 300 kare, iş sayısı = akış sayısı (B4).</text>
+</svg>
+<figcaption>Şekil 2. NUM_STREAMS taraması. INT8'de 1 akıştan 16 akışa \(3{,}49\) kat, FP32'de \(2{,}75\) kat. Ölçümler paylaşılan CPU'da alındı; küçük farkları (ör. 4 ve 8 akış) yorumlama.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0017_akis_taramasi.png" alt="Akış taraması ve istek gecikmesi çubukları" style="max-width:100%">
+<figcaption>Şekil 3. Sol: akış taraması (Şekil 2'nin çizgi hâli). Sağ: bir isteğin gecikmesi; THROUGHPUT'ta istek başına gecikme LATENCY'den büyüktür (verim için gecikmeden vazgeçilir). Kaynak: <code>kod/0017_openvino_nncf.py --asama sekil</code>.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0017_dogruluk_gecikme.png" alt="INT8 varyantlarının mAP ve gecikme noktaları" style="max-width:100%">
+<figcaption>Şekil 4. Dört INT8 varyantı (A-D) ve FP32 için mAP ve gecikme. Varyant gecikmeleri nicemleme aşamasında kısa (60 çağrılık) ölçümle alındı; bu eksen gürültülüdür, mAP ekseni değildir. Karar için B bölümündeki ölçümü kullan.</figcaption>
+</figure>
+</section>
+
+
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(x\): gerçek değer; \(s\): ölçek; \(z\): sıfır noktası; \(q\): tamsayı; \([\alpha,\beta]\): etkinleştirme aralığı; \(N\): eşzamanlı istek sayısı (akış sayısı); \(\lambda\): verim (istek/sn); \(W\): bir isteğin sistemde kalma süresi. Nicemleme gösterimi Ders 0006'nın kullandığı gösterimdir (Jacob ve ark. 2018, Denk. 1).</p>
+
+  <h3>1. Aralıktan ölçek ve sıfır noktası</h3>
+  <ol class="adim">
+    <li>8 bit işaretsiz: \(q \in [0, 255]\). Aralığın iki ucu tamsayı uçlarına gitmeli: \(\alpha \mapsto 0\) ve \(\beta \mapsto 255\).</li>
+    <li>\(\hat x = s(q - z)\) (Denk. 1) ile \(\alpha = s(0 - z)\) ve \(\beta = s(255 - z)\). İkisini çıkar: \(\beta - \alpha = 255\,s\), yani \(s = (\beta - \alpha)/255\).</li>
+    <li>İlk denklemden \(z = -\alpha/s\); tamsayı olması için yuvarlanır: \(z = \mathrm{round}(-\alpha/s)\).</li>
+    <li>Yuvarlama hatası: aralık içinde \(|x - \hat x| \le s/2\) (en yakın tamsayıya yuvarlama; uçlarda kırpma yok).</li>
+  </ol>
+
+  <h3>2. Tamsayı çarpımı ve sabit nokta çarpanı</h3>
+  <ol class="adim">
+    <li>İki matrisin çarpımı için Denk. 2'yi (\(r = S(q - Z)\)) Denk. 3'e koy: \(S_3(q_3 - Z_3) = \sum_j S_1(q_1 - Z_1)\,S_2(q_2 - Z_2)\).</li>
+    <li>\(S_3\)'e böl: \(q_3 = Z_3 + M \sum_j (q_1 - Z_1)(q_2 - Z_2)\), \(M := S_1 S_2 / S_3\) (Denk. 4 ve 5). Toplam tamsayıdır; yalnız \(M\) tamsayı değildir.</li>
+    <li>\(M\) çevrimdışı hesaplanır. Jacob ve ark. onu \((0,1)\) aralığında bulur ve \(M = 2^{-n} M_0\), \(M_0 \in [0{,}5;\,1)\) yazar (Denk. 6). \(M_0\) int32 sabit nokta olarak \(\mathrm{round}(2^{31} M_0)\) ile saklanır; \(2^{-n}\) bir kaydırmadır.</li>
+    <li>Ağırlıklar simetrikse \(Z_2 = 0\). Çarpımı aç: \(\sum_j (q_1 - Z_1)\,q_2 = \sum_j q_1 q_2 - Z_1 \sum_j q_2\). Denk. 7'nin dört terimlisinde \(Z_2\)'li iki terim düşer. Kalan \(Z_1\sum_j q_2\) çevrimdışı hesaplanır (ağırlıklar sabittir). Tamsayı çekirdeği yalnız \(\sum_j q_1 q_2\) işler.</li>
+  </ol>
+
+  <h3>3. NNCF ön ayarları</h3>
+  <p>Kurulu <code>nncf 3.4.0</code>'ın <code>QuantizationPreset.get_params_configured_by_preset</code> işlevi (<code>nncf/common/quantization/structs.py</code>) şunu yapar: grup etkinleştirme ve ön ayar <code>MIXED</code> ise asimetrik, geri kalan her durumda simetrik. Yani <code>PERFORMANCE</code>: ağırlık ve etkinleştirme simetrik; <code>MIXED</code>: ağırlık simetrik, etkinleştirme asimetrik. Asimetrik şema \(z \ne 0\) getirir; Bölüm 1'deki SiLU çıktısı gibi \([-0{,}28;\, 5{,}95]\) aralığında simetrik şema negatif tarafı boşa harcar (tamsayı aralığının yarısı \([-5{,}95;\,0]\) için ayrılır).</p>
+
+  <h3>4. Little yasası ve akış sayısı</h3>
+  <ol class="adim">
+    <li>Kararlı bir sistemde sistemde ortalama \(L\) istek varsa, istek varış hızı \(\lambda\) ve bir isteğin ortalama kalma süresi \(W\) için \(L = \lambda W\) (Little yasası; bu derste kanıtsız kullanılır, Ders 0020'de kuyruk kuramında türetilir).</li>
+    <li>\(N\) isteği hep dolu tutarsan \(L = N\). Bu durumda \(\lambda = N/W\).</li>
+    <li>Akış sayısını artırmak \(N\)'yi artırır. Verim \(N/W\) ile artar, ama çekirdekler paylaşılınca \(W\) da büyür: ölçülen INT8 THROUGHPUT'ta \(W = 33{,}1\) ms, LATENCY'de bir çağrı \(\approx 19\) ms (p50).</li>
+    <li>Ölçülen \(N/W\) gerçek FPS'ten \(\%17\) düşük çıktı (\(120{,}7\) ve \(145{,}1\)). Neden: kodda başlangıç zamanı <code>start_async</code> çağrısından önce alınır; çağrı boş istek bekleyerek bloklanabilir, bu bekleme \(W\)'ye girer. Gerçek \(W\) daha küçüktür.</li>
+  </ol>
+
+  <h3>5. Doğruluk denetimli nicemleme</h3>
+  <ol class="adim">
+    <li>Doğruluk düşüşü: \(\Delta = m_{FP32} - m_{INT8}\) (<code>DropType.ABSOLUTE</code>). Hedef: \(\Delta \le\) <code>max_drop</code>.</li>
+    <li>Önce her yeri nicele. \(\Delta\) hedefi aşarsa, NNCF nicemleyici gruplarını doğruluğa katkılarına göre sıralar ve en kötü grubu FP32'ye geri alır (<code>QuantizationAccuracyRestorer</code>, docstring: "removing the groups of quantizers"). Her geri almadan sonra \(\Delta\) yeniden ölçülür.</li>
+    <li>Metrik ve sıralama <code>validation_fn</code> ile gelir. Geri alınan her grup boyutu büyütür ve hızı düşürür: sonuç bir ödünleşmedir.</li>
+    <li>Metriğin kendisi önemlidir: bu derste denetim ölçütü F1'dir (50 görüntü); nihai ölçüt mAP'tir (400 görüntü). İkisi aynı sıralamayı vermeyebilir (D2 ve D3).</li>
+  </ol>
+
+  <h3>6. SQNR</h3>
+  <p>\(\mathrm{SQNR} = 10\log_{10}\bigl(\|x\|^2 / \|x - \hat x\|^2\bigr)\) dB (kaynak notu). Ham YOLO çıktısı iki parçadır: kutu kanalları (piksel biriminde, değerler yüzlerce) ve sınıf skorları (\([0,1]\)). İki parçanın SQNR'si ayrı raporlanır.</p>
+
+  <h3>7. OpenVINO ve TensorRT'yi adil karşılaştırmak</h3>
+  <p>Beş ölçüt ve hepsi aynı olmalı: (1) aynı model dosyası (aynı ONNX), (2) aynı batch, (3) aynı sayısal hassasiyet (FP32 ve FP32, FP16 ve FP16), (4) aynı ölçüm sınırı (host belleğinden girdi, host belleğine çıktı, ön ve son işleme dahil ya da hariç), (5) aynı doğruluk (çıktı SQNR'si ya da mAP). Bu derste (1)-(4) uygulanır; farklı donanımda (CPU ile GPU) bir "hangisi hızlı" kararı verilmez. Aynı donanımda karşılaştırma için OpenVINO'nun GPU eklentisi RTX 5070 Ti'yi de listeler (C1); bu eklentiyi TensorRT ile aynı kart üzerinde ölçersin (T2 ve C3).</p>
+</section>
+
+
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Aşağıdaki her sayı Bölüm E çıktısında vardır; kod aynı hesabı yapar.</p>
+  <h3>Adım 1: etkinleştirme aralığı \([-0{,}28;\, 5{,}95]\), uint8</h3>
+  <ul>
+    <li>\(s = (5{,}95 - (-0{,}28))/255 = 6{,}23/255 = 0{,}024431\).</li>
+    <li>\(z = 0 - (-0{,}28)/0{,}024431 = 11{,}4607 \Rightarrow z = 11\).</li>
+    <li>\(x = 1{,}0\): \(x/s = 40{,}9310\), \(q = 41 + 11 = 52\), \(\hat x = 0{,}024431\,(52 - 11) = 1{,}00169\); hata \(0{,}00169 \le s/2 = 0{,}01222\).</li>
+    <li>\(x = -0{,}28\): \(x/s = -11{,}4607\), \(\mathrm{round} = -11\), \(q = -11 + 11 = 0\), \(\hat x = -0{,}26875\); hata \(0{,}01125\). \(x = 5{,}95\): \(q = 244 + 11 = 255\), \(\hat x = 5{,}96125\); hata \(0{,}01125\). Uçlardaki hata \(s/2\)'den küçük; \(z\)'nin yuvarlanması aralık uçlarını \(0{,}01125\) kaydırdı (\(0{,}4607\,s\)).</li>
+  </ul>
+  <h3>Adım 2: bir nokta çarpımı, tamsayıyla</h3>
+  <ul>
+    <li>Ağırlık \(w = (0{,}30;\,-0{,}12;\,0{,}05)\), simetrik: \(s_w = 0{,}30/127 = 0{,}002362\), \(q_w = (127,\,-51,\,21)\), \(z_w = 0\).</li>
+    <li>Girdi \(x = (1{,}0;\,-0{,}4;\,3{,}0)\), aralık \([-0{,}5;\, 3{,}0]\): \(s_x = 3{,}5/255 = 0{,}013725\), \(z_x = \mathrm{round}(36{,}43) = 36\), \(q_x = (109,\, 7,\, 255)\).</li>
+    <li>Denk. 4'ün toplamı: \(73\cdot127 + (-29)(-51) + 219\cdot21 = 9271 + 1479 + 4599 = 15349\).</li>
+    <li>Denk. 7'nin açılımı: \(\sum q_x q_w = 13843 - 357 + 5355 = 18841\); \(\sum q_w = 97\); \(z_x\sum q_w = 36\cdot97 = 3492\); \(18841 - 3492 = 15349\). Aynı sonuç.</li>
+    <li>Gerçek değere geri çevir: \(s_x s_w \cdot 15349 = 0{,}49765\). Kayan noktalı \(w\cdot x = 0{,}300 + 0{,}048 + 0{,}150 = 0{,}49800\). Fark \(0{,}00035\).</li>
+  </ul>
+  <h3>Adım 3: sabit nokta çarpanı</h3>
+  <p>Çıktı ölçeği \(s_y = 0{,}01\): \(M = s_x s_w/s_y = 0{,}003242\). \(0{,}003242\cdot2^{8} = 0{,}830014 \in [0{,}5;\,1)\), yani \(n = 8\), \(M_0 = 0{,}830014\); int32 karşılığı \(\mathrm{round}(2^{31}\cdot0{,}830014) = 1\,782\,441\,268\).</p>
+  <h3>Adım 4: ön işleme ve letterbox</h3>
+  <ul>
+    <li>BGR piksel \((10, 128, 250)\): renk sırası ters çevrilir: RGB \((250, 128, 10)\); 255'e bölünür: \((0{,}98039;\; 0{,}50196;\; 0{,}03922)\). <code>PrePostProcessor</code> bunu modele gömer (P).</li>
+    <li>Görüntü \(500\times375\) (genişlik\(\times\)yükseklik): \(r = \min(640/375,\, 640/500) = 1{,}28\); yeni boyut \(640\times480\); dikey dolgu toplam \(160\): üst \(\mathrm{round}(79{,}9) = 80\), alt \(\mathrm{round}(80{,}1) = 80\).</li>
+    <li>Model çıktısındaki kutu \(x_1 = 320\) ise özgün görüntüde \((320 - 0)/1{,}28 = 250{,}00\); \(y_1 = 240\) ise \((240 - 80)/1{,}28 = 125{,}00\).</li>
+  </ul>
+  <h3>Adım 5: Little yasası ve boyut</h3>
+  <p>\(N = 4\), \(W = 30{,}0\) ms \(\Rightarrow \lambda = 4/0{,}030 = 133{,}3\) istek/sn. YOLO11n'in \(2\,616\,248\) parametresi FP32'de \(2\,616\,248\cdot4/2^{20} = 9{,}98\) MiB, INT8'de \(2{,}50\) MiB eder (oran 4). Ölçülen <code>.bin</code> \(10{,}08\) ve \(2{,}65\) MiB: ağırlık dışı sabitler ve ölçek/sıfır noktası tensörleri payı ekler.</p>
+</section>
+
+
+
+<section id="kod">
+  <h2>Kod: YOLO11n'i IR'ye çevir, INT8'e nicele, ölç</h2>
+  <p>Dosya: <code>asama-8/kod/0017_openvino_nncf.py</code>. Aşamalar: <code>elle</code> (E), <code>donustur</code> (H), <code>ppp</code> (P), <code>nicemle</code> (N), <code>denetim</code> (D), <code>olc</code> (B), <code>cihaz</code> (C), <code>trt</code> (T), <code>sekil</code> (S). Çıktılar <code>kod/cikti/0017_cikti.txt</code> dosyasındaki gerçek çıktıdır. Veri: kalibrasyon COCO128'in 128 görüntüsü; doğrulama COCO val2017'nin 500 görüntüsü (0-99: doğruluk denetimi; 100-499: nihai mAP). Model <code>yolo11n.pt</code> (Ultralytics 8.4.223, <code>asama-5/agirlik</code>).</p>
+<pre><code>.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama elle
+.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama donustur
+.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama ppp
+.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama nicemle --varyant A,B
+.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama nicemle --varyant C,D
+.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama denetim
+.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama olc
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama cihaz
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama trt
+.venv-gpu\Scripts\python.exe -X utf8 kod\0017_openvino_nncf.py --asama sekil</code></pre>
+  <p><strong>Araç notu.</strong> <code>trtexec</code> yok: TensorRT Python API ile derlenir (T). TensorRT 11.5'te <code>BuilderFlag.FP16</code> yoktur (<code>AttributeError</code>, denendi); FP16 motor için ONNX'in kendisi FP16 dışa aktarılır (<code>half=True</code>). Önceki derslerin (0001-0011) kodu bu derste gerekmedi: model OpenVINO ve NNCF ile çalışır. CPU aşamaları GPU kapısı gerektirmez; <code>cihaz</code> ve <code>trt</code> aşamaları GPU kullandığı için <code>gpu_calistir.py</code> ile koşuldu.</p>
+
+  <h3>Bölüm E: elle örneğin sayıları (CPU)</h3>
+  <p>Adım 1-5 yukarıdaki sayıları kodla üretir.</p>
+<pre class="cikti">=== E1: afin nicemleme, etkinleştirme aralığı [-0,28; 5,95], uint8 (q: 0..255) ===
+E1 ölçek s = (b-a)/255 = 6.23/255 = 0.024431
+E1 sıfır noktası z = qmin - a/s = 11.4607 -&gt; z = 11
+E1 x=+1.00: x/s=40.9310, q=round(x/s)+z=52, x_hat=1.00169, hata=0.00169 (s/2=0.01222)
+E1 x=+0.00: x/s=0.0000, q=round(x/s)+z=11, x_hat=0.00000, hata=0.00000 (s/2=0.01222)
+E1 x=-0.28: x/s=-11.4607, q=round(x/s)+z=0, x_hat=-0.26875, hata=0.01125 (s/2=0.01222)
+E1 x=+5.95: x/s=243.5393, q=round(x/s)+z=255, x_hat=5.96125, hata=0.01125 (s/2=0.01222)
+=== E2: tamsayı nokta çarpımı (Jacob ve ark. Denk. 4, 7, 8) ===
+E2 s_w = 0,30/127 = 0.002362; q_w = [127, -51, 21]   (z_w = 0, simetrik)
+E2 s_x = (3 - (-0,5))/255 = 0.013725; z_x = 36; q_x = [109, 7, 255]
+E2 Denk.(4): sum (q_x - z_x) q_w = 15349; Denk.(7) açılımı: sum q_x q_w - z_x sum q_w = 18841 - 36*97 = 15349
+E2 kayan nokta w.x = 0.49800; tamsayı sonuç s_x s_w acc = 0.49765; fark = 0.00035
+E2 çıktı ölçeği s_y = 0.01; M = s_x s_w / s_y = 0.003242 = 2^-8 * 0.830014; sabit nokta tamsayısı round(2^31 M0) = 1782441268
+=== E3: ön işleme (PrePostProcessor) tek piksel ===
+E3 BGR u8 = [10, 128, 250] -&gt; RGB = [250, 128, 10] -&gt; /255 = [0.98039, 0.50196, 0.03922]
+=== E4: letterbox sayıları (görüntü 500x375, w x h) ===
+E4 r = min(640/375, 640/500) = 1.2800; yeni boyut 640x480; dikey dolgu toplam 160, üst = round(79.9) = 80, alt = round(80.1) = 80
+E4 geri dönüş: kutu x1=320 (letterbox) -&gt; (320 - sol)/r = 250.00 piksel; y1=240 -&gt; (240 - 80)/r = 125.00
+=== E5: Little yasası: L = lambda W ===
+E5 eşzamanlı istek N=1, istek başına gecikme W=12.0 ms -&gt; verim lambda = N/W = 83.3 istek/sn
+E5 eşzamanlı istek N=4, istek başına gecikme W=30.0 ms -&gt; verim lambda = N/W = 133.3 istek/sn
+E5 eşzamanlı istek N=8, istek başına gecikme W=52.0 ms -&gt; verim lambda = N/W = 153.8 istek/sn
+=== E6: model büyüklüğü ===
+E6 yolo11n parametre = 2616248; FP32 ağırlık = 9.98 MiB; INT8 ağırlık = 2.50 MiB; oran = 4</pre>
+
+  <h3>Bölüm H: ONNX'ten IR'ye, sayısal denetim</h3>
+  <p>Görüntü, ön ve son işleme işlevleri (letterbox, \(\mathrm{NCHW}\) RGB \([0,1]\), kutu çözme ve NMS) bütün aşamalarda ortaktır:</p>
+<pre><code>def letterbox(bgr):
+    &quot;&quot;&quot;BGR görüntüyü 640x640&#x27;a yerleştirir (oran korunur, gri 114 dolgu). Döner: (görüntü, r, sol, üst).&quot;&quot;&quot;
+    import cv2
+    h, w = bgr.shape[:2]
+    r = min(S / h, S / w)
+    nw, nh = round(w * r), round(h * r)
+    im = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR) if (nw, nh) != (w, h) else bgr
+    dw, dh = (S - nw) / 2, (S - nh) / 2
+    ust, alt = round(dh - 0.1), round(dh + 0.1)
+    sol, sag = round(dw - 0.1), round(dw + 0.1)
+    im = cv2.copyMakeBorder(im, ust, alt, sol, sag, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+    return im, r, sol, ust
+
+def onisle(lb):
+    &quot;&quot;&quot;letterbox&#x27;lı BGR uint8 (640,640,3) -&gt; RGB float32 NCHW [0,1].&quot;&quot;&quot;
+    return np.ascontiguousarray(lb[..., ::-1].transpose(2, 0, 1)[None]).astype(np.float32) / 255.0
+
+def coz(cikti, v, esik=0.001, en_cok=300):
+    &quot;&quot;&quot;YOLO ham çıktısı (1,84,8400) -&gt; kutu (xyxy, özgün piksel), skor, sınıf. Çoklu etiket + NMS(0,7).&quot;&quot;&quot;
+    import torch
+    import torchvision
+    p = cikti[0].T
+    sk = p[:, 4:]
+    i, c = np.nonzero(sk &gt; esik)
+    s = sk[i, c]
+    if len(s) &gt; 3000:
+        k = np.argpartition(-s, 3000)[:3000]
+        i, c, s = i[k], c[k], s[k]
+    b = p[i, :4]
+    xyxy = np.stack([b[:, 0] - b[:, 2] / 2, b[:, 1] - b[:, 3] / 2, b[:, 0] + b[:, 2] / 2, b[:, 1] + b[:, 3] / 2], 1)
+    if len(s) == 0:
+        return xyxy, s, c
+    keep = torchvision.ops.batched_nms(torch.from_numpy(xyxy), torch.from_numpy(s), torch.from_numpy(c), 0.7)[:en_cok].numpy()
+    xyxy, s, c = xyxy[keep], s[keep], c[keep]
+    xyxy[:, [0, 2]] = ((xyxy[:, [0, 2]] - v[&quot;sol&quot;]) / v[&quot;r&quot;]).clip(0, v[&quot;w&quot;])
+    xyxy[:, [1, 3]] = ((xyxy[:, [1, 3]] - v[&quot;ust&quot;]) / v[&quot;r&quot;]).clip(0, v[&quot;h&quot;])
+    return xyxy, s, c</code></pre>
+  <p>H3: <code>ovc</code> komut satırı ile <code>openvino.convert_model</code> aynı <code>.bin</code> dosyasını üretir (SHA-256 aynı). H4: FP16 sıkıştırma <code>.bin</code>'i yarıya indirir. H5: PyTorch modülünü doğrudan çevirmek, Detect başlığı çıpa tablosunu ilk çağrıda önbelleğe aldığı için ısınma çağrısı ister. H6: üç sayısal karşılaştırma ve bf16 tuzağı. H7: mAP.</p>
+<pre class="cikti">H1 ONNX: yolo11n.onnx, 10.21 MiB, opset 17, girdi [(&#x27;images&#x27;, [1, 3, 640, 640])], çıktı [(&#x27;output0&#x27;, [1, 84, 8400])]
+H1 ONNX düğüm sayısı 355; en sık: [(&#x27;Conv&#x27;, 88), (&#x27;Mul&#x27;, 81), (&#x27;Sigmoid&#x27;, 78), (&#x27;Constant&#x27;, 29), (&#x27;Concat&#x27;, 21)]
+H2 ov.convert_model: girdi [1,3,640,640] &lt;Type: &#x27;float32&#x27;&gt;, çıktı [1,84,8400]; düğüm 552
+H2 OV op türleri (ilk 6): [(&#x27;Constant&#x27;, 217), (&#x27;Add&#x27;, 104), (&#x27;Convolution&#x27;, 81), (&#x27;Swish&#x27;, 77), (&#x27;Concat&#x27;, 21), (&#x27;Reshape&#x27;, 11)]
+H3 ovc çıkış kodu 0; iletinin son satırı: [ SUCCESS ] BIN file: C:\iyex\githup\ml-yol-haritasi\asama-8\kod\cikti\tmp0017\ir_ovc\yolo11n.bin
+H3 yolo11n.bin SHA-256 (ilk 12): convert_model a06631ceb061; ovc a06631ceb061
+H4 FP32 IR: xml 304.0 KiB, bin 10.08 MiB
+H4 FP16 IR: xml 409.3 KiB, bin 5.04 MiB
+H5 ısınmasız dönüşüm hata verdi: Couldn&#x27;t get TorchScript module by tracing. ([&#x27;ERROR: Graphs differed across invocations!&#x27;])
+H5 ov.convert_model(torch.nn.Module, example_input): çıktı [?,84,8400], düğüm 631
+H6 CPU varsayılan INFERENCE_PRECISION_HINT = &lt;Type: &#x27;bfloat16&#x27;&gt;; f32 istenen = &lt;Type: &#x27;float32&#x27;&gt;
+H6 PyTorch ile ONNX Runtime CPU: maks |fark| = 1.62e-03, SQNR = 133.5 dB
+H6 PyTorch ile OpenVINO (f32): maks |fark| = 8.94e-03, SQNR = 124.1 dB
+H6 PyTorch ile OpenVINO (varsayılan ipucu): maks |fark| = 1.35e+02, SQNR = 40.5 dB
+H6 PyTorch&#x27;tan dönüştürülen IR (f32) ile PyTorch: maks |fark| = 1.59e-03
+H6 skor &gt; 0,25 olan (çıpa, sınıf) sayısı: PyTorch 79, OV f32 79, OV varsayılan 79
+H7 mAP@0,5:0,95 (val görüntü 100-499, 400 adet): OV FP32 (f32 ipucu) 0.4359, mAP@0,5 0.5931; ölçüm 22.8 sn
+H7 mAP@0,5:0,95: OV FP32 (varsayılan ipucu = bf16) 0.4353, mAP@0,5 0.5930</pre>
+  <p>H6'yı oku: varsayılan ipucuyla çıktının en büyük farkı \(135\) (kutu koordinatı, piksel), SQNR \(40{,}5\) dB. Buna rağmen mAP yalnız \(0{,}4359\)'dan \(0{,}4353\)'e düştü (H7): kutu koordinatları yüzlerce olduğundan bf16'nın (8 bitlik mantis) mutlak hatası büyük, görece hatası küçüktür. Yine de FP32 diye derlediğin modelin bf16 çalıştığını bilmen gerekir.</p>
+
+  <h3>Bölüm P: PrePostProcessor</h3>
+<pre><code>def asama_ppp():
+    import openvino as ov
+    from openvino import Layout, Type
+    from openvino.preprocess import ColorFormat, PrePostProcessor
+    core = ov.Core()
+    m = core.read_model(str(IR32))
+    ppp = PrePostProcessor(core.read_model(str(IR32)))        # build() modeli yerinde değiştirir: ayrı kopya
+    ppp.input().tensor().set_element_type(Type.u8).set_layout(Layout(&quot;NHWC&quot;)).set_color_format(ColorFormat.BGR)
+    ppp.input().model().set_layout(Layout(&quot;NCHW&quot;))
+    ppp.input().preprocess().convert_element_type(Type.f32).convert_color(ColorFormat.RGB).scale(255.0)
+    mp = ppp.build()
+    print(f&quot;P1 PrePostProcessor sonrası girdi: {mp.inputs[0].partial_shape} {mp.inputs[0].element_type}; ilk girdi adı {mp.inputs[0].get_any_name()}&quot;)
+    ov.save_model(mp, str(TMP / &quot;ir_fp32_ppp&quot; / &quot;yolo11n.xml&quot;), compress_to_fp16=False)
+    gor = goruntu_yukle(VAL, val_listesi(30))
+    cm_a = core.compile_model(m, &quot;CPU&quot;, {**F32, &quot;PERFORMANCE_HINT&quot;: &quot;LATENCY&quot;})
+    cm_b = core.compile_model(mp, &quot;CPU&quot;, {**F32, &quot;PERFORMANCE_HINT&quot;: &quot;LATENCY&quot;})
+    ra, rb = cm_a.create_infer_request(), cm_b.create_infer_request()
+    mx = 0.0
+    for v in gor[:10]:
+        ya = ra.infer({0: onisle(v[&quot;lb&quot;])})[0]
+        yb = rb.infer({0: v[&quot;lb&quot;][None]})[0]
+        mx = max(mx, float(np.abs(ya - yb).max()))
+    print(f&quot;P2 elle ön işleme ile gömülü ön işleme: 10 görüntüde maks |çıktı farkı| = {mx:.2e}&quot;)
+    # süre: ön işleme + çıkarım
+    ta, tb, pa = [], [], []
+    lb = gor[0][&quot;lb&quot;]
+    for tur in range(3):
+        for _ in range(100):
+            t0 = time.perf_counter(); x = onisle(lb); t1 = time.perf_counter(); ra.infer({0: x}); t2 = time.perf_counter()
+            pa.append((t1 - t0) * 1e3); ta.append((t2 - t0) * 1e3)
+            t0 = time.perf_counter(); rb.infer({0: lb[None]}); t1 = time.perf_counter()
+            tb.append((t1 - t0) * 1e3)
+    a50, a95 = p50_p95(ta); b50, b95 = p50_p95(tb)
+    print(f&quot;P3 numpy ön işleme (RGB, NCHW, f32, /255) tek başına: p50 {p50_p95(pa)[0]:.2f} ms&quot;)
+    print(f&quot;P3 uçtan uca (ön işleme + çıkarım), elle: p50 {a50:.2f} ms, p95 {a95:.2f} ms&quot;)
+    print(f&quot;P3 uçtan uca, PrePostProcessor gömülü: p50 {b50:.2f} ms, p95 {b95:.2f} ms&quot;)
+    print(f&quot;P3 girdi baytı: elle f32 NCHW {1 * 3 * S * S * 4 / 2 ** 20:.2f} MiB; gömülü u8 NHWC {1 * 3 * S * S / 2 ** 20:.2f} MiB&quot;)
+    sonuc_yaz(ppp=dict(elle_p50=a50, gomulu_p50=b50, onisle_p50=p50_p95(pa)[0]))</code></pre>
+  <p>P2 gömülü ön işlemenin çıktısını elle ön işlemeyle karşılaştırır; fark \(8{,}5\times10^{-3}\) (çıktı değerleri yüzlerce; elle yol \(x/255\) böler, gömülü yol \(x\cdot(1/255)\) çarpabilir, 1 ulp fark ağlar boyunca büyür; bu açıklama denenmedi, farkın kaynağı ayrıca ölçülmedi). P3: gömülü yolda giriş baytı 4 kat az.</p>
+<pre class="cikti">P1 PrePostProcessor sonrası girdi: [1,640,640,3] &lt;Type: &#x27;uint8_t&#x27;&gt;; ilk girdi adı images
+P2 elle ön işleme ile gömülü ön işleme: 10 görüntüde maks |çıktı farkı| = 8.54e-03
+P3 numpy ön işleme (RGB, NCHW, f32, /255) tek başına: p50 3.18 ms
+P3 uçtan uca (ön işleme + çıkarım), elle: p50 33.94 ms, p95 67.10 ms
+P3 uçtan uca, PrePostProcessor gömülü: p50 29.43 ms, p95 55.56 ms
+P3 girdi baytı: elle f32 NCHW 4.69 MiB; gömülü u8 NHWC 1.17 MiB</pre>
+
+  <h3>Bölüm N: nncf.quantize ve dört varyant</h3>
+  <p>Varyantlar: A \(=\) <code>PERFORMANCE</code>; B \(=\) <code>MIXED</code>; C \(=\) <code>MIXED</code> ve <code>ignored_scope</code>; D \(=\) <code>PERFORMANCE</code> ve <code>ignored_scope</code>. <code>ignored_scope</code> Detect başlığının son işlem düğümlerini (DFL, toplama, çıkarma, bölme, çarpma) nicelemeden çıkarır; 16 düğüm eşleşti.</p>
+<pre><code>def bas_ignored():
+    import nncf
+    return nncf.IgnoredScope(patterns=[r&quot;/model\.23/dfl/.*&quot;, r&quot;/model\.23/(Add|Add_1|Add_2|Sub|Sub_1|Div|Div_1|Mul_1|Mul_2)&quot;])
+
+def varyant_ayar(ad):
+    import nncf
+    P, M = nncf.QuantizationPreset.PERFORMANCE, nncf.QuantizationPreset.MIXED
+    return {&quot;A&quot;: dict(preset=P), &quot;B&quot;: dict(preset=M), &quot;C&quot;: dict(preset=M, ignored_scope=bas_ignored()),
+            &quot;D&quot;: dict(preset=P, ignored_scope=bas_ignored())}[ad]</code></pre>
+  <p>İlk koşu (A ve B):</p>
+<pre class="cikti">N1 kalibrasyon: COCO128&#x27;den 128 görüntü; öğe şekli (1, 3, 640, 640) float32
+N2 varyant A (performance): nicemleme 26.0 sn; FakeQuantize 106; bin 2.65 MiB; mAP@0,5:0,95 0.3697, mAP@0,5 0.5697; SQNR kutu 27.3 dB, sınıf 15.1 dB; gecikme p50 16.14 ms
+N2 varyant B (mixed): nicemleme 21.2 sn; FakeQuantize 106; bin 2.65 MiB; mAP@0,5:0,95 0.3892, mAP@0,5 0.5724; SQNR kutu 30.7 dB, sınıf 15.0 dB; gecikme p50 11.37 ms
+N3 FP32 taban: mAP@0,5:0,95 0.4359; mAP@0,5 0.5931; bin 10.08 MiB
+N3 en yüksek mAP: varyant B (0.3892); düşüş +0.0467</pre>
+  <p>İkinci koşu (C ve D). NNCF günlük satırları çıktı dosyasında durur; aşağıda yalnız sonuç satırları var:</p>
+<pre class="cikti">N2 varyant C (mixed + ignored_scope): nicemleme 22.9 sn; FakeQuantize 101; bin 2.65 MiB; mAP@0,5:0,95 0.4333, mAP@0,5 0.5894; SQNR kutu 31.0 dB, sınıf 15.0 dB; gecikme p50 17.13 ms</pre>
+<pre class="cikti">N2 varyant D (performance + ignored_scope): nicemleme 20.9 sn; FakeQuantize 101; bin 2.65 MiB; mAP@0,5:0,95 0.4285, mAP@0,5 0.5894; SQNR kutu 27.5 dB, sınıf 15.1 dB; gecikme p50 20.25 ms
+N3 FP32 taban: mAP@0,5:0,95 0.4359; mAP@0,5 0.5931; bin 10.08 MiB
+N3 en yüksek mAP: varyant C (0.4333); düşüş +0.0026</pre>
+  <p>Oku: A'dan D'ye SQNR kutu \(27{,}3 \to 27{,}5\) dB (neredeyse aynı) iken mAP \(0{,}3697 \to 0{,}4285\) oldu; SQNR ve mAP burada aynı sıralamayı vermedi. Bir yorum (denenmedi): SQNR ham çıktının 8400 çıpasının tamamında, mAP ise yalnız yüksek skorlu kutularda ölçer. En iyi sonuç C: \(-0{,}0026\) mAP, 101 FakeQuantize.</p>
+
+  <h3>Bölüm D: doğruluk denetimli nicemleme</h3>
+<pre><code>def asama_denetim():
+    import nncf
+    import openvino as ov
+    core = ov.Core()
+    m = core.read_model(str(IR32))
+    cal = nncf.Dataset(kalibrasyon_dizisi())
+    gor_v = goruntu_yukle(VAL, val_listesi(500))
+    dogr = gor_v[:100]
+    sec = list(range(0, 100, 2))                       # denetim görüntüleri: 50 adet
+    cm32 = core.compile_model(m, &quot;CPU&quot;, F32)
+    tp, fp, fn = f1_say(ov_tahminci(cm32), [dogr[i] for i in sec])
+    f1_fp32 = f1(tp, fp, fn)
+    print(f&quot;D1 FP32 F1 (skor&gt;=0,25, IoU&gt;=0,5; denetim kümesi {len(sec)} görüntü): tp={tp}, fp={fp}, fn={fn}, F1={f1_fp32:.4f}&quot;)
+
+    def dogrulama(model, ogeler):
+        tah = ov_tahminci(model)
+        tp = fp = fn = 0
+        for i in ogeler:
+            a, b, c = f1_say(tah, [dogr[i]])
+            tp += a; fp += b; fn += c
+        return f1(tp, fp, fn), None
+
+    val = nncf.Dataset(sec)
+    t = time.perf_counter()
+    ad = nncf.AdvancedAccuracyRestorerParameters(max_num_iterations=8, ranking_subset_size=10)
+    qa = sessiz(nncf.quantize_with_accuracy_control, m, cal, val, dogrulama, max_drop=0.01, drop_type=nncf.DropType.ABSOLUTE,
+                preset=nncf.QuantizationPreset.PERFORMANCE, subset_size=128, advanced_accuracy_restorer_parameters=ad)
+    sn = time.perf_counter() - t
+    from collections import Counter
+    sayac = Counter(op.get_type_name() for op in qa.get_ops())
+    d = TMP / &quot;ir_int8_denetim&quot;
+    ov.save_model(qa, str(d / &quot;yolo11n.xml&quot;), compress_to_fp16=False)
+    cmq = core.compile_model(qa, &quot;CPU&quot;, F32)
+    tp, fp, fn = f1_say(ov_tahminci(cmq), [dogr[i] for i in sec])
+    fq_d = f1(tp, fp, fn)
+    # düz PTQ (aynı preset) ile karşılaştır
+    qd = sessiz(nncf.quantize, m, cal, preset=nncf.QuantizationPreset.PERFORMANCE, subset_size=128)
+    sayac_d = Counter(op.get_type_name() for op in qd.get_ops())
+    cmd = core.compile_model(qd, &quot;CPU&quot;, F32)
+    tp, fp, fn = f1_say(ov_tahminci(cmd), [dogr[i] for i in sec])
+    f1_duz = f1(tp, fp, fn)
+    print(f&quot;D2 düz PTQ (PERFORMANCE): FakeQuantize {sayac_d.get(&#x27;FakeQuantize&#x27;, 0)}, F1 {f1_duz:.4f}, düşüş {f1_fp32 - f1_duz:+.4f}&quot;)
+    print(f&quot;D2 doğruluk denetimli (max_drop=0,01, mutlak): {sn:.1f} sn; FakeQuantize {sayac.get(&#x27;FakeQuantize&#x27;, 0)}, F1 {fq_d:.4f}, düşüş {f1_fp32 - fq_d:+.4f}&quot;)
+    gv = gor_v[100:]
+    mp_d = coco_map(ov_tahminci(cmd), gv, None)
+    mp_a = coco_map(ov_tahminci(cmq), gv, None)
+    print(f&quot;D3 nihai mAP@0,5:0,95 (görüntü 100-499): düz PTQ {mp_d[0]:.4f}; denetimli {mp_a[0]:.4f}&quot;)
+    print(f&quot;D3 bin boyutu: düz {mb(TMP / &#x27;ir_int8_A&#x27; / &#x27;yolo11n.bin&#x27;) if (TMP / &#x27;ir_int8_A&#x27;).exists() else float(&#x27;nan&#x27;):.2f} MiB; denetimli {mb(d / &#x27;yolo11n.bin&#x27;):.2f} MiB&quot;)
+    sonuc_yaz(denetim=dict(f1_fp32=f1_fp32, f1_duz=f1_duz, f1_den=fq_d, fq_duz=sayac_d.get(&quot;FakeQuantize&quot;, 0),
+                           fq_den=sayac.get(&quot;FakeQuantize&quot;, 0), sn=sn, map_duz=mp_d[0], map_den=mp_a[0]))
+    print(f&quot;D4 kaldırılan API: hasattr(nncf, &#x27;create_compressed_model&#x27;) = {hasattr(nncf, &#x27;create_compressed_model&#x27;)}; &quot;
+          f&quot;hasattr(nncf.torch, &#x27;create_compressed_model&#x27;) = {hasattr(__import__(&#x27;nncf.torch&#x27;, fromlist=[&#x27;x&#x27;]), &#x27;create_compressed_model&#x27;)}; &quot;
+          f&quot;hasattr(nncf.torch, &#x27;wrap_model&#x27;) = {hasattr(__import__(&#x27;nncf.torch&#x27;, fromlist=[&#x27;x&#x27;]), &#x27;wrap_model&#x27;)}&quot;)</code></pre>
+<pre class="cikti">D1 FP32 F1 (skor&gt;=0,25, IoU&gt;=0,5; denetim kümesi 50 görüntü): tp=196, fp=72, fn=165, F1=0.6232</pre>
+<pre class="cikti">INFO:nncf:Metric of initial model: 0.6232114467408585
+INFO:nncf:Collecting values for each data item using the initial model
+INFO:nncf:Elapsed Time: 00:00:02
+INFO:nncf:Validation of quantized model was started
+INFO:nncf:Elapsed Time: 00:00:00
+INFO:nncf:Elapsed Time: 00:00:00
+INFO:nncf:Metric of quantized model: 0.6099071207430341
+INFO:nncf:Collecting values for each data item using the quantized model
+INFO:nncf:Elapsed Time: 00:00:01
+INFO:nncf:Accuracy drop: 0.013304325997824384 (absolute)
+INFO:nncf:Accuracy drop: 0.013304325997824384 (absolute)
+INFO:nncf:Total number of quantized operations in the model: 110
+INFO:nncf:Number of parallel workers to rank quantized operations: 1
+INFO:nncf:ORIGINAL metric is used to rank quantizers
+INFO:nncf:Elapsed Time: 00:01:05
+INFO:nncf:Changing the scope of quantizer nodes was started
+INFO:nncf:Reverted 2 operations to the floating-point precision: 
+	/model.23/Sub_1
+	/model.23/Add_2
+INFO:nncf:Algorithm completed: metric of the quantized model is greater than the metric of the initial model
+INFO:nncf:2 out of 110 were reverted back to the floating-point precision:
+	/model.23/Sub_1
+	/model.23/Add_2</pre>
+<pre class="cikti">D2 düz PTQ (PERFORMANCE): FakeQuantize 106, F1 0.6109, düşüş +0.0124
+D2 doğruluk denetimli (max_drop=0,01, mutlak): 96.5 sn; FakeQuantize 104, F1 0.6289, düşüş -0.0057
+D3 nihai mAP@0,5:0,95 (görüntü 100-499): düz PTQ 0.3697; denetimli 0.4066
+D3 bin boyutu: düz 2.65 MiB; denetimli 2.65 MiB
+D4 kaldırılan API: hasattr(nncf, &#x27;create_compressed_model&#x27;) = False; hasattr(nncf.torch, &#x27;create_compressed_model&#x27;) = False; hasattr(nncf.torch, &#x27;wrap_model&#x27;) = True</pre>
+  <p>Oku: \(F_1\) farkı \(0{,}0133\)'tü, hedef \(0{,}01\) (D1 sonrası günlük). NNCF 110 nicemleyiciden 2'sini (<code>/model.23/Sub_1</code>, <code>/model.23/Add_2</code>, ikisi de Detect başında) FP32'ye aldı. Denetim kümesinde \(F_1\) \(0{,}6109 \to 0{,}6289\) oldu (FP32'nin \(0{,}6232\)'sinin üstünde). Ama nihai mAP yalnız \(0{,}3697 \to 0{,}4066\): varyant C'nin \(0{,}4333\)'ünün altında. Neden: 50 görüntülük F1, 400 görüntülük mAP'in yerini tutmadı ve 2 geri alma baş kısmının geri kalanını (DFL ve Softmax) düzeltmedi. Metrik seçimi ve küme boyutu sonucu belirler.</p>
+  <p>D4: <code>create_compressed_model</code> kurulu NNCF 3.4.0'da hem <code>nncf</code> hem <code>nncf.torch</code> altında yoktur; <code>nncf.torch.wrap_model</code> vardır. Yani eski "sıkıştırma denetleyicisi" API'si yerine PTQ için <code>nncf.quantize</code> (PyTorch, ONNX, OpenVINO modeli üzerinde) kullanılır. Bu API'nin hangi sürümde kaldırıldığını ölçmedim; yalnız kurulu sürümde bulunmadığını doğruladım.</p>
+
+  <h3>Bölüm B: LATENCY, THROUGHPUT, akış taraması</h3>
+  <p>Çıkarım isteği eşzamanlı (<code>infer</code>) ya da eşzamansız (<code>AsyncInferQueue</code>) çalışır. Verim ölçümü:</p>
+<pre><code>def verim(cm, x, is_sayisi, kare):
+    import openvino as ov
+    q = ov.AsyncInferQueue(cm, is_sayisi)
+    lat = []
+
+    def cb(req, t0):
+        lat.append((time.perf_counter() - t0) * 1e3)
+    q.set_callback(cb)
+    for _ in range(is_sayisi * 2):
+        q.start_async({0: x}, time.perf_counter())
+    q.wait_all()
+    lat.clear()
+    t = time.perf_counter()
+    for _ in range(kare):
+        q.start_async({0: x}, time.perf_counter())
+    q.wait_all()
+    sn = time.perf_counter() - t
+    return kare / sn, statistics.mean(lat)</code></pre>
+  <p>B2 gecikmeyi, B3 ipucunun seçtiği akış sayısını, B4 akış taramasını, B5 <code>benchmark_app</code> ile çapraz denetimi verir:</p>
+<pre class="cikti">B0 CPU: AMD Ryzen 7 9700X 8-Core Processor; mantıksal çekirdek 16; yetenekler [&#x27;BF16&#x27;, &#x27;WINOGRAD&#x27;, &#x27;FP32&#x27;, &#x27;INT8&#x27;, &#x27;BIN&#x27;, &#x27;EXPORT_IMPORT&#x27;]
+B1 FP32 LATENCY: NUM_STREAMS=1, INFERENCE_NUM_THREADS=8, OPTIMAL_NUMBER_OF_INFER_REQUESTS=1
+B1 INT8 LATENCY: NUM_STREAMS=1, INFERENCE_NUM_THREADS=8, OPTIMAL_NUMBER_OF_INFER_REQUESTS=1
+B2 FP32 gecikme (batch 1, 300 çağrı): p50 35.24 ms, p95 58.99 ms, en küçük 7.45 ms; p50&#x27;den FPS 28.4
+B2 INT8 gecikme (batch 1, 300 çağrı): p50 18.96 ms, p95 34.75 ms, en küçük 4.95 ms; p50&#x27;den FPS 52.7
+B2 INT8/FP32 p50 oranı = 1.86x
+B3 FP32 THROUGHPUT ipucu: NUM_STREAMS=4, OPTIMAL_NUMBER_OF_INFER_REQUESTS=4, INFERENCE_NUM_THREADS=16: 79.4 FPS; istek başına gecikme ort. 61.6 ms; Little: N/W = 64.9
+B3 INT8 THROUGHPUT ipucu: NUM_STREAMS=4, OPTIMAL_NUMBER_OF_INFER_REQUESTS=4, INFERENCE_NUM_THREADS=16: 145.1 FPS; istek başına gecikme ort. 33.1 ms; Little: N/W = 120.7
+B4 FP32 NUM_STREAMS taraması (iş sayısı = akış sayısı, 300 kare, iki denemenin iyisi): 1 akış 27.8 FPS, 2 akış 39.7 FPS, 4 akış 50.4 FPS, 8 akış 70.1 FPS, 16 akış 76.5 FPS
+B4 INT8 NUM_STREAMS taraması (iş sayısı = akış sayısı, 300 kare, iki denemenin iyisi): 1 akış 62.7 FPS, 2 akış 83.6 FPS, 4 akış 132.8 FPS, 8 akış 190.3 FPS, 16 akış 218.7 FPS
+B5 benchmark_app FP32 latency: Median: Median:        33.70 ms; Throughput: Throughput:   27.09 FPS
+B5 benchmark_app FP32 throughput: Median: Median:        31.81 ms; Throughput: Throughput:   66.98 FPS
+B5 benchmark_app INT8 latency: Median: Median:        20.19 ms; Throughput: Throughput:   43.70 FPS
+B5 benchmark_app INT8 throughput: Median: Median:        15.83 ms; Throughput: Throughput:   134.77 FPS</pre>
+  <p>Oku: INT8 her ölçümde FP32'den hızlı. LATENCY p50 oranı \(1{,}86\), THROUGHPUT oranı \(145{,}1/79{,}4 = 1{,}83\), <code>benchmark_app</code> verim oranı \(134{,}77/66{,}98 = 2{,}01\). Aynı kodun daha önceki iki koşusunda (kayıtlı değil, çıktı dosyasında yok) LATENCY p50 oranı \(1{,}77\) ve \(2{,}15\) çıkmıştı; bu yüzden "yaklaşık 2 kat" de, "tam 1,86 kat" deme. Little yasası: \(N/W\) gerçek FPS'ten \(\%17\) küçük (Matematik 4).</p>
+
+  <h3>Bölüm C ve T: cihazlar ve TensorRT ile karşılaştırma</h3>
+  <p>OpenVINO bu makinede 3 cihaz görür; NPU yoktur. <code>AUTO</code> LATENCY ipucuyla CPU'yu seçti. Her GPU ayrı süreçte denendi (derleme hatası ana süreci düşürmesin).</p>
+<pre class="cikti">C1 OpenVINO 2026.5.0; available_devices = [&#x27;CPU&#x27;, &#x27;GPU.0&#x27;, &#x27;GPU.1&#x27;]
+C1 CPU: AMD Ryzen 7 9700X 8-Core Processor; TYPE Type.INTEGRATED
+C1 GPU.0: NVIDIA GeForce RTX 5070 Ti (dGPU); TYPE Type.DISCRETE
+C1 GPU.1: gfx1036 (iGPU); TYPE Type.INTEGRATED
+C1 &#x27;NPU&#x27; available_devices içinde mi: False
+C2 AUTO (ipucu LATENCY): EXECUTION_DEVICES = [&#x27;CPU&#x27;]
+C2 AUTO:CPU: EXECUTION_DEVICES = [&#x27;CPU&#x27;]
+C3 GPU.0: derleme 1.2 sn; gecikme p50 9.34 ms; CPU f32 ile SQNR 118.8 dB; INFERENCE_PRECISION_HINT &lt;Type: &#x27;float16&#x27;&gt;
+C3 GPU.1: derleme 21.6 sn; gecikme p50 65.77 ms; CPU f32 ile SQNR 43.7 dB; INFERENCE_PRECISION_HINT &lt;Type: &#x27;float16&#x27;&gt;</pre>
+  <p>GPU.0 aynı RTX 5070 Ti'dir (OpenCL üzerinden). TensorRT aynı ONNX'ten FP32 ve FP16 motor derler:</p>
+<pre class="cikti">T1 TensorRT 11.5.0.63; GPU NVIDIA GeForce RTX 5070 Ti; trtexec yok, Python API kullanıldı
+T1 FP16 ONNX: 5.14 MiB (FP32 ONNX 10.21 MiB)
+T2 TensorRT FP32: derleme 32.7 sn; plan 11.91 MiB; uçtan uca (girdi kopyası + çalıştır + çıktı kopyası, batch 1) p50 3.75 ms, p95 5.70 ms
+T2 TensorRT FP16: derleme 26.3 sn; plan 7.04 MiB; uçtan uca (girdi kopyası + çalıştır + çıktı kopyası, batch 1) p50 4.44 ms, p95 7.31 ms
+T3 TensorRT FP32 ile OpenVINO CPU FP32 çıktı SQNR = 121.4 dB
+T3 TensorRT FP16 ile OpenVINO CPU FP32 çıktı SQNR = 60.2 dB</pre>
+  <p>Aynı kartta ve aynı ONNX'te uçtan uca (host girdi, host çıktı, batch 1) p50: OpenVINO GPU.0 (FP16 ipucu) \(9{,}34\) ms, TensorRT FP16 \(4{,}44\) ms: \(2{,}1\) kat. TensorRT FP32 \(3{,}75\) ms ve FP16 \(4{,}44\) ms; bu ölçümde FP16 FP32'den hızlı çıkmadı (nedeni ölçülmedi). CPU INT8 (OpenVINO, p50 \(19\) ms) ile GPU (TensorRT) farklı donanımdır; sıralama değil, ölçüm biçimi (ölçüt 1-4) karşılaştırılır. Sayısal uyum: TensorRT FP32 ve OpenVINO CPU FP32 çıktıları \(121{,}4\) dB SQNR ile örtüşür; FP16 \(60{,}2\) dB.</p>
+</section>
+
+
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: "FP32" modelin gerçekte bf16 çalışmasına izin vermek</span>Belirti: <code>compile_model(m, "CPU")</code> sonucu PyTorch'tan büyük fark verir (maks \(135\), SQNR \(40{,}5\) dB; H6). Neden: bu CPU bf16 destekler (<code>OPTIMIZATION_CAPABILITIES</code> içinde <code>BF16</code>) ve varsayılan <code>INFERENCE_PRECISION_HINT</code> <code>bfloat16</code> çıkar. Düzeltme: doğruluk ve karşılaştırma ölçümünde <code>{"INFERENCE_PRECISION_HINT": "f32"}</code> ver (kodda <code>F32</code>); hassasiyetin ipucunu çıktıda <code>get_property</code> ile oku.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Detect başlığını da nicelemek</span>Belirti: düz <code>nncf.quantize</code> mAP'i \(0{,}4359\)'dan \(0{,}3697\)'e düşürür (A). Neden: başlıktaki DFL, çıpa toplama, çıkarma ve çarpma düğümleri ham koordinat (yüzlerce) üretir; 8 bit ölçek bu aralığı zor taşır. Düzeltme: son işlem düğümlerini <code>ignored_scope</code> ile çıkar (\(0{,}4333\), C); düğüm adlarını modelden oku (<code>get_friendly_name</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: PyTorch modülünü ısınma çağrısı olmadan çevirmek</span>Belirti: <code>convert_model</code> "Couldn't get TorchScript module by tracing" ve "Graphs differed across invocations" verir (H5). Neden: Detect başlığı çıpa tablosunu ilk çağrıda hesaplayıp önbelleğe alır; iz sürme iki çağrıda farklı graf görür. Düzeltme: önce <code>net(x)</code> bir kez çağır; ya da ONNX üzerinden git. Sonuç grafın batch boyutu <code>?</code> (dinamik) çıkar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: PrePostProcessor sonrası eski modeli kullanmak</span>Belirti: <code>RuntimeError ... got [1,3,640,640] expecting [1,640,640,3]</code> (bu dersin yazımında alındı). Neden: <code>ppp.build()</code> modeli yerinde değiştirir; "ön işlemesiz" sandığın nesne artık u8 NHWC girdi bekler. Düzeltme: <code>PrePostProcessor(core.read_model(...))</code> için ayrı bir kopya oku (kodda böyle).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Tek çağrıya ya da tek koşuya güvenmek</span>Belirti: aynı kodun üç koşusunda INT8/FP32 p50 oranı \(1{,}77\), \(2{,}15\), \(1{,}86\); en küçük çağrı ile p50 arasında 2-5 kat (B2). Neden: CPU başka süreçlerle paylaşılıyor. Düzeltme: p50 ve p95 raporla, çağrıları serpiştir, <code>benchmark_app</code> ile çapraz denetle, oranı aralık olarak yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Doğruluk denetiminde küçük ve farklı bir metriğe güvenmek</span>Belirti: denetim kümesinde F1 FP32'nin üstüne çıktı ama nihai mAP \(0{,}4066\)'da kaldı (D2, D3). Neden: 50 görüntü ve farklı bir ölçüt. Düzeltme: denetim metriği nihai ölçütle aynı olsun (mAP), küme geniş olsun; <code>max_drop</code>'u nihai ölçütte doğrula.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: TensorRT 11'de <code>BuilderFlag.FP16</code> aramak</span>Belirti: <code>AttributeError: ... BuilderFlag has no attribute 'FP16'</code> (denendi). Neden: kurulu TensorRT 11.5'te bu bayrak yok. Düzeltme: FP16 modeli ONNX düzeyinde üret (<code>half=True</code>); hassasiyeti ağın kendisi taşısın.</div>
+</section>
+
+
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. <code>ppp.build()</code>'dan sonra eski model nesnesine \([1,3,640,640]\) float girdi verdin ve hata aldın. Neden?</p>
+    <button>OpenVINO NCHW düzenini desteklemez</button>
+    <button><code>build()</code> modeli yerinde değiştirdi: girdi artık u8 NHWC \([1,640,640,3]\)</button>
+    <button>FP32 model u8 girdiyle çalışamaz</button>
+    <button>IR dosyası bozuldu</button>
+    <p class="aciklama">Doğru: ikinci seçenek (Hata 4). İlk seçenek yanlış: IR NCHW'yi destekler, model orijinalde NCHW'ydi. Üçüncü: tersine, dönüşüm adımı u8'i f32'ye çevirir. Dördüncü: dosya diskte değişmedi; değişen bellekteki nesnedir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. <code>compile_model(m, "CPU")</code> sonucu PyTorch'a göre SQNR \(40{,}5\) dB, <code>INFERENCE_PRECISION_HINT=f32</code> ile \(124{,}1\) dB verdi. Hangisi doğru?</p>
+    <button>OpenVINO'nun FP32 çekirdekleri hatalı</button>
+    <button>PyTorch çıktısı bf16'dır</button>
+    <button>Bu CPU'da varsayılan ipucu bfloat16'dır; model "FP32" değil bf16 çalıştı</button>
+    <button>f32 ipucu modeli INT8'e çevirdi</button>
+    <p class="aciklama">Doğru: üçüncü (H6). mAP bu yüzden çok değişmedi (\(0{,}4359\) ve \(0{,}4353\)), ama sayısal olarak bf16 farklıdır. Birinci ve ikinci seçenek ölçümle çelişir: f32 ipucunda fark \(8{,}9\times10^{-3}\) (SQNR \(124{,}1\) dB). Dördüncü seçenek mantıksızdır: ipucu çıkarım hassasiyetini seçer, ağırlık türünü değil.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. THROUGHPUT'ta INT8, \(N = 4\) istek ve ölçülen ortalama \(W = 33{,}1\) ms. Little yasası kaç FPS verir ve ölçülen \(145{,}1\) FPS'ten neden küçüktür?</p>
+    <button>\(\approx 121\) FPS; zaman <code>start_async</code> çağrısından önce alındığı için boş istek bekleme süresi \(W\)'ye girer</button>
+    <button>\(\approx 121\) FPS; Little yasası yanlıştır</button>
+    <button>\(\approx 482\) FPS; ölçüm hatalı</button>
+    <button>\(\approx 33\) FPS; \(N\) hesaba katılmaz</button>
+    <p class="aciklama">Doğru: \(4/0{,}0331 = 120{,}8\) (çıktıda \(120{,}7\), yuvarlama farkı). İkinci seçenek: yasa kararlı sistemlerde ortalamalar için geçerlidir; sorun \(W\)'nin tanımındadır. Üçüncü ve dördüncü seçenek \(N/W\)'yi yanlış hesaplar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. \(s_x = 0{,}013725\), \(s_w = 0{,}002362\), \(s_y = 0{,}01\). Sabit nokta çarpanı \(M = 2^{-n}M_0\) için \(n\) ve \(M_0\) nedir?</p>
+    <button>\(n = 6\), \(M_0 = 0{,}21\)</button>
+    <button>\(n = 0\), \(M_0 = 0{,}003242\)</button>
+    <button>\(n = 10\), \(M_0 = 3{,}32\)</button>
+    <button>\(n = 8\), \(M_0 = 0{,}830\)</button>
+    <p class="aciklama">Doğru: \(M = 0{,}003242\); \(M\cdot2^{8} = 0{,}830 \in [0{,}5;\,1)\). \(M_0\) bu aralıkta olmalı (Denk. 6): ilk seçenekte \(0{,}21\), ikincide \(0{,}0032\) aralık dışı; üçüncüde \(3{,}32 > 1\).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. YOLO11n INT8 sonuçları: A (düz PTQ) mAP \(0{,}3697\); C (<code>MIXED</code> ve <code>ignored_scope</code>) \(0{,}4333\); doğruluk denetimli \(0{,}4066\); FP32 \(0{,}4359\). Hangi çıkarım doğrudur?</p>
+    <button>Doğruluk denetimi her zaman en iyi sonucu verir</button>
+    <button>Başlığı nicelemeden çıkarmak bu modelde denetimden daha büyük kazanç getirdi; denetim yalnız 2 nicemleyiciyi geri aldı ve ölçütü (F1, 50 görüntü) nihai mAP ile uyuşmadı</button>
+    <button>INT8 bu modelde mAP'i \(0{,}01\)'den fazla düşüremez</button>
+    <button>MIXED önayarı <code>ignored_scope</code>'tan her zaman önemlidir</button>
+    <p class="aciklama">Doğru: ikinci (D3, N). Birinci seçenek D3'e aykırı: \(0{,}4066 < 0{,}4333\). Üçüncü: A düşüşü \(0{,}066\). Dördüncü: B (yalnız <code>MIXED</code>) \(0{,}3892\) iken <code>ignored_scope</code> eklemek \(0{,}4333\) verdi.</p>
+  </div>
+</section>
+
+
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Aralık ve hata.</strong> Etkinleştirme aralığı \([-0{,}278;\, 6{,}0]\), uint8. \(s\), \(z\), \(x = 2{,}5\) için \(q\), \(\hat x\) ve hatayı bul.
+      <details><summary>Cevap</summary>
+      <p>\(s = 6{,}278/255 = 0{,}024620\). \(z = \mathrm{round}(0{,}278/0{,}024620) = \mathrm{round}(11{,}29) = 11\). \(x/s = 101{,}54\), \(\mathrm{round} = 102\), \(q = 102 + 11 = 113\). \(\hat x = 0{,}024620\,(113 - 11) = 2{,}5112\). Hata \(0{,}0112 \le s/2 = 0{,}0123\).</p></details></li>
+    <li><strong>Kaç istek?</strong> Hedef verim \(200\) FPS, bir isteğin ortalama kalma süresi \(W = 25\) ms. Kaç eşzamanlı istek gerekir? Bu derste ölçülen INT8 \(W = 33{,}1\) ms ile aynı hesabı yap.
+      <details><summary>Cevap</summary>
+      <p>\(N = \lambda W = 200\cdot0{,}025 = 5\). \(W = 33{,}1\) ms ile \(N = 200\cdot0{,}0331 = 6{,}6\), yani 7 istek. Ama \(W\) \(N\) ile büyür (B4): hesap bir başlangıç tahminidir; sonucu <code>--asama olc</code> benzeri bir taramayla doğrula.</p></details></li>
+    <li><strong>Letterbox.</strong> Görüntü \(1280\times720\) (genişlik\(\times\)yükseklik). \(r\), yeni boyut, üst ve alt dolgu ve letterbox'ta \((x_1, y_1) = (100, 200)\) olan kutunun özgün koordinatı nedir?
+      <details><summary>Cevap</summary>
+      <p>\(r = \min(640/720,\, 640/1280) = \min(0{,}8889;\, 0{,}5) = 0{,}5\). Yeni boyut \(640\times360\); dikey dolgu toplam \(280\): üst \(\mathrm{round}(139{,}9) = 140\), alt \(\mathrm{round}(140{,}1) = 140\); yatay dolgu 0. Özgün: \(x_1 = (100 - 0)/0{,}5 = 200\), \(y_1 = (200 - 140)/0{,}5 = 120\). Kod: <code>letterbox</code> ve <code>coz</code>.</p></details></li>
+  </ol>
+</section>
+
+
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.openvino.ai">OpenVINO ve NNCF belgeleri</a>. Bu derste anılan arayüzler (<code>Core</code>, <code>compile_model</code>, <code>PrePostProcessor</code>, <code>AsyncInferQueue</code>, <code>nncf.quantize</code>, <code>quantize_with_accuracy_control</code>) ve ön ayar tanımları kurulu paketlerden (OpenVINO 2026.5, NNCF 3.4.0) <code>inspect</code> ve kaynak okumasıyla doğrulandı; belge sayfaları ayrıca okunmadı.</li>
+    <li>Jacob ve ark. 2018, <a href="https://arxiv.org/abs/1712.05877">1712.05877</a>: Denk. 1-8 (afin nicemleme, tamsayı çarpımı, sabit nokta çarpanı, sıfır noktası açılımı).</li>
+    <li>TensorRT Developer Guide ve Python API (<a href="https://docs.nvidia.com/deeplearning/tensorrt/">belge</a>): karşılaştırma için kurulu <code>tensorrt</code> 11.5.0.63 paketi.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 17, şu adımı anlamadım". Her ölçümü kendi makinende yeniden üret; süreler değişir, sayılar (boyut, düğüm sayısı, FakeQuantize sayısı, SQNR, mAP'in büyüklük sırası) kalır.</p>
+</section>
+
+<nav class="alt">
+  <a href="0016-tensorrt-eklenti.html">← TensorRT eklentisi yazmak</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0018-torch-export-executorch.html">torch.export, AOTInductor ve ExecuTorch →</a>
+</nav>
+
+</main>
+</body>
+</html>

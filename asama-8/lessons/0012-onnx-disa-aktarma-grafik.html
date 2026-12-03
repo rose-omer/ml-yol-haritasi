@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 12 — ONNX dışa aktarma ve hesap grafı</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0011-bilgi-damitma-verimli-mimari.html">← Bilgi damıtma ve verimli öğrenci mimarisi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0013-onnx-runtime-saglayicilar.html">ONNX Runtime ve yürütme sağlayıcıları →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 12 / 31</p>
+  <h1>ONNX dışa aktarma ve hesap grafı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir ONNX dosyasını <code>ModelProto</code> → <code>GraphProto</code> → düğüm, başlatıcı ve değer bilgisi olarak elle kurar ve okursun; opset sürümlemesinin çıktıyı nasıl değiştirdiğini ölçersin; ResNet-50 ve YOLO11n'i dinamik batch ile dışa aktarır, dynamo yolu ile eski TorchScript yolunu karşılaştırırsın; dışa aktarmanın kırıldığı ya da <em>sessizce yanlış</em> grafik ürettiği durumları tanırsın; NMS'in grafiğe alınıp alınmayacağına karar verir, grafiği <code>onnx-graphsurgeon</code> ile değiştirir ve PyTorch ile sayısal karşılaştırmayı mutlak ve göreli toleransla yaparsın.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0006): afin nicemlemede \(q\) ile \(\hat x\) arasındaki bağıntı nedir?</summary>
+  <p>\(q = \mathrm{clip}(\mathrm{round}(x/s) + z, q_{min}, q_{max})\) ve \(\hat x = s(q - z)\) (ikincisi Jacob ve ark. 2018, denklem 1: \(r = S(q-Z)\); yuvarlama ve kırpma adımı o makalede numaralı bir denklem değildir). ONNX bu iki adımı <code>QuantizeLinear</code> ve <code>DequantizeLinear</code> düğümleri olarak taşır. Bu derste düğüm, başlatıcı ve değer bilgisi kavramlarını kurarız; Ders 0013 ve 0015 Q/DQ düğümlerini bu grafta okur.</p></details>
+  <details><summary>Soru 2 (Ders 0004): CUDA Graph neden yakalama sırasındaki şekilleri sabit ister?</summary>
+  <p>Yakalanan grafik, çekirdek çağrılarını ve bellek adreslerini donmuş olarak kaydeder. Şekil değişirse çekirdek ızgarası ve tampon boyutu da değişir; grafik yeniden yakalanır. ONNX'te de benzer bir ayrım var: <em>sembolik</em> (dinamik) boyut ile <em>sabit</em> boyut. Bu derste hangi boyutun grafikte sembol, hangisinin sayı olarak kaldığını ölçeriz.</p></details>
+  <details><summary>Soru 3 (Ders 0011): öğretmenden öğrenciye aktarılan şey ağırlık mı, çıktı dağılımı mı? Bu ders için sonucu ne?</summary>
+  <p>Çıktı dağılımı (yumuşak hedef). Dışa aktarma ise tersine, <em>ağırlıkları ve hesap grafını</em> birlikte taşır. Dışa aktarılan model, kaynak model ile <em>aynı fonksiyonu</em> hesaplamalıdır; bunu damıtmadaki gibi "yaklaşık" değil, sayısal toleransla doğrularız.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Eğittiğin PyTorch modeli bir Python programıdır. Üretimde Python yoktur, ya da başka bir çalışma zamanı vardır: ONNX Runtime (Ders 0013), TensorRT (Ders 0014), OpenVINO (Ders 0017). Hepsinin ortak girdisi aynı şeydir: araçtan bağımsız bir <strong>hesap grafı</strong>. ONNX bu grafın dosya biçimidir.</p>
+  <p>Dışa aktarma bir dönüştürme değildir; <em>yakalama</em> işlemidir. PyTorch kodunu çalıştırır, hangi işlemlerin yapıldığını kaydeder. Üç şey ters gidebilir:</p>
+  <ul>
+    <li><strong>Kırılma:</strong> yakalayıcı kodu izleyemez (veri bağımlı <code>if</code>) ya da operatörün ONNX karşılığı yoktur. Hata verir; en ucuz durum budur.</li>
+    <li><strong>Sessiz sabitleme:</strong> eski iz sürme yolu, örnek girdide gördüğü dalı ya da <code>.item()</code> değerini grafiğe sabit olarak gömer. Dosya geçerlidir, <code>onnx.checker</code> geçer, yanlış sonuç verir. Bölüm 3'te ölçeriz.</li>
+    <li><strong>Sürüm uyuşmazlığı:</strong> aynı operatör adı farklı opset sürümünde farklı anlama gelebilir. Bölüm 2'de <code>Softmax</code>'ı iki sürümde çalıştırıp farkı ölçeriz.</li>
+  </ul>
+  <p>İkinci neden maliyettir. Dinamik batch, tek dosya ile hem 1 hem 32 örnek yürütmeyi sağlar; ama her dinamik eksen, derleyicinin (Ders 0014) bilmediği bir boyuttur. Hangi ekseni dinamik bırakacağın bir tasarım kararıdır. Üçüncü neden NMS gibi veri bağımlı çıktı boyutlu adımların grafiğe girip girmeyeceğidir; karar çıkarım hattının geri kalanını belirler.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>ONNX dosyası bir <strong>protobuf</strong> iletisidir. En üstte <code>ModelProto</code> durur: IR sürümü, opset listesi, üretici adı ve tek bir <code>GraphProto</code>. Graf; girdi ve çıktı bildirimleri, <strong>başlatıcılar</strong> (initializer: ağırlık gibi sabit tensörler), <strong>düğümler</strong> (operatör çağrıları) ve isteğe bağlı <strong>değer bilgisi</strong> (<code>value_info</code>: ara tensörlerin tür ve şekli) taşır. Düğümler tensör <em>adlarıyla</em> birbirine bağlanır; adın üreticisi tek, tüketicisi çok olabilir. Dosyada döngü yoktur; düğümler topolojik sırada dizilir.</p>
+<figure>
+<svg viewBox="0 0 720 270" role="img" aria-label="ModelProto, GraphProto ve düğümlerin yapısı">
+<defs>
+<marker id="ok12a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="cizgi" x="10" y="10" width="700" height="250" rx="6" fill="none"/>
+<text x="22" y="30">ModelProto</text>
+<text class="kucuk soluk" x="130" y="30">ir_version=9 · opset_import=[("", 17)] · producer_name="ders0012"</text>
+<rect class="cizgi" x="24" y="44" width="672" height="206" rx="5" fill="none"/>
+<text x="36" y="64">GraphProto "kucuk_ag"</text>
+<text class="kucuk soluk" x="200" y="64">input: x [N,2] · output: y [N,1]</text>
+<rect class="cizgi" x="38" y="76" width="150" height="160" rx="4" fill="none"/>
+<text class="kucuk" x="48" y="94">initializer (4)</text>
+<text class="kucuk" x="48" y="116">W1 [2,2]</text>
+<text class="kucuk" x="48" y="134">b1 [2]</text>
+<text class="kucuk" x="48" y="152">W2 [2,1]</text>
+<text class="kucuk" x="48" y="170">b2 [1]</text>
+<text class="kucuk soluk" x="48" y="198">sabit tensörler;</text>
+<text class="kucuk soluk" x="48" y="214">girdi gibi adlanır</text>
+<g>
+<rect class="cizgi" x="220" y="104" width="76" height="34" rx="4" fill="none"/><text class="kucuk" x="258" y="125" text-anchor="middle">MatMul</text>
+<rect class="cizgi" x="316" y="104" width="56" height="34" rx="4" fill="none"/><text class="kucuk" x="344" y="125" text-anchor="middle">Add</text>
+<rect class="cizgi" x="392" y="104" width="56" height="34" rx="4" fill="none"/><text class="kucuk" x="420" y="125" text-anchor="middle">Relu</text>
+<rect class="cizgi" x="468" y="104" width="76" height="34" rx="4" fill="none"/><text class="kucuk" x="506" y="125" text-anchor="middle">MatMul</text>
+<rect class="cizgi" x="564" y="104" width="56" height="34" rx="4" fill="none"/><text class="kucuk" x="592" y="125" text-anchor="middle">Add</text>
+</g>
+<path class="cizgi" d="M296,121 L314,121 M372,121 L390,121 M448,121 L466,121 M544,121 L562,121" marker-end="url(#ok12a)"/>
+<text class="kucuk soluk" x="305" y="98" text-anchor="middle">m1</text>
+<text class="kucuk soluk" x="381" y="98" text-anchor="middle">h_on</text>
+<text class="kucuk soluk" x="457" y="98" text-anchor="middle">h</text>
+<text class="kucuk soluk" x="553" y="98" text-anchor="middle">m2</text>
+<text class="kucuk" x="220" y="168">node (5): op_type, input adları, output adları, attribute</text>
+<text class="kucuk" x="220" y="190">value_info (4): m1, h_on, h, m2 → tür ve şekil (şekil çıkarımı doldurur)</text>
+<text class="kucuk soluk" x="220" y="212">Her ok bir tensör adıdır. "x" ve "W1" MatMul'a girer; "m1" onun çıktısıdır.</text>
+<text class="kucuk soluk" x="220" y="230">Ağırlık dosyada tensör verisi olarak durur; 2 GiB'ı aşarsa dış dosyaya taşınır.</text>
+</svg>
+<figcaption>Şekil 1. Bölüm 1'de elle kurduğumuz 2-2-1 ağın <code>ModelProto</code> yapısı. Dört başlatıcı, beş düğüm, dört ara değer bilgisi. Sayılar kodun çıktısıyla aynıdır (düğüm=5, initializer=4, şekil çıkarımı sonrası value_info=4).</figcaption>
+</figure>
+  <p>İkinci sezgi: dışa aktarıcı bir <em>çevirmen</em> değil, bir <em>kayıtçıdır</em>. Modeli örnek girdiyle çalıştırır ve gördüklerini yazar. Ne gördüğü yakalama yöntemine bağlıdır. Şekil 2 iki yolu yan yana koyar.</p>
+<figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="Dynamo tabanlı ve eski TorchScript tabanlı dışa aktarma hatları">
+<defs>
+<marker id="ok12b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="20" y="24">dynamo=True (varsayılan)</text>
+<rect class="cizgi" x="20" y="36" width="130" height="46" rx="4" fill="none"/><text class="kucuk" x="85" y="56" text-anchor="middle">torch.export</text><text class="kucuk soluk" x="85" y="72" text-anchor="middle">sembolik şekiller</text>
+<rect class="cizgi" x="190" y="36" width="130" height="46" rx="4" fill="none"/><text class="kucuk" x="255" y="56" text-anchor="middle">ATen grafı</text><text class="kucuk soluk" x="255" y="72" text-anchor="middle">ExportedProgram</text>
+<rect class="cizgi" x="360" y="36" width="150" height="46" rx="4" fill="none"/><text class="kucuk" x="435" y="56" text-anchor="middle">ONNX IR + işlev</text><text class="kucuk soluk" x="435" y="72" text-anchor="middle">operatör başına çeviri</text>
+<rect class="cizgi" x="550" y="36" width="150" height="46" rx="4" fill="none"/><text class="kucuk" x="625" y="56" text-anchor="middle">optimize</text><text class="kucuk soluk" x="625" y="72" text-anchor="middle">sabit katlama, sadeleştirme</text>
+<path class="cizgi" d="M150,59 L188,59 M320,59 L358,59 M510,59 L548,59" marker-end="url(#ok12b)"/>
+<text class="kucuk" x="20" y="108">veri bağımlı if → GuardOnDataDependentSymNode (hata) · .item() → grafik işlemi olarak kalır · torch.cond → If düğümü</text>
+<text x="20" y="146">dynamo=False (eski yol)</text>
+<rect class="cizgi" x="20" y="158" width="130" height="46" rx="4" fill="none"/><text class="kucuk" x="85" y="178" text-anchor="middle">iz sürme (trace)</text><text class="kucuk soluk" x="85" y="194" text-anchor="middle">örnek girdi koşar</text>
+<rect class="cizgi" x="190" y="158" width="130" height="46" rx="4" fill="none"/><text class="kucuk" x="255" y="178" text-anchor="middle">TorchScript grafı</text><text class="kucuk soluk" x="255" y="194" text-anchor="middle">tek koşunun kaydı</text>
+<rect class="cizgi" x="360" y="158" width="150" height="46" rx="4" fill="none"/><text class="kucuk" x="435" y="178" text-anchor="middle">sembolik fonksiyonlar</text><text class="kucuk soluk" x="435" y="194" text-anchor="middle">opset başına tablo</text>
+<rect class="cizgi" x="550" y="158" width="150" height="46" rx="4" fill="none"/><text class="kucuk" x="625" y="178" text-anchor="middle">do_constant_folding</text><text class="kucuk soluk" x="625" y="194" text-anchor="middle">dynamic_axes ile adlı eksen</text>
+<path class="cizgi" d="M150,181 L188,181 M320,181 L358,181 M510,181 L548,181" marker-end="url(#ok12b)"/>
+<text class="kucuk" x="20" y="230">örnek girdide görülmeyen dal yok olur; .item() ve Python sayıları sabit olur → dosya geçerli ama yanlış olabilir</text>
+</svg>
+<figcaption>Şekil 2. İki dışa aktarma hattı. Üst: <code>torch.export</code> sembolik şekil taşır ve veri bağımlı denetim akışında hata verir. Alt: iz sürme tek bir koşuyu kaydeder. Bölüm 3'te iki hattın aynı modelde nasıl ayrıştığı ölçülür.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(N\): batch boyutu (grafikte sembolik ad). \(\theta\): başlatıcıların (initializer) kümesi. \(u = 2^{-24} \approx 5{,}96\times10^{-8}\): FP32 birim yuvarlama hatası. \(s\): adım (stride), \(p\): dolgu, \(d\): genişleme, \(k\): çekirdek boyu. Kaynaklar: ONNX belgesi (<code>https://onnx.ai/onnx/intro/concepts.html</code>, operatör sayfaları <code>https://onnx.ai/onnx/operators/</code>) ve ONNX Runtime belgesi; sürüm numaraları kurulu paketlerden okundu (onnx 1.23.2, onnxruntime-gpu 1.32.0, torch 2.15.0+cu132, onnx-graphsurgeon 0.6.1). Bu belgelerin metni <code>kaynaklar/metin/</code> altında yok; aşağıdaki "belge der ki" olarak verilen her tanım için sayfa adresi yukarıdadır, sayılar ise bu makinede ölçülmüştür.</p>
+
+  <h3>1. Graf bir işlevdir</h3>
+  <p>Bir <code>GraphProto</code>, adlı tensörler üzerinde tanımlı yönlü ve döngüsüz bir çizgedir (DAG). Düğüm \(k\), \(m_k\) girdi adı \(a_{k,1},\dots,a_{k,m_k}\) ve \(r_k\) çıktı adı alır; \(f_k\) onun operatörüdür (<code>op_type</code> ve sürümü ile belirlenir). Bir <em>ortam</em> \(\mathcal{E}\), ad → tensör eşlemesidir. Değerlendirme:</p>
+  <ol class="adim">
+    <li><strong>Başlangıç.</strong> \(\mathcal{E} \leftarrow \theta \cup \{\text{girdi adları} \mapsto \text{verilen tensörler}\}\).</li>
+    <li><strong>Sırayla.</strong> \(k = 1,\dots,n\) için: \((\mathcal{E}[o_{k,1}],\dots,\mathcal{E}[o_{k,r_k}]) \leftarrow f_k(\mathcal{E}[a_{k,1}],\dots,\mathcal{E}[a_{k,m_k}])\).</li>
+    <li><strong>Okuma.</strong> Çıktı adlarını \(\mathcal{E}\)'den al.</li>
+  </ol>
+  <p>Adım 2'nin geçerli olması için iki koşul gerekir: (i) \(a_{k,j}\) adı daha önce tanımlı olmalı (başlatıcı, girdi ya da önceki bir düğümün çıktısı); (ii) her ad en çok bir kez üretilmeli (tek atama). Bunlar <code>onnx.checker</code>'ın denetlediği koşullardır. Koşul (i) bozulursa kod hata verir: Bölüm 1 çıktısında <code>input 'z' of node ... is not output of any previous nodes</code>. Topolojik sıra bulunamadığı için "sırayla" tanımsızdır. Sonuç: model, \(\theta\) ile parametrelenmiş bir işlev \(F_\theta : X \to Y\)'dir. Dışa aktarmanın doğruluğu, \(F_\theta\)'nın PyTorch işlevine <em>her girdide</em> eşit olmasıdır; biz yalnız örnek girdilerde deneyebiliriz. Bu yüzden Bölüm 3'teki sessiz hata tehlikelidir: örnek girdide eşit, başka girdide farklıdır.</p>
+
+  <h3>2. Şekil çıkarımı: kural, sembol, sayı</h3>
+  <p>Şekil çıkarımı (<code>onnx.shape_inference.infer_shapes</code>) her düğüm için çıktı şeklini girdi şekillerinden hesaplayan bir kuraldır. İki örnek:</p>
+  <p><strong>MatMul.</strong> \((N,2)\times(2,2) \to (N,2)\): iç boyutlar eşleşmeli (2 = 2), dış boyutlar kalır. \(N\) bir sembol olarak geçer; kural onu hiç sayıya çevirmez. Bölüm 1 çıktısı bunu gösterir: <code>m1: FLOAT ['N', 2]</code>.</p>
+  <p><strong>Evrişim ve havuzlama.</strong> Bir boyutta uzunluk \(H\), dolgu \(p\) (iki yana), çekirdek \(k\), genişleme \(d\), adım \(s\) olsun. Çekirdeğin \(i\). konumu (\(i = 0,1,\dots\)) girdide \(is\)'ten \(is + d(k-1)\)'e uzanır. Dolgulu girdinin son indeksi \(H + 2p - 1\). Konum geçerlidir ancak ve ancak</p>
+  \[ is + d(k-1) \le H + 2p - 1 \;\Longleftrightarrow\; i \le \frac{H + 2p - d(k-1) - 1}{s}. \]
+  <p>\(i\) tamsayıdır ve 0'dan başlar; geçerli konum sayısı</p>
+  \[ H_{out} = \left\lfloor \frac{H + 2p - d(k-1) - 1}{s} \right\rfloor + 1 . \]
+  <p>ResNet-50'nin ilk evrişimi: \(H = 224\), \(k = 7\), \(s = 2\), \(p = 3\), \(d = 1\): \(\lfloor (224 + 6 - 6 - 1)/2 \rfloor + 1 = \lfloor 111{,}5 \rfloor + 1 = 112\). Ardından \(3\times3\) havuzlama, \(s = 2\), \(p = 1\): \(\lfloor (112 + 2 - 2 - 1)/2 \rfloor + 1 = \lfloor 55{,}5 \rfloor + 1 = 56\). Kod aynı şekilleri çıkarır: <code>['batch', 64, 112, 112]</code> ve <code>['batch', 64, 56, 56]</code>. Yani \(H\) ve \(W\) <em>sayı</em> olarak grafta durur; yalnız batch sembol kalmıştır. Bu bilginin bir sonucu var: girdiyi \(256\times256\) yaparsan ONNX Runtime <code>Expected: 224</code> hatası verir (kod çıktısı). Dinamik boyut bir <em>seçimdir</em>; seçmediğin eksen sabittir.</p>
+
+  <h3>3. Opset sürümlemesi ve operatör çözümü</h3>
+  <p>Bir model, her alan (domain) için tek bir <code>opset_import</code> sürümü bildirir (ör. <code>("", 17)</code>; boş alan = <code>ai.onnx</code>). Her operatörün şeması, tanımının değiştiği sürümlerde yeni bir <code>since_version</code> ile yeniden yazılır. Model sürümü \(V\) ise düğüm için şema, \(S_{op}\) o operatörün <code>since_version</code> kümesi olmak üzere</p>
+  \[ v^* = \max\{\, v \in S_{op} : v \le V \,\} \]
+  <p>sürümünden alınır (belge: ONNX sürümleme ilkesi). Kurulu paketten ölçülen kümeler (Bölüm 2 çıktısı): \(S_{Softmax} = \{1, 11, 13\}\), \(S_{Conv} = \{1, 11, 22\}\), \(S_{Resize} = \{10, 11, 13, 18, 19\}\), \(S_{NonMaxSuppression} = \{10, 11\}\). Örnek: \(V = 12\) için Softmax şeması 11'dir; \(V = 13\) için 13'tür.</p>
+  <p><strong>Softmax-11 ile Softmax-13 neden farklı?</strong> Şema <code>axis</code> varsayılanını 1 (sürüm 11) ve \(-1\) (sürüm 13) olarak verir (kod çıktısı). Sürüm 11 girdiyi \(axis\) ekseninden 2 boyutlu matrise düzleştirir: \(a = \prod_{i<axis} d_i\) satır, \(b = \prod_{i \ge axis} d_i\) sütun; softmax her <em>satır</em> üzerinde alınır. Sürüm 13 yalnız \(axis\) ekseni boyunca alır. \((1,2,3)\) girdide:</p>
+  <ul>
+    <li>Sürüm 11, \(axis = 1\): \(a = 1\), \(b = 2\cdot3 = 6\). Tek satır, 6 eleman. Girdi tümüyle sıfırsa her eleman \(1/6\).</li>
+    <li>Sürüm 13, \(axis = -1\): 3 elemanlı 2 satır. Her eleman \(1/3\).</li>
+  </ul>
+  <p>Aynı girdi \([[1,2,3],[1,2,3]]\) için: \(e^1 + e^2 + e^3 = 2{,}71828 + 7{,}38906 + 20{,}08554 = 30{,}19288\). Sürüm 13: \((0{,}0900;\ 0{,}2447;\ 0{,}6652)\). Sürüm 11: toplam iki katı (\(60{,}38576\)): \((0{,}0450;\ 0{,}1224;\ 0{,}3326)\). Kodun çıktısı bu sayılarla aynıdır; sürüm 11'de tüm elemanların toplamı 1, sürüm 13'te 2'dir. PyTorch <code>softmax(dim=-1)</code> yalnız sürüm 13 ile eşit çıkar. Sonuç: <code>opset_version</code>'ı düşürmek, operatörün anlamını değiştirebilir; dışa aktarıcı bunu sembolik fonksiyonuyla telafi eder (ya da telafi etmeyi unutursa sessizce yanlış olur).</p>
+
+  <h3>4. Sabit katlama ve BatchNorm katlama</h3>
+  <p><strong>Sabit katlama.</strong> Bir düğümün bütün girdileri sabitse (başlatıcı ya da başka sabit düğümün çıktısı), çıktısı \(\theta\)'ya bağlı bir sabittir. Dışa aktarmada hesaplanıp başlatıcıya yazılabilir; düğüm silinir. Örnek: \(y = x \odot (a \odot b + c)\), \(a = (1,2)\), \(b = (3,4)\), \(c = 0{,}5\). \(a\odot b = (3, 8)\), \(+c = (3{,}5;\ 8{,}5)\). Katlamadan sonra grafta tek <code>Mul</code> ve tek başlatıcı kalır. Kod, <code>optimize=False</code> için <code>['Mul', 'Constant', 'Add', 'Mul']</code>, <code>optimize=True</code> için <code>['Mul']</code> verir; sonuç iki durumda aynı. Gereksiz düğüm silme de aynı fikirdir: çıktıya hiç ulaşmayan düğüm (ölü kod) ya da girdisini aynen geçiren düğüm (<code>Identity</code>) çıkarılır; sonuç değişmez. Bölüm 8'deki <code>cleanup()</code> çağrısı graphsurgeon'da bunu yapar: tüketicisi kalmayan düğümleri siler.</p>
+  <p><strong>BatchNorm'u evrişime katlamak.</strong> Çıkarım kipinde BatchNorm, kanal başına afin bir dönüşümdür. Evrişim çıktısı \(z = W * x + b\) olsun; \(\mu, \sigma^2\) çalışan ortalama ve varyans, \(\gamma, \beta\) öğrenilen ölçek ve kaydırma, \(\varepsilon\) küçük sabit:</p>
+  \[ y = \gamma \frac{z - \mu}{\sqrt{\sigma^2 + \varepsilon}} + \beta = \underbrace{\frac{\gamma}{\sqrt{\sigma^2+\varepsilon}}}_{g}\,(W * x) + \underbrace{g\,(b - \mu) + \beta}_{b'} . \]
+  <p>Evrişim doğrusal olduğundan \(g\,(W*x) = (gW)*x\). Yeni ağırlık \(W' = gW\) (her çıktı kanalı kendi \(g\) ile ölçeklenir) ve yeni bias \(b'\) olur. Tek <code>Conv</code> yeter. ResNet-50'de evrişimler biassızdır (\(b = 0\)), yani \(b' = \beta - g\mu\). Ölçüm: iki dışa aktarılan grafikte de <code>BatchNormalization</code> düğümü 0'dır ve 53 <code>Conv</code> vardır. Sayım denetimi: 1 ilk evrişim + 16 blok × 3 + 4 aşağı örnekleme = 53; <code>Relu</code> \(1 + 16\cdot3 = 49\); artık toplama 16. Toplam düğüm: \(53 + 49 + 16 + \) <code>MaxPool</code> + (ortalama havuzlama) + (düzleştirme) + <code>Gemm</code> \(= 122\) (dynamo ve eski yol aynı). Başlatıcı sayısı eski yolda \(53\) ağırlık \(+ 53\) bias \(+ 2\) (fc) \(= 108\) ve ölçüm 108'dir; dynamo yolu iki ek sabit (<code>ReduceMean</code> ekseni ve <code>Reshape</code> şekli) taşır: 110.</p>
+
+  <h3>5. Sayısal karşılaştırma: mutlak ve göreli tolerans</h3>
+  <p>İki çıktı \(a\) (ONNX) ve \(b\) (PyTorch) için NumPy'nin <code>allclose</code> koşulu</p>
+  \[ |a_i - b_i| \le \mathrm{atol} + \mathrm{rtol}\,|b_i| \quad \forall i . \]
+  <p>Yalnız göreli hata \(|a-b|/|b|\) kullanırsan, \(b_i \to 0\) iken oran sınırsız büyür; küçük bir mutlak fark bile "büyük hata" gibi görünür. Ölçüm bunu gösterir: eski yol, batch 8 için en büyük göreli hata \(2{,}6\times10^{-2}\) iken en büyük mutlak fark \(4{,}3\times10^{-6}\) ve \(|b|_{max} = 8{,}33\). Mutlak hatayı logit ölçeğine bölersek \(5{,}2\times10^{-7}\) olur: yaklaşık \(9u\). Bu yüzden tolerans iki terimlidir; <code>atol</code> sıfıra yakın değerleri, <code>rtol</code> büyük değerleri yönetir.</p>
+  <p><strong>Beklenen büyüklük.</strong> FP32'de \(n\) terimli bir iç çarpımın hatası, standart sınırla \(|\widehat{s} - s| \le \gamma_n \sum_i |w_i x_i|\), \(\gamma_n = nu/(1 - nu)\). ResNet-50'nin en geniş evrişimi \(3\times3\times512\) girdili: \(n = 4608\). \(\gamma_n \approx 4608 \cdot 5{,}96\times10^{-8} = 2{,}75\times10^{-4}\). Bu en kötü durum sınırıdır; hatalar çoğunlukla birbirini götürür, ölçülen en büyük mutlak fark \(\sim 3\times10^{-6}\) (logit \(\sim 8\)). Sınır geçerli, ölçüm sınırın çok altında. İki hesap sırası (PyTorch oneDNN, ONNX Runtime MLAS) aynı sayıyı vermez; vermesini beklemek hatadır. Tolerans seçimi: <code>rtol=1e-3</code>, <code>atol=1e-4</code>, ve sınıflandırma için <code>argmax</code> eşitliği.</p>
+
+  <h3>6. Harici veri ve 2 GiB</h3>
+  <p>Protobuf iletisinin serileştirilmiş boyutu 2 GiB (\(2^{31} = 2\,147\,483\,648\) bayt) ile sınırlıdır. ResNet-50'nin ağırlığı \(25\,557\,032 \times 4 = 102\,228\,128\) bayt; sınırın \(\%4{,}8\)'i. 7 milyar parametreli FP16 model \(7\times10^9 \times 2 = 14\times10^9\) bayt; sınırın \(6{,}5\) katı. Çözüm: büyük tensörün verisini ayrı bir dosyaya yazıp <code>.onnx</code>'te yalnız (dosya adı, ofset, uzunluk) tutmak. Ölçüm: aynı ResNet-50 için <code>.onnx</code> 237,9 KiB, <code>.data</code> 97,4 MiB; ONNX Runtime çıktısı gömülü sürümle <em>birebir</em> aynı. Kural: <code>.onnx</code> dosyasını taşırken <code>.data</code> dosyasını yanında götür; adı <code>.onnx</code> içine yazılmıştır.</p>
+
+  <h3>7. NMS: tanım, çıktı boyutu, karar</h3>
+  <p>İki kutunun IoU'su \(\mathrm{IoU}(A,B) = |A\cap B| / (|A| + |B| - |A\cap B|)\). Açgözlü NMS: kutuları skora göre sırala; en yüksek skorluyu tut; ona IoU'su eşikten <em>büyük</em> olanları at; kalanlarla tekrarla. ONNX <code>NonMaxSuppression</code> bunu sınıf başına yapar ve çıktı olarak \([\text{num}, 3]\) tamsayı matrisi (batch, sınıf, kutu indeksi) verir. Satır sayısı <em>veriye</em> bağlıdır, en çok \(N_{batch}\cdot C\cdot M\) (\(M\): sınıf başına en çok kutu). Bu, grafiğin ilk veri bağımlı çıktı boyutudur; derleyiciler için sorunludur (Ders 0014).</p>
+  <p><strong>Karar ölçütü.</strong> NMS'i grafiğe al: çalışma zamanı tek çağrı ile bitirsin, dil ve platform fark etmesin istiyorsan. Dışarıda bırak: hedef çalışma zamanı ya da derleyici veri bağımlı çıktıyı hızlı işleyemiyorsa (Ders 0014'te bunun derleyiciye etkisine bakarız), ya da skor eşiği, sınıf sayısı gibi ayarları uygulama tarafında değiştirmek istiyorsan. Bu derste ikisini de yapıp aynı kümeyi verdiklerini doğrularız (Bölüm 7).</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Bütün dersi tek bir küçük ağla izleyelim: \(h = \mathrm{ReLU}(xW_1 + b_1)\), \(y = hW_2 + b_2\). Satır vektörü kullanıyoruz (ONNX <code>MatMul</code> \(x\) solda). Ağırlıklar:</p>
+  \[ W_1 = \begin{pmatrix}1 &amp; -1\\ 0{,}5 &amp; 2\end{pmatrix},\quad b_1 = (0,\ -1),\quad W_2 = \begin{pmatrix}2\\ -1\end{pmatrix},\quad b_2 = (0{,}5). \]
+  <h3>Adım 1: ileri geçiş, \(x = (1, 2)\)</h3>
+  <ul>
+    <li><code>MatMul</code>: \(m_1 = xW_1 = (1\cdot1 + 2\cdot0{,}5,\ 1\cdot(-1) + 2\cdot2) = (2,\ 3)\).</li>
+    <li><code>Add</code>: \(h_{on} = m_1 + b_1 = (2,\ 3-1) = (2,\ 2)\).</li>
+    <li><code>Relu</code>: \(h = (2, 2)\) (ikisi de pozitif).</li>
+    <li><code>MatMul</code>: \(m_2 = hW_2 = 2\cdot2 + 2\cdot(-1) = 2\).</li>
+    <li><code>Add</code>: \(y = 2 + 0{,}5 = 2{,}5\).</li>
+  </ul>
+  <h3>Adım 2: \(x = (3, 1)\)</h3>
+  <ul>
+    <li>\(m_1 = (3 + 0{,}5,\ -3 + 2) = (3{,}5,\ -1)\); \(h_{on} = (3{,}5,\ -2)\).</li>
+    <li><code>Relu</code>: \(h = (3{,}5,\ 0)\). İkinci bileşen sıfırlandı; bu örnekte Relu devrede.</li>
+    <li>\(m_2 = 3{,}5\cdot2 + 0 = 7\); \(y = 7{,}5\).</li>
+  </ul>
+  <p>Kod çıktısı: <code>h_on = [[2.0, 2.0], [3.5, -2.0]]</code>, <code>relu = [[2.0, 2.0], [3.5, 0.0]]</code>, <code>y = [2.5, 7.5]</code>. Elle kurulan <code>ModelProto</code>, ONNX Runtime ve dynamo ile dışa aktarılan model üçü de \([2{,}5;\ 7{,}5]\) verir.</p>
+  <h3>Adım 3: yapıyı say</h3>
+  <p>Elle model: 5 düğüm (<code>MatMul, Add, Relu, MatMul, Add</code>), 4 başlatıcı, 4 ara tensör (<code>m1, h_on, h, m2</code>); şekil çıkarımı bu dördünü <code>value_info</code>'ya yazar. Dynamo ile aynı ağ: <code>['Gemm', 'Relu', 'Gemm']</code> üç düğüm. <code>Gemm</code> \(\alpha AB^\top + \beta C\) hesaplar (<code>transB=1</code>): PyTorch'un <code>Linear</code> ağırlığı \((\text{çıkış},\text{girdi})\) düzeninde olduğundan \(W^\top\) gerekmez; <code>MatMul+Add</code> ikilisi tek düğüme iner. Başlatıcı adları PyTorch'taki gibi (<code>0.weight</code> \([2,2]\), <code>2.weight</code> \([1,2]\)).</p>
+  <h3>Adım 4: düğüm silmek</h3>
+  <p>Relu'yu atlarsak (\(h = h_{on}\)): \(x = (1,2)\) için \(y = 2\cdot2 - 1\cdot2 + 0{,}5 = 2{,}5\) (değişmez, çünkü Relu devrede değildi). \(x = (3,1)\) için \(y = 3{,}5\cdot2 + (-2)(-1) + 0{,}5 = 9{,}5\). Kod, <code>graphsurgeon</code> ile Relu silindikten sonra <code>[2.5, 9.5]</code> verir.</p>
+  <h3>Adım 5: NMS'in elle sınaması</h3>
+  <p>\(A = (0,0,2,2)\), \(B = (1,1,3,3)\), \(C = (0,0,2,1)\) (köşe biçimi \(x_1,y_1,x_2,y_2\)); skorlar \(0{,}9;\ 0{,}8;\ 0{,}7\); eşik \(0{,}45\).</p>
+  <ul>
+    <li>\(|A| = 4\), \(|B| = 4\), \(|C| = 2\).</li>
+    <li>\(A\cap B = (1,1,2,2)\): alan 1. \(\mathrm{IoU}(A,B) = 1/(4+4-1) = 1/7 = 0{,}1429 &lt; 0{,}45\): \(B\) kalır.</li>
+    <li>\(A\cap C = C\): alan 2. \(\mathrm{IoU}(A,C) = 2/(4+2-2) = 0{,}5 &gt; 0{,}45\): \(C\) atılır.</li>
+    <li>Tutulanlar: \(A, B\), yani indeks \([0, 1]\).</li>
+  </ul>
+  <p>Kod: <code>IoU matrisi (satır 0): [1.0, 0.1428571492433548, 0.5]</code> ve <code>nms ... tutar: [0, 1]</code>. Elle sonuçla aynı.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: dışa aktar, denetle, karşılaştır, değiştir</h2>
+  <p>Dosya: <code>asama-8/kod/0012_onnx_disa_aktarma.py</code>. Çalıştırma: <code>asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0012_onnx_disa_aktarma.py</code>. Yalnız CPU (dışa aktarma ve ONNX Runtime CPU); GPU kullanılmaz, bu yüzden <code>gpu_calistir.py</code> gerekmedi. Tek çalıştırma yaklaşık 30 saniye. Tohum sabit (<code>torch.manual_seed(0)</code>). <code>-X utf8</code> bayrağı Windows'ta <code>torch.onnx</code>'in ilerleme satırlarındaki simgeler için gerekir; bayraksız <code>UnicodeEncodeError</code> alırsın. <code>onnx-graphsurgeon</code> 0.6.1 bu derste <code>pip install</code> ile eklendi. ResNet-50 ağırlığı torchvision önbelleğindeki IMAGENET1K ağırlığıdır; YOLO11n ağırlığı <code>asama-5/agirlik/ultralytics/yolo11n.pt</code>; görüntü <code>coco128</code>'in ilk resmidir (<code>000000000009.jpg</code>, 640×640'a yeniden boyutlandırıldı; letterbox yok).</p>
+  <p><strong>Netron.</strong> Bu derste tarayıcı ve yerel sunucu kullanılmadığından Netron çalıştırılmadı. Eşdeğeri: işlem türü dağılımı (Şekil 3), <code>value_info</code> dökümü ve düğüm listeleri. Gerçek çalışmada <code>pip install netron</code> ve <code>netron model.onnx</code> ile aynı grafı görsel olarak gezersin; düğüme tıklayınca <code>op_type</code>, sürüm, öznitelikler ve başlatıcı şekilleri yan panelde çıkar.</p>
+
+  <h3>Bölüm 1: elle <code>ModelProto</code>, checker ve şekil çıkarımı</h3>
+<pre><code>girdi = helper.make_tensor_value_info("x", TensorProto.FLOAT, ["N", 2])
+cikis = helper.make_tensor_value_info("y", TensorProto.FLOAT, ["N", 1])
+dugumler = [
+    helper.make_node("MatMul", ["x", "W1"], ["m1"], name="matmul1"),
+    helper.make_node("Add", ["m1", "b1"], ["h_on"], name="add1"),
+    helper.make_node("Relu", ["h_on"], ["h"], name="relu1"),
+    helper.make_node("MatMul", ["h", "W2"], ["m2"], name="matmul2"),
+    helper.make_node("Add", ["m2", "b2"], ["y"], name="add2"),
+]
+graf = helper.make_graph(
+    dugumler, "kucuk_ag", [girdi], [cikis],
+    initializer=[numpy_helper.from_array(W1, "W1"), numpy_helper.from_array(b1, "b1"),
+                 numpy_helper.from_array(W2, "W2"), numpy_helper.from_array(b2, "b2")])
+elle = helper.make_model(graf, opset_imports=[helper.make_opsetid("", 17)], producer_name="ders0012")
+elle.ir_version = 9
+checker.check_model(elle)
+print("checker: tamam")
+print(f"ModelProto: ir_version={elle.ir_version}, opset={[(o.domain or 'ai.onnx', o.version) for o in elle.opset_import]}, "
+      f"üretici={elle.producer_name!r}")
+print(f"GraphProto: düğüm={len(elle.graph.node)}, initializer={len(elle.graph.initializer)}, "
+      f"girdi={[i.name for i in elle.graph.input]}, çıktı={[o.name for o in elle.graph.output]}, "
+      f"value_info(önce)={len(elle.graph.value_info)}")
+cikarim = shape_inference.infer_shapes(elle, strict_mode=True)
+print("value_info(şekil çıkarımı sonrası):")
+for vi in cikarim.graph.value_info:
+    d = [(x.dim_param or x.dim_value) for x in vi.type.tensor_type.shape.dim]
+    print(f"  {vi.name}: {TensorProto.DataType.Name(vi.type.tensor_type.elem_type)} {d}")
+elle_yol = g("kucuk_elle.onnx")
+onnx.save(elle, elle_yol)</code></pre>
+  <p>Bu bölüm elle örneğin kod karşılığıdır. <code>helper.make_*</code> işlevleri protobuf alanlarını doldurur; <code>check_model</code> Bölüm 1'deki iki koşulu denetler; <code>infer_shapes(strict_mode=True)</code> <code>value_info</code>'yu doldurur ve tutarsızlıkta hata verir (aşağıda bildirilen çıktı <code>int64</code>, çıkarılan <code>float</code> iken verdiği hata görülür).</p>
+<pre class="cikti"><code>=== 1. Elle örnek: 2-2-1 ağı elle ModelProto ===
+h_on = [[2.0, 2.0], [3.5, -2.0]]  relu = [[2.0, 2.0], [3.5, 0.0]]  y = [2.5, 7.5]
+checker: tamam
+ModelProto: ir_version=9, opset=[('ai.onnx', 17)], üretici='ders0012'
+GraphProto: düğüm=5, initializer=4, girdi=['x'], çıktı=['y'], value_info(önce)=0
+value_info(şekil çıkarımı sonrası):
+  m1: FLOAT ['N', 2]
+  h_on: FLOAT ['N', 2]
+  h: FLOAT ['N', 2]
+  m2: FLOAT ['N', 1]
+ORT çıktısı: [2.5, 7.5] | elle hesap: [2.5, 7.5] | eşit: True
+dynamo ile aynı ağ: opset [20] düğümler: ['Gemm', 'Relu', 'Gemm'] initializer: [('0.weight', [2, 2]), ('0.bias', [2]), ('2.weight', [1, 2]), ('2.bias', [1])]
+dynamo modeli ORT: [2.5, 7.5] | elle hesap ile eşit: True
+checker (tanımsız girdi): ValidationError | Nodes in a graph must be topologically sorted, however input 'z' of node:  name:  OpType: Add  is not output of any previous nodes.
+şekil çıkarımı (bildirilen çıktı int64, çıkarılan float): InferenceError | [ShapeInferenceError] Inference error(s): (op_type:Relu): [TypeInferenceError] Inferred elem type differs from existing elem type: (1) vs (7) </code></pre>
+
+  <h3>Bölüm 2: operatör sürümlemesi</h3>
+<pre><code>sonuc = {}
+for v in (11, 13):
+    m = helper.make_model(helper.make_graph(
+        [helper.make_node("Softmax", ["a"], ["b"])], "sm",
+        [helper.make_tensor_value_info("a", TensorProto.FLOAT, [1, 2, 3])],
+        [helper.make_tensor_value_info("b", TensorProto.FLOAT, [1, 2, 3])]),
+        opset_imports=[helper.make_opsetid("", v)])
+    m.ir_version = 9
+    yol = g(f"softmax{v}.onnx")
+    onnx.save(m, yol)
+    sonuc[v] = oturum(yol).run(None, {"a": xs})[0]</code></pre>
+  <p>Aynı <code>Softmax</code> düğümü iki opset ile kaydedilir; yalnız <code>opset_imports</code> değişir.</p>
+<pre class="cikti"><code>=== 2. Operatör sürümlemesi ===
+onnx 1.23.2 | bu sürümün en yüksek ai.onnx opset'i: 28 | IR sürümü: 14
+Softmax: tanım sürümleri (since_version) = [1, 11, 13]
+Conv: tanım sürümleri (since_version) = [1, 11, 22]
+BatchNormalization: tanım sürümleri (since_version) = [1, 6, 7, 9, 14, 15]
+Resize: tanım sürümleri (since_version) = [10, 11, 13, 18, 19]
+NonMaxSuppression: tanım sürümleri (since_version) = [10, 11]
+Gemm: tanım sürümleri (since_version) = [1, 6, 7, 9, 11, 13]
+Softmax opset 11: since_version=11, axis varsayılanı=1
+Softmax opset 13: since_version=13, axis varsayılanı=-1
+opset 11: satır 0 = [0.045, 0.1224, 0.3326], satır 1 = [0.045, 0.1224, 0.3326], toplam = 1.0000
+opset 13: satır 0 = [0.09, 0.2447, 0.6652], satır 1 = [0.09, 0.2447, 0.6652], toplam = 2.0000
+PyTorch softmax(dim=-1) ile eşit: opset 11: False | opset 13: True
+sıfır girdi, opset 11 ilk eleman: 0.166667 (1/6 = 0.166667 ) | opset 13: 0.333333 (1/3 = 0.333333 )</code></pre>
+
+  <h3>Bölüm 3: kırılma ve sessiz sabitleme</h3>
+<pre><code>class DalModul(nn.Module):
+    def forward(self, x):
+        if x.sum() &gt; 0:
+            return x * 2
+        return x - 1</code></pre>
+<pre><code>xp = torch.tensor([[1.0, 2.0]])
+xn = torch.tensor([[-1.0, -2.0]])
+try:
+    sessiz(torch.onnx.export, DalModul().eval(), (xp,), dynamo=True)
+    print("(a) if x.sum() &gt; 0, dynamo: dışa aktarıldı")
+except Exception as e:
+    print("(a) if x.sum() &gt; 0, dynamo -&gt;", ilk_satir(e))
+sessiz(torch.onnx.export, DalModul().eval(), (xp,), g("dal_eski.onnx"), dynamo=False, input_names=["x"], output_names=["y"])
+se = oturum(g("dal_eski.onnx"))</code></pre>
+  <p>Dynamo yolu veri bağımlı <code>if</code>'te hata verir (<code>GuardOnDataDependentSymNode</code>); eski yol sessizce dışa aktarır ve grafiğe yalnız <code>['Constant', 'Mul']</code> yazar. \(x = (-1,-2)\) için ONNX \((-2,-4)\), PyTorch \((-2,-3)\) verir: ikinci dal kayıp. <code>torch.cond</code> ile iki dal da <code>If</code> düğümüne girer ve iki girdide de PyTorch ile eşit çıkar. Python tarafı son işleme (örneğin kutu çözme ya da NMS'i NumPy ile yazmak) <code>forward</code> dışında kalır; dışa aktarma onu hiç yakalamaz, dosyada yoktur ve çalışma zamanı çıktısı ham tensör olur. Bu kırılma değil, bir sözleşme sorunudur: son işlemi grafiğe almak ya da dışarıda tutmak Bölüm 7'deki karardır. <code>eigvalsh</code> için dönüştürücü <code>No ONNX function found</code> der: desteklenmeyen operatör. Son iki satır <code>.item()</code> örneğidir: dynamo yolu doğru, eski yol \(x.\max() = 3\) değerini grafiğe sabit olarak gömer.</p>
+<pre class="cikti"><code>=== 3. Dışa aktarmada kırılan durumlar ===
+(a) if x.sum() &gt; 0, dynamo -&gt; TorchExportError: &lt;class 'torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode'&gt;: Could not guard on data-dependent expression Eq(u0, 1) (unhinted: Eq(u0, 1)).  (Size-like sym
+    eski yol (iz sürme) sessizce aktardı. Düğümler: ['Constant', 'Mul'] | x=[-1,-2]: ORT [[-2.0, -4.0]] PyTorch [[-2.0, -3.0]]
+    torch.cond ile: düğümler ['ReduceSum', 'Greater', 'If'] | x=[1,2]: [[2.0, 4.0]] x=[-1,-2]: [[-2.0, -3.0]] PyTorch: [[2.0, 4.0]] [[-2.0, -3.0]]
+(b) torch.linalg.eigvalsh -&gt; ConversionError: &lt;class 'torch.onnx._internal.exporter._errors.DispatchError'&gt;: No ONNX function found for &lt;OpOverload(op='aten._linalg_e
+(c) x * x.max().item(), dynamo=True: yeni girdi [1,2,5] için ORT [[5.0, 10.0, 25.0]] | PyTorch [[5.0, 10.0, 25.0]]
+(c) x * x.max().item(), dynamo=False: yeni girdi [1,2,5] için ORT [[3.0, 6.0, 15.0]] | PyTorch [[5.0, 10.0, 25.0]]</code></pre>
+
+  <h3>Bölüm 4: sabit katlama</h3>
+<pre><code>class SabitModul(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("a", torch.tensor([[1.0, 2.0]]))
+        self.register_buffer("b", torch.tensor([[3.0, 4.0]]))
+
+    def forward(self, x):
+        return x * (self.a * self.b + 0.5)</code></pre>
+<pre><code>for opt in (False, True):
+    p = sessiz(torch.onnx.export, SabitModul().eval(), (xs4,), dynamo=True, optimize=opt, input_names=["x"], output_names=["y"])
+    mm = p.model_proto
+    p.save(g(f"sabit{int(opt)}.onnx"), external_data=False)</code></pre>
+<pre class="cikti"><code>=== 4. Sabit katlama ===
+optimize=False: düğümler=['Mul', 'Constant', 'Add', 'Mul'], initializer=[('a', [1.0, 2.0]), ('b', [3.0, 4.0])], sonuç=[[3.5, 8.5], [7.0, 25.5]]
+optimize=True: düğümler=['Mul'], initializer=[('add', [3.5, 8.5])], sonuç=[[3.5, 8.5], [7.0, 25.5]]
+elle: a*b+0,5 = [3,8]+0,5 = [3,5; 8,5]; x=[2,3] -&gt; [7,0; 25,5]</code></pre>
+
+  <h3>Bölüm 5: ResNet-50, iki yol, dinamik batch, PyTorch karşılaştırması</h3>
+<pre><code>batch = torch.export.Dim("batch", min=1, max=64)
+t0 = time.perf_counter()
+p_rn = sessiz(torch.onnx.export, rn, (gir,), dynamo=True, input_names=["girdi"], output_names=["logit"],
+              dynamic_shapes={"x": {0: batch}})
+t_dyn = time.perf_counter() - t0
+p_rn.save(g("resnet50_dynamo.onnx"), external_data=False)
+t0 = time.perf_counter()
+sessiz(torch.onnx.export, rn, (gir,), g("resnet50_eski.onnx"), dynamo=False, input_names=["girdi"], output_names=["logit"],
+       dynamic_axes={"girdi": {0: "batch"}, "logit": {0: "batch"}}, opset_version=17)</code></pre>
+  <p>Dynamo yolunda <code>dynamic_shapes={"x": {0: batch}}</code> anahtarı <code>forward</code>'ın <em>parametre adıdır</em> (<code>x</code>), ONNX girdi adı (<code>girdi</code>) değil. Eski yolda <code>dynamic_axes</code> anahtarları ONNX girdi/çıktı adlarıdır. İki adlandırmayı karıştırmak sık bir hatadır.</p>
+<pre><code>with torch.no_grad():
+    for ad in ("dynamo", "eski"):
+        s = oturum(g(f"resnet50_{ad}.onnx"))
+        for B in (1, 3, 8):
+            xb = torch.randn(B, 3, 224, 224)
+            yt = rn(xb).numpy()
+            yo = s.run(None, {"girdi": xb.numpy()})[0]
+            mutlak = float(np.abs(yt - yo).max())
+            goreli = float((np.abs(yt - yo) / (np.abs(yt) + 1e-6)).max())
+            maxl = float(np.abs(yt).max())
+            print(f"[{ad}] batch={B}: çıktı {yo.shape} | max|fark|={mutlak:.2e} | max göreli={goreli:.2e} | max|logit|={maxl:.2f} | "
+                  f"allclose(rtol=1e-3, atol=1e-4)={bool(np.allclose(yt, yo, rtol=1e-3, atol=1e-4))} | argmax eşit={bool((yt.argmax(1) == yo.argmax(1)).all())}")
+# dinamik batch dışındaki boyutu değiştirince</code></pre>
+<pre class="cikti"><code>=== 5. ResNet-50: iki dışa aktarma yolu, dinamik batch ===
+ResNet-50: 25,557,032 parametre (FP32 97.5 MiB)
+dışa aktarma süresi: dynamo 3.0 sn, eski yol 0.7 sn (tek ölçüm)
+[dynamo] checker tamam | dosya 97.6 MiB | opset [20] | ir_version 10 | üretici pytorch 2.15.0+cu132 | düğüm 122 | initializer 110 | girdi girdi ['batch', 3, 224, 224]
+[dynamo] op dağılımı: {'Conv': 53, 'Relu': 49, 'Add': 16, 'MaxPool': 1, 'ReduceMean': 1, 'Reshape': 1, 'Gemm': 1}
+[dynamo] şekil çıkarımı: value_info 231 -&gt; 231; çıktı şekli ['batch', 1000]
+[dynamo] ilk Conv çıktı şekli: ['batch', 64, 112, 112]
+[dynamo] ilk MaxPool çıktı şekli: ['batch', 64, 56, 56]
+[dynamo] BatchNormalization düğümü: 0
+[eski] checker tamam | dosya 97.4 MiB | opset [17] | ir_version 8 | üretici pytorch 2.15.0 | düğüm 122 | initializer 108 | girdi girdi ['batch', 3, 224, 224]
+[eski] op dağılımı: {'Conv': 53, 'Relu': 49, 'Add': 16, 'MaxPool': 1, 'GlobalAveragePool': 1, 'Flatten': 1, 'Gemm': 1}
+[eski] şekil çıkarımı: value_info 0 -&gt; 121; çıktı şekli ['batch', 1000]
+[eski] ilk Conv çıktı şekli: ['batch', 64, 112, 112]
+[eski] ilk MaxPool çıktı şekli: ['batch', 64, 56, 56]
+[eski] BatchNormalization düğümü: 0
+[dynamo] batch=1: çıktı (1, 1000) | max|fark|=2.26e-06 | max göreli=1.29e-03 | max|logit|=7.87 | allclose(rtol=1e-3, atol=1e-4)=True | argmax eşit=True
+[dynamo] batch=3: çıktı (3, 1000) | max|fark|=2.62e-06 | max göreli=1.36e-04 | max|logit|=7.87 | allclose(rtol=1e-3, atol=1e-4)=True | argmax eşit=True
+[dynamo] batch=8: çıktı (8, 1000) | max|fark|=2.98e-06 | max göreli=8.55e-04 | max|logit|=8.48 | allclose(rtol=1e-3, atol=1e-4)=True | argmax eşit=True
+[eski] batch=1: çıktı (1, 1000) | max|fark|=4.77e-06 | max göreli=6.29e-04 | max|logit|=8.11 | allclose(rtol=1e-3, atol=1e-4)=True | argmax eşit=True
+[eski] batch=3: çıktı (3, 1000) | max|fark|=5.72e-06 | max göreli=3.95e-04 | max|logit|=8.37 | allclose(rtol=1e-3, atol=1e-4)=True | argmax eşit=True
+[eski] batch=8: çıktı (8, 1000) | max|fark|=4.29e-06 | max göreli=2.60e-02 | max|logit|=8.33 | allclose(rtol=1e-3, atol=1e-4)=True | argmax eşit=True
+256x256 girdi (yalnız batch dinamik) -&gt; InvalidArgument | [ONNXRuntimeError] : 2 : INVALID_ARGUMENT : Got invalid dimensions for input: girdi for the following indices  index: 2 Got: 256 Expected: 224  index: 3 Got: 256 Expected
+ORT CPU batch=1: medyan 9.4 ms | örnek başına 9.4 ms (5 ölçüm, 4 iş parçacığı)
+ORT CPU batch=4: medyan 35.9 ms | örnek başına 9.0 ms (5 ölçüm, 4 iş parçacığı)
+ORT CPU batch=8: medyan 76.7 ms | örnek başına 9.6 ms (5 ölçüm, 4 iş parçacığı)</code></pre>
+  <p>Şekil 3 iki grafın işlem dağılımını, Şekil 4 aynı dosyanın farklı batch ile gecikmesini gösterir.</p>
+<figure>
+<img src="../kod/cikti/0012_op_dagilimi.png" alt="ResNet-50 iki dışa aktarma yolunun işlem türü dağılımı" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. ResNet-50 ONNX grafı, işlem türüne göre düğüm sayısı. Solda dynamo (opset 20), sağda eski TorchScript yolu (opset 17). İkisinde de 122 düğüm ve 53 <code>Conv</code> vardır, <code>BatchNormalization</code> yoktur (katlanmış). Fark son katmanlarda: dynamo <code>ReduceMean + Reshape</code>, eski yol <code>GlobalAveragePool + Flatten</code> yazar.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0012_batch_gecikme.png" alt="ONNX Runtime CPU gecikmesi, batch 1, 4 ve 8" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. ResNet-50, ONNX Runtime CPU, 4 iş parçacığı, 5 ölçümün medyanı (Bölüm 5 çıktısındaki <code>medyan</code> satırları). Çubuk toplam gecikme, çizgi örnek başına. CPU'da örnek başına süre batch ile neredeyse sabittir; dinamik batch burada verim kazandırmaz, yalnız tek dosyayla her batch'i yürütmeyi sağlar. GPU davranışı farklıdır; o ölçüm Ders 0013'te.</figcaption>
+</figure>
+
+  <h3>Bölüm 6: harici veri</h3>
+<pre><code>onnx.save_model(m, dis_yol, save_as_external_data=True, all_tensors_to_one_file=True,
+                location="0012_resnet50_dis.data", size_threshold=1024)
+print(f".onnx dosyası: {os.path.getsize(dis_yol) / 1024:.1f} KiB | .data dosyası: {os.path.getsize(g('resnet50_dis.data')) / 2**20:.1f} MiB")
+checker.check_model(dis_yol)</code></pre>
+<pre class="cikti"><code>=== 6. Harici veri ve 2 GiB sınırı ===
+.onnx dosyası: 237.9 KiB | .data dosyası: 97.4 MiB
+harici veriyle ORT çıktısı gömülü sürümle birebir: True
+protobuf iletisi sınırı 2 GiB = 2,147,483,648 bayt; ResNet-50 FP32 ağırlığı = 102,228,128 bayt (sınırın %4.8'i); 7 milyar parametre FP16 = 14,000,000,000 bayt = 6.5 kat</code></pre>
+
+  <h3>Bölüm 7: YOLO11n, dinamik batch ve NMS kararı</h3>
+<pre><code># Detect başlığı çapaları "self.shape != shape" ile önbelleğe alır: bu karşılaştırma batch'i sabitler.
+# dynamic=True her çağrıda çapaları yeniden kurar (Ultralytics'in kendi dynamic dışa aktarımı da bunu yapar).
+yolo.model[-1].dynamic = True</code></pre>
+  <p>Ultralytics'in <code>Detect</code> başlığı çapa ızgarasını <code>self.shape != shape</code> karşılaştırmasıyla önbelleğe alır. Bu karşılaştırma batch'i de içerir; <code>torch.export</code> onu sabit sayıya özelleştirir. Bu satır olmadan dışa aktarma sessizce <code>batch=2</code> sabit grafik üretti: ONNX Runtime'a batch 1 verince <code>Expected: 2</code> hatası aldık (geliştirme sırasında ölçüldü; bu hata derste ayrı bir çıktı değildir). <code>dynamic = True</code> ile her çağrıda çapalar yeniden kurulur ve <code>batch</code> sembolik kalır.</p>
+<pre><code>kes = lambda ad, bas, son: gs.Node(op="Slice", name=ad, inputs=[cik,
+        gs.Constant(ad + "_bas", np.array([bas], dtype=np.int64)), gs.Constant(ad + "_son", np.array([son], dtype=np.int64)),
+        gs.Constant(ad + "_eks", np.array([1], dtype=np.int64))], outputs=[gs.Variable(ad + "_cikti", dtype=np.float32)])
+n_kutu, n_skor = kes("kutu_kes", 0, 4), kes("skor_kes", 4, 84)
+n_tr = gs.Node(op="Transpose", name="kutu_devrik", attrs={"perm": [0, 2, 1]}, inputs=[n_kutu.outputs[0]],
+               outputs=[gs.Variable("kutular", dtype=np.float32)])
+secilen = gs.Variable("secilen", dtype=np.int64, shape=["secilen_sayi", 3])
+n_nms = gs.Node(op="NonMaxSuppression", name="nms", attrs={"center_point_box": 1},
+                inputs=[n_tr.outputs[0], n_skor.outputs[0],
+                        gs.Constant("kps", np.array([KPS], dtype=np.int64)),
+                        gs.Constant("iou", np.array([IOU], dtype=np.float32)),
+                        gs.Constant("esik", np.array([ESIK], dtype=np.float32))],
+                outputs=[secilen])
+gy_graf.nodes += [n_kutu, n_skor, n_tr, n_nms]
+gy_graf.outputs = [cik, secilen]
+gy_graf.cleanup().toposort()</code></pre>
+  <p><code>graphsurgeon</code> ile çıktının üzerine dört düğüm eklenir: iki <code>Slice</code> (kutu: kanal 0-3; skor: kanal 4-83), kutular için <code>Transpose</code> (\((N,84,8400) \to (N,8400,4)\)) ve <code>NonMaxSuppression</code> (<code>center_point_box=1</code>: kutular \(x,y,w,h\)). YOLO11n'in çıktısı zaten \([N, 80, 8400]\) skor tensörünü içerdiğinden NMS'in ikinci girdisi için yeniden düzen gerekmez.</p>
+<pre class="cikti"><code>=== 7. YOLO11n: dinamik batch ve NMS kararı ===
+PyTorch çıktısı: (2, 84, 8400) = (batch, 4 kutu + 80 sınıf, 8400 çapa)
+YOLO11n ONNX: 4.3 sn | dosya 10.7 MiB | düğüm 335 | opset [20]
+op dağılımı: {'Conv': 88, 'Mul': 79, 'Sigmoid': 78, 'Concat': 22, 'Slice': 18, 'Add': 16, 'Reshape': 12, 'MaxPool': 6, 'Transpose': 4, 'Split': 2, 'MatMul': 2, 'Softmax': 2, 'Resize': 2, 'Sub': 2, 'Unsqueeze': 1, 'Div': 1}
+çıktı şekli: ['batch', 84, 8400]
+batch=1: (1, 84, 8400) | max|fark|=8.24e-04 | max|değer|=636.7
+batch=2: (2, 84, 8400) | max|fark|=9.77e-04 | max|değer|=637.6
+görüntü 000000000009.jpg: ORT-PyTorch max|fark| = 1.34e-03
+elle NMS örneği: IoU matrisi (satır 0): [1.0, 0.1428571492433548, 0.5] | nms(skor [0,9; 0,8; 0,7], eşik 0,45) tutar: [0, 1]
+aday (kutu, sınıf) çifti (skor&gt;0.25): 47 | torchvision batched_nms sonrası: 5
+NMS'li graf: düğüm 335 -&gt; 339 | çıktılar: ['cikti', 'secilen']
+graf içi NMS: seçilen (5, 3) (batch, sınıf, kutu) | torchvision ile küme eşit: True | yalnız ORT'de 0, yalnız torchvision'da 0
+veri bağımlı çıktı boyutu: yalnız rastgele gürültü: seçilen (0, 3), batch sütunu sayımı {}
+veri bağımlı çıktı boyutu: gerçek görüntü: seçilen (5, 3), batch sütunu sayımı {0: 5}
+veri bağımlı çıktı boyutu: gerçek görüntü + gürültü: seçilen (5, 3), batch sütunu sayımı {0: 5}
+görüntüde bulunan sınıflar (indeks: adet): {45: 3, 50: 2}</code></pre>
+
+  <h3>Bölüm 8: graphsurgeon ile çıkış değiştirmek</h3>
+<pre><code>logit = gr.outputs[0]
+print("önce: çıktılar", [(o.name, o.shape) for o in gr.outputs], "| son düğüm:", logit.inputs[0].op, logit.inputs[0].name)
+prob = gs.Variable("olasilik", dtype=np.float32, shape=["batch", 1000])
+gr.nodes.append(gs.Node(op="Softmax", name="son_softmax", attrs={"axis": -1}, inputs=[logit], outputs=[prob]))
+gr.outputs = [logit, prob]
+gr.cleanup().toposort()</code></pre>
+<pre><code>relu = [n for n in ks.nodes if n.op == "Relu"][0]
+girdi_t, cikti_t = relu.inputs[0], relu.outputs[0]
+for n in ks.nodes:                                   # Relu çıktısını tüketenler artık Relu girdisini tüketsin
+    n.inputs = [girdi_t if t is cikti_t else t for t in n.inputs]
+relu.outputs.clear()
+ks.cleanup().toposort()</code></pre>
+<pre class="cikti"><code>=== 8. graphsurgeon: çıkışı değiştir, düğümü sil ===
+önce: çıktılar [('logit', ['batch', 1000])] | son düğüm: Gemm node_linear
+sonra: çıktılar ['logit', 'olasilik'] | düğüm 122 -&gt; 123
+olasılık toplamı (satır) min/max: 1.000000 / 1.000000 | PyTorch softmax ile max|fark| = 4.77e-07 | argmax eşit: True
+Relu silindi: düğümler ['MatMul', 'Add', 'MatMul', 'Add'] | ORT: [2.5, 9.5] | elle (Relu'suz): [2.5, 9.5]
+
+şekiller yazıldı: 0012_op_dagilimi.png, 0012_batch_gecikme.png</code></pre>
+  <p><strong>Ölçüm dışı not.</strong> Bu derste çalıştırılmayanlar: Netron (tarayıcı yok), GPU yürütme sağlayıcıları (Ders 0013), TensorRT ayrıştırıcı (Ders 0014). ResNet-50 girdisi rastgele gürültüdür; sınıflandırma <em>doğruluğu</em> ölçülmedi, yalnız PyTorch ile ONNX çıktısının sayısal eşitliği ölçüldü. YOLO tespiti tek görüntüdür; 5 seçilen kutu ile torchvision'un 5 kutusu aynı kümedir, ama bu bir doğruluk (mAP) ölçümü değildir.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Eski yolda <code>checker</code> geçti diye modeli doğru sanmak</span>Belirti: dosya geçerli, ONNX Runtime çalışır, ama bazı girdilerde çıktı PyTorch'tan farklı. Neden: iz sürme örnek girdideki dalı ve <code>.item()</code> değerini sabitler; <code>checker</code> yalnız <em>biçimi</em> denetler, anlamı değil. Bölüm 3'te \(x=(-1,-2)\) için \((-2,-4)\) ile \((-2,-3)\) farkı ve <code>.item()</code> örneğinde \((3,6,15)\) ile \((5,10,25)\) farkı ölçüldü. Düzeltme: dışa aktarılan modeli <em>birden çok girdi sınıfıyla</em> (her dal, her uç değer) PyTorch ile karşılaştır; veri bağımlı dalı <code>torch.cond</code> ile yaz.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Dinamik batch ilan edip grafiğin batch'i sabitlemesi</span>Belirti: <code>dynamic_shapes</code> verdin, ama ONNX Runtime batch 1'de <code>Expected: 2</code> der. Neden: model kodu batch'e bağlı Python karşılaştırması yapar (Ultralytics <code>Detect.shape != shape</code>); dışa aktarıcı sembolü sayıya özelleştirir. Düzeltme: dışa aktardıktan sonra <em>girdi şeklini ve her çıktı şeklini</em> oku (<code>['batch', 84, 8400]</code> beklenir), iki farklı batch ile çalıştır. Örnek girdinin batch'i 1 ise 0/1 özelleşmesi de riskli; 2 ile dışa aktar.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Yalnız göreli hata ile karşılaştırmak</span>Belirti: "PyTorch ile fark %2,6" alarmı, oysa logitler 8 civarında ve fark \(4\times10^{-6}\). Neden: \(|a-b|/|b|\), \(b\approx0\) iken sınırsız büyür. Düzeltme: \(|a-b|\le\mathrm{atol}+\mathrm{rtol}|b|\) kullan; ayrıca görevin metriğini (argmax eşitliği, tespit kümesi) karşılaştır. Yalnız mutlak hata da yetmez: ölçeği bilinmeyen çıktıda anlamsızdır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: <code>opset_version</code>'ı "düşük olan en uyumludur" diye düşürmek</span>Belirti: eski bir çalışma zamanı için opset 11 seçtin; Softmax gibi operatörlerin <code>axis</code> anlamı değişti, çıktı toplamı 1 yerine farklı. Neden: şema \(\max\{v \in S_{op}: v\le V\}\) kuralıyla seçilir; sürüm 11 Softmax'ı 2 boyutlu düzleştirir. Düzeltme: hedef çalışma zamanının desteklediği <em>en yüksek</em> opset'i seç; düşürdüysen her operatörün tanımını karşılaştır ve sonucu PyTorch ile sına (Bölüm 2 çıktısı).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Harici veri dosyasını yanında götürmemek</span>Belirti: <code>.onnx</code> küçük (237,9 KiB) ve yüklenirken "dosya bulunamadı". Neden: ağırlıklar <code>.data</code> dosyasında; <code>.onnx</code> yalnız onun adını tutar. Düzeltme: iki dosyayı birlikte kopyala, adı değiştirme; ya da <code>size_threshold</code> ile küçük tensörleri gömülü bırak. 2 GiB'ı aşan modelde <code>check_model</code>'e yol (path) ver, yüklenmiş <code>ModelProto</code> değil.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: NMS'li ve NMS'siz çıktıyı karıştırmak</span>Belirti: aynı model iki sitede farklı çıktı şekli veriyor; kutu sayısı sabit sanılıyor. Neden: ham YOLO çıktısı \((N,84,8400)\) sabit şekillidir; <code>NonMaxSuppression</code> çıktısı \((\text{num},3)\) ve <code>num</code> veriye bağlı (rastgele gürültüde 0, gerçek görüntüde 5). Düzeltme: sözleşmeyi yaz: çıktı ham mı, NMS'li mi; <code>score_threshold</code> ve <code>iou_threshold</code> grafikte sabit mi. Bu eşikleri değiştirmek isteyen uygulama için NMS'i dışarıda bırak ya da eşikleri girdi yap (opsiyonel girdiler).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: <code>-X utf8</code> ve çıktı kodlamasını unutmak (Windows)</span>Belirti: dışa aktarma <code>UnicodeEncodeError: 'charmap' codec can't encode character</code> ile durur, oysa model doğru. Neden: <code>torch.onnx</code> ilerleme satırlarında Unicode simge basar; stdout yönlendirilince yerel kod sayfası kullanılır. Düzeltme: <code>python -X utf8</code> (ya da <code>PYTHONUTF8=1</code>).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Girdisi tümüyle sıfır olan \((1,2,3)\) şekilli tensöre <code>Softmax</code> uygulanıyor, <code>axis</code> belirtilmemiş. Opset 11 ve opset 13 için ilk elemanlar sırasıyla nedir?</p>
+    <button>\(1/3\) ve \(1/3\)</button>
+    <button>\(1/3\) ve \(1/6\)</button>
+    <button>\(1/6\) ve \(1/3\)</button>
+    <button>\(1/2\) ve \(1/3\)</button>
+    <p class="aciklama">Doğru: sürüm 11 varsayılan <code>axis = 1</code> ile \((1, 2\cdot3)\) matrisine düzleştirir; 6 elemanın softmax'ı \(1/6\). Sürüm 13 varsayılan \(axis=-1\) ile 3 elemanlı satırlarda \(1/3\) verir. Kod: <code>0.166667</code> ve <code>0.333333</code>. İlk seçenek iki sürümü aynı sanır; ikincisi sırayı ters alır; \(1/2\) eksen sayısıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. <code>forward</code> içinde <code>x * x.max().item()</code> var. Örnek girdi \((1,2,3)\) ile <em>eski</em> (<code>dynamo=False</code>) yoldan dışa aktarılıyor; sonra \((1,2,5)\) verilince ONNX Runtime ne döndürür?</p>
+    <button>\((5,10,25)\), PyTorch ile aynı</button>
+    <button>\((3,6,15)\), PyTorch \((5,10,25)\) verir</button>
+    <button>Hata: <code>.item()</code> dışa aktarılamaz</button>
+    <button>\((1,2,5)\), çünkü maksimum grafikte değişkendir ve çarpma birim olur</button>
+    <p class="aciklama">Doğru: iz sürme \(\max = 3\) değerini sabit olarak gömer; \((1,2,5)\cdot3 = (3,6,15)\). Dynamo yolu aynı kodu işlem olarak yakalar ve \((5,10,25)\) verir (kod çıktısı). Dışa aktarma hata vermez; asıl tehlike budur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. 7 milyar parametreli bir model FP16 ağırlıkla ONNX'e yazılacak. Protobuf sınırı \(2^{31}\) bayttır. Ne olur?</p>
+    <button>Sığar: \(7\times10^9 \times 2 = 14\times10^9 &lt; 2^{31}\)</button>
+    <button>Sığar, çünkü FP16 yarım bayttır</button>
+    <button>Sığmaz; ağırlıklar bu yüzden her zaman FP8'e çevrilir</button>
+    <button>Sığmaz (sınırın yaklaşık 6,5 katı); ağırlıklar harici veri dosyasına yazılır</button>
+    <p class="aciklama">Doğru: \(14\times10^9 / 2\,147\,483\,648 \approx 6{,}5\). Çözüm harici veridir (<code>save_as_external_data</code>). FP16 2 bayttır, yarım bayt değil. FP8'e çevirmek doğruluk kararıdır, biçim zorunluluğu değil. Karşılaştırma için ResNet-50: \(102\,228\,128\) bayt, sınırın \(\%4{,}8\)'i.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. <code>np.allclose(a, b, rtol=1e-3, atol=1e-4)</code> kullanıyorsun. \(b = 0{,}001\), \(a = 0{,}0012\). Sonuç?</p>
+    <button>Yanlış: \(|a-b| = 2\times10^{-4} &gt; 10^{-4} + 10^{-3}\cdot10^{-3} = 1{,}01\times10^{-4}\)</button>
+    <button>Doğru: göreli hata \(\%20\) ama \(\mathrm{rtol}\) bunu kabul eder</button>
+    <button>Doğru: mutlak fark \(10^{-3}\)'ten küçük</button>
+    <button>Yanlış: <code>atol</code> yalnız \(b\) 0 olduğunda kullanılır</button>
+    <p class="aciklama">Doğru: koşul \(|a-b| \le \mathrm{atol} + \mathrm{rtol}|b|\); sağ taraf \(1{,}01\times10^{-4}\), sol \(2\times10^{-4}\): sağlanmaz. <code>atol</code> her zaman toplanır; yalnızca \(b=0\) için değil. Göreli hata \(\%20\) ve <code>rtol = 10^{-3}</code> (\(\%0{,}1\)) olduğundan ikinci seçenek yanlıştır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. Kutular \(A=(0,0,2,2)\), \(B=(1,1,3,3)\), \(C=(0,0,2,1)\), skorlar \(0{,}9;\ 0{,}8;\ 0{,}7\), IoU eşiği \(0{,}45\). NMS hangi indeksleri tutar?</p>
+    <button>\([0]\)</button>
+    <button>\([0, 1]\)</button>
+    <button>\([0, 2]\)</button>
+    <button>\([0, 1, 2]\)</button>
+    <p class="aciklama">Doğru: \(\mathrm{IoU}(A,B) = 1/7 \approx 0{,}143 &lt; 0{,}45\), \(B\) kalır; \(\mathrm{IoU}(A,C) = 2/4 = 0{,}5 &gt; 0{,}45\), \(C\) atılır. Kod: <code>[0.1428..., 0.5]</code> ve <code>tutar: [0, 1]</code>. \([0,2]\) IoU'ları ters okur; \([0,1,2]\) eşiği uygulamaz.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>BatchNorm katlama.</strong> Tek kanallı bir evrişim: \(W = 2\), \(b = 0\) (tek skaler çekirdek). BatchNorm: \(\gamma = 3\), \(\beta = 1\), \(\mu = 0{,}5\), \(\sigma^2 + \varepsilon = 4\). Katlanmış \(W'\) ve \(b'\)'yi bul; \(x = 1\) için iki yolu karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>\(g = \gamma/\sqrt{4} = 3/2 = 1{,}5\). \(W' = gW = 3\). \(b' = g(b-\mu) + \beta = 1{,}5\cdot(-0{,}5) + 1 = 0{,}25\). Katlanmamış: \(z = 2\cdot1 = 2\); \(y = 1{,}5\,(2 - 0{,}5) + 1 = 3{,}25\). Katlanmış: \(3\cdot1 + 0{,}25 = 3{,}25\). Eşit. Kodla sınamak için <code>torch.nn.utils.fusion.fuse_conv_bn_eval</code> ile aynı sayıyı al.</p></details></li>
+    <li><strong>Softmax opset 11, 3 boyutlu girdi.</strong> Girdi \((2,3,4)\), sıfır tensör, <code>axis</code> belirtilmemiş. Opset 11 ve 13 için her elemanın değeri nedir? Opset 11'de çıktının toplamı kaç?
+      <details><summary>Cevap</summary>
+      <p>Opset 11: \(axis = 1\), \(a = 2\) satır, \(b = 3\cdot4 = 12\) sütun. Her satır 12 eşit elemanın softmax'ı: \(1/12\). Toplam: iki satır × 1 = 2 (her satır 1'e toplanır). Opset 13: \(axis=-1\), 4 elemanlı \(2\cdot3 = 6\) satır: her eleman \(1/4\); toplam 6. Ders kodundaki <code>helper.make_model</code> bloğunu \((2,3,4)\) şekline çevirerek doğrula.</p></details></li>
+    <li><strong>Dışa aktarılan modelin tolerans sınırı.</strong> Bir ResNet-50 evrişiminde \(n = 2304\) (\(3\times3\times256\)) çarpım toplanıyor. FP32 için \(\gamma_n\) en kötü durum göreli sınırını hesapla. Ders çıktısındaki en büyük mutlak fark (\(\sim3\times10^{-6}\)) bu sınırla nasıl ilişkilidir?
+      <details><summary>Cevap</summary>
+      <p>\(\gamma_n \approx n u = 2304\cdot5{,}96\times10^{-8} = 1{,}37\times10^{-4}\) (\(nu \ll 1\) olduğundan paydadaki \(1-nu\) ihmal edilebilir). Bu sınır \(\sum|w_ix_i|\) ile çarpılır; yani tek bir evrişim çıktısında en kötü durum \(\sim10^{-4}\) göreli. Ölçülen fark logit ölçeğinde (\(\sim8\)) \(\sim4\times10^{-7}\); sınırın çok altında, çünkü yuvarlama hataları rastgele işaretlidir ve ağın ardışık katmanları hatayı büyütmeden sönümler. Sınır yanlış değil, gevşektir. Tolerans seçerken bu iki sayı arasında (ölçülen, kuramsal) bir değer seç ve sınıflandırma çıktısında argmax eşitliğini de iste.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "ONNX dosyası bir işlevdir: <code>checker</code> geçti, çıktı yanlış". Üç şekil: (1) Şekil 1 gibi <code>ModelProto</code> yapısı; (2) Şekil 2 gibi iki dışa aktarma hattı; (3) <code>.item()</code> ve veri bağımlı <code>if</code> örneğinde PyTorch ile ONNX çıktısı yan yana.</p>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://onnx.ai/onnx/intro/concepts.html">ONNX belgesi — ONNX Concepts</a> ve <a href="https://onnx.ai/onnx/operators/">ONNX operatör sayfaları</a>: <code>ModelProto</code>, <code>GraphProto</code>, başlatıcı, opset ve operatör şemaları (<code>Softmax</code>, <code>NonMaxSuppression</code>, <code>Gemm</code>). Sürüm numaraları ve <code>since_version</code> kümeleri bu makinede onnx 1.23.2 paketinden okundu. Belgenin gövdesi bu derste sayfa olarak okunamadı (sayfa metni yalnız gezinti öğelerini verdi); yapı tanımları paketin kendisinden ve ölçümlerden alındı.</li>
+    <li><a href="https://onnxruntime.ai/docs">ONNX Runtime belgesi</a>: <code>InferenceSession</code> ve CPU yürütme sağlayıcısı; Ders 0013'te ayrıntılı. Bu derste yalnız CPU sağlayıcısı (onnxruntime-gpu 1.32.0 paketi içinde) ve ONNX çıktılarının doğrulanması için kullanıldı.</li>
+    <li><a href="https://docs.pytorch.org">PyTorch belgesi</a>: <code>torch.onnx.export</code> imzası (<code>dynamo</code>, <code>dynamic_shapes</code>, <code>dynamic_axes</code>, <code>optimize</code>, <code>external_data</code>) torch 2.15.0+cu132 kurulu paketinin <code>inspect.signature</code> çıktısından okundu; dynamo hattının üç adımı (torch.export, ONNX'e çeviri, optimizasyon) hata iletisindeki "step 1/3" anlatımından doğrulandı.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 12, şu adımı anlamadım". Her ölçümü kendi makinende yeniden üret; sayılar sabit tohumla değişmez, süreler değişir.</p>
+</section>
+
+<nav class="alt">
+  <a href="0011-bilgi-damitma-verimli-mimari.html">← Bilgi damıtma ve verimli öğrenci mimarisi</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0013-onnx-runtime-saglayicilar.html">ONNX Runtime ve yürütme sağlayıcıları →</a>
+</nav>
+
+</main>
+</body>
+</html>

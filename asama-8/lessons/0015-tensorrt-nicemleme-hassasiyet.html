@@ -1,0 +1,1020 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 15 — TensorRT'de hassasiyet ve INT8/FP8 kalibrasyonu</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0014-tensorrt-motor-derleme.html">← TensorRT motoru: derleme ve katman füzyonu</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0016-tensorrt-eklenti.html">TensorRT eklentisi yazmak →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 15 / 31</p>
+  <h1>TensorRT'de hassasiyet ve INT8/FP8 kalibrasyonu</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> TensorRT 11'de örtük nicemlemenin (<code>BuilderFlag.INT8</code> ve <code>IInt8Calibrator</code>) kalktığını ve yerini açık nicemlemenin (ONNX'te Q/DQ düğümleri) aldığını kodla gösterirsin; ModelOpt ile ResNet-50'ye INT8 ve FP8 Q/DQ eklersin; max ve entropi kalibrasyonunun ölçeğini formülle türetip gerçek aktivasyonlarda ölçersin; Q/DQ yerleşimini (artık toplama dahil) grafta okursun; Polygraphy ile blok blok FP32'ye göre hatayı bulur, hassas katmanı FP16'da tutarsın; INT8 ve FP8 motorun doğruluk, gecikme ve bellek bedelini ölçüp yorumlarsın.</p>
+</header>
+
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0006): simetrik INT8'de ölçek, nicemleme ve geri nicemleme formülleri nedir? Aralığı \([-1{,}9;\,1{,}9]\) olan tensörde \(x = 0{,}27\) neye gider?</summary>
+  <p>\(s = a_{\max}/127\), \(q = \mathrm{clip}(\mathrm{round}(x/s),-127,127)\), \(\hat x = s\,q\) (sıfır noktası \(z=0\)). Burada \(s = 1{,}9/127 = 0{,}014961\); \(0{,}27/s = 18{,}05\), yani \(q=18\) ve \(\hat x = 0{,}26929\). Hata \(7{,}1\times10^{-4}\) olur; adımın yarısından (\(s/2 = 0{,}0075\)) küçüktür.</p></details>
+  <details><summary>Soru 2 (Ders 0007): max kalibrasyonu aykırı değer görünce neden kötüleşir ve entropi (KL) kalibrasyonu bunu nasıl düzeltir?</summary>
+  <p>Max'te \(s = a_{\max}/127\); tek bir büyük değer \(s\)'yi büyütür, iç değerler az sayıda düzey kullanır (yuvarlama hatası \(\approx s^2/12\)). Entropi kalibrasyonu eşik \(T < a_{\max}\) seçer: \(T\)'nin üstündeki kuyruk \(T\)'ye kırpılır, karşılığında iç değerlerin çözünürlüğü artar. Bu derste aynı ayrımı gerçek ResNet-50 aktivasyonlarında ölçeceksin.</p></details>
+  <details><summary>Soru 3 (Ders 0014): TensorRT 11.5'te FP16 motoru nasıl elde edilir ve bu neden INT8 için de önemlidir?</summary>
+  <p>\(\texttt{BuilderFlag}\) içinde \(\texttt{FP16}\) ve \(\texttt{INT8}\) yoktur; ağ güçlü tiplidir (\(\texttt{flags}=1\)) ve tür modelden gelir: FP16 ONNX verirsin. INT8 için de aynı ilke geçerlidir. Türü grafın kendisi belirler; bu derste INT8'in "bayrağı" ONNX grafındaki Q/DQ düğümleridir.</p></details>
+</section>
+
+
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0014'te FP32 ve FP16 motorlar derledin. INT8 ve FP8 iki yeni şey getirir: 1 bayt'lık değerler ve bu değerlerle çalışan tensör çekirdekleri. Bu derste ölçülen sayılar (ResNet-50, batch 32, RTX 5070 Ti, GPU başka işlerle paylaşılıyor):</p>
+  <ul>
+    <li><strong>Getiri 1: bellek.</strong> Plan boyutu FP32 97,7 MiB, FP16 49,3 MiB, INT8 27,5 MiB, FP8 27,3 MiB. Yürütme bağlamı açılınca GPU boş belleğinin düşüşü FP32'de 374 MiB, FP16'da 168 MiB, INT8'de 106 MiB. Etkinleştirme belleği (en büyük profil) FP32 245,0 MiB, INT8 72,0 MiB.</li>
+    <li><strong>Getiri 2: hız.</strong> Batch 32 GPU hesap süresi FP32 10,65 ms, FP16 3,62 ms, INT8 (max) 2,86 ms, FP8 3,23 ms. INT8, FP16'dan yalnız 1,26 kat hızlıdır; FP16 zaten tensör çekirdeğinde koşar (Bölüm O2).</li>
+    <li><strong>Bedel 1: doğruluk.</strong> 3925 görüntüde top-1: FP32 76,59 %, INT8 (entropi) 76,51 %, FP8 75,46 %. Standart hata \(\approx 0{,}68\) puan; top-1 farkları bu bandın içindedir. Ama FP32 ile <em>aynı tahmini veren</em> görüntü oranı INT8'de yalnız 95,90 %'dir: top-1 sabit kalırken yaklaşık 25 görüntüden biri farklı sınıfa gider (bazıları yanlıştan doğruya, bazıları doğrudan yanlışa).</li>
+    <li><strong>Bedel 2: karar sende.</strong> TensorRT 11'de hangi tensörün hangi ölçekle nicemleneceği ONNX'tedir. Yanlış kalibrasyon hata vermez; yalnız doğruluğu sessizce düşürür.</li>
+    <li><strong>Bedel 3: eski betikler kırılır.</strong> <code>BuilderFlag.INT8</code>, <code>IInt8EntropyCalibrator2</code>, <code>config.int8_calibrator</code> ve <code>layer.precision</code> TensorRT 11.5'te yoktur (Bölüm U1).</li>
+  </ul>
+  <p>Not: bu makinede <code>trtexec</code> yok; Ders 0014'teki gibi Python API kullanılır. TensorRT Model Optimizer (ModelOpt 0.48.0) ve Polygraphy (0.53.6) ortak ortama kurulmadı; <code>onnxruntime-gpu</code> sürümünü düşürdükleri için <code>--no-deps --target</code> ile ayrı bir klasöre kuruldu ve betik o klasörü yola ekler.</p>
+</section>
+
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Nicemleme kararı iki parçadan oluşur: <em>nereyi nicemleyeceğim</em> (hangi tensörün önüne Q/DQ koyacağım) ve <em>hangi ölçekle</em> (\(s\)). TensorRT 11'de ikisi de modelin içindedir. Derleyici kararı vermez, yalnız uygular. Şekil 1 eski ve yeni sorumluluk bölüşümünü karşılaştırır.</p>
+<figure>
+<svg viewBox="0 0 740 300" role="img" aria-label="Örtük nicemleme (TensorRT 10 ve öncesi, kalibratör) ve açık nicemleme (TensorRT 11, ModelOpt ile Q/DQ) iş akışı karşılaştırması">
+<defs>
+<marker id="ok15a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text class="kucuk soluk" x="10" y="16">Örtük (TensorRT 10 ve öncesi; TensorRT 11'de API yok)</text>
+<rect class="cizgi" x="10" y="26" width="112" height="50" rx="5" fill="none"/>
+<text class="kucuk" x="66" y="48" text-anchor="middle">FP32 ONNX</text>
+<text class="kucuk soluk" x="66" y="64" text-anchor="middle">Q/DQ yok</text>
+<line class="cizgi" x1="122" y1="51" x2="152" y2="51" marker-end="url(#ok15a)"/>
+<rect class="zemin2" x="154" y="26" width="196" height="50" rx="5"/>
+<text class="kucuk" x="252" y="46" text-anchor="middle">BuilderFlag.INT8 + IInt8Calibrator</text>
+<text class="kucuk soluk" x="252" y="64" text-anchor="middle">ölçekleri derleyici seçer</text>
+<line class="cizgi" x1="350" y1="51" x2="380" y2="51" marker-end="url(#ok15a)"/>
+<rect class="cizgi" x="382" y="26" width="130" height="50" rx="5" fill="none"/>
+<text class="kucuk" x="447" y="46" text-anchor="middle">plan</text>
+<text class="kucuk soluk" x="447" y="64" text-anchor="middle">INT8 katmanlar gizli</text>
+<text class="kucuk soluk" x="530" y="51">karar derleyicide: grafta görünmez</text>
+
+<text class="kucuk soluk" x="10" y="116">Açık (TensorRT 11): karar modelin içinde</text>
+<rect class="cizgi" x="10" y="126" width="112" height="50" rx="5" fill="none"/>
+<text class="kucuk" x="66" y="148" text-anchor="middle">FP32 ONNX</text>
+<text class="kucuk soluk" x="66" y="164" text-anchor="middle">+ 256 görüntü</text>
+<line class="cizgi" x1="122" y1="151" x2="152" y2="151" marker-end="url(#ok15a)"/>
+<rect class="zemin3" x="154" y="126" width="150" height="50" rx="5"/>
+<text class="kucuk" x="229" y="146" text-anchor="middle">ModelOpt quantize</text>
+<text class="kucuk soluk" x="229" y="164" text-anchor="middle">max / entropi, CPU</text>
+<line class="cizgi" x1="304" y1="151" x2="334" y2="151" marker-end="url(#ok15a)"/>
+<rect class="cizgi" x="336" y="126" width="136" height="50" rx="5" fill="none"/>
+<text class="kucuk" x="404" y="146" text-anchor="middle">Q/DQ'lu ONNX</text>
+<text class="kucuk soluk" x="404" y="164" text-anchor="middle">ölçekler sabit</text>
+<line class="cizgi" x1="472" y1="151" x2="502" y2="151" marker-end="url(#ok15a)"/>
+<rect class="cizgi" x="504" y="126" width="116" height="50" rx="5" fill="none"/>
+<text class="kucuk" x="562" y="146" text-anchor="middle">TensorRT 11</text>
+<text class="kucuk soluk" x="562" y="164" text-anchor="middle">güçlü tipli ağ</text>
+<line class="cizgi" x1="620" y1="151" x2="650" y2="151" marker-end="url(#ok15a)"/>
+<rect class="cizgi" x="652" y="126" width="78" height="50" rx="5" fill="none"/>
+<text class="kucuk" x="691" y="156" text-anchor="middle">plan</text>
+<text class="kucuk soluk" x="10" y="206">Kazanç: ONNX Runtime ya da Polygraphy ile aynı grafı inceleyebilir, ölçeği elle değiştirebilir (Bölüm U4: FP8 ölçeği), sorunu bulabilirsin.</text>
+<text class="kucuk soluk" x="10" y="226">Bedel: hangi tensörün nicemleneceği ve hangi ölçekle nicemleneceği artık senin sorumluluğundadır (Bölüm U5).</text>
+<text class="kucuk soluk" x="10" y="256">Örtük yolda ölçek ve yer aynı kutudaydı; açık yolda ikisi de ONNX dosyasında okunabilir.</text>
+</svg>
+<figcaption>Şekil 1. Örtük ve açık nicemleme. TensorRT 11.5'te <code>BuilderFlag</code> içinde <code>INT8</code> ve <code>FP8</code> yoktur, <code>IInt8Calibrator</code> yoktur ve <code>ILayer.precision</code> yoktur (Bölüm U1). Nicemleme, ONNX grafındaki Q/DQ düğümleri aracılığıyla yapılır; TensorRT belgesinin 10'dan 11'e geçiş sayfasında bu bayrakların karşılığı "Q/DQ düğümleriyle açık nicemleme" olarak listelenir.</figcaption>
+</figure>
+
+  <p>İkinci düşünce Q/DQ'nun yeridir. Bir <code>Conv</code>'un girdisi ve ağırlığı nicemleneceği için ikisinin önüne \(Q \to DQ\) çifti konur. <em>Çıktının</em> önüne varsayılan olarak konmaz: çıktı ReLU'dan geçip bir sonraki evrişimin girdisi olunca orada nicemlenir. Bu yüzden Q/DQ'lar ReLU çıktılarında durur (Şekil 2; Bölüm U5'in çıktısıyla aynı sıra).</p>
+<figure>
+<svg viewBox="0 0 740 230" role="img" aria-label="ResNet bottleneck bloğunda Q/DQ yerleşimi: ReLU çıktısına Q/DQ, evrişim girdisi DQ'dan gelir, artık toplamda iki girdi: evrişim çıktısı ve DQ'dan gelen atlama girdisi">
+<defs>
+<marker id="ok15b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text class="kucuk soluk" x="10" y="16">Bir bottleneck bloğu (ModelOpt INT8 çıktısı; Bölüm U5). Gölgeli kutular Q/DQ düğümleridir.</text>
+<rect class="zemin3" x="10" y="70" width="62" height="40" rx="4"/><text class="kucuk" x="41" y="95" text-anchor="middle">Q → DQ</text>
+<line class="cizgi" x1="72" y1="90" x2="98" y2="90" marker-end="url(#ok15b)"/>
+<rect class="cizgi" x="100" y="70" width="70" height="40" rx="4" fill="none"/><text class="kucuk" x="135" y="87" text-anchor="middle">Conv</text><text class="kucuk soluk" x="135" y="102" text-anchor="middle">1x1, INT8</text>
+<line class="cizgi" x1="170" y1="90" x2="196" y2="90" marker-end="url(#ok15b)"/>
+<rect class="cizgi" x="198" y="70" width="52" height="40" rx="4" fill="none"/><text class="kucuk" x="224" y="95" text-anchor="middle">ReLU</text>
+<line class="cizgi" x1="250" y1="90" x2="268" y2="90" marker-end="url(#ok15b)"/>
+<rect class="zemin3" x="270" y="70" width="62" height="40" rx="4"/><text class="kucuk" x="301" y="95" text-anchor="middle">Q → DQ</text>
+<line class="cizgi" x1="332" y1="90" x2="358" y2="90" marker-end="url(#ok15b)"/>
+<rect class="cizgi" x="360" y="70" width="70" height="40" rx="4" fill="none"/><text class="kucuk" x="395" y="87" text-anchor="middle">Conv</text><text class="kucuk soluk" x="395" y="102" text-anchor="middle">3x3, INT8</text>
+<line class="cizgi" x1="430" y1="90" x2="446" y2="90" marker-end="url(#ok15b)"/>
+<text class="kucuk soluk" x="438" y="64" text-anchor="middle">ReLU, Q/DQ</text>
+<rect class="cizgi" x="448" y="70" width="70" height="40" rx="4" fill="none"/><text class="kucuk" x="483" y="87" text-anchor="middle">Conv</text><text class="kucuk soluk" x="483" y="102" text-anchor="middle">1x1, çıktı</text>
+<line class="cizgi" x1="518" y1="90" x2="556" y2="90" marker-end="url(#ok15b)"/>
+<circle class="cizgi" cx="570" cy="90" r="14" fill="none"/><text class="kucuk" x="570" y="95" text-anchor="middle">+</text>
+<line class="cizgi" x1="584" y1="90" x2="606" y2="90" marker-end="url(#ok15b)"/>
+<rect class="cizgi" x="608" y="70" width="52" height="40" rx="4" fill="none"/><text class="kucuk" x="634" y="95" text-anchor="middle">ReLU</text>
+<line class="cizgi" x1="660" y1="90" x2="676" y2="90" marker-end="url(#ok15b)"/>
+<rect class="zemin3" x="678" y="70" width="54" height="40" rx="4"/><text class="kucuk" x="705" y="95" text-anchor="middle">Q → DQ</text>
+<path class="cizgi" d="M41,70 C41,30 570,30 570,76" fill="none" stroke-dasharray="4 3" marker-end="url(#ok15b)"/>
+<text class="kucuk soluk" x="300" y="40" text-anchor="middle">atlama girdisi: önceki bloktan gelen DQ çıktısı (nicemlenmiş)</text>
+<text class="kucuk soluk" x="10" y="150">Evrişim çıktısı Add'e nicemlenmeden girer (kutu yok); atlama girdisi önceki Q/DQ'dan gelir. Add + ReLU sonrası Q/DQ bir sonraki bloğun girdisini ve atlamasını besler.</text>
+<text class="kucuk soluk" x="10" y="172">Kural: ağırlıklı işlemin (Conv, Gemm) tüm girdilerini nicemle; çıktısını nicemleme. Artık girdisini nicemle (TensorRT belgesi, "Q/DQ Layer-Placement Recommendations").</text>
+<text class="kucuk soluk" x="10" y="194">Bu grafta: 16 Add'in 16'sında girdi üreticileri (Conv, DequantizeLinear). Gemm (fc) girdisi nicemlenmedi (Bölüm U5).</text>
+</svg>
+<figcaption>Şekil 2. Bottleneck bloğunda Q/DQ yerleşimi. Sıra Bölüm U5'in düğüm dökümünden alındı: <code>Conv → Relu → Q → DQ → Conv</code> ve <code>Add(Conv çıktısı, DQ çıktısı)</code>. Nicemlenmemiş kayan nokta bölgesi yalnız evrişim çıktısıyla toplamın girdisi arasındadır.</figcaption>
+</figure>
+
+  <p>Üçüncü düşünce <em>hatanın nerede doğduğunu</em> sormaktır. 16 artık bloktan oluşan bir ağda her blok biraz gürültü ekler ve gürültü derinlikle birikir. Dolayısıyla "tüm model INT8" demek yerine blok çıkışlarında FP32'ye göre SQNR ölçersin; hata belli bloklarda yoğunlaşıyorsa yalnız onları FP16'da bırakırsın (Bölüm 6 ve K, M ölçümleri).</p>
+</section>
+
+
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(x\): gerçel tensör; \(s\): ölçek; \(q\): tamsayı; \(Q\), \(DQ\): nicemleme ve geri nicemleme düğümü; \(a_{\max} = \max|x|\): kalibrasyonda görülen tepe; \(T\): kalibrasyon eşiği (kırpma sınırı); \(M\): yeniden ölçekleme çarpanı; \(\mathrm{SQNR} = 10\log_{10}\!\big(\|x\|^2/\|x-\hat x\|^2\big)\). INT8 simetriktir (\(z=0\), düzeyler \(-127\ldots127\)); afin tanım \(q=\mathrm{clip}(\mathrm{round}(x/s)+z)\), \(\hat x = s(q-z)\) Jacob ve ark. (1712.05877) denklem (1)'dendir.</p>
+
+  <h3>1. Açık nicemleme: Q/DQ çifti ve tamsayı hattı</h3>
+  <p>ONNX'te \(Q\) ve \(DQ\) birer düğümdür:</p>
+  \[ Q(x;s) = \mathrm{clip}\big(\mathrm{round}(x/s),\,-127,\,127\big), \qquad DQ(q;s) = s\,q. \]
+  <ol class="adim">
+    <li>Bir evrişimin girdisi \(DQ(q_x;s_x)\), ağırlığı \(DQ(q_w;s_w)\) ise çıktısı \(y = \sum (s_x q_x)(s_w q_w) = s_x s_w \sum q_x q_w\). Toplam tamsayıdır: \(\mathrm{acc} = \sum q_x q_w\) (int32).</li>
+    <li>Çıktıdan sonra \(Q(y;s_y)\) varsa \(q_y = \mathrm{round}(y/s_y) = \mathrm{round}\!\big(\tfrac{s_x s_w}{s_y}\,\mathrm{acc}\big)\).</li>
+    <li>Tek gerçel sayı \(M = s_x s_w/s_y\) kalır (Jacob ve ark. §2.2, denklem (4)-(5): \(M := S_1S_2/S_3\)). Yani \(DQ \to \text{Conv} \to Q\) üçlüsü, tamsayı çarpma, int32 birikim ve tek bir yeniden ölçekleme olarak <em>çalıştırılabilir</em>. TensorRT bu üçlüyü tek INT8 çekirdeğe katar; sen yalnız \(s\) değerlerini ONNX'e yazarsın.</li>
+    <li>Sonuç: nicemleme kararı (hangi tensör, hangi ölçek) modelin kendisindedir. Bu <em>açık nicemleme</em>dir. Eski <em>örtük</em> yolda \(s\) değerlerini TensorRT bir kalibratörle seçerdi (<code>IInt8Calibrator</code>); TensorRT 11'de bu API yoktur (Bölüm U1).</li>
+  </ol>
+
+  <h3>2. Ölçek seçimi: yuvarlama hatası ve kırpma hatası</h3>
+  <p>Eşik \(T\) verilirse \(s = T/127\). Aralık içindeki değerde yuvarlama hatası adım boyunca düzgün dağıldığı varsayılırsa varyansı \(s^2/12\)'dir. Aralığın dışındaki değer \(T\)'ye kırpılır ve \(|x|-T\) kadar hata verir:</p>
+  \[ \mathrm{MSE}(T) \;\approx\; \underbrace{\frac{T^2}{12\cdot127^2}}_{\text{yuvarlama (büyür)}} \;+\; \underbrace{\int_{|x|>T} (|x|-T)^2\,p(x)\,dx}_{\text{kırpma (azalır)}}. \]
+  <ol class="adim">
+    <li>Birinci terim \(T\) ile karesel artar: geniş aralık, kaba adım.</li>
+    <li>İkinci terim \(T\) arttıkça azalır; \(T = a_{\max}\)'ta sıfırdır.</li>
+    <li>İki terim ters yönde olduğundan en iyi \(T\) çoğunlukla \(a_{\max}\)'tan küçüktür; kuyruk ağır ise çok küçüktür. Wu ve ark. (2004.09602) §3.4 üç yöntem sayar: <em>max</em> (\(T=a_{\max}\)), <em>entropi</em> (KL ile bilgi kaybını en aza indirir), <em>yüzdelik</em> (örneğin \(\%99{,}99\)).</li>
+    <li>Ağırlıklar için max yeter (kanal başına, aynı makale §4.1); etkinleştirmelerde yöntem seçimi önemlidir (aynı makale Tablo 5).</li>
+  </ol>
+
+  <h3>3. Entropi kalibrasyonu: KL ile eşik seçimi</h3>
+  <ol class="adim">
+    <li>\(|x|\) değerlerinin \(n_b\) kutulu histogramını çıkar (\(h_j\)).</li>
+    <li>Her aday \(i\) için (\(i \ge 128\)) referans dağılımı al: \(P = (h_0,\ldots,h_{i-1})\) ve eşik dışındaki kütleyi son kutuya ekle: \(P_{i-1} \mathrel{+}= \sum_{j\ge i} h_j\).</li>
+    <li>\(Q\): ilk \(i\) kutuyu 128 gruba böl, her grubun toplamını gruptaki dolu kutulara eşit dağıt (128 düzeyli nicemlemenin yaratacağı dağılım).</li>
+    <li>\(D_{KL}(P\|Q) = \sum_j p_j \log(p_j/q_j)\), \(p = P/\sum P\), \(q = Q/\sum Q\). En küçüğü veren \(i\)'nin kutu sınırı \(T\) olur.</li>
+    <li>Bu ölçüt <em>dağılım şeklini</em> korumayı ister, MSE'yi değil. İki ölçüt aynı \(T\)'yi vermeyebilir (Bölüm E4'te sayılarla görülür).</li>
+  </ol>
+
+  <h3>4. FP8: ölçek kuralı ve INT8 ile fark</h3>
+  <p>E4M3'te en büyük sonlu değer \(448 = 1{,}75\cdot 2^8\)'dir (Micikevicius ve ark., 2209.05433, Tablo 1). Tensör başına ölçek \(s = a_{\max}/448\) ve \(\hat x = s\cdot\mathrm{FP8}(x/s)\) (Ders 0009).</p>
+  <ol class="adim">
+    <li>INT8'de adım sabittir (\(s\)); en büyük hata \(s/2\), her büyüklükte aynı.</li>
+    <li>E4M3'te 3 mantis biti vardır: bir ikili basamak içinde \(8\) düzey. Göreli adım \(2^{-3}\)'ten küçük; en büyük göreli yuvarlama hatası \(2^{-4} = \%6{,}25\)'tir. Mutlak hata değerle büyür.</li>
+    <li>Sonuç: değerler geniş bir üstel aralığa yayılmışsa FP8 küçük değerleri daha iyi korur; değerler tepeye yakın kümelenmişse INT8 daha iyidir. Bölüm E2'de aynı vektörde INT8 \(50{,}46\) dB, FP8 \(34{,}40\) dB verir (vektör küçük ve tepeye yakın değerler içerir).</li>
+    <li>FP8 ölçeği tepeye bağlandığında \(x/s\) en çok 448 olur. ModelOpt (0.48) FP8 ölçeğini INT8 ölçeğinden türetir: \(s_{fp8} = s_{int8}\cdot 448/127 = a_{\max}\cdot 448/127^2 = a_{\max}/36{,}0\). Yani \(x/s\) yalnız \(36\)'ya kadar çıkar; \(448\) aralığının yalnız \(\%8\)'i kullanılır (Bölüm U6'da ölçüldü, kaynağı <code>modelopt/onnx/quantization/fp8.py</code>, <code>int8_to_fp8</code>). Bu bir <em>gözlem</em>dir; doğruluğa etkisi Bölüm O2'de iki motorla ölçülür.</li>
+  </ol>
+
+  <h3>5. Artık toplama ve ölçek uyumu</h3>
+  <ol class="adim">
+    <li>\(a\) ve \(b\) farklı ölçeklerle nicemlenmiş iki tensör olsun: \(a = s_1 q_1\), \(b = s_2 q_2\). Toplam \(a+b = s_1 q_1 + s_2 q_2\).</li>
+    <li>\(s_1 \neq s_2\) ise \(q_1 + q_2\)'yi tek ölçekle çarpmak yanlıştır: \((q_1+q_2)s_1 \ne s_1q_1+s_2q_2\). Bir girdi önce \(DQ\) ile gerçele (ya da ortak ölçeğe) çevrilmelidir.</li>
+    <li>TensorRT belgesi (Explicit Quantization, "Q/DQ Layer-Placement Recommendations"): artık bağlantıdaki girdiyi nicemle; ilk girdinin duyarlığı birleşik çıktının duyarlığını belirler (sondaki \(Q\)'nun katılıp katılmayacağı buna bağlıdır). Ağırlıklı işlemlerin çıktısını varsayılan olarak nicemleme.</li>
+  </ol>
+
+  <h3>6. Hatanın bloklara dağılması ve hassas katmanı FP16'da tutma</h3>
+  <ol class="adim">
+    <li>Bir blok çıkışında FP32'ye göre SQNR ölçülür: \(\mathrm{SQNR}_i = 10\log_{10}\big(\|y_i\|^2/\|y_i-\hat y_i\|^2\big)\). Bağımsız hatalarda gürültü güçleri toplanır, yani SQNR derinlikle <em>azalır</em> (Ders 0009, Bölüm 9).</li>
+    <li>Blok \(i\)'nin payı: \(\Delta_i = \mathrm{SQNR}_{i-1} - \mathrm{SQNR}_i\). En büyük \(\Delta_i\) hatanın kaynağını gösterir; çünkü önceki hata zaten \(\mathrm{SQNR}_{i-1}\)'e girmiştir.</li>
+    <li>Wu ve ark. §5.1 (kısmi nicemleme): her katmanı tek başına nicemleyip doğruluğa bak, en duyarlıları nicemleme. Bu ders daha ucuz bir vekil kullanır (\(\Delta_i\)); tek tek deneme yerine tek bir ölçümle sıralar. Vekilin geçerliliği Bölüm M ölçümüyle sınanır.</li>
+    <li>Toplam süre \(t = \sum_l t_l(p_l)\) (\(p_l\): katmanın duyarlığı). Bir katmanı FP16'ya almak \(t_l(\mathrm{INT8}) \to t_l(\mathrm{FP16})\) kadar ekler; ayrıca Q/DQ sınırında dönüşüm gerekirse ek çekirdek ve ara tensör doğar. Bedel ölçülmeden bilinmez.</li>
+  </ol>
+</section>
+
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Aşağıdaki her sayı Bölüm E1-E4 çıktısında da vardır; kod aynı hesabı yapar.</p>
+  <h3>Adım 1: Q/DQ ve tamsayı hattı</h3>
+  <p>\(x = (0{,}62;\,-1{,}30;\,2{,}06)\), \(w = (0{,}50;\,-0{,}26;\,0{,}10)\). Tepeler: \(a_x = 2{,}54\), \(a_w = 0{,}508\), \(a_y = 1{,}27\). Ölçekler: \(s_x = 2{,}54/127 = 0{,}02\), \(s_w = 0{,}508/127 = 0{,}004\), \(s_y = 1{,}27/127 = 0{,}01\).</p>
+  <ul>
+    <li>\(q_x = \mathrm{round}(x/0{,}02) = (31;\,-65;\,103)\) (\(2{,}06/0{,}02 = 103\)). \(q_w = \mathrm{round}(w/0{,}004) = (125;\,-65;\,25)\).</li>
+    <li>FP32 çıktı: \(0{,}62\cdot0{,}50 + 1{,}30\cdot0{,}26 + 2{,}06\cdot0{,}10 = 0{,}310+0{,}338+0{,}206 = 0{,}854\).</li>
+    <li>Tamsayı birikim: \(31\cdot125 + (-65)(-65) + 103\cdot25 = 3875 + 4225 + 2575 = 10675\).</li>
+    <li>\(M = 0{,}02\cdot0{,}004/0{,}01 = 0{,}008\). \(q_y = \mathrm{round}(10675\cdot0{,}008) = \mathrm{round}(85{,}4) = 85\). Geri nicemleme: \(85\cdot0{,}01 = 0{,}85\). Hata \(|0{,}854 - 0{,}85| = 0{,}004\) (adımın yarısı \(0{,}005\)'ten küçük).</li>
+    <li>DQ-evrişim-Q yolu: \(\hat x = (0{,}62;-1{,}30;2{,}06)\), \(\hat w = (0{,}5;-0{,}26;0{,}1)\), \(y = 0{,}854\), \(Q(y) = \mathrm{round}(85{,}4) = 85\). İki yol aynı tamsayıyı verir.</li>
+  </ul>
+  <h3>Adım 2: INT8 ve FP8, aynı vektör</h3>
+  <p>\(v = (0{,}03;\,-0{,}11;\,0{,}27;\,0{,}64;\,-1{,}05;\,1{,}90)\), \(a_{\max} = 1{,}9\). \(s_{int8} = 1{,}9/127 = 0{,}014961\), \(s_{fp8} = 1{,}9/448 = 0{,}004241\).</p>
+  <ul>
+    <li>INT8, \(x=0{,}64\): \(0{,}64/0{,}014961 = 42{,}78 \to 43 \to 43\cdot0{,}014961 = 0{,}64331\); hata \(0{,}00331\).</li>
+    <li>FP8, \(x = 0{,}64\): \(0{,}64/0{,}004241 = 150{,}9\). Bu değer \([128,256)\) ikili basamağındadır; adım \(128/8 = 16\): komşular 144 ve 160. 144 daha yakındır (fark \(6{,}9\) ve \(9{,}1\)). \(144\cdot0{,}004241 = 0{,}61071\); hata \(0{,}02929\).</li>
+    <li>FP8, \(x = 0{,}03\): \(0{,}03/0{,}004241 = 7{,}07\). Bu değer \([4,8)\) ikili basamağındadır; adım \(4/8 = 0{,}5\); en yakın düzey \(7{,}0\), hata \(0{,}00031\). INT8 aynı değerde \(0{,}03/0{,}014961 = 2{,}005 \to 2\) verir, hata \(0{,}00008\). Vektördeki hatalar değere göre değişir; toplam SQNR: INT8 \(50{,}46\) dB, FP8 \(34{,}40\) dB. FP8'in adımı değerle büyüdüğü için tepeye yakın \(1{,}05\) ve \(0{,}64\) değerlerinde hatası INT8 hatasının yaklaşık on katıdır (\(0{,}03214\) ve \(0{,}02929\)'a karşı \(0{,}00276\) ve \(0{,}00331\)).</li>
+  </ul>
+  <h3>Adım 3: artık toplama</h3>
+  <p>\(a=b=1{,}0\); \(s_1=0{,}02\), \(q_1 = 50\); \(s_2 = 0{,}05\), \(q_2 = 20\). Ham toplam \(q_1+q_2 = 70\) ve \(s_1\cdot70 = 1{,}40\) (yanlış). Doğrusu \(s_1q_1 + s_2q_2 = 1{,}0 + 1{,}0 = 2{,}00\).</p>
+  <h3>Adım 4: max, entropi, MSE eşiği</h3>
+  <p>Bir milyon örnekli log-normal \(|x|\) (tohum 0): tepe \(44{,}061\). Max eşiği \(T = 44{,}061\) (\(s=0{,}34693\)): SQNR \(25{,}56\) dB. Entropi \(T = 13{,}769\) (\(s = 0{,}10842\)), kırpılan \(\%0{,}0523\): SQNR \(23{,}16\) dB. MSE'yi doğrudan küçülten \(T = 25{,}930\) (kırpılan \(\%0{,}0027\)): \(28{,}81\) dB. Bu yapay dağılımda entropi max'ten <em>kötüdür</em> (MSE ölçütüyle); amaç farklı olduğu için şaşırtıcı değildir (Matematik 3, madde 5). Gerçek aktivasyonlarda eşikler Bölüm U6'da ölçülür.</p>
+</section>
+
+
+
+<section id="kod">
+  <h2>Kod: Q/DQ ekleme, motor derleme, ölçüm, katman katman karşılaştırma</h2>
+  <p>Dosya: <code>asama-8/kod/0015_tensorrt_nicemleme.py</code>. Aşamalar: <code>elle</code>, <code>uret</code> (CPU), <code>derle</code>, <code>olc</code>, <code>katman</code>, <code>karma</code> (GPU; <code>gpu_calistir.py</code> ile) ve <code>sekil</code>. Her GPU çalıştırması 10 dakikanın altındadır. Çıktılar <code>kod/cikti/0015_cikti.txt</code> dosyasındaki gerçek çıktıdır; bölüm başlıkları (E, U, D, O, K, M) aşama harfini taşır.</p>
+<pre><code>.venv-gpu\Scripts\python.exe -X utf8 kod\0015_tensorrt_nicemleme.py --asama elle      # E1-E4
+.venv-gpu\Scripts\python.exe -X utf8 kod\0015_tensorrt_nicemleme.py --asama uret      # U1-U6 (CPU)
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0015_tensorrt_nicemleme.py --asama gpu1   # derle + olc: D1, O1-O3
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0015_tensorrt_nicemleme.py --asama gpu2   # katman + karma: K1-K3, M1-M3
+.venv-gpu\Scripts\python.exe -X utf8 kod\0015_tensorrt_nicemleme.py --asama sekil</code></pre>
+  <p><strong>Ölçüm uyarısı.</strong> GPU, canlı görüntü işleme uygulamasıyla ve başka ders betikleriyle paylaşılıyor. Mutlak milisaniyeler koşudan koşuya değişir: aynı FP32 motor bir koşuda 8,76 ms, bir sonrakinde 10,77 ms ölçüldü (batch 32). Bu yüzden gecikme, modellerin turlara serpiştirildiği 7 turun en küçük medyanıdır ve yapısı aynı olan iki motorun farkı gürültü ölçeğini verir (Bölüm O2: <code>int8_ent</code> ile <code>int8_ent_n16</code>, batch 32'de 2,798 ve 2,901 ms; aynı grafın iki kalibrasyonu). Yüzde birkaçlık farkları yorumlama.</p>
+
+  <h3>Bölüm E1-E4: elle örneğin kodu (CPU)</h3>
+  <p>Ders 0009'dan <code>fp_yuvarla</code>, <code>int_nicemle</code>, <code>fp8_olcekli</code> ve <code>E4M3</code> içe aktarılır; yeniden yazılmadı.</p>
+<pre><code>def elle():
+    d9 = importlib.import_module(&quot;0009_fp8_int8_dogruluk&quot;)        # Ders 0009: fp_yuvarla, E4M3 ...
+
+    baslik(1, &quot;Q/DQ ve tamsayı hattı: tek çıktılı 1x1 evrişim (elle örnek)&quot;)
+    x = np.array([0.62, -1.30, 2.06])
+    w = np.array([0.50, -0.26, 0.10])
+    amax_x, amax_w, amax_y = 2.54, 0.508, 1.27
+    sx, sw, sy = amax_x / 127, amax_w / 127, amax_y / 127
+    qx = np.clip(np.round(x / sx), -127, 127).astype(np.int32)
+    qw = np.clip(np.round(w / sw), -127, 127).astype(np.int32)
+    y32 = float(w @ x)
+    xh, wh = qx * sx, qw * sw                                     # DQ
+    y_dq = float(wh @ xh)                                         # DQ -&gt; kayan nokta evrişim
+    qy_dq = int(np.clip(np.round(y_dq / sy), -127, 127))          # Q
+    acc = int(qx @ qw)                                            # int32 birikim
+    M = sx * sw / sy
+    qy_int = int(np.clip(np.round(acc * M), -127, 127))           # yeniden ölçekleme
+    print(f&quot;s_x={sx:.6f} s_w={sw:.6f} s_y={sy:.6f}   x={x.tolist()} w={w.tolist()}&quot;)
+    print(f&quot;q_x={qx.tolist()} q_w={qw.tolist()}   x^={xh.round(5).tolist()} w^={wh.round(5).tolist()}&quot;)
+    print(f&quot;FP32 y = {y32:.5f}   DQ-evrişim y = {y_dq:.5f}   Q(y) = {qy_dq}   Q(y)*s_y = {qy_dq * sy:.5f}&quot;)
+    print(f&quot;int32 birikim = {acc}   M = s_x s_w / s_y = {M:.6f}   acc*M = {acc * M:.4f}   q_y = {qy_int}&quot;)
+    print(f&quot;iki yol aynı tamsayıyı verir: {qy_dq == qy_int}   nicemleme hatası |y - s_y q_y| = {abs(y32 - qy_int * sy):.5f}&quot;)
+
+    baslik(2, &quot;Ölçek kuralı: INT8 amax/127, FP8 E4M3 amax/448 (aynı vektör)&quot;)
+    v = np.array([0.03, -0.11, 0.27, 0.64, -1.05, 1.90])
+    amax = float(np.abs(v).max())
+    int8 = d9.int_nicemle(v, 8, amax)
+    fp8 = d9.fp8_olcekli(v, d9.E4M3, amax)
+    print(f&quot;amax = {amax}   s_int8 = {amax / 127:.6f}   s_fp8 = {amax / 448:.6f}&quot;)
+    print(f&quot;INT8 x^ = {np.round(int8, 5).tolist()}   |hata| = {np.round(np.abs(v - int8), 5).tolist()}&quot;)
+    print(f&quot;FP8  x^ = {np.round(fp8, 5).tolist()}   |hata| = {np.round(np.abs(v - fp8), 5).tolist()}&quot;)
+    print(f&quot;SQNR: INT8 {sqnr_db(v, int8):.2f} dB   FP8 E4M3 {sqnr_db(v, fp8):.2f} dB&quot;)
+
+    baslik(3, &quot;Artık toplama: iki girdinin ölçeği farklıysa ham tamsayılar toplanamaz&quot;)
+    s1, s2 = 0.02, 0.05
+    a, b = 1.0, 1.0
+    q1, q2 = round(a / s1), round(b / s2)
+    print(f&quot;a = b = 1.0   s1 = {s1}  q1 = {q1}   s2 = {s2}  q2 = {q2}&quot;)
+    print(f&quot;ham toplam q1+q2 = {q1 + q2}  -&gt; s1*(q1+q2) = {s1 * (q1 + q2):.2f}  (doğru toplam 2.00)&quot;)
+    print(f&quot;DQ sonra topla: s1*q1 + s2*q2 = {s1 * q1 + s2 * q2:.2f}&quot;)
+
+    baslik(4, &quot;Kalibrasyon eşiği: max, entropi (KL), MSE (sentetik log-normal aktivasyon, 1 milyon örnek)&quot;)
+    rng = np.random.default_rng(0)
+    t = rng.lognormal(0.0, 0.8, 1_000_000)                        # pozitif, ağır kuyruklu (ReLU çıktısı gibi)
+    amax = float(t.max())
+
+    def nic(T):
+        s = T / 127
+        return np.clip(np.round(t / s), 0, 127) * s
+    T_mse = min(np.linspace(1, amax, 400), key=lambda T: float(np.mean((t - nic(T)) ** 2)))
+    nb = 2048
+    hist, kenar = np.histogram(t, bins=nb, range=(0, amax))
+
+    def kl(i, nq=128):
+        P = hist[:i].astype(float).copy()
+        P[i - 1] += hist[i:].sum()
+        nz = P &gt; 0
+        parca = np.minimum(np.arange(i) * nq // i, nq - 1)
+        top = np.bincount(parca, weights=hist[:i], minlength=nq)
+        say = np.bincount(parca, weights=hist[:i] &gt; 0, minlength=nq)
+        Q = np.where(hist[:i] &gt; 0, top[parca] / np.maximum(say[parca], 1), 0.0)
+        p, q = P / P.sum(), Q / max(Q.sum(), 1e-12)
+        ok = nz &amp; (q &gt; 0)
+        return float(np.sum(p[ok] * np.log(p[ok] / q[ok])))
+    i_ent = min(range(128, nb + 1, 8), key=kl)
+    T_ent = float(kenar[i_ent])
+    for ad, T in ((&quot;max&quot;, amax), (&quot;entropi&quot;, T_ent), (&quot;MSE&quot;, float(T_mse))):
+        print(f&quot;{ad:8s} eşik T = {T:7.3f}  ölçek s = {T / 127:.5f}  SQNR = {sqnr_db(t, nic(T)):6.2f} dB  &quot;
+              f&quot;kırpılan oran = {np.mean(t &gt; T) * 100:.4f} %&quot;)</code></pre>
+<pre class="cikti"><code>=== E1. Q/DQ ve tamsayı hattı: tek çıktılı 1x1 evrişim (elle örnek) ===
+s_x=0.020000 s_w=0.004000 s_y=0.010000   x=[0.62, -1.3, 2.06] w=[0.5, -0.26, 0.1]
+q_x=[31, -65, 103] q_w=[125, -65, 25]   x^=[0.62, -1.3, 2.06] w^=[0.5, -0.26, 0.1]
+FP32 y = 0.85400   DQ-evrişim y = 0.85400   Q(y) = 85   Q(y)*s_y = 0.85000
+int32 birikim = 10675   M = s_x s_w / s_y = 0.008000   acc*M = 85.4000   q_y = 85
+iki yol aynı tamsayıyı verir: True   nicemleme hatası |y - s_y q_y| = 0.00400
+
+=== E2. Ölçek kuralı: INT8 amax/127, FP8 E4M3 amax/448 (aynı vektör) ===
+amax = 1.9   s_int8 = 0.014961   s_fp8 = 0.004241
+INT8 x^ = [0.02992, -0.10472, 0.26929, 0.64331, -1.04724, 1.9]   |hata| = [8e-05, 0.00528, 0.00071, 0.00331, 0.00276, 0.0]
+FP8  x^ = [0.02969, -0.11027, 0.27143, 0.61071, -1.01786, 1.9]   |hata| = [0.00031, 0.00027, 0.00143, 0.02929, 0.03214, 0.0]
+SQNR: INT8 50.46 dB   FP8 E4M3 34.40 dB
+
+=== E3. Artık toplama: iki girdinin ölçeği farklıysa ham tamsayılar toplanamaz ===
+a = b = 1.0   s1 = 0.02  q1 = 50   s2 = 0.05  q2 = 20
+ham toplam q1+q2 = 70  -&gt; s1*(q1+q2) = 1.40  (doğru toplam 2.00)
+DQ sonra topla: s1*q1 + s2*q2 = 2.00
+
+=== E4. Kalibrasyon eşiği: max, entropi (KL), MSE (sentetik log-normal aktivasyon, 1 milyon örnek) ===
+max      eşik T =  44.061  ölçek s = 0.34693  SQNR =  25.56 dB  kırpılan oran = 0.0000 %
+entropi  eşik T =  13.769  ölçek s = 0.10842  SQNR =  23.16 dB  kırpılan oran = 0.0523 %
+MSE      eşik T =  25.930  ölçek s = 0.20417  SQNR =  28.81 dB  kırpılan oran = 0.0027 %</code></pre>
+  <p>Okuma. (1) E1'de iki yol (DQ-evrişim-Q ve tamsayı birikim + \(M\)) aynı \(q_y = 85\)'i verir. (2) E2'de FP8, tepeye yakın değerlerde INT8'den kabadır (hata \(0{,}032\) ve \(0{,}029\), INT8'de \(0{,}003\)); küçük değerlerde FP8 göreli olarak iyidir. (3) E3'te ölçekler farklıyken ham toplam \(1{,}40\) verir, doğrusu \(2{,}00\). (4) E4'te max, entropi ve MSE eşikleri farklı SQNR verir; entropi bu yapay dağılımda MSE ölçütüyle max'ten kötüdür.</p>
+
+  <h3>Bölüm U1-U3: API denetimi, veri, ONNX</h3>
+  <p><code>BuilderFlag</code>, <code>IInt8Calibrator</code> ve <code>ILayer.precision</code> denetimi <code>hasattr</code> ile yapılır. Veri: Imagenette val 3925 görüntü (kısa kenar 224'e bilinear, merkez kırpma) ve eğitim bölümünden tohum 0 ile seçilmiş 256 kalibrasyon görüntüsü; 10 sınıf ImageNet-1k indekslerine eşlenir. FP16 ONNX, ModelOpt AutoCast ile üretilir (girdi ve çıktı FP32 kalır).</p>
+<pre><code>def veri_yukle():
+    &quot;&quot;&quot;(val_x uint8, val_y ImageNet indeksi, cal_x uint8) — ilk çağrıda önbelleğe yazar.&quot;&quot;&quot;
+    f = {k: GECICI / f&quot;0015_{k}.npy&quot; for k in (&quot;val_x&quot;, &quot;val_y&quot;, &quot;cal_x&quot;)}
+    if not all(p.exists() for p in f.values()):
+        vy, vx = [], []
+        for k, sinif in enumerate(IMAGENETTE):
+            yol = sorted((VERI / &quot;val&quot; / sinif).glob(&quot;*.JPEG&quot;))
+            vx += yol
+            vy += [IMAGENET_IDX[k]] * len(yol)
+        ty = sorted(p for s in IMAGENETTE for p in (VERI / &quot;train&quot; / s).glob(&quot;*.JPEG&quot;))
+        rng = np.random.default_rng(0)
+        cal = [ty[i] for i in rng.permutation(len(ty))[:256]]
+        np.save(f[&quot;val_x&quot;], goruntu_oku(vx))
+        np.save(f[&quot;val_y&quot;], np.array(vy))
+        np.save(f[&quot;cal_x&quot;], goruntu_oku(cal))
+    return np.load(f[&quot;val_x&quot;]), np.load(f[&quot;val_y&quot;]), np.load(f[&quot;cal_x&quot;])</code></pre>
+<pre><code>def onnx_fp32():
+    yol = g(&quot;r50_f32.onnx&quot;)
+    if not Path(yol).exists():
+        import torch
+        b = torch.export.Dim(&quot;batch&quot;, min=1, max=64)
+        p = sessiz(torch.onnx.export, resnet50(), (torch.randn(1, 3, 224, 224),), dynamo=True,
+                   input_names=[GIRDI], output_names=[CIKTI_AD], dynamic_shapes={&quot;x&quot;: {0: b}})
+        p.save(yol, external_data=False)
+    return yol
+
+
+def onnx_fp16():
+    yol = g(&quot;fp16.onnx&quot;)
+    if not Path(yol).exists():
+        import onnx
+        from modelopt.onnx.autocast import convert_to_mixed_precision
+        m = sessiz(convert_to_mixed_precision, onnx_fp32(), low_precision_type=&quot;fp16&quot;, keep_io_types=True)
+        onnx.save(m, yol)
+    return yol</code></pre>
+<pre><code>def uret():
+    import onnx
+    import onnxruntime as ort
+    import tensorrt as trt
+    import torch
+    import logging
+    import modelopt
+    import polygraphy
+    logging.disable(logging.WARNING)                                # ModelOpt günlüğü stdout&#x27;a yazar
+
+    baslik(1, &quot;Ortam ve TensorRT 11 API denetimi&quot;)
+    print(f&quot;TensorRT {trt.__version__}  ModelOpt {modelopt.__version__}  Polygraphy {polygraphy.__version__}  &quot;
+          f&quot;onnx {onnx.__version__}  onnxruntime {ort.__version__}  torch {torch.__version__}&quot;)
+    bf = {k: hasattr(trt.BuilderFlag, k) for k in (&quot;FP16&quot;, &quot;INT8&quot;, &quot;FP8&quot;, &quot;OBEY_PRECISION_CONSTRAINTS&quot;, &quot;TF32&quot;)}
+    print(f&quot;BuilderFlag içinde var mı: {bf}&quot;)
+    print(f&quot;trt.IInt8Calibrator var mı: {hasattr(trt, &#x27;IInt8Calibrator&#x27;)}   &quot;
+          f&quot;IInt8EntropyCalibrator2: {hasattr(trt, &#x27;IInt8EntropyCalibrator2&#x27;)}   &quot;
+          f&quot;IBuilderConfig.int8_calibrator: {hasattr(trt.IBuilderConfig, &#x27;int8_calibrator&#x27;)}   &quot;
+          f&quot;ILayer.precision: {hasattr(trt.ILayer, &#x27;precision&#x27;)}&quot;)
+    print(f&quot;NetworkDefinitionCreationFlag: {[k for k in dir(trt.NetworkDefinitionCreationFlag) if k.isupper()]}&quot;)
+
+    baslik(2, &quot;Veri: Imagenette val ve kalibrasyon kümesi&quot;)
+    vx, vy, cx = veri_yukle()
+    print(f&quot;val {vx.shape} uint8 ({vx.nbytes / 2 ** 20:.0f} MiB)  sınıf başına {np.bincount(np.searchsorted(IMAGENET_IDX, vy)).tolist()}&quot;)
+    print(f&quot;kalibrasyon (train, tohum 0) {cx.shape}; ImageNet indeksleri {IMAGENET_IDX}&quot;)
+
+    baslik(3, &quot;ONNX üretimi: FP32 (dynamo) ve FP16 (ModelOpt AutoCast, FP32 girdi/çıktı)&quot;)
+    y32, y16 = onnx_fp32(), onnx_fp16()
+    for ad, yol in ((&quot;fp32&quot;, y32), (&quot;fp16&quot;, y16)):
+        m = onnx.load(yol)
+        ops = collections.Counter(n.op_type for n in m.graph.node)
+        print(f&quot;{ad}: {len(m.graph.node)} düğüm {dict(ops)}  dosya {Path(yol).stat().st_size / 2 ** 20:.1f} MiB  &quot;
+              f&quot;opset {m.opset_import[0].version}&quot;)</code></pre>
+<pre class="cikti"><code>=== U1. Ortam ve TensorRT 11 API denetimi ===
+TensorRT 11.5.0.63  ModelOpt 0.48.0  Polygraphy 0.53.6  onnx 1.23.2  onnxruntime 1.32.0  torch 2.15.0+cu132
+BuilderFlag içinde var mı: {&#x27;FP16&#x27;: False, &#x27;INT8&#x27;: False, &#x27;FP8&#x27;: False, &#x27;OBEY_PRECISION_CONSTRAINTS&#x27;: False, &#x27;TF32&#x27;: True}
+trt.IInt8Calibrator var mı: False   IInt8EntropyCalibrator2: False   IBuilderConfig.int8_calibrator: False   ILayer.precision: False
+NetworkDefinitionCreationFlag: [&#x27;PREFER_AOT_PYTHON_PLUGINS&#x27;, &#x27;PREFER_JIT_PYTHON_PLUGINS&#x27;, &#x27;STRONGLY_TYPED&#x27;]
+
+=== U2. Veri: Imagenette val ve kalibrasyon kümesi ===
+val (3925, 3, 224, 224) uint8 (563 MiB)  sınıf başına [387, 395, 357, 386, 409, 394, 389, 419, 399, 390]
+kalibrasyon (train, tohum 0) (256, 3, 224, 224); ImageNet indeksleri [0, 217, 482, 491, 497, 566, 569, 571, 574, 701]
+
+=== U3. ONNX üretimi: FP32 (dynamo) ve FP16 (ModelOpt AutoCast, FP32 girdi/çıktı) ===
+fp32: 122 düğüm {&#x27;Conv&#x27;: 53, &#x27;Relu&#x27;: 49, &#x27;MaxPool&#x27;: 1, &#x27;Add&#x27;: 16, &#x27;ReduceMean&#x27;: 1, &#x27;Reshape&#x27;: 1, &#x27;Gemm&#x27;: 1}  dosya 97.6 MiB  opset 20
+fp16: 124 düğüm {&#x27;Cast&#x27;: 2, &#x27;Conv&#x27;: 53, &#x27;Relu&#x27;: 49, &#x27;MaxPool&#x27;: 1, &#x27;Add&#x27;: 16, &#x27;ReduceMean&#x27;: 1, &#x27;Reshape&#x27;: 1, &#x27;Gemm&#x27;: 1}  dosya 48.7 MiB  opset 20</code></pre>
+  <p>Okuma. (1) <code>BuilderFlag</code> içinde <code>FP16</code>, <code>INT8</code>, <code>FP8</code> ve <code>OBEY_PRECISION_CONSTRAINTS</code> yok; <code>TF32</code> var. <code>IInt8Calibrator</code>, <code>IInt8EntropyCalibrator2</code>, <code>IBuilderConfig.int8_calibrator</code> ve <code>ILayer.precision</code> yok. Ağ yaratma bayrağı yalnız <code>STRONGLY_TYPED</code> ve iki Python eklenti bayrağıdır. (2) Imagenette val'de 10 sınıf dengeli (357-419 görüntü). (3) FP16 ONNX 122 düğümün 124'üne çıkar: yalnız girdi ve çıktıya iki <code>Cast</code> eklenir; dosya yarıya iner.</p>
+
+  <h3>Bölüm U4: ModelOpt ile Q/DQ eklemek</h3>
+  <p><code>quantize</code> çağrısı kalibrasyon verisini, yöntemi (<code>entropy</code> ya da <code>max</code>) ve kalibrasyonun koşacağı yürütme sağlayıcısını alır. Kalibrasyon CPU'da koşturuldu (GPU kilidi gerekmez). <code>nodes_to_exclude</code> düğümleri FP16'da bırakır. FP8 için ModelOpt int8'in max-kalibre edilmiş ölçeklerini FP8'e çevirir; ölçeği \(a_{\max}/448\)'e çeken ikinci bir model (<code>fp8_448</code>) deneme için elle üretilir.</p>
+<pre><code>def blok_dugumleri(yol):
+    &quot;&quot;&quot;{&#x27;stem&#x27;: [conv adı], &#x27;layer1.0&#x27;: [...], ..., &#x27;fc&#x27;: [gemm adı]} — ağırlık adından.&quot;&quot;&quot;
+    import onnx
+    m = onnx.load(yol)
+    d = collections.defaultdict(list)
+    for n in m.graph.node:
+        if n.op_type == &quot;Conv&quot;:
+            w = n.input[1]
+            b = re.match(r&quot;(layer\d\.\d+)\.&quot;, w)
+            d[b.group(1) if b else &quot;stem&quot;].append(n.name)
+        elif n.op_type == &quot;Gemm&quot;:
+            d[&quot;fc&quot;].append(n.name)
+    return dict(d)
+
+
+def nicemle(ad, mod, yontem, n_cal, haric=None):
+    &quot;&quot;&quot;ModelOpt ile Q/DQ ekler (açık nicemleme). Kalibrasyon CPU&#x27;da koşar.&quot;&quot;&quot;
+    yol = g(ad + &quot;.onnx&quot;)
+    if Path(yol).exists():
+        return yol, 0.0
+    import modelopt.onnx.quantization as q
+    _, _, cal = veri_yukle()
+    t = time.perf_counter()
+    sessiz(q.quantize, onnx_fp32(), quantize_mode=mod, calibration_data={GIRDI: normla(cal[:n_cal])},
+           calibration_method=yontem, calibration_eps=[&quot;cpu&quot;], output_path=yol,
+           nodes_to_exclude=haric, log_level=&quot;ERROR&quot;)
+    return yol, time.perf_counter() - t
+
+
+def fp8_448(kaynak=&quot;fp8_max&quot;):
+    &quot;&quot;&quot;ModelOpt&#x27;un FP8 ölçeği amax/36&#x27;dır (INT8 ölçeği x 448/127). Ölçeği amax/448&#x27;e çeker: x 127^2/448^2.&quot;&quot;&quot;
+    yol = g(&quot;fp8_448.onnx&quot;)
+    if not Path(yol).exists():
+        import onnx
+        from onnx import numpy_helper
+        m = onnx.load(g(kaynak + &quot;.onnx&quot;))
+        adlar = {n.input[1] for n in m.graph.node if n.op_type in (&quot;QuantizeLinear&quot;, &quot;DequantizeLinear&quot;)}
+        for i, ini in enumerate(m.graph.initializer):
+            if ini.name in adlar:
+                a = numpy_helper.to_array(ini)
+                m.graph.initializer[i].CopyFrom(numpy_helper.from_array(np.maximum(a * (127 ** 2 / 448 ** 2), 6e-8).astype(a.dtype), ini.name))
+        onnx.save(m, yol)
+    return yol</code></pre>
+<pre><code>    baslik(4, &quot;ModelOpt ile açık nicemleme (kalibrasyon CPU&#x27;da)&quot;)
+    bd = blok_dugumleri(y32)
+    print(f&quot;blok -&gt; evrişim sayısı: {len(bd)} anahtar; stem {bd[&#x27;stem&#x27;]}, fc {bd[&#x27;fc&#x27;]}&quot;)
+    surel = {}
+    for ad, mod, yon, n in ((&quot;int8_ent&quot;, &quot;int8&quot;, &quot;entropy&quot;, 256), (&quot;int8_max&quot;, &quot;int8&quot;, &quot;max&quot;, 256),
+                            (&quot;fp8_max&quot;, &quot;fp8&quot;, &quot;max&quot;, 256), (&quot;int8_ent_n16&quot;, &quot;int8&quot;, &quot;entropy&quot;, 16),
+                            (&quot;int8_koru&quot;, &quot;int8&quot;, &quot;entropy&quot;, 256)):
+        haric = [f&quot;^{n}$&quot; for n in bd[&quot;stem&quot;] + bd[&quot;fc&quot;]] if ad == &quot;int8_koru&quot; else None
+        yol, sn = nicemle(ad, mod, yon, n, haric)
+        sn = sn or oku().get(&quot;nicemle_sure&quot;, {}).get(ad, 0.0)          # önbellekteki modelin ilk süresi
+        c = qdq_say(yol)
+        m = onnx.load(yol)
+        ops = collections.Counter(x.op_type for x in m.graph.node)
+        print(f&quot;{ad:13s} mod={mod} yöntem={yon:7s} görüntü={n:3d}  nicemleme {sn:5.1f} sn  Q/DQ {dict(c)}  &quot;
+              f&quot;Conv {ops[&#x27;Conv&#x27;]} Gemm {ops[&#x27;Gemm&#x27;]}  dosya {Path(yol).stat().st_size / 2 ** 20:.1f} MiB&quot;)
+        surel[ad] = sn
+    kaydet(&quot;nicemle_sure&quot;, surel)
+    y448 = fp8_448()
+    print(f&quot;fp8_448       fp8_max ölçekleri x (127/448)^2 ile çarpıldı (ONNX yeniden yazıldı, kalibrasyon yok)  &quot;
+          f&quot;dosya {Path(y448).stat().st_size / 2 ** 20:.1f} MiB&quot;)</code></pre>
+<pre class="cikti"><code>=== U4. ModelOpt ile açık nicemleme (kalibrasyon CPU&#x27;da) ===
+blok -&gt; evrişim sayısı: 18 anahtar; stem [&#x27;node_Conv_754&#x27;], fc [&#x27;node_linear&#x27;]
+int8_ent      mod=int8 yöntem=entropy görüntü=256  nicemleme  65.2 sn  Q/DQ {&#x27;Q ağırlık&#x27;: 53, &#x27;Q etkinleştirme&#x27;: 54, &#x27;DQ&#x27;: 107}  Conv 53 Gemm 1  dosya 49.0 MiB
+int8_max      mod=int8 yöntem=max     görüntü=256  nicemleme  20.9 sn  Q/DQ {&#x27;Q ağırlık&#x27;: 53, &#x27;Q etkinleştirme&#x27;: 54, &#x27;DQ&#x27;: 107}  Conv 53 Gemm 1  dosya 49.0 MiB
+fp8_max       mod=fp8 yöntem=max     görüntü=256  nicemleme  19.6 sn  Q/DQ {&#x27;Q ağırlık&#x27;: 52, &#x27;DQ&#x27;: 104, &#x27;Q etkinleştirme&#x27;: 52}  Conv 53 Gemm 1  dosya 49.0 MiB
+int8_ent_n16  mod=int8 yöntem=entropy görüntü= 16  nicemleme   9.6 sn  Q/DQ {&#x27;Q ağırlık&#x27;: 53, &#x27;Q etkinleştirme&#x27;: 54, &#x27;DQ&#x27;: 107}  Conv 53 Gemm 1  dosya 49.0 MiB
+int8_koru     mod=int8 yöntem=entropy görüntü=256  nicemleme  58.0 sn  Q/DQ {&#x27;Q ağırlık&#x27;: 52, &#x27;DQ&#x27;: 105, &#x27;Q etkinleştirme&#x27;: 53}  Conv 53 Gemm 1  dosya 49.0 MiB
+fp8_448       fp8_max ölçekleri x (127/448)^2 ile çarpıldı (ONNX yeniden yazıldı, kalibrasyon yok)  dosya 49.0 MiB</code></pre>
+  <p>Okuma. (1) INT8'de 53 evrişimin 53 ağırlığı ve 54 etkinleştirme tensörü nicemlenir; 107 DQ vardır. Gemm (fc) nicemlenmez (U5). (2) FP8'de 52 ağırlık ve 52 etkinleştirme: stem evrişimi FP8'de nicemlenmez (Bölüm U6'da 52 ortak tensör). (3) Entropi kalibrasyonu CPU'da \(65{,}2\) sn sürdü, max \(20{,}9\) sn: entropi histogramı ve KL aramasını ek olarak yapar. (4) <code>int8_koru</code>'da stem evrişimi FP16'dadır: Q ağırlık \(52\), evrişim sayısı yine \(53\).</p>
+
+  <h3>Bölüm U5: Q/DQ yerleşimini grafta okumak</h3>
+<pre><code>    baslik(5, &quot;Q/DQ yerleşimi: INT8 modelde ilk bottleneck bloğu (ağırlık Q/DQ hariç)&quot;)
+    m = onnx.load(g(&quot;int8_ent.onnx&quot;))
+    init = {i.name for i in m.graph.initializer}
+    ns = [n for n in m.graph.node if &quot;weight_&quot; not in n.name]
+    for n in ns[:24]:
+        print(f&quot;{n.op_type:16s} {n.name:28s} girdi={n.input[0]:30s} -&gt; {n.output[0]}&quot;)
+    uretici = {o: n.op_type for n in m.graph.node for o in n.output}
+    tuket = collections.Counter()
+    for n in m.graph.node:
+        for i in n.input:
+            if uretici.get(i) == &quot;DequantizeLinear&quot;:
+                tuket[n.op_type] += 1
+    print(f&quot;DQ çıktısını tüketen işlemler (ağırlık DQ dahil): {dict(tuket)}&quot;)
+    ek = collections.Counter(tuple(uretici.get(i, &quot;?&quot;) for i in n.input) for n in m.graph.node if n.op_type == &quot;Add&quot;)
+    print(f&quot;Add girdilerinin üreticileri: {dict(ek)}&quot;)
+    gemm = [n for n in m.graph.node if n.op_type == &quot;Gemm&quot;][0]
+    print(f&quot;Gemm (fc) girdi üreticileri: {[uretici.get(i, &#x27;ağırlık&#x27;) for i in gemm.input]}&quot;)</code></pre>
+<pre class="cikti"><code>=== U5. Q/DQ yerleşimi: INT8 modelde ilk bottleneck bloğu (ağırlık Q/DQ hariç) ===
+Cast             girdi_cast_to_fp16           girdi=girdi                          -&gt; girdi_cast_to_fp16
+QuantizeLinear   girdi_QuantizeLinear         girdi=girdi_cast_to_fp16             -&gt; girdi_QuantizeLinear_Output
+DequantizeLinear girdi_DequantizeLinear       girdi=girdi_QuantizeLinear_Output    -&gt; girdi_DequantizeLinear_Output
+Conv             node_Conv_754                girdi=girdi_DequantizeLinear_Output  -&gt; getitem
+Relu             node_relu                    girdi=getitem                        -&gt; relu
+QuantizeLinear   relu_QuantizeLinear          girdi=relu                           -&gt; relu_QuantizeLinear_Output
+DequantizeLinear relu_DequantizeLinear        girdi=relu_QuantizeLinear_Output     -&gt; relu_DequantizeLinear_Output
+MaxPool          node_max_pool2d              girdi=relu_DequantizeLinear_Output   -&gt; max_pool2d
+QuantizeLinear   max_pool2d_QuantizeLinear    girdi=max_pool2d                     -&gt; max_pool2d_QuantizeLinear_Output
+DequantizeLinear max_pool2d_DequantizeLinear  girdi=max_pool2d_QuantizeLinear_Output -&gt; max_pool2d_DequantizeLinear_Output
+Conv             node_Conv_756                girdi=max_pool2d_DequantizeLinear_Output -&gt; getitem_3
+Conv             node_Conv_762                girdi=max_pool2d_DequantizeLinear_Output -&gt; getitem_12
+Relu             node_relu_1                  girdi=getitem_3                      -&gt; relu_1
+QuantizeLinear   getitem_12_QuantizeLinear    girdi=getitem_12                     -&gt; getitem_12_QuantizeLinear_Output
+QuantizeLinear   relu_1_QuantizeLinear        girdi=relu_1                         -&gt; relu_1_QuantizeLinear_Output
+DequantizeLinear getitem_12_DequantizeLinear  girdi=getitem_12_QuantizeLinear_Output -&gt; getitem_12_DequantizeLinear_Output
+DequantizeLinear relu_1_DequantizeLinear      girdi=relu_1_QuantizeLinear_Output   -&gt; relu_1_DequantizeLinear_Output
+Conv             node_Conv_758                girdi=relu_1_DequantizeLinear_Output -&gt; getitem_6
+Relu             node_relu_2                  girdi=getitem_6                      -&gt; relu_2
+QuantizeLinear   relu_2_QuantizeLinear        girdi=relu_2                         -&gt; relu_2_QuantizeLinear_Output
+DequantizeLinear relu_2_DequantizeLinear      girdi=relu_2_QuantizeLinear_Output   -&gt; relu_2_DequantizeLinear_Output
+Conv             node_Conv_760                girdi=relu_2_DequantizeLinear_Output -&gt; getitem_9
+Add              node_add_25                  girdi=getitem_9                      -&gt; add_25
+Relu             node_relu_3                  girdi=add_25                         -&gt; relu_3
+DQ çıktısını tüketen işlemler (ağırlık DQ dahil): {&#x27;Conv&#x27;: 106, &#x27;MaxPool&#x27;: 1, &#x27;Add&#x27;: 16}
+Add girdilerinin üreticileri: {(&#x27;Conv&#x27;, &#x27;DequantizeLinear&#x27;): 16}
+Gemm (fc) girdi üreticileri: [&#x27;Reshape&#x27;, &#x27;ağırlık&#x27;, &#x27;ağırlık&#x27;]</code></pre>
+  <p>Okuma. (1) <code>girdi</code> önce FP16'ya çevrilir (<code>Cast</code>), sonra \(Q \to DQ\) ile INT8'den geçer; girdi görüntüsünün kendisi nicemlenir. (2) Her ReLU çıktısı \(Q \to DQ\) çiftine girer ve bir sonraki evrişimi besler; <code>MaxPool</code> bile \(DQ\) girdisi alır ve çıktısı yeniden nicemlenir. (3) İndirgeme (downsample) kolu <code>getitem_12</code> evrişim çıktısında nicemlenir; çünkü o çıktı <code>Add</code>'e atlama girdisi olarak girer. (4) 16 <code>Add</code>'in her birinin girdi üreticileri <code>(Conv, DequantizeLinear)</code>: evrişim çıktısı nicemlenmeden, atlama girdisi nicemlenmiş olarak girer (Şekil 2). (5) <code>Gemm</code> girdisi <code>Reshape</code> çıktısıdır; fc nicemlenmedi.</p>
+
+  <h3>Bölüm U6: kalibrasyon ölçeklerini ölçülen tepeyle karşılaştırmak</h3>
+  <p>ONNX Runtime ile FP32 grafı 256 kalibrasyon görüntüsünde koşturulur, her Q girdisinin tepesi \(\max|x|\) ölçülür; Q düğümünün ölçeği ile oranlanır: \(T/a_{\max} = 127\,s/a_{\max}\) (FP8'de 448).</p>
+<pre><code>    baslik(6, &quot;Kalibrasyon ölçekleri: max = ölçülen tepe; entropi eşiği tepeden ne kadar küçük&quot;)
+    tens = {}
+    for ad in (&quot;int8_max&quot;, &quot;int8_ent&quot;, &quot;int8_ent_n16&quot;, &quot;fp8_max&quot;):
+        tens[ad] = etkinlestirme_olcekleri(g(ad + &quot;.onnx&quot;))
+    adlar = [a for a in tens[&quot;int8_max&quot;] if a != &quot;girdi_cast_to_fp16&quot;]
+    m32 = onnx.load(y32)
+    var = {o for n in m32.graph.node for o in n.output}
+    adlar = [a for a in adlar if a in var]
+    mm = onnx.load(y32)
+    for a in adlar:
+        mm.graph.output.append(onnx.helper.make_tensor_value_info(a, onnx.TensorProto.FLOAT, None))
+    oturum = ort.InferenceSession(mm.SerializeToString(), providers=[&quot;CPUExecutionProvider&quot;])
+    amax = {a: 0.0 for a in adlar}
+    cal = normla(cx)
+    for i in range(0, 256, 32):
+        for a, r in zip([&quot;logit&quot;] + adlar, oturum.run(None, {GIRDI: cal[i:i + 32]})):
+            if a != &quot;logit&quot;:
+                amax[a] = max(amax[a], float(np.abs(r).max()))
+    kaydet(&quot;amax&quot;, amax)
+    print(f&quot;karşılaştırılan etkinleştirme tensörü sayısı: {len(adlar)}  (ölçülen tepe: 256 kalibrasyon görüntüsü, FP32, CPU)&quot;)
+    for ad, kat in ((&quot;int8_max&quot;, 127), (&quot;int8_ent&quot;, 127), (&quot;int8_ent_n16&quot;, 127), (&quot;fp8_max&quot;, 448)):
+        ortak = [a for a in adlar if a in tens[ad]]                 # FP8&#x27;de stem evrişimi nicemlenmez
+        r = np.array([kat * tens[ad][a] / amax[a] for a in ortak])
+        print(f&quot;{ad:13s} T/tepe = kat*ölçek/amax:  medyan {np.median(r):.4f}  en küçük {r.min():.4f}  &quot;
+              f&quot;en büyük {r.max():.4f}  T&lt;0.9*tepe olan tensör: {int((r &lt; 0.9).sum())}/{len(r)}&quot;)
+    r = np.array([127 * tens[&quot;int8_ent&quot;][a] / amax[a] for a in adlar])
+    sira = np.argsort(r)[:3]
+    print(&quot;entropi: en çok kırpılan 3 tensör: &quot; + &quot;; &quot;.join(f&quot;{adlar[i]} T/tepe={r[i]:.3f} (tepe {amax[adlar[i]]:.2f})&quot; for i in sira))
+    a16 = etkinlestirme_olcekleri(g(&quot;int8_ent_n16.onnx&quot;))
+    ae = tens[&quot;int8_ent&quot;]
+    print(f&quot;entropi: 256 ve 16 görüntüyle ölçeği farklı çıkan tensör: {sum(ae[k] != a16[k] for k in ae)}/{len(ae)}&quot;)
+    kaydet(&quot;oran_ent&quot;, r.tolist())
+    kaydet(&quot;oran_max&quot;, [127 * tens[&quot;int8_max&quot;][a] / amax[a] for a in adlar])
+    print(f&quot;\nGPU belleği kullanılmadı: {not torch.cuda.is_initialized()}&quot;)
+
+
+# ================================================================ TensorRT ortak</code></pre>
+<pre class="cikti"><code>=== U6. Kalibrasyon ölçekleri: max = ölçülen tepe; entropi eşiği tepeden ne kadar küçük ===
+karşılaştırılan etkinleştirme tensörü sayısı: 53  (ölçülen tepe: 256 kalibrasyon görüntüsü, FP32, CPU)
+int8_max      T/tepe = kat*ölçek/amax:  medyan 1.0000  en küçük 0.9996  en büyük 1.0004  T&lt;0.9*tepe olan tensör: 0/53
+int8_ent      T/tepe = kat*ölçek/amax:  medyan 0.6055  en küçük 0.3194  en büyük 0.9651  T&lt;0.9*tepe olan tensör: 52/53
+int8_ent_n16  T/tepe = kat*ölçek/amax:  medyan 0.6058  en küçük 0.3194  en büyük 0.9503  T&lt;0.9*tepe olan tensör: 52/53
+fp8_max       T/tepe = kat*ölçek/amax:  medyan 12.4430  en küçük 12.4342  en büyük 12.4501  T&lt;0.9*tepe olan tensör: 0/52
+entropi: en çok kırpılan 3 tensör: relu_47 T/tepe=0.319 (tepe 3.31); relu_33 T/tepe=0.366 (tepe 4.93); relu_25 T/tepe=0.375 (tepe 2.71)
+entropi: 256 ve 16 görüntüyle ölçeği farklı çıkan tensör: 9/54
+
+GPU belleği kullanılmadı: True</code></pre>
+  <p>Okuma. (1) Max kalibrasyonunda \(T/a_{\max}\) medyanı \(1{,}0000\), en küçüğü \(0{,}9996\): ölçek ölçülen tepeyle aynıdır (fark FP16 ölçek yuvarlamasıdır). Bu, "max = tepe" tanımının sayısal doğrulamasıdır. (2) Entropi kalibrasyonunda medyan \(0{,}6055\): bir etkinleştirme tensörünün tepesinin yaklaşık \(\%40\)'ı kırpılır; 53 tensörün 52'sinde \(T < 0{,}9\,a_{\max}\). En çok kırpılan tensör <code>relu_47</code> (\(T/a_{\max} = 0{,}319\), tepe \(3{,}31\)). (3) 16 ve 256 görüntüyle kalibrasyon 54 ölçeğin 9'unu değiştirir; medyan aynı kalır. (4) FP8'de \(448\,s/a_{\max} = 12{,}44\): ölçek \(a_{\max}/448\) değil \(a_{\max}/36\)'dır (Matematik 4, madde 4).</p>
+
+  <h3>Bölüm D1: motor derleme</h3>
+  <p>Ders 0014'teki akış (ayrıştırıcı, güçlü tipli ağ, profil 1-8-32, 2 GiB çalışma alanı); zamanlama önbelleği dosyada tutulur. Q/DQ'lu ONNX doğrudan <code>OnnxParser</code>'a verilir; INT8 için hiçbir bayrak gerekmez. Plan zaten diskteyse derleme atlanır ve ilk derlemenin süresi yazılır (süreler zamanlama önbelleğinin ısınma durumuna bağlıdır).</p>
+<pre><code>def derle_motor(onnx_yolu, plan_yolu):
+    L = gunluk()
+    b = trt.Builder(L)
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    if not pr.parse_from_file(str(onnx_yolu)):
+        raise RuntimeError([pr.get_error(i).desc() for i in range(pr.num_errors)])
+    cfg = b.create_builder_config()
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 &lt;&lt; 30)
+    p = b.create_optimization_profile()
+    p.set_shape(GIRDI, (PROFIL[0], 3, 224, 224), (PROFIL[1], 3, 224, 224), (PROFIL[2], 3, 224, 224))
+    cfg.add_optimization_profile(p)
+    tc = cfg.create_timing_cache(ZAMANLAMA.read_bytes() if ZAMANLAMA.exists() else b&quot;&quot;)
+    cfg.set_timing_cache(tc, False)
+    t = time.perf_counter()
+    plan = b.build_serialized_network(net, cfg)
+    sn = time.perf_counter() - t
+    if plan is None:
+        raise RuntimeError(&quot;derleme başarısız: &quot; + &quot; | &quot;.join(m for s, m in L.kayit if s &lt;= 1)[:300])
+    ZAMANLAMA.write_bytes(bytes(tc.serialize()))
+    Path(plan_yolu).write_bytes(bytes(plan))
+    return sn, plan.nbytes, net.num_layers
+
+
+def derle(adlar=None, no=1):
+    trt_yukle()
+    baslik(no, &quot;Derleme: her model güçlü tipli ağ olarak, aynı profil (1, 8, 32), 2 GiB çalışma alanı&quot;)
+    sonuc = {}
+    for ad in (adlar or MODELLER):
+        if not Path(onnx_yolu(ad)).exists():
+            print(f&quot;{ad:13s} ONNX yok, atlandı&quot;)
+            continue
+        eski = oku().get(&quot;derle&quot;, {}).get(ad)
+        if eski and Path(g(ad + &quot;.plan&quot;)).exists():
+            sn, boyut, kat = eski[&quot;sure&quot;], eski[&quot;plan&quot;], eski[&quot;katman&quot;]       # plan önbellekte: ilk derleme değerleri
+        else:
+            sn, boyut, kat = derle_motor(onnx_yolu(ad), g(ad + &quot;.plan&quot;))
+        sonuc[ad] = dict(sure=sn, plan=boyut, katman=kat)
+        print(f&quot;{ad:13s} ağ {kat:3d} katman  derleme {sn:6.1f} sn  plan {boyut / 2 ** 20:6.1f} MiB   ({ACIKLAMA[ad]})&quot;)
+    d = oku().get(&quot;derle&quot;, {})
+    d.update(sonuc)
+    kaydet(&quot;derle&quot;, d)
+    print(&quot;\n(plan zaten diskteyse derleme atlanır ve ilk derlemenin süresi yazılır)&quot;)</code></pre>
+<pre class="cikti"><code>=== D1. Derleme: her model güçlü tipli ağ olarak, aynı profil (1, 8, 32), 2 GiB çalışma alanı ===
+fp32          ağ 126 katman  derleme   14.4 sn  plan   97.7 MiB   (FP32 (TF32 açık))
+fp16          ağ 128 katman  derleme   17.1 sn  plan   49.3 MiB   (FP16 (AutoCast))
+int8_ent      ağ 823 katman  derleme   25.8 sn  plan   27.5 MiB   (INT8 entropi, 256 görüntü)
+int8_max      ağ 823 katman  derleme   27.4 sn  plan   27.5 MiB   (INT8 max, 256 görüntü)
+fp8_max       ağ 596 katman  derleme   12.5 sn  plan   27.3 MiB   (FP8 E4M3 max, ModelOpt ölçeği (amax/36))
+fp8_448       ağ 596 katman  derleme   12.9 sn  plan   27.3 MiB   (FP8 E4M3 max, ölçek amax/448)
+int8_ent_n16  ağ 823 katman  derleme   27.1 sn  plan   27.5 MiB   (INT8 entropi, 16 görüntü)
+int8_koru     ağ 810 katman  derleme   28.5 sn  plan   27.5 MiB   (INT8 entropi, stem FP16)
+int8_hassas   ağ 732 katman  derleme   23.1 sn  plan   27.7 MiB   (INT8 entropi, hassas 2 blok FP16)
+
+(plan zaten diskteyse derleme atlanır ve ilk derlemenin süresi yazılır)</code></pre>
+  <p>Okuma. (1) Plan boyutu: FP32 \(97{,}7\) MiB, FP16 \(49{,}3\), INT8 \(27{,}5\), FP8 \(27{,}3\). INT8 planı ağırlıkları 1 bayt tutar (\(97{,}7/4 \approx 24{,}4\) MiB ağırlık, kalanı ölçekler, FP16 parçalar ve çekirdek kodu). (2) Ağ katman sayısı INT8'de 823'tür (Q/DQ düğümleri katmandır); motorda bunlar füzyonla erir (Bölüm O3). (3) Derleme süreleri \(12\)-\(29\) sn (zamanlama önbelleği ısınmış).</p>
+
+  <h3>Bölüm O1-O3: doğruluk, uyum, gecikme, verim, bellek</h3>
+  <p>FP32 başvuru PyTorch'ta, TF32 kapalı koşar. Her motor 3925 görüntüyü batch 32 ile işler. Ölçütler: (a) 1000 sınıflı top-1 (tahmin tam olarak eşlenen ImageNet sınıfı mı); (b) 10 sınıflı top-1 (yalnız 10 logit arasında); (c) FP32 ile aynı tahmini veren görüntü oranı; (d) logit SQNR; (e) FP32 doğruyken motorun yanlış (\(-\)) ve tersi (\(+\)) bildiği görüntü sayısı.</p>
+<pre><code>class Motor:
+    def __init__(self, plan_yolu):
+        import torch
+        self.torch = torch
+        self.L = gunluk()
+        self.rt = trt.Runtime(self.L)
+        bos0 = torch.cuda.mem_get_info()[0]
+        self.eng = self.rt.deserialize_cuda_engine(Path(plan_yolu).read_bytes())
+        self.ctx = self.eng.create_execution_context()
+        self.bellek_mib = (bos0 - torch.cuda.mem_get_info()[0]) / 2 ** 20
+        self.akis = torch.cuda.Stream()
+        tip = {trt.float32: torch.float32, trt.float16: torch.float16}
+        self.tip_girdi = tip[self.eng.get_tensor_dtype(GIRDI)]
+        self.tip_cikti = tip[self.eng.get_tensor_dtype(CIKTI_AD)]
+
+    def hazirla(self, batch):
+        torch = self.torch
+        assert self.ctx.set_input_shape(GIRDI, (batch, 3, 224, 224))
+        self.x = torch.empty((batch, 3, 224, 224), device=&quot;cuda&quot;, dtype=self.tip_girdi)
+        self.y = torch.empty(tuple(self.ctx.get_tensor_shape(CIKTI_AD)), device=&quot;cuda&quot;, dtype=self.tip_cikti)
+        self.ctx.set_tensor_address(GIRDI, self.x.data_ptr())
+        self.ctx.set_tensor_address(CIKTI_AD, self.y.data_ptr())
+
+    def kos(self):
+        assert self.ctx.execute_async_v3(self.akis.cuda_stream)
+
+    def cikarim(self, x_gpu):
+        self.x.copy_(x_gpu)
+        self.akis.wait_stream(self.torch.cuda.current_stream())
+        self.kos()
+        self.akis.synchronize()
+        return self.y.float().clone()
+
+    def gpu_suresi(self, tekrar=40, isinma=20, tur=5):
+        &quot;&quot;&quot;Paylaşılan GPU&#x27;da gürültüye karşı: 5 turun medyanlarının en küçüğü.&quot;&quot;&quot;
+        return min(self._tur(tekrar, isinma) for _ in range(tur))
+
+    def _tur(self, tekrar, isinma):
+        torch = self.torch
+        sure = []
+        for i in range(isinma + tekrar):
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record(self.akis)
+            self.kos()
+            e1.record(self.akis)
+            self.akis.synchronize()
+            if i &gt;= isinma:
+                sure.append(e0.elapsed_time(e1))
+        return statistics.median(sure)</code></pre>
+<pre><code>    baslik(2, &quot;Motorlar: doğruluk, FP32 ile uyum, gecikme, verim, bellek&quot;)
+    print(f&quot;{&#x27;model&#x27;:13s} {&#x27;top1/1000&#x27;:&gt;9s} {&#x27;top1/10&#x27;:&gt;8s} {&#x27;uyum%&#x27;:&gt;7s} {&#x27;FP32+/-&#x27;:&gt;9s} {&#x27;SQNR dB&#x27;:&gt;8s} &quot;
+          f&quot;{&#x27;plan MiB&#x27;:&gt;8s} {&#x27;bağlam MiB&#x27;:&gt;10s} {&#x27;b1 ms&#x27;:&gt;7s} {&#x27;b8 ms&#x27;:&gt;7s} {&#x27;b32 ms&#x27;:&gt;7s} {&#x27;img/s b32&#x27;:&gt;9s}&quot;)
+    tablo, motorlar = {}, {}
+    for ad in MODELLER:
+        if not Path(g(ad + &quot;.plan&quot;)).exists():
+            continue
+        mo = Motor(g(ad + &quot;.plan&quot;))
+        mo.hazirla(32)
+        lg = []
+        for i in range(0, len(vx), 32):
+            xb = torch.from_numpy(vx[i:i + 32]).cuda().float() / 255
+            xb = (xb - ort_) / ss_
+            if len(xb) &lt; 32:
+                mo.hazirla(len(xb))
+            lg.append(mo.cikarim(xb.to(mo.tip_girdi)).cpu())
+        lg = torch.cat(lg).numpy()
+        dogru_ref = ref_arg == vy
+        dogru_m = lg.argmax(1) == vy
+        kaybet = int((dogru_ref &amp; ~dogru_m).sum())
+        kazan = int((~dogru_ref &amp; dogru_m).sum())
+        tablo[ad] = dict(top1=ilk1(lg), top1_10=ilk1_10(lg), uyum=float((lg.argmax(1) == ref_arg).mean() * 100),
+                         sqnr=sqnr_db(ref, lg), kaybet=kaybet, kazan=kazan, plan=Path(g(ad + &quot;.plan&quot;)).stat().st_size / 2 ** 20,
+                         baglam=mo.bellek_mib, etk_bellek=mo.eng.device_memory_size_v2 / 2 ** 20)
+        ins = mo.eng.create_engine_inspector()
+        ad_l = json.loads(ins.get_engine_information(trt.LayerInformationFormat.JSON))[&quot;Layers&quot;]
+        ad_l = [x if isinstance(x, str) else x.get(&quot;Name&quot;, &quot;&quot;) for x in ad_l]
+        tablo[ad][&quot;motor_katman&quot;] = len(ad_l)
+        tablo[ad][&quot;yeniden_bicim&quot;] = sum(&quot;reformat&quot; in x.lower() or &quot;cast&quot; in x.lower() for x in ad_l)
+        motorlar[ad] = mo
+    # Gecikme: paylaşılan GPU&#x27;da gürültü var. Modeller turlara serpiştirilir; model başına 7 turun en küçük medyanı.
+    ms = {ad: {b: float(&quot;inf&quot;) for b in PROFIL} for ad in motorlar}
+    for tur in range(7):
+        for b in PROFIL:
+            for ad, mo in motorlar.items():
+                mo.hazirla(b)
+                mo.x.normal_()
+                ms[ad][b] = min(ms[ad][b], mo._tur(30, 15))
+    for ad, t in tablo.items():
+        t.update(b1=ms[ad][1], b8=ms[ad][8], b32=ms[ad][32], verim=32 / ms[ad][32] * 1e3)
+        print(f&quot;{ad:13s} {t[&#x27;top1&#x27;]:9.2f} {t[&#x27;top1_10&#x27;]:8.2f} {t[&#x27;uyum&#x27;]:7.2f} {&#x27;-&#x27; + str(t[&#x27;kaybet&#x27;]) + &#x27;/+&#x27; + str(t[&#x27;kazan&#x27;]):&gt;9s} &quot;
+              f&quot;{t[&#x27;sqnr&#x27;]:8.2f} {t[&#x27;plan&#x27;]:8.1f} {t[&#x27;baglam&#x27;]:10.0f} {t[&#x27;b1&#x27;]:7.3f} {t[&#x27;b8&#x27;]:7.3f} {t[&#x27;b32&#x27;]:7.3f} {t[&#x27;verim&#x27;]:9.0f}&quot;)</code></pre>
+<pre class="cikti"><code>=== O1. FP32 başvuru (PyTorch, TF32 kapalı) ve etiket tabanı ===
+görüntü 3925   PyTorch FP32 top-1 (1000 sınıf) 76.59 %   top-1 (10 sınıf) 98.65 %
+iki terimli standart hata ~ 0.68 yüzde puan (n = 3925)
+
+=== O2. Motorlar: doğruluk, FP32 ile uyum, gecikme, verim, bellek ===
+model         top1/1000  top1/10   uyum%   FP32+/-  SQNR dB plan MiB bağlam MiB   b1 ms   b8 ms  b32 ms img/s b32
+fp32              76.59    98.65   99.97     -0/+0    58.34     97.7        374   1.652   3.028  10.650      3005
+fp16              76.66    98.65   99.52     -5/+8    51.45     49.3        168   1.030   0.897   3.619      8841
+int8_ent          76.51    98.65   95.90   -56/+53    22.80     27.5        106   1.513   1.829   2.798     11435
+int8_max          76.74    98.68   95.62   -51/+57    21.28     27.5        104   0.759   1.735   2.862     11179
+fp8_max           75.46    98.62   94.52   -84/+40    19.62     27.3        152   0.707   1.674   3.225      9922
+fp8_448           75.75    98.83   94.57   -79/+46    19.68     27.3        120   0.681   1.692   3.133     10215
+int8_ent_n16      76.56    98.65   96.33   -46/+45    22.83     27.5        106   0.820   1.304   2.901     11030
+int8_koru         76.08    98.65   96.94   -47/+27    23.95     27.5        120   0.694   1.123   3.050     10491
+int8_hassas       76.59    98.62   96.28   -47/+47    23.54     27.7        178   0.744   1.488   3.181     10060
+
+=== O3. Motor katmanları (engine inspector): toplam ve yeniden biçimleme/Cast katmanı ===
+fp32          motor katmanı  59   adında reformat ya da cast geçen   0   etkinleştirme belleği (max profil)  245.0 MiB
+fp16          motor katmanı  58   adında reformat ya da cast geçen   2   etkinleştirme belleği (max profil)  134.8 MiB
+int8_ent      motor katmanı  93   adında reformat ya da cast geçen   3   etkinleştirme belleği (max profil)   72.0 MiB
+int8_max      motor katmanı  93   adında reformat ya da cast geçen   3   etkinleştirme belleği (max profil)   72.0 MiB
+fp8_max       motor katmanı  91   adında reformat ya da cast geçen  19   etkinleştirme belleği (max profil)  116.4 MiB
+fp8_448       motor katmanı  91   adında reformat ya da cast geçen  19   etkinleştirme belleği (max profil)  116.4 MiB
+int8_ent_n16  motor katmanı  93   adında reformat ya da cast geçen   3   etkinleştirme belleği (max profil)   72.0 MiB
+int8_koru     motor katmanı  94   adında reformat ya da cast geçen   4   etkinleştirme belleği (max profil)   85.8 MiB
+int8_hassas   motor katmanı  86   adında reformat ya da cast geçen   5   etkinleştirme belleği (max profil)  145.5 MiB
+
+&#x27;FP32+/-&#x27;: PyTorch FP32&#x27;nin doğru, motorun yanlış bildiği (-) ve tersi (+) görüntü sayısı.
+&#x27;bağlam MiB&#x27;: plan yüklenip yürütme bağlamı açılınca GPU boş belleğinin düşüşü (etkinleştirme dahil).
+tepe GPU belleği (torch ayırıcısı): 808 MiB</code></pre>
+  <p>Okuma. (1) FP32 PyTorch ile FP32 TensorRT (TF32 açık) aynı sonuçları verir (uyum \(\%99,97\)). (2) FP16 uyumu \(\%99,52\); INT8 ve FP8'de \(\%94\)-\(\%97\). Top-1 farkı standart hata (\(0{,}68\)) içinde kalırken tahminlerin \(\%3\)-\(\%6\)'sı değişir: <code>int8_ent</code>'te FP32'nin doğru bildiği 56 görüntü yanlışa gider, 53 görüntü yanlıştan doğruya gelir; net fark -3 görüntü. Net farka bakmak yanıltır. (3) INT8 entropi ve max, doğrulukta ayırt edilemez (\(76,51\) ve \(76,74\)); logit SQNR'de entropi \(22,80\) dB, max \(21,28\) dB: entropinin logit sapması daha küçüktür. (4) FP8 (ModelOpt ölçeği) top-1'de \(75,46\), \(\%94,52\) uyum ve \(19,62\) dB: bu ağda INT8'in biraz gerisindedir. Ölçeği \(a_{\max}/448\)'e çekmek (<code>fp8_448</code>) top-1'i \(75,75\)'e getirir, ama fark standart hata içindedir ve SQNR \(19,68\) dB ile aynıdır: ölçek farkının etkisi bu ölçümde ayırt edilemedi. (5) Gecikme (batch 32): FP32 \(10,65\), FP16 \(3,62\), INT8 \(2,80\)-\(2,86\), FP8 \(3,23\) ms. INT8/FP16 hız oranı \(1,26\), FP8/FP16 \(1,12\). Batch 1 ve 8 süreleri kuyruğa atma ve çekirdek arası boşluklarla sınırlıdır ve gürültülüdür (FP16'da b1 süresi b8'den büyük çıktı); yorum için batch 32'yi kullan. (6) Motor katmanı: FP16 \(58\), INT8 \(93\): Q/DQ ve füzyon birleşimi motorda ek yeniden biçimleme ve çevirme katmanları bırakır; FP8'de adında <code>reformat</code> ya da <code>cast</code> geçen katman \(19\)'dur (INT8'de \(3\)). Bu FP8'in INT8 kadar hızlı olmamasının bir adayıdır ama bu derste <em>kanıtlanmadı</em>: katman başına süre ölçülmedi.</p>
+
+  <h3>Bölüm K1-K3: Polygraphy ile katman katman karşılaştırma</h3>
+  <p>Polygraphy iki koşuyu karşılaştırır. FP32 başvuru: <code>polygraphy run model.onnx --onnxrt --onnx-outputs ...</code>; aynı 17 tensör (stem çıkışı ve 16 blok çıkışı) çıktı olarak işaretlenir, 8 gerçek görüntü verilir ve sonuçlar JSON'a yazılır. Her TensorRT motoru için <code>--trt --trt-outputs ...</code> ile aynı tensörler motordan okunur. SQNR'yi Python'da hesaplarız. İşaretlenen tensör motorda gerçek bir çıktı olmak zorundadır; bu da tensörün Q ile füzyonunu bozabilir: ölçülen motor, ders motorundan biraz farklıdır.</p>
+<pre><code>def pg_calistir(model, cikislar, kayit, trt_mi):
+    &quot;&quot;&quot;polygraphy run: trt_mi ise TensorRT, değilse ONNX Runtime (CPU). Çıktılar JSON&#x27;a yazılır.&quot;&quot;&quot;
+    sh = f&quot;{GIRDI}:[8,3,224,224]&quot;
+    kom = [sys.executable, &quot;-X&quot;, &quot;utf8&quot;, &quot;-c&quot;, &quot;import sys; from polygraphy.tools import main; main()&quot;, &quot;run&quot;, str(model),
+           &quot;--data-loader-script&quot;, str(PG_VERI), &quot;--save-outputs&quot;, str(kayit)]
+    if trt_mi:
+        kom += [&quot;--trt&quot;, &quot;--trt-outputs&quot;, *cikislar, &quot;--trt-min-shapes&quot;, f&quot;{GIRDI}:[1,3,224,224]&quot;,
+                &quot;--trt-opt-shapes&quot;, sh, &quot;--trt-max-shapes&quot;, f&quot;{GIRDI}:[32,3,224,224]&quot;,
+                &quot;--save-timing-cache&quot;, str(GECICI / &quot;0015_pg.cache&quot;)]
+        if (GECICI / &quot;0015_pg.cache&quot;).exists():
+            kom += [&quot;--load-timing-cache&quot;, str(GECICI / &quot;0015_pg.cache&quot;)]
+    else:
+        kom += [&quot;--onnxrt&quot;, &quot;--onnx-outputs&quot;, *cikislar]
+    t = time.perf_counter()
+    env = dict(os.environ, PYTHONPATH=str(GECICI / &quot;0015_paketler&quot;))
+    r = subprocess.run(kom, capture_output=True, text=True, encoding=&quot;utf-8&quot;, env=env)
+    return r.returncode, time.perf_counter() - t, (r.stdout + r.stderr)</code></pre>
+<pre><code>def katman():
+    def _rr():
+        from polygraphy.comparator import RunResults
+        return RunResults
+    RunResults = sessiz(_rr)
+    vx, vy, _ = veri_yukle()
+    rng = np.random.default_rng(1)
+    idx = np.sort(rng.choice(len(vx), 8, replace=False))
+    np.save(GECICI / &quot;0015_pg_girdi.npy&quot;, normla(vx[idx]))
+    PG_VERI.write_text(&quot;import numpy as np\n\n\ndef load_data():\n    yield {&#x27;%s&#x27;: np.load(r&#x27;%s&#x27;)}\n&quot;
+                       % (GIRDI, GECICI / &quot;0015_pg_girdi.npy&quot;), encoding=&quot;utf-8&quot;)
+    cik = blok_cikislari(onnx_fp32())
+    baslik(1, &quot;Polygraphy ile FP32 başvuru: ONNX Runtime, 17 blok çıkışı işaretli, 8 gerçek görüntü&quot;)
+    rc, sn, log = pg_calistir(onnx_fp32(), cik, g(&quot;pg_ref.json&quot;), False)
+    print(f&quot;çıkış kodu {rc}  süre {sn:.1f} sn  işaretlenen tensör {len(cik)}: {cik[:4]} ... {cik[-1]}&quot;)
+    assert rc == 0, log[-600:]
+    ref = sessiz(RunResults.load, g(&quot;pg_ref.json&quot;))[0][1][0]
+    baslik(2, &quot;TensorRT motorları: aynı tensörler motor çıktısı olarak işaretli; blok başına SQNR (dB)&quot;)
+    sonuc = {}
+    for ad in (&quot;fp16&quot;, &quot;int8_ent&quot;, &quot;int8_max&quot;, &quot;fp8_max&quot;):
+        rc, sn, log = pg_calistir(onnx_yolu(ad), cik, g(f&quot;pg_{ad}.json&quot;), True)
+        Path(g(f&quot;pg_{ad}.log&quot;)).write_text(log, encoding=&quot;utf-8&quot;)
+        if rc != 0 or not Path(g(f&quot;pg_{ad}.json&quot;)).exists():
+            print(f&quot;{ad}: HATA kod {rc}: {log[-700:]}&quot;)
+            continue
+        r = sessiz(RunResults.load, g(f&quot;pg_{ad}.json&quot;))[0][1][0]
+        s = [sqnr_db(ref[c], np.asarray(r[c], np.float32)) for c in cik]
+        sonuc[ad] = s
+        print(f&quot;{ad:10s} derleme+koşu {sn:5.1f} sn  SQNR: &quot; + &quot; &quot;.join(f&quot;{v:5.1f}&quot; for v in s))
+    kaydet(&quot;katman&quot;, dict(cikislar=cik, sqnr=sonuc))
+    baslik(3, &quot;Hata kaynağı: bloktan bloğa SQNR düşüşü (INT8 entropi); en büyük iki düşüş&quot;)
+    s = sonuc[&quot;int8_ent&quot;]
+    dus = [(s[i - 1] - s[i], cik[i], i) for i in range(1, len(s))]
+    for d, c, i in sorted(dus, reverse=True)[:5]:
+        print(f&quot;blok çıkışı {c:9s} (sıra {i:2d}): SQNR {s[i - 1]:.2f} -&gt; {s[i]:.2f} dB  düşüş {d:.2f} dB&quot;)
+    kaydet(&quot;dusus&quot;, [(float(d), c, int(i)) for d, c, i in dus])</code></pre>
+<pre class="cikti"><code>=== K1. Polygraphy ile FP32 başvuru: ONNX Runtime, 17 blok çıkışı işaretli, 8 gerçek görüntü ===
+çıkış kodu 0  süre 4.9 sn  işaretlenen tensör 17: [&#x27;max_pool2d&#x27;, &#x27;relu_3&#x27;, &#x27;relu_6&#x27;, &#x27;relu_9&#x27;] ... relu_48
+
+=== K2. TensorRT motorları: aynı tensörler motor çıktısı olarak işaretli; blok başına SQNR (dB) ===
+fp16       derleme+koşu  27.9 sn  SQNR:  64.4  55.3  51.2  47.1  46.7  46.0  44.7  43.8  44.4  44.4  44.1  43.9  43.3  43.1  43.0  43.7  45.4
+int8_ent   derleme+koşu  33.5 sn  SQNR:  34.8  25.8  22.1  19.1  18.1  17.3  16.0  15.5  15.2  15.0  14.8  14.2  13.3  12.9  13.1  14.0  16.2
+int8_max   derleme+koşu  31.4 sn  SQNR:  33.5  24.2  20.5  17.4  16.6  15.7  14.3  13.9  13.8  13.9  13.8  13.6  13.0  12.8  12.9  13.6  15.1
+fp8_max    derleme+koşu  20.7 sn  SQNR:  64.4  21.9  19.6  17.0  16.0  15.0  13.6  13.2  13.4  13.3  13.2  13.0  12.6  12.4  12.6  13.3  14.7
+
+=== K3. Hata kaynağı: bloktan bloğa SQNR düşüşü (INT8 entropi); en büyük iki düşüş ===
+blok çıkışı relu_3    (sıra  1): SQNR 34.77 -&gt; 25.82 dB  düşüş 8.95 dB
+blok çıkışı relu_6    (sıra  2): SQNR 25.82 -&gt; 22.10 dB  düşüş 3.72 dB
+blok çıkışı relu_9    (sıra  3): SQNR 22.10 -&gt; 19.09 dB  düşüş 3.01 dB
+blok çıkışı relu_18   (sıra  6): SQNR 17.29 -&gt; 15.96 dB  düşüş 1.33 dB
+blok çıkışı relu_12   (sıra  4): SQNR 19.09 -&gt; 18.08 dB  düşüş 1.00 dB</code></pre>
+  <p>Okuma. (1) FP16: stem çıkışında \(64{,}4\) dB, son blokta \(45{,}4\) dB; yüksek ve yavaş azalır. INT8 (entropi): stem çıkışında zaten \(34{,}8\) dB; yani INT8 kaybının önemli bir parçası stem'de (girdi görüntüsünün nicemlenmesi ve ilk evrişim) doğar. Son blokta \(16{,}2\) dB. (2) FP8 stem çıkışında FP16 ile aynıdır (\(64{,}4\)): ModelOpt FP8'de stem evrişimini ve girdiyi nicemlemedi. İlk artık blokta \(21{,}9\) dB'ye düşer. (3) Blok başına düşüş (K3): INT8'de en büyük düşüş <code>relu_3</code> (layer1.0, \(8{,}95\) dB), sonra layer1.1 (\(3{,}72\) dB) ve layer1.2 (\(3{,}01\) dB). Hata ağın başında doğar ve sonra yavaş birikir (\(\Delta\) küçülür). (4) Entropi, max'ten blok çıkışlarında 1-2 dB iyidir (örn. son blokta \(16{,}2\) ve \(15{,}1\) dB).</p>
+
+  <h3>Bölüm M1-M3: hassas blokları FP16'da tutmak</h3>
+  <p>K3'te en büyük iki düşüşü veren bloklar (layer1.0 ve layer1.1) seçilir; bu 7 evrişim <code>nodes_to_exclude</code> ile FP16'da kalır. Karşılaştırma <code>int8_koru</code>: yalnız stem evrişimi FP16'dadır (fc zaten nicemlenmemişti).</p>
+<pre><code>def blok_adi_sirasi():
+    &quot;&quot;&quot;blok çıkışı sırası (1..16) -&gt; &#x27;layerX.Y&#x27; adı.&quot;&quot;&quot;
+    ad = []
+    for k, n in zip((3, 4, 6, 3), (1, 2, 3, 4)):
+        ad += [f&quot;layer{n}.{j}&quot; for j in range(k)]
+    return ad
+
+
+def karma():
+    import torch
+    trt_yukle()
+    d = oku()
+    dus = sorted(d[&quot;dusus&quot;], reverse=True)
+    secilen = [blok_adi_sirasi()[i - 1] for _, _, i in dus[:2]]
+    baslik(1, &quot;Hassas blokları seç: SQNR düşüşü en büyük iki bloğun evrişimleri FP16&#x27;da kalsın&quot;)
+    print(f&quot;seçilen bloklar: {secilen}&quot;)
+    bd = blok_dugumleri(onnx_fp32())
+    haric = [f&quot;^{n}$&quot; for b in secilen for n in bd[b]]
+    print(f&quot;FP16&#x27;da bırakılan evrişim düğümü sayısı: {len(haric)} / 53&quot;)
+    yol, sn = nicemle(&quot;int8_hassas&quot;, &quot;int8&quot;, &quot;entropy&quot;, 256, haric)
+    print(f&quot;nicemleme {sn:.1f} sn  Q/DQ {dict(qdq_say(yol))}&quot;)
+    derle([&quot;int8_hassas&quot;], no=2)
+    kaydet(&quot;hassas_bloklar&quot;, secilen)
+    baslik(3, &quot;Hassas model: blok çıkışlarında SQNR (dB), FP32&#x27;ye göre (aynı 8 görüntü)&quot;)
+    from polygraphy.comparator import RunResults
+    cik = blok_cikislari(onnx_fp32())
+    rc, sn, log = pg_calistir(onnx_yolu(&quot;int8_hassas&quot;), cik, g(&quot;pg_int8_hassas.json&quot;), True)
+    assert rc == 0, log[-600:]
+    ref = sessiz(RunResults.load, g(&quot;pg_ref.json&quot;))[0][1][0]
+    r = sessiz(RunResults.load, g(&quot;pg_int8_hassas.json&quot;))[0][1][0]
+    s = [sqnr_db(ref[c], np.asarray(r[c], np.float32)) for c in cik]
+    print(f&quot;int8_hassas derleme+koşu {sn:5.1f} sn  SQNR: &quot; + &quot; &quot;.join(f&quot;{v:5.1f}&quot; for v in s))
+    k = d[&quot;katman&quot;]
+    print(f&quot;int8_ent    (karşılaştırma)           SQNR: &quot; + &quot; &quot;.join(f&quot;{v:5.1f}&quot; for v in k[&quot;sqnr&quot;][&quot;int8_ent&quot;]))
+    k[&quot;sqnr&quot;][&quot;int8_hassas&quot;] = s
+    kaydet(&quot;katman&quot;, k)</code></pre>
+<pre class="cikti"><code>=== M1. Hassas blokları seç: SQNR düşüşü en büyük iki bloğun evrişimleri FP16&#x27;da kalsın ===
+seçilen bloklar: [&#x27;layer1.0&#x27;, &#x27;layer1.1&#x27;]
+FP16&#x27;da bırakılan evrişim düğümü sayısı: 7 / 53
+nicemleme 46.2 sn  Q/DQ {&#x27;Q ağırlık&#x27;: 46, &#x27;Q etkinleştirme&#x27;: 47, &#x27;DQ&#x27;: 93}
+
+=== M2. Derleme: her model güçlü tipli ağ olarak, aynı profil (1, 8, 32), 2 GiB çalışma alanı ===
+int8_hassas   ağ 732 katman  derleme   23.1 sn  plan   27.7 MiB   (INT8 entropi, hassas 2 blok FP16)
+
+(plan zaten diskteyse derleme atlanır ve ilk derlemenin süresi yazılır)
+
+=== M3. Hassas model: blok çıkışlarında SQNR (dB), FP32&#x27;ye göre (aynı 8 görüntü) ===
+int8_hassas derleme+koşu  30.7 sn  SQNR:  34.8  27.6  23.2  20.2  19.0  18.2  16.8  16.2  15.9  15.6  15.4  14.6  13.7  13.3  13.5  14.4  16.7
+int8_ent    (karşılaştırma)           SQNR:  34.8  25.8  22.1  19.1  18.1  17.3  16.0  15.5  15.2  15.0  14.8  14.2  13.3  12.9  13.1  14.0  16.2</code></pre>
+  <p>Okuma. (1) Hassas model blok SQNR'sini yükseltir: ilk blokta \(25{,}8 \to 27{,}6\) dB, son blokta \(16{,}2 \to 16{,}7\) dB. (2) Ama O2 tablosunda <code>int8_hassas</code>: top-1 \(76,59\), uyum \(\%96,28\), logit SQNR \(23,54\) dB, batch 32'de \(3,18\) ms (<code>int8_ent</code>: \(76,51\); \(\%95,90\); \(22,80\) dB; \(2,80\) ms). Kazanç küçük ve gecikme bedeli var. (3) <code>int8_koru</code> (yalnız stem FP16) uyumda \(\%96,94\) ve SQNR'de \(23,95\) dB ile hassas modelden iyidir, ama top-1 \(76,08\)'dir; top-1 farkları standart hata içindedir. K2'deki stem kaybı (\(34{,}8\) dB) tahmini ipucuyla uyumludur; K3'ün sıralaması stem'in kendi kaybını (girdiden stem çıkışına) içermez, çünkü \(\Delta_i\) yalnız blok çıkışları arasındadır. Ders: \(\Delta_i\) vekili <em>bütün</em> kaynakları göstermez; ilk bloktan önceki parçayı ayrıca incele.</p>
+
+  <h3>Bölüm Ş: şekiller</h3>
+  <p><code>sekil</code> aşaması üç PNG üretir (matplotlib; <code>kod/cikti/0015_*.png</code>).</p>
+<figure>
+<img src="../kod/cikti/0015_blok_sqnr.png" alt="Blok çıkışlarında FP32'ye göre SQNR: FP16, INT8 entropi, INT8 max, FP8 ve hassas INT8" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Blok çıkışlarında SQNR (dB). FP16 yüksekte ve yavaş azalır; INT8 stem'de 34,8 dB'ye düşer ve ilk bloklarda hızla kaybeder; FP8'in stem noktası FP16'dadır (stem nicemlenmedi). Hassas model (ilk iki blok FP16) INT8'den 1-2 dB yukarıdadır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0015_dogruluk_gecikme.png" alt="Doğruluk ve gecikme: her motor için top-1 ve batch 32 GPU süresi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Doğruluk (top-1, 1000 sınıf) ve batch 32 GPU süresi. Dikey eksendeki farklar standart hata (0,68 puan) içindedir; yatay eksende FP32 ile diğerleri arasında büyük fark vardır.</figcaption>
+</figure>
+<figure>
+<img src="../kod/cikti/0015_esik_orani.png" alt="Kalibrasyon eşiğinin ölçülen tepeye oranı: max ve entropi histogramı" style="max-width:100%;height:auto">
+<figcaption>Şekil 5. \(T/a_{\max}\) dağılımı (INT8, 53 tensör). Max bire yapışıktır; entropi 0,32-0,97 aralığına yayılır ve medyanı 0,61'dir.</figcaption>
+</figure>
+  <p><strong>Tespit metriği.</strong> Bu derste yalnız sınıflandırma ölçüldü. Tespitte aynı mantık geçerlidir: FP32 ve nicemlenmiş modeli <em>aynı</em> değerlendirme koduyla, aynı eşiklerle çalıştır ve mAP (örneğin mAP@[0,5:0,95]) farkına bak; ayrıca kutuların FP32 ile eşleşme oranına (uyum karşılığı) bak. Tespit başlığı özellikle aykırı değerlere duyarlıdır (kutu regresyon çıkışları). Tespit için ölçüm bu derste <em>yapılmadı</em>; YOLO ile Ders 0019'da yapılacak.</p>
+</section>
+
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: INT8 için bayrak ya da kalibratör aramak</span>Belirti: eski örnekteki <code>config.set_flag(trt.BuilderFlag.INT8)</code> ve <code>config.int8_calibrator = ...</code> bu sürümde <code>AttributeError</code> verir. Neden: TensorRT 11.5'te <code>BuilderFlag</code> içinde <code>INT8</code>, <code>FP8</code>, <code>FP16</code> ve <code>OBEY_PRECISION_CONSTRAINTS</code> yok; <code>IInt8Calibrator</code> yok (Bölüm U1); ağ güçlü tipli. Düzeltme: Q/DQ'lu ONNX üret (ModelOpt) ve ayrıştırıcıya ver; katman başına duyarlığı <code>layer.precision</code> ile değil, ONNX'te hangi düğümün Q/DQ'dan geçtiğiyle belirle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Yalnız top-1'e bakıp "kayıp yok" demek</span>Belirti: INT8 top-1'i 76,51 %, FP32'nin 76,59 %'ine eşit görünür. Neden: top-1 net sayıdır; kayıp ve kazanç birbirini götürür. Ölçülen: <code>int8_ent</code>'te FP32'nin doğru bildiği 56 görüntü yanlışa gitti, 53 görüntü doğruya geldi; FP32 ile aynı tahmin oranı \(\%95,90\). Düzeltme: top-1 ile birlikte FP32 ile uyum, logit SQNR ve (−/+) görüntü sayısını raporla; farkı standart hata ile karşılaştır (\(n=3925\) için \(\approx 0{,}68\) puan).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: "Entropi her zaman max'ten iyidir" ya da tersi</span>Belirti: kalibrasyon yöntemi tartışması. Neden: entropi dağılım şeklini korur, MSE'yi değil. Yapay log-normal verinin MSE'sinde entropi max'ten kötü çıktı (E4: \(23{,}16\) ve \(25{,}56\) dB); ResNet-50 etkinleştirmelerinde logit SQNR'de entropi daha iyi (\(22,80\) ve \(21,28\) dB) ve top-1 ayırt edilemez. Wu ve ark. (2004.09602, Tablo 5) da hiçbir yöntemin her ağda en iyi olmadığını bildirir. Düzeltme: iki yöntemi kendi verinle ölç; SQNR ve uyumu karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Artık toplamda ölçek uyumunu unutmak</span>Belirti: elle Q/DQ yazılan modelde artık bağlantı sonrası doğruluk çöker. Neden: iki girdinin ölçeği farklıysa ham tamsayılar toplanamaz (E3: \(1{,}40\) ve doğrusu \(2{,}00\)). Düzeltme: atlama girdisini nicemle (<code>Add</code>'in iki girdisi de DQ ile gerçele ya da ortak ölçeğe dönsün); ModelOpt grafında 16 <code>Add</code>'in hepsinde atlama girdisi DQ'dan gelir (U5).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: FP8 ölçeğini kalibratörden beklemek</span>Belirti: FP8 ölçeği \(a_{\max}/448\) sanılır. Neden: ModelOpt 0.48 FP8 ölçeğini INT8 ölçeğinden \(\times448/127\) ile türetir; ölçülen \(448\,s/a_{\max} = 12{,}44\) (Bölüm U6), yani ölçek \(a_{\max}/36\). Bu ağda doğruluk farkı ölçülemedi (top-1 \(75,46\) ve \(75,75\)), ama farklı bir ağda aralığın yalnız \(\%8\)'i kullanılır. Düzeltme: üretilen ONNX'in ölçeklerini oku (U6 gibi) ve ölçek kuralını doğrula.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Gecikmeyi tek koşuyla kıyaslamak</span>Belirti: INT8 ya da FP8 "daha yavaş" çıkar. Neden: paylaşılan GPU'da aynı FP32 motor batch 32'de 8,76 ve 10,77 ms ölçüldü (\(\%23\) sapma); yapısı aynı iki INT8 motor (<code>int8_ent</code> ve <code>int8_ent_n16</code>) birbirinden \(\%4\) ayrıldı. Düzeltme: modelleri turlara serpiştir, her tur medyan al, en küçüğü seç; gürültü büyüklüğünü aynı yapıdaki iki motorla ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Hassas katmanı tek vekille seçmek</span>Belirti: en çok SQNR düşüren iki blok FP16'ya alınır, kazanç küçük kalır. Neden: \(\Delta_i\) yalnız bloklar arası düşüşü gösterir; stem'in kaybı (\(34{,}8\) dB) listeye girmez. Ölçülen: hassas model uyumda \(\%96,28\), yalnız stem'i FP16 bırakan model \(\%96,94\). Düzeltme: Wu ve ark. §5.1 gibi tek tek duyarlık ölçümü ya da vekili ilk bloktan önceki parçayla birlikte kullan; sonucu tabloyla doğrula.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Kalibrasyon kümesini küçük ve tek tip seçmek</span>Belirti: yeni veride beklenmedik kayıp. Neden: kalibrasyon 54 ölçeğin 9'unu 16 ve 256 görüntü arasında değiştirdi (U6). Bu veride 16 görüntü yetti (top-1 \(76,56\) ve \(76,51\)); bu, her veri için 16'ın yeteceği demek değildir. Düzeltme: kalibrasyon kümesini dağıtımı temsil edecek biçimde (sınıf ve koşul çeşitliliği) seç; boyutu ölçerek doğrula.</div>
+</section>
+
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">1. \(s_x = 0{,}02\), \(s_w = 0{,}004\), \(s_y = 0{,}01\) olan bir evrişimde int32 birikim \(10675\)'tir. Çıktı \(q_y\) nedir?</p>
+    <button>\(85\)</button>
+    <button>\(107\)</button>
+    <button>\(10675\)</button>
+    <button>\(0{,}85\)</button>
+    <p class="aciklama">Doğru: \(M = s_xs_w/s_y = 0{,}008\); \(q_y = \mathrm{round}(10675\cdot0{,}008) = \mathrm{round}(85{,}4) = 85\). \(0{,}85\) geri nicemlenmiş değerdir (\(85\cdot0{,}01\)); \(107\) ve \(10675\) çarpanı uygulamamak ya da kırpmamaktır (INT8 sınırı \(127\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. TensorRT 11.5'te bir ResNet-50'yi INT8 koşturmanın doğru yolu hangisidir?</p>
+    <button>Q/DQ düğümleri eklenmiş ONNX vermek (ör. ModelOpt) ve ayrıştırıcıdan geçirmek</button>
+    <button><code>config.set_flag(trt.BuilderFlag.INT8)</code> ve bir <code>IInt8EntropyCalibrator2</code> vermek</button>
+    <button>Her katmana <code>layer.precision = trt.int8</code> atamak</button>
+    <button>FP16 motoru derleyip <code>engine.precision = INT8</code> yapmak</button>
+    <p class="aciklama">Doğru: Bölüm U1'de <code>INT8</code> bayrağı, <code>IInt8Calibrator</code> ve <code>ILayer.precision</code> yok; ağ güçlü tipli. TensorRT belgesi bu bayrakların karşılığını Q/DQ düğümleriyle açık nicemleme olarak verir. Son seçenek API'de yoktur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. INT8 (max kalibrasyonu) modelde bir etkinleştirme tensörünün ölçülen tepesi \(a_{\max} = 3{,}306\)'dır. Q düğümünün ölçeği (FP16 yuvarlaması göz ardı) nedir; aynı tensör ModelOpt FP8 modelinde hangi ölçeği alır?</p>
+    <button>\(0{,}02603\); FP8'de \(0{,}09183\) (\(a_{\max}/36\))</button>
+    <button>\(0{,}02603\); FP8'de \(0{,}00738\) (\(a_{\max}/448\))</button>
+    <button>\(0{,}00738\); FP8'de \(0{,}02603\)</button>
+    <button>\(0{,}02603\); FP8'de \(0{,}02603\) (iki biçimde aynı ölçek)</button>
+    <p class="aciklama">Doğru: INT8 ölçeği \(3{,}306/127 = 0{,}02603\). ModelOpt FP8 ölçeğini INT8 ölçeğinden \(\times 448/127\) ile üretir: \(0{,}02603\cdot3{,}528 = 0{,}09183\) (Bölüm U6'da ölçülen \(12{,}44\) oranı bunun sonucudur). \(a_{\max}/448 = 0{,}00738\) kuramsal kuraldır, ModelOpt'un ürettiği değer değildir. Son seçenek FP8'in ölçeğini INT8'inkiyle aynı sanır; ölçülen oran \(12{,}44\) bunu çürütür.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Bu derste INT8 (entropi) motorda top-1 FP32'ye eşit (\(76{,}51\) ve \(76{,}59\)), uyum \(\%95{,}90\), \(-56/+53\). Hangi yorum doğrudur?</p>
+    <button>Top-1 farkı standart hata içindedir ama tahminlerin yaklaşık \(\%4\)'ü değişti; "kayıp yok" demek için uyumu ve görüntü bazında farkı da raporla</button>
+    <button>Uyum \(\%95{,}90\) olduğundan model \(\%4{,}1\) daha kötüdür</button>
+    <button>Top-1 eşit olduğundan nicemleme kayıpsızdır</button>
+    <button>\(-56/+53\) FP32'nin hatalı olduğunu gösterir</button>
+    <p class="aciklama">Doğru: net fark \(-3\) görüntü (\(\approx -0{,}08\) puan), standart hata \(0{,}68\) puandır; ama \(-56\) ve \(+53\) değişim büyük ve birbirini götürür. İkinci seçenek uyumu doğruluk sanar (değişen tahminlerin bir kısmı yanlıştan doğruya gitti). Üçüncüsü net sayıya bakar. Dördüncüsü işareti ters yorumlar: \(-\) FP32'nin doğru, motorun yanlış bildiği görüntülerdir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">5. Blok çıkışı SQNR'leri (INT8 entropi): stem \(34{,}77\) dB, layer1.0 \(25{,}82\) dB, layer1.1 \(22{,}10\) dB, layer1.2 \(19{,}09\) dB. Bir sonraki karar için hangisi doğrudur?</p>
+    <button>En büyük blok düşüşü layer1.0'dadır (\(8{,}95\) dB); ama stem'in kendi kaybı bu sıralamada görünmez ve ayrıca ölçülmelidir</button>
+    <button>Hata son bloklarda doğar, o yüzden son blokları FP16'ya almalıyız</button>
+    <button>Stem'de SQNR yüksek olduğundan stem güvenlidir</button>
+    <button>Düşüşler eşit olduğundan hiçbir blok seçilemez</button>
+    <p class="aciklama">Doğru: \(\Delta\) değerleri \(8{,}95\), \(3{,}72\), \(3{,}01\) dB'dir (başa yakın bloklar büyük); K2'de FP16'nın stem SQNR'si \(64{,}4\) dB iken INT8'in \(34{,}8\) dB'dir; stem kaybı \(\Delta\) listesinde yoktur. Son blokların düşüşü \(1\) dB civarındadır. \(34{,}8\) dB FP16'nın \(64{,}4\) dB'sinin çok altındadır, "yüksek" değildir.</p>
+  </div>
+</section>
+
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Q/DQ'yu elle uygula.</strong> \(x = (1{,}0;\,-0{,}5;\,0{,}25)\), \(w = (0{,}8;\,0{,}4;\,-0{,}6)\); \(a_x = 1{,}0\), \(a_w = 0{,}8\), \(a_y = 1{,}0\). INT8 simetrik ölçekleri, \(q_x\), \(q_w\), int32 birikimi, \(M\) ve \(q_y\)'yi hesapla; FP32 çıktıyla karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>\(s_x = 1/127 = 0{,}007874\), \(s_w = 0{,}8/127 = 0{,}006299\), \(s_y = 1/127 = 0{,}007874\). \(q_x = (127;\,-64;\,32)\) (\(-0{,}5/0{,}007874 = -63{,}5 \to -64\), çifte yuvarlama \(-64\); \(0{,}25/0{,}007874 = 31{,}75 \to 32\)). \(q_w = (127;\,64;\,-95)\) (\(0{,}4/0{,}006299 = 63{,}5 \to 64\); \(-0{,}6/0{,}006299 = -95{,}25 \to -95\)). Birikim: \(127\cdot127 + (-64)(64) + 32\cdot(-95) = 16129 - 4096 - 3040 = 8993\). \(M = s_xs_w/s_y = s_w = 0{,}006299\) (çünkü \(s_x = s_y\)); \(8993\cdot0{,}006299 = 56{,}65 \to q_y = 57\); \(57\cdot0{,}007874 = 0{,}4488\). FP32: \(0{,}8 - 0{,}2 - 0{,}15 = 0{,}45\). Hata \(0{,}0012\), adımın yarısından (\(0{,}0039\)) küçük. Kodla sınamak için E1 bölümündeki hesabı bu sayılarla çalıştır.</p></details></li>
+    <li><strong>Entropi eşiğini yorumla.</strong> Bölüm U6 çıktısıyla: entropi kalibrasyonunda tensörlerin kaçta kaçı tepeden en az \(\%10\) küçük bir eşik aldı, medyan oran nedir ve bu hangi riski taşır? Bu riski görmek için hangi ölçümü yaparsın?
+      <details><summary>Cevap</summary>
+      <p>53 tensörün 52'sinde \(T < 0{,}9\,a_{\max}\); medyan \(T/a_{\max} = 0{,}6055\), en küçüğü \(0{,}319\) (<code>relu_47</code>). Risk: kalibrasyon kümesinde görülmeyen, ama gerçek veride görünen büyük değerler kırpılır; kırpma hatası (Matematik 2'deki ikinci terim) büyür. Ölçüm: eşiğin üstüne çıkan değerlerin oranını kalibrasyon <em>dışı</em> veride say; ya da INT8 modelin FP32 ile uyumunu ve logit SQNR'yi ayrı bir veride ölç (bu derste Imagenette val: uyum \(\%95,90\), SQNR \(22,80\) dB).</p></details></li>
+    <li><strong>Hassas katman kararı.</strong> O2 tablosundan <code>int8_ent</code>, <code>int8_koru</code> ve <code>int8_hassas</code> için uyum, SQNR ve batch 32 süresini karşılaştır. Hangisini üretime önerirsin ve kararı hangi ek ölçümle sağlamlaştırırsın?
+      <details><summary>Cevap</summary>
+      <p>Uyum: \(\%95,90\), \(\%96,94\), \(\%96,28\); SQNR \(22,80\), \(23,95\), \(23,54\) dB; batch 32 \(2,80\), \(3,05\), \(3,18\) ms. Yalnız stem'i FP16'da bırakmak en yüksek uyumu ve en yüksek SQNR'yi verir; batch 32 süresi \(\%9\) artar (yapısı aynı iki motorun gürültü farkı \(\%4\) olduğundan bu artış gerçek bir bedeldir). Hassas iki blok FP16 olunca süre \(\%14\) artar ve etkinleştirme belleği \(145,5\) MiB'e çıkar (INT8: \(72,0\) MiB); SQNR kazancı daha küçüktür. Öneri: <code>int8_koru</code> ile başla. Ek ölçüm: kendi veride (kalibrasyon dışı) uyum ve hedef metrik (tespitte mAP); farkı standart hata ya da bootstrap aralığıyla karşılaştır; gecikmeyi turlara serpiştirerek tekrar ölç.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "TensorRT 11'de INT8 bayrağı yok: Q/DQ'yu grafta okumak ve entropi eşiğinin %40'ı kırptığını ölçmek". Üç şekil: (1) Şekil 1 (örtük ve açık nicemleme); (2) Şekil 3 (blok SQNR, stem kaybı); (3) Şekil 5 (\(T/a_{\max}\) dağılımı).</p>
+</section>
+
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/deeplearning/tensorrt/">TensorRT Developer Guide ve Python API</a>: bu derste okunan sayfalar <a href="https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/quantized-types-explicit-quantization.html">Explicit Quantization</a> ("Q/DQ Layer-Placement Recommendations": ağırlıklı işlemlerin girdileri, artık girdisi, ağırlıklı işlem çıktısı; ağırlıklar kanal başına, etkinleştirmeler tensör başına; FP8 için opset 19) ve <a href="https://docs.nvidia.com/deeplearning/tensorrt/latest/api/migration/tensorrt-10x-to-11x-python-api-reference.html">Removed Python APIs and Replacements</a> (<code>BuilderFlag.INT8</code>, <code>BuilderFlag.FP8</code>, <code>IInt8Calibrator</code>, <code>ILayer.precision</code> yerine Q/DQ ve güçlü tipleme). Bu derste sürüm ve API varlığı kurulu paketten (TensorRT 11.5.0.63) <code>hasattr</code> ile doğrulandı (Bölüm U1).</li>
+    <li>Polygraphy 0.53.6 (<code>polygraphy run</code>, <code>--onnx-outputs</code>, <code>--trt-outputs</code>, <code>--save-outputs</code>) ve TensorRT Model Optimizer 0.48.0 (<code>modelopt.onnx.quantization.quantize</code>, <code>modelopt.onnx.autocast</code>): kurulu paketlerin imzaları ve belge dizgileri okundu; FP8 ölçek dönüşümü paketin <code>modelopt/onnx/quantization/fp8.py</code> dosyasındaki <code>int8_to_fp8</code> işlevinden okundu (Bölüm U6).</li>
+    <li>Jacob ve ark., <a href="https://arxiv.org/abs/1712.05877">Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference</a> (1712.05877): denklem (1) afin nicemleme; §2.2 denklem (4)-(5) tamsayı matris çarpımı ve \(M = S_1S_2/S_3\).</li>
+    <li>Wu ve ark., <a href="https://arxiv.org/abs/2004.09602">Integer Quantization for Deep Learning Inference</a> (2004.09602): §3.4 kalibrasyon (max, entropi, yüzdelik); §4.1 ağırlıklar için kanal başına max; Tablo 5; §5.1 kısmi nicemleme ve tek tek duyarlık analizi.</li>
+    <li>Micikevicius ve ark., <a href="https://arxiv.org/abs/2209.05433">FP8 Formats for Deep Learning</a> (2209.05433): Tablo 1, E4M3 en büyük değer \(448 = 1{,}75\cdot2^8\).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 15, şu adımı anlamadım". Her ölçümü kendi makinende yeniden üret; süreler değişir, sayılar (katman sayısı, boyutlar, SQNR, uyum) çok az değişir.</p>
+</section>
+
+<nav class="alt">
+  <a href="0014-tensorrt-motor-derleme.html">← TensorRT motoru: derleme ve katman füzyonu</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0016-tensorrt-eklenti.html">TensorRT eklentisi yazmak →</a>
+</nav>
+
+</main>
+</body>
+</html>

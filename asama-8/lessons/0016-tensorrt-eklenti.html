@@ -1,0 +1,871 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 16 — TensorRT eklentisi yazmak</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0015-tensorrt-nicemleme-hassasiyet.html">← TensorRT'de hassasiyet ve INT8/FP8 kalibrasyonu</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0017-openvino-nncf.html">OpenVINO ve NNCF →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 16 / 31</p>
+  <h1>TensorRT eklentisi yazmak</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> eklentinin ne zaman gerektiğini söylersin; anchor-free kutu çözmeyi (çıpa tablosu, sol-üst-sağ-alt uzaklıklarından kutu, sınıf skoru) elle türetirsin; aynı işlemi iki yolla yazarsın: elle <code>IPluginV3</code> (yetenek parçaları, çıktı şekli ve tipi, biçim birleşimleri, çalışma alanı, <code>enqueue</code>, creator ve kayıt) ve <code>tensorrt.plugin</code> (QDP); CuPy çekirdeğini eklentiye bağlarsın; ONNX'e özel düğüm (alan adı, operatör adı, öznitelikler) yazar, motoru derler, PyTorch ve eklentisiz motorla sayısal ve süre bakımından karşılaştırırsın; planın neyi sakladığını ve yeni süreçte yüklemek için neyin gerektiğini ölçersin; hazır eklenti (EfficientNMS) kaydını okursun.</p>
+</header>
+
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0014): ONNX'ten TensorRT motoruna giderken ayrıştırıcı bilinmeyen bir operatörle karşılaşırsa ne olur?</summary>
+  <p>Ayrıştırıcı hata verir ve ağ kurulmaz. Ders 0014'te bunu bilerek bozduğun bir düğümle gördün: hata iletisi düğümü söyler, plan çıkmaz. Bu derste aynı durum, kayıtlı olmayan bir özel operatör için de yaşanacak (Bölüm G1).</p></details>
+  <details><summary>Soru 2 (Ders 0001): bir çekirdeğin süresi için bellek bant genişliğine dayalı alt sınır nasıl hesaplanır?</summary>
+  <p>\(T_{alt} = \text{bayt}/B\) (okunan artı yazılan bayt, bant genişliği \(B\)). RTX 5070 Ti için \(B = 896\) GB/s. Elementwise ve indirgeme çekirdekleri bu sınıra yaklaşır; hesap yoğun değildir (roofline: \(P = \min(P_{tepe}, I\cdot B)\)).</p></details>
+  <details><summary>Soru 3 (Ders 0004): CUDA akışı nedir ve bir çekirdeği "hangi akışta" başlatmak neden önemlidir?</summary>
+  <p>Akış, sırayla çalışan işler kuyruğudur. TensorRT <code>execute_async_v3</code> ile verdiğin akışa iş koyar; eklentinin çekirdeği başka bir akışa giderse TensorRT'nin öncesi ve sonrasındaki işlerle sıralanmaz ve sonuç yarış durumuna düşer. Bu derste eklentiye gelen <code>stream</code> tutamacı CuPy'ye <code>ExternalStream</code> ile verilir.</p></details>
+</section>
+
+
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>TensorRT'nin yerleşik operatörleri çoğu modeli kapsar; kapsamadığı üç durumda eklenti yazarsın:</p>
+  <ul>
+    <li><strong>Desteklenmeyen operatör.</strong> Ayrıştırıcı düğümü tanımaz (Bölüm G1: <code>ok=False</code>, "Plugin not found").</li>
+    <li><strong>Özel son işleme.</strong> Detektör başlığının çıktısını (uzaklıklar ve sınıf logitleri) kutuya, skora ve sınıfa çevirmek model dışı koddur; GPU'da kalırsa CPU'ya hiç inmez.</li>
+    <li><strong>Füzyon fırsatı.</strong> Aynı çözümü standart ONNX operatörleriyle yazınca ağ 30 katman olur; TensorRT'nin kendi füzyonu bunu 9 motor katmanına indirir (G2). Eklentili motor 2 katmandır (eklenti ve TensorRT'nin eklediği bir yardımcı katman).</li>
+  </ul>
+  <p>Bu derste ölçülen sayılar (RTX 5070 Ti, GPU canlı uygulamayla paylaşılıyor; \(N = 8400\) çıpa, 80 sınıf):</p>
+  <ul>
+    <li><strong>Doğruluk:</strong> eklenti çıktısı PyTorch karşılığıyla birebir aynı: kutu farkı \(0\), skor farkı \(0\), sınıf kimliği farkı \(0\) (batch 1, 4, 8; Bölüm G3). Standart operatörlerle derlenen motorun skorunda \(1{,}19\times10^{-7}\) fark var.</li>
+    <li><strong>Süre (tek çağrı, en küçük tur medyanı):</strong> batch 8'de eklenti (V3) \(0{,}057\) ms, standart motor \(0{,}154\) ms, PyTorch \(0{,}111\) ms. V3 eklentisi standart motordan \(2{,}70\) kat hızlı. Batch 1'de \(0{,}043\) ms ve \(0{,}062\) ms: \(1{,}44\) kat.</li>
+    <li><strong>Bedel 1:</strong> Python eklentisi her çağrıda Python'a geri döner. Çekirdeklerin kendi süresi batch 8'de \(0{,}037\) ms, eklentili motor \(0{,}057\) ms: yaklaşık \(0{,}020\) ms (20 mikrosaniye) Python ve TensorRT yükü. <code>tensorrt.plugin</code> ile yazılan sürüm daha yavaştı (\(0{,}091\) ve \(0{,}170\) ms).</li>
+    <li><strong>Bedel 2:</strong> plan eklentinin kodunu taşımaz. Yeni süreçte creator kayıtlı değilse motor yüklenir ama yürütme bağlamı kurulamaz (Bölüm Y1).</li>
+  </ul>
+  <p class="kutu uyari"><span class="etiket">Ölçüm uyarısı</span>GPU başka işlerle paylaşılıyor. Aynı ölçüm turlarında en küçük ve en büyük tur medyanı arasında 3 ile 10 kat fark var (G5). Bu derste her sayı "9 turun en küçüğü"dür; mutlak milisaniyeleri değil, sıralamayı ve kat oranlarını yorumla.</p>
+</section>
+
+
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Eklenti, TensorRT'ye "bu kutunun içini ben doldururum" demektir. TensorRT dört şeyi senden öğrenmek ister: (1) çıktının tipi ve şekli nedir, (2) hangi tip ve düzen birleşimlerini destekliyorsun, (3) ne kadar ek belleğe (çalışma alanı) ihtiyacın var, (4) çalıştırırken hangi GPU işini hangi akışa koyuyorsun. Geri kalan (bellek ayırma, sıralama, profil, serileştirme) TensorRT'dedir. Şekil 1 bu sorumluluk bölüşümünü yaşam döngüsü boyunca gösterir.</p>
+<figure>
+<svg viewBox="0 0 740 300" role="img" aria-label="IPluginV3 eklentisinin derleme ve çalışma zamanı yaşam döngüsü: ONNX düğümü, creator, çıktı tipi ve şekli, biçim birleşimleri, çalışma alanı, serileştirme alanları; yükleme, creator araması, bağlama ekleme, enqueue">
+<defs>
+<marker id="ok16a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text class="kucuk soluk" x="10" y="16">Derleme (yetenek CORE ve BUILD)</text>
+<rect class="cizgi" x="10" y="26" width="108" height="64" rx="5" fill="none"/>
+<text class="kucuk" x="64" y="46" text-anchor="middle">ONNX düğümü</text>
+<text class="kucuk soluk" x="64" y="62" text-anchor="middle">op_type, domain,</text>
+<text class="kucuk soluk" x="64" y="76" text-anchor="middle">plugin_namespace</text>
+<line class="cizgi" x1="118" y1="58" x2="136" y2="58" marker-end="url(#ok16a)"/>
+<rect class="zemin2" x="138" y="26" width="108" height="64" rx="5"/>
+<text class="kucuk" x="192" y="46" text-anchor="middle">creator</text>
+<text class="kucuk soluk" x="192" y="62" text-anchor="middle">create_plugin</text>
+<text class="kucuk soluk" x="192" y="76" text-anchor="middle">(alan koleksiyonu)</text>
+<line class="cizgi" x1="246" y1="58" x2="264" y2="58" marker-end="url(#ok16a)"/>
+<rect class="zemin3" x="266" y="26" width="108" height="64" rx="5"/>
+<text class="kucuk" x="320" y="46" text-anchor="middle">çıktı tipi, şekli</text>
+<text class="kucuk soluk" x="320" y="62" text-anchor="middle">get_output_data_types</text>
+<text class="kucuk soluk" x="320" y="76" text-anchor="middle">get_output_shapes</text>
+<line class="cizgi" x1="374" y1="58" x2="392" y2="58" marker-end="url(#ok16a)"/>
+<rect class="zemin3" x="394" y="26" width="108" height="64" rx="5"/>
+<text class="kucuk" x="448" y="46" text-anchor="middle">biçim birleşimi</text>
+<text class="kucuk soluk" x="448" y="62" text-anchor="middle">supports_format_</text>
+<text class="kucuk soluk" x="448" y="76" text-anchor="middle">combination</text>
+<line class="cizgi" x1="502" y1="58" x2="520" y2="58" marker-end="url(#ok16a)"/>
+<rect class="zemin3" x="522" y="26" width="98" height="64" rx="5"/>
+<text class="kucuk" x="571" y="46" text-anchor="middle">çalışma alanı</text>
+<text class="kucuk soluk" x="571" y="62" text-anchor="middle">configure_plugin</text>
+<text class="kucuk soluk" x="571" y="76" text-anchor="middle">get_workspace_size</text>
+<line class="cizgi" x1="620" y1="58" x2="638" y2="58" marker-end="url(#ok16a)"/>
+<rect class="cizgi" x="640" y="26" width="90" height="64" rx="5" fill="none"/>
+<text class="kucuk" x="685" y="46" text-anchor="middle">plan</text>
+<text class="kucuk soluk" x="685" y="62" text-anchor="middle">ad, sürüm, alan</text>
+<text class="kucuk soluk" x="685" y="76" text-anchor="middle">(kod yok)</text>
+
+<text class="kucuk soluk" x="10" y="146">Çalışma zamanı (yetenek RUNTIME)</text>
+<rect class="cizgi" x="10" y="156" width="108" height="64" rx="5" fill="none"/>
+<text class="kucuk" x="64" y="176" text-anchor="middle">plan yükle</text>
+<text class="kucuk soluk" x="64" y="192" text-anchor="middle">deserialize_</text>
+<text class="kucuk soluk" x="64" y="206" text-anchor="middle">cuda_engine</text>
+<line class="cizgi" x1="118" y1="188" x2="136" y2="188" marker-end="url(#ok16a)"/>
+<rect class="zemin2" x="138" y="156" width="130" height="64" rx="5"/>
+<text class="kucuk" x="203" y="176" text-anchor="middle">yürütme bağlamı</text>
+<text class="kucuk soluk" x="203" y="192" text-anchor="middle">creator aranır; yoksa</text>
+<text class="kucuk soluk" x="203" y="206" text-anchor="middle">bağlam None (Y1)</text>
+<line class="cizgi" x1="268" y1="188" x2="286" y2="188" marker-end="url(#ok16a)"/>
+<rect class="zemin3" x="288" y="156" width="120" height="64" rx="5"/>
+<text class="kucuk" x="348" y="176" text-anchor="middle">bağlama özel nesne</text>
+<text class="kucuk soluk" x="348" y="192" text-anchor="middle">attach_to_context</text>
+<text class="kucuk soluk" x="348" y="206" text-anchor="middle">on_shape_change</text>
+<line class="cizgi" x1="408" y1="188" x2="426" y2="188" marker-end="url(#ok16a)"/>
+<rect class="zemin3" x="428" y="156" width="150" height="64" rx="5"/>
+<text class="kucuk" x="503" y="176" text-anchor="middle">enqueue</text>
+<text class="kucuk soluk" x="503" y="192" text-anchor="middle">girdi/çıktı işaretçileri,</text>
+<text class="kucuk soluk" x="503" y="206" text-anchor="middle">çalışma alanı, akış</text>
+<line class="cizgi" x1="578" y1="188" x2="596" y2="188" marker-end="url(#ok16a)"/>
+<rect class="cizgi" x="598" y="156" width="132" height="64" rx="5" fill="none"/>
+<text class="kucuk" x="664" y="176" text-anchor="middle">CuPy çekirdekleri</text>
+<text class="kucuk soluk" x="664" y="192" text-anchor="middle">ExternalStream(akış)</text>
+<text class="kucuk soluk" x="664" y="206" text-anchor="middle">içinde başlatılır</text>
+
+<text class="kucuk soluk" x="10" y="258">Dolgulu kutu: TensorRT'nin senden istediği yöntem. Boş kutu: veri ya da TensorRT'nin yaptığı iş.</text>
+<text class="kucuk soluk" x="10" y="276">Python eklentisinde plana yalnız "iyex::IyexBoxDecode, sürüm 1" ve alanlar girer (G4); kodu yükleyen süreç sağlar.</text>
+</svg>
+<figcaption>Şekil 1. Eklenti yaşam döngüsü. Yöntem adları kurulu <code>tensorrt</code> 11.5'in <code>IPluginV3OneCore/OneBuild/OneRuntime</code> üyelerinden alındı (Bölüm K1). Ölçülen halka: yeni süreçte creator yoksa bağlam kurulamaz (Y1). Yöntemlerin çağrı sırası arayüz adlarından okunmuştur; bu derste her yöntemin çağrı anı ayrı ayrı izlenmedi.</figcaption>
+</figure>
+  <p>İkinci sezgi füzyondur. Standart yol, sınıf logitlerini (\(B\times N\times 80\) kayan nokta, batch 8'de \(21{,}5\) MB) en az iki kez okur: bir kez <code>ReduceMax</code> için, bir kez <code>ArgMax</code> için. Eklenti tek geçişte hem en büyüğü hem sırasını bulur ve kutuyu aynı çekirdekte yazar. Şekil 2 akışı gösterir.</p>
+<figure>
+<svg viewBox="0 0 740 250" role="img" aria-label="Eklentinin iki çekirdeği: çıpa tablosu çalışma alanına yazılır, kutu çözme çekirdeği uzaklıkları ve sınıf logitlerini okuyup kutu, skor ve sınıf kimliği yazar">
+<defs>
+<marker id="ok16b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="cizgi" x="10" y="20" width="150" height="44" rx="5" fill="none"/>
+<text class="kucuk" x="85" y="40" text-anchor="middle">dist (B, 8400, 4)</text>
+<text class="kucuk soluk" x="85" y="56" text-anchor="middle">l, t, r, b (ızgara birimi)</text>
+<rect class="cizgi" x="10" y="150" width="150" height="44" rx="5" fill="none"/>
+<text class="kucuk" x="85" y="170" text-anchor="middle">cls (B, 8400, 80)</text>
+<text class="kucuk soluk" x="85" y="186" text-anchor="middle">sınıf logitleri</text>
+<rect class="zemin2" x="250" y="20" width="150" height="44" rx="5"/>
+<text class="kucuk" x="325" y="40" text-anchor="middle">çekirdek 1: çıpa tablosu</text>
+<text class="kucuk soluk" x="325" y="56" text-anchor="middle">8400 iş parçacığı</text>
+<rect class="zemin3" x="250" y="88" width="150" height="40" rx="5"/>
+<text class="kucuk" x="325" y="106" text-anchor="middle">çalışma alanı: 100800 bayt</text>
+<text class="kucuk soluk" x="325" y="121" text-anchor="middle">(8400, 3) float32</text>
+<line class="cizgi" x1="325" y1="64" x2="325" y2="86" marker-end="url(#ok16b)"/>
+<rect class="zemin2" x="250" y="150" width="150" height="60" rx="5"/>
+<text class="kucuk" x="325" y="172" text-anchor="middle">çekirdek 2: kutu_coz</text>
+<text class="kucuk soluk" x="325" y="188" text-anchor="middle">B*8400 iş parçacığı</text>
+<text class="kucuk soluk" x="325" y="202" text-anchor="middle">kutu, en büyük logit, sıra</text>
+<line class="cizgi" x1="325" y1="128" x2="325" y2="148" marker-end="url(#ok16b)"/>
+<line class="cizgi" x1="160" y1="42" x2="248" y2="170" marker-end="url(#ok16b)"/>
+<line class="cizgi" x1="160" y1="172" x2="248" y2="180" marker-end="url(#ok16b)"/>
+<line class="cizgi" x1="400" y1="165" x2="488" y2="40" marker-end="url(#ok16b)"/>
+<line class="cizgi" x1="400" y1="180" x2="488" y2="110" marker-end="url(#ok16b)"/>
+<line class="cizgi" x1="400" y1="195" x2="488" y2="180" marker-end="url(#ok16b)"/>
+<rect class="cizgi" x="490" y="20" width="150" height="44" rx="5" fill="none"/>
+<text class="kucuk" x="565" y="40" text-anchor="middle">kutu (B, 8400, 4)</text>
+<text class="kucuk soluk" x="565" y="56" text-anchor="middle">x1, y1, x2, y2 (piksel)</text>
+<rect class="cizgi" x="490" y="90" width="150" height="44" rx="5" fill="none"/>
+<text class="kucuk" x="565" y="110" text-anchor="middle">skor (B, 8400)</text>
+<text class="kucuk soluk" x="565" y="126" text-anchor="middle">sigmoid(en büyük logit)</text>
+<rect class="cizgi" x="490" y="160" width="150" height="44" rx="5" fill="none"/>
+<text class="kucuk" x="565" y="180" text-anchor="middle">kimlik (B, 8400)</text>
+<text class="kucuk soluk" x="565" y="196" text-anchor="middle">int32, sınıf sırası</text>
+<text class="kucuk soluk" x="10" y="238">Standart yol: 10 ONNX düğümü, ağda 30 katman, motorda 9 katman (G2). Eklenti: ağda 1 katman.</text>
+</svg>
+<figcaption>Şekil 2. Eklentinin veri akışı. Boyutlar Bölüm E3'tedir: batch 8'de okunan \(22{,}58\) MB, yazılan \(1{,}61\) MB. Çalışma alanı batch'e bağlı değildir.</figcaption>
+</figure>
+</section>
+
+
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(S\): girdi çözünürlüğü (640); \(s_l\): seviye \(l\)'nin adımı (8, 16, 32); \(g_l = S/s_l\): ızgara kenarı (80, 40, 20); \(N\): çıpa sayısı; \(B\): batch; \(C\): sınıf sayısı (80); \(\mathbf d = (l, t, r, b)\): çıpadan dört kenara uzaklık (ızgara biriminde); \(\mathbf a = (a_x, a_y)\): çıpa merkezi; \(\sigma\): sigmoid; \(BW\): bellek bant genişliği. Bu bölümdeki tanımlar bu dersin kod konvansiyonudur (YOLO tarzı başlıkların yaygın düzeni); eklenti arayüzüne dair iddialar TensorRT Developer Guide ve kurulu <code>tensorrt</code> 11.5 paketindendir (Bölüm K1).</p>
+
+  <h3>1. Çıpa ızgarası ve indeks çözümü</h3>
+  <ol class="adim">
+    <li>Seviye \(l\)'de \(g_l\times g_l\) çıpa vardır. Toplam: \(N = \sum_l g_l^2 = 80^2 + 40^2 + 20^2 = 6400 + 1600 + 400 = 8400\).</li>
+    <li>Seviye kaydırması: \(o_l = \sum_{m<l} g_m^2\), yani \(o = (0,\;6400,\;8000)\) ve \(o_3 = N\).</li>
+    <li>Düz indeks \(i\) için seviye, \(o_l \le i < o_{l+1}\) koşulunu sağlayan \(l\)'dir. Yerel indeks \(j = i - o_l\); satır \(g_y = \lfloor j/g_l\rfloor\), sütun \(g_x = j - g_l g_y\).</li>
+    <li>Çıpa merkezi hücrenin ortasıdır: \(\mathbf a = (g_x + 0{,}5,\; g_y + 0{,}5)\) ve adım \(s = s_l\). Çekirdek 1 bu üçlüyü her \(i\) için bir iş parçacığında hesaplar ve çalışma alanına yazar.</li>
+  </ol>
+
+  <h3>2. Uzaklıktan kutuya</h3>
+  <p>Başlık, kutuyu çıpadan dört kenara olan uzaklıklarla verir. Piksel koordinatları:</p>
+  \[ x_1 = (a_x - l)\,s,\quad y_1 = (a_y - t)\,s,\quad x_2 = (a_x + r)\,s,\quad y_2 = (a_y + b)\,s. \]
+  <ol class="adim">
+    <li>\(a_x - l\) sol kenarın ızgara birimindeki konumudur; \(s\) ile çarpmak pikselleştirir.</li>
+    <li>Her çıktı bileşeni bir çıkarma (ya da toplama) ve bir çarpmadır. Çekirdek ile referans aynı sırada işlediği için sonuç birebir eşittir (G3: fark \(0\)).</li>
+  </ol>
+
+  <h3>3. Sınıf skoru: en büyük logitte sigmoid</h3>
+  <p>İddia: \(\max_k \sigma(c_k) = \sigma(\max_k c_k)\) ve \(\arg\max_k \sigma(c_k) = \arg\max_k c_k\).</p>
+  <ol class="adim">
+    <li>\(\sigma(x) = 1/(1+e^{-x})\). Türev: \(\sigma'(x) = \sigma(x)\,(1-\sigma(x)) > 0\) her \(x\) için.</li>
+    <li>Türev pozitifse \(\sigma\) kesin artandır: \(x < y \Rightarrow \sigma(x) < \sigma(y)\).</li>
+    <li>Kesin artan fonksiyon sıralamayı korur; en büyük elemanın görüntüsü, görüntülerin en büyüğüdür ve sıra (argmax) değişmez.</li>
+    <li>Sonuç: 80 sigmoid yerine tek sigmoid hesaplanır. Çekirdek logitlerin üzerinde bir geçişte \((m, k)\) bulur, sonra \(\sigma(m)\) yazar.</li>
+  </ol>
+
+  <h3>4. Çıktı şekli, dinamik batch ve çalışma alanı</h3>
+  <ol class="adim">
+    <li>Girdi şekli \((B, N, 4)\) simgeseldir: \(B\) çalışma anında \([1, 8]\) aralığındadır (profil: en az 1, en uygun 4, en çok 8). <code>get_output_shapes</code> sayı değil <em>ifade</em> döndürür: kutu \((d_0, d_1, 4)\), skor ve kimlik \((d_0, d_1)\). \(d_0, d_1\) girdinin boyut ifadeleridir; <code>4</code> sabit bir ifadedir.</li>
+    <li>Çalışma alanı tabloyu tutar: \(W = N\cdot 3\cdot 4 = 100\,800\) bayt. \(B\)'ye bağlı değildir, çünkü tablo her batch öğesi için aynıdır.</li>
+    <li>Çekirdek 2'nin iş parçacığı sayısı \(B\cdot N\)'dir; blok 256 ise blok sayısı \(\lceil BN/256\rceil\): batch 8'de \(\lceil 67200/256\rceil = 263\).</li>
+    <li>Çıktı boyutu girdi <em>değerlerine</em> bağlı olsaydı (örneğin eşiği geçen kutu sayısı), şekil ifadesi yetmezdi; veriye bağlı çıktı boyutu için <code>tensorrt.plugin</code> boyut tensörü tanımlar (<code>size_tensor(opt, upper_bound)</code>). Bu işlev kurulu pakette vardır (<code>dir(tensorrt.plugin)</code>); bu derste çalıştırılmadı.</li>
+  </ol>
+
+  <h3>5. Neden hızlanır: bellek trafiği alt sınırı</h3>
+  <ol class="adim">
+    <li>Okunan: \(B N (4\cdot4 + 4C)\) bayt (uzaklıklar ve logitler); yazılan: \(B N (4\cdot 4 + 4 + 4)\) bayt (kutu, skor, kimlik).</li>
+    <li>Toplam: \(B N\,(16 + 320 + 24) = 360\,B N\) bayt. \(B = 8\): \(360\cdot 67200 = 24\,192\,000\) bayt.</li>
+    <li>Alt sınır: \(T_{alt} = 24{,}192\times10^{6}/(896\times10^{9}) = 27{,}0\ \mu\text{s}\). Ölçülen çekirdek süresi \(37\ \mu\text{s}\): alt sınırın \(\%73\)'ü. Çekirdek bant genişliğine yakın çalışır.</li>
+    <li>\(B = 1\): \(3{,}024\) MB, \(T_{alt} = 3{,}38\ \mu\text{s}\); ölçülen \(23\ \mu\text{s}\), yani \(\%15\). Küçük batch'te süreyi çekirdek başlatma ve senkronizasyon sabiti belirler, bant genişliği değil.</li>
+    <li>Eklentili motor ile yalnız çekirdek süresi arasındaki fark (batch 1: \(43 - 23\); batch 8: \(57 - 37\)) iki ölçümde de \(20\ \mu\text{s}\)'dir: batch'ten bağımsız sabit yük (Python geri çağrısı ve TensorRT).</li>
+  </ol>
+</section>
+
+
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Aşağıdaki her sayı Bölüm E1-E6 çıktısında vardır; kod aynı hesabı yapar.</p>
+  <h3>Adım 1: indeks 6443'ten çıpa ve kutu</h3>
+  <ul>
+    <li>\(i = 6443\). \(o = (0, 6400, 8000)\) olduğundan \(6400 \le 6443 < 8000\): seviye 1 (adım \(s=16\), \(g=40\)).</li>
+    <li>\(j = 6443 - 6400 = 43\). \(g_y = \lfloor 43/40 \rfloor = 1\), \(g_x = 43 - 40 = 3\). Çıpa: \(\mathbf a = (3{,}5;\; 1{,}5)\).</li>
+    <li>\(\mathbf d = (1{,}2;\; 0{,}8;\; 2{,}0;\; 1{,}6)\). \(x_1 = (3{,}5 - 1{,}2)\cdot16 = 2{,}3\cdot16 = 36{,}8\). \(y_1 = (1{,}5 - 0{,}8)\cdot16 = 0{,}7\cdot16 = 11{,}2\). \(x_2 = (3{,}5+2{,}0)\cdot16 = 5{,}5\cdot16 = 88{,}0\). \(y_2 = (1{,}5+1{,}6)\cdot16 = 3{,}1\cdot16 = 49{,}6\).</li>
+    <li>Kutu genişliği \(88{,}0 - 36{,}8 = 51{,}2\) piksel, yüksekliği \(49{,}6 - 11{,}2 = 38{,}4\) piksel.</li>
+  </ul>
+  <h3>Adım 2: sınıf skoru</h3>
+  <p>Logitler \((-1{,}3;\; 2{,}2;\; 0{,}4)\). En büyüğü \(2{,}2\) (sınıf 1). \(\sigma(2{,}2) = 1/(1 + e^{-2{,}2}) = 1/(1 + 0{,}11080) = 0{,}90025\). Üç sigmoidin en büyüğü de \(0{,}90025\) (Bölüm 3'ün iddiası): \(\sigma(-1{,}3)=0{,}21417\), \(\sigma(0{,}4)=0{,}59869\). PyTorch karşılığı kutuyu \((36{,}8;\,11{,}2;\,88{,}0;\,49{,}6)\), skoru \(0{,}90025\), sınıfı \(1\) verir (E2).</p>
+  <h3>Adım 3: sayılar ve bayt</h3>
+  <ul>
+    <li>Çalışma alanı: \(8400\cdot3\cdot4 = 100\,800\) bayt. TensorRT'nin yürütme belleğinde V3 motoru, QDP motorundan \(100\,864\) bayt fazla ayırdı (G2): \(64\) bayt fark (büyük olasılıkla hizalama payı; ayrıca doğrulanmadı).</li>
+    <li>Batch 8: iş parçacığı \(67\,200\), blok \(263\); girdi baytları \(1\,075\,200 + 21\,504\,000\); çıktı baytları \(1\,075\,200 + 268\,800 + 268\,800\) (E3).</li>
+    <li>ReduceMax ve ArgMax'in ayrı işlenmesi logit okumasını \(2\times21{,}50 = 43{,}01\) MB yapar; eklenti \(21{,}50\) MB okur (E4). ArgMax'in int64 çıktısı \(0{,}538\) MB'dır; eklenti int32 ile \(0{,}269\) MB yazar.</li>
+    <li>Alt sınır süreleri: batch 1 için \(3{,}38\ \mu\text{s}\), batch 8 için \(27{,}00\ \mu\text{s}\) (E5).</li>
+  </ul>
+<pre class="cikti"><code>=== E1. seviye kaydırmaları ve çıpa sayısı ===
+img=640 adımlar=[8, 16, 32] ızgaralar=[80, 40, 20] çıpa/seviye=[6400, 1600, 400] N=8400
+seviye başlangıç kaydırmaları=[0, 6400, 8000, 8400]
+çıpa tablosu şekli=(8400, 3) bayt=100800 (çalışma alanı: N*3*4 = 100800)
+tablo[0]=[0.5, 0.5, 8.0]  tablo[6400]=[0.5, 0.5, 16.0]  tablo[8399]=[19.5, 19.5, 32.0]</code></pre>
+<pre class="cikti"><code>=== E2. tek çıpanın çözümü (seviye 1, adım 16) ===
+i=6443 yerel j=43 ızgara=40 gy=1 gx=3  çıpa=(3.5, 1.5) adım=16.0
+l,t,r,b=[1.2, 0.8, 2.0, 1.6]  x1=(3.5-1.2)*16=36.8  y1=(1.5-0.8)*16=11.2  x2=(3.5+2.0)*16=88.0  y2=(1.5+1.6)*16=49.6
+sınıf logitleri=[-1.3, 2.2, 0.4]  en büyük=2.2 (sınıf 1)  sigmoid=0.90025  (sigmoid tekdüze: sigmoid(max) = max(sigmoid) = 0.90025)
+PyTorch karşılığı: kutu=[36.8, 11.2, 88.0, 49.6] skor=0.90025 sınıf=1</code></pre>
+<pre class="cikti"><code>=== E4. füzyon kazancı: ham bellek trafiği (batch 8) ===
+ayrı işlemler: cls en az iki kez okunur (ReduceMax ve ArgMax): 43.01 MB; eklenti: bir kez: 21.50 MB; ArgMax int64 çıktısı 0.538 MB yerine int32 0.269 MB</code></pre>
+<pre class="cikti"><code>=== E5. bellek bant genişliği alt sınırı (RTX 5070 Ti: 896 GB/s, Ders 0001) ===
+batch 1: toplam bayt=3024000 (3.024 MB)  alt sınır süre = bayt/896e9 = 3.38 us
+batch 8: toplam bayt=24192000 (24.192 MB)  alt sınır süre = bayt/896e9 = 27.00 us</code></pre>
+</section>
+
+
+
+<section id="kod">
+  <h2>Kod: iki çekirdekli kutu çözme eklentisi (IPluginV3 ve tensorrt.plugin)</h2>
+  <p>Dosya: <code>asama-8/kod/0016_tensorrt_eklenti.py</code>. Aşamalar: <code>elle</code> (E1-E6), <code>kayit</code> (K1-K2) (CPU); <code>gpu1</code> (G1-G5) ve <code>yukle</code> (Y1-Y2) (GPU; <code>gpu_calistir.py</code> ile); <code>sekil</code>. Her GPU çalıştırması 10 dakikanın altındadır. Çıktılar <code>kod/cikti/0016_cikti.txt</code> dosyasındaki gerçek çıktıdır.</p>
+<pre><code>.venv-gpu\Scripts\python.exe -X utf8 kod\0016_tensorrt_eklenti.py --asama elle      # E1-E6
+.venv-gpu\Scripts\python.exe -X utf8 kod\0016_tensorrt_eklenti.py --asama kayit     # K1-K2
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0016_tensorrt_eklenti.py --asama gpu1    # G1-G5
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0016_tensorrt_eklenti.py --asama yukle   # Y1-Y2 (yeni süreç)
+.venv-gpu\Scripts\python.exe -X utf8 kod\0016_tensorrt_eklenti.py --asama sekil</code></pre>
+  <p><strong>Araç notu.</strong> Bu makinede <code>nvcc</code>, MSVC ve <code>trtexec</code> yoktur. Çekirdekler CuPy <code>RawModule</code> ile (NVRTC) derlenir; eklenti Python'da yazılır (<code>IPluginV3</code> Python bağlaması). C++ eklentisi yazılmadı ve derlenmedi: C++ ile Python farkı bu bölümün sonunda belgeye ve ölçülene dayanarak anlatılır.</p>
+
+  <h3>Bölüm E: referans ve çıpa tablosu (CPU)</h3>
+  <p>Referans PyTorch hesabı eklentiyi doğrulayan ölçüttür; çıpa tablosu çekirdek 1'in NumPy karşılığıdır.</p>
+<pre><code>def cipa_tablosu(img=IMG, strides=STRIDES):
+    &quot;&quot;&quot;(N,3): çıpa merkezi gx+0,5, gy+0,5 (ızgara birimi) ve adım. Sıra: seviye seviye, her seviyede satır satır.&quot;&quot;&quot;
+    satir = []
+    for s in strides:
+        g = img // s
+        for gy in range(g):
+            for gx in range(g):
+                satir.append((gx + 0.5, gy + 0.5, float(s)))
+    return np.array(satir, dtype=np.float32)
+
+
+def ref_coz(dist, cls, tab):
+    &quot;&quot;&quot;PyTorch referansı. dist (B,N,4) = l,t,r,b (ızgara birimi); cls (B,N,C) logit; tab (N,3).&quot;&quot;&quot;
+    import torch
+    a = tab[:, :2].unsqueeze(0)
+    s = tab[:, 2:3].unsqueeze(0)
+    x1y1 = (a - dist[..., :2]) * s
+    x2y2 = (a + dist[..., 2:]) * s
+    kutu = torch.cat([x1y1, x2y2], dim=-1)
+    m, k = cls.max(dim=-1)
+    return kutu, torch.sigmoid(m), k.to(torch.int32)</code></pre>
+
+  <h3>Bölüm K1-K2: arayüz ve hazır eklentiler (CPU)</h3>
+  <p><code>EfficientNMS_TRT</code> hazır eklentidir: <code>init_libnvinfer_plugins</code> sonrası kayıt defterinde bulunur. Kayıt defterinde 20 V3 ve 47 eski tip creator vardır (toplam 67); EfficientNMS eski tip (<code>IPluginCreator</code>) creator'dır.</p>
+<pre class="cikti"><code>=== K1. kurulu TensorRT&#x27;nin IPluginV3 arayüzü ===
+tensorrt 11.5.0.63
+IPluginV3OneCore: [&#x27;plugin_name&#x27;, &#x27;plugin_namespace&#x27;, &#x27;plugin_version&#x27;]
+IPluginV3OneBuild: [&#x27;DEFAULT_FORMAT_COMBINATION_LIMIT&#x27;, &#x27;configure_plugin&#x27;, &#x27;format_combination_limit&#x27;, &#x27;get_output_data_types&#x27;, &#x27;get_output_shapes&#x27;, &#x27;get_valid_tactics&#x27;, &#x27;get_workspace_size&#x27;, &#x27;metadata_string&#x27;, &#x27;num_outputs&#x27;, &#x27;supports_format_combination&#x27;, &#x27;timing_cache_id&#x27;]
+IPluginV3OneRuntime: [&#x27;attach_to_context&#x27;, &#x27;enqueue&#x27;, &#x27;get_fields_to_serialize&#x27;, &#x27;on_shape_change&#x27;, &#x27;set_tactic&#x27;]
+IPluginCreatorV3One: [&#x27;create_plugin&#x27;, &#x27;field_names&#x27;, &#x27;name&#x27;, &#x27;plugin_namespace&#x27;, &#x27;plugin_version&#x27;]
+PluginCapabilityType: {&#x27;CORE&#x27;: 0, &#x27;BUILD&#x27;: 1, &#x27;RUNTIME&#x27;: 2}
+Quick* (tensorrt.plugin&#x27;in kullandığı): [&#x27;IPluginV3QuickAOTBuild&#x27;, &#x27;IPluginV3QuickBuild&#x27;, &#x27;IPluginV3QuickCore&#x27;, &#x27;IPluginV3QuickRuntime&#x27;]</code></pre>
+<pre class="cikti"><code>=== K2. hazır eklenti kayıt defteri: EfficientNMS ===
+kayıtlı creator sayısı=67  türlere göre={&#x27;IPluginCreatorV3One&#x27;: 20, &#x27;IPluginCreator&#x27;: 47}
+NMS ailesi: [(&#x27;EfficientNMS_Explicit_TF_TRT&#x27;, &#x27;1&#x27;), (&#x27;EfficientNMS_Implicit_TF_TRT&#x27;, &#x27;1&#x27;), (&#x27;EfficientNMS_TRT&#x27;, &#x27;1&#x27;)]
+EfficientNMS_TRT alanları: [(&#x27;score_threshold&#x27;, &#x27;FLOAT32&#x27;), (&#x27;iou_threshold&#x27;, &#x27;FLOAT32&#x27;), (&#x27;max_output_boxes&#x27;, &#x27;INT32&#x27;), (&#x27;background_class&#x27;, &#x27;INT32&#x27;), (&#x27;score_activation&#x27;, &#x27;INT32&#x27;), (&#x27;class_agnostic&#x27;, &#x27;INT32&#x27;), (&#x27;box_coding&#x27;, &#x27;INT32&#x27;)]
+özel eklentimiz (iyex::IyexBoxDecode) kayıt defterinde, kayıttan önce: False</code></pre>
+  <p>Kullanım koşulu: hazır eklentiyi ağa eklemeden önce <code>init_libnvinfer_plugins</code> çağrılmalıdır (TensorRT Developer Guide: standart eklentiler yükleme ve kayıt ister). Alanlar (<code>score_threshold</code>, <code>iou_threshold</code>, <code>max_output_boxes</code>, <code>box_coding</code> vb.) creator'ın <code>field_names</code> listesindendir. Bu derste EfficientNMS bir ağa bağlanıp çalıştırılmadı; yalnız kaydı ve alanları okundu.</p>
+
+  <h3>Bölüm C: çekirdekler (CuPy RawModule)</h3>
+  <p>İki çekirdek: <code>cipa_tablosu</code> (çalışma alanına yazar), <code>kutu_coz</code> (her \(b\cdot N + i\) için bir iş parçacığı). Python tarafındaki yardımcı <code>cekirdekleri_calistir</code> ham işaretçileri alır: TensorRT bize torch ya da CuPy dizisi değil, tamsayı adresi verir.</p>
+<pre><code>CEKIRDEK = r&quot;&quot;&quot;
+extern &quot;C&quot; __global__ void cipa_tablosu(float* tab, const int* meta, int nlev, int n_toplam)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &gt;= n_toplam) return;
+    int ofs = 0, l = 0;
+    for (; l &lt; nlev; ++l) {                       // i hangi seviyede?
+        int cnt = meta[2 * l] * meta[2 * l];
+        if (i &lt; ofs + cnt) break;
+        ofs += cnt;
+    }
+    int g = meta[2 * l], adim = meta[2 * l + 1];
+    int j = i - ofs, gy = j / g, gx = j - gy * g;
+    tab[3 * i]     = gx + 0.5f;
+    tab[3 * i + 1] = gy + 0.5f;
+    tab[3 * i + 2] = (float)adim;
+}
+
+extern &quot;C&quot; __global__ void kutu_coz(const float* dist, const float* cls, const float* tab,
+                                    float* kutu, float* skor, int* kimlik, int n, int nc, int toplam)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;      // idx = b * n + i
+    if (idx &gt;= toplam) return;
+    int i = idx % n;
+    float ax = tab[3 * i], ay = tab[3 * i + 1], s = tab[3 * i + 2];
+    const float* d = dist + 4 * (long long)idx;
+    kutu[4 * (long long)idx]     = (ax - d[0]) * s;
+    kutu[4 * (long long)idx + 1] = (ay - d[1]) * s;
+    kutu[4 * (long long)idx + 2] = (ax + d[2]) * s;
+    kutu[4 * (long long)idx + 3] = (ay + d[3]) * s;
+    const float* c = cls + (long long)idx * nc;
+    float m = c[0];
+    int k = 0;
+    for (int j = 1; j &lt; nc; ++j) if (c[j] &gt; m) { m = c[j]; k = j; }
+    skor[idx] = 1.0f / (1.0f + expf(-m));                  // sigmoid tekdüze: sigmoid(max) = max(sigmoid)
+    kimlik[idx] = k;
+}
+&quot;&quot;&quot;
+MOD = cp.RawModule(code=CEKIRDEK)
+K_TAB = MOD.get_function(&quot;cipa_tablosu&quot;)
+K_COZ = MOD.get_function(&quot;kutu_coz&quot;)</code></pre>
+<pre><code>def ptr(p):
+    return np.intp(p)
+
+
+def meta_dizisi(img, strides):
+    return cp.asarray(np.array([[img // s, s] for s in strides], dtype=np.int32).ravel())
+
+
+def cekirdekleri_calistir(dist_p, cls_p, kutu_p, skor_p, kimlik_p, tab_p, batch, n, nc, meta, nlev):
+    &quot;&quot;&quot;İki çekirdek: (1) çıpa tablosu (çalışma alanına), (2) kutu çözme. Geçerli CuPy akışında çalışır.&quot;&quot;&quot;
+    K_TAB(((n + 255) // 256,), (256,), (ptr(tab_p), ptr(meta.data.ptr), np.int32(nlev), np.int32(n)))
+    top = batch * n
+    K_COZ(((top + 255) // 256,), (256,),
+          (ptr(dist_p), ptr(cls_p), ptr(tab_p), ptr(kutu_p), ptr(skor_p), ptr(kimlik_p),
+           np.int32(n), np.int32(nc), np.int32(top)))</code></pre>
+
+  <h3>Bölüm V3: elle <code>IPluginV3</code> eklentisi</h3>
+  <p>Üç yetenek aynı nesnede: <code>get_capability_interface</code> kendini döndürür. Yöntemler yaşam döngüsü sırasıyla gruplandı (CORE, BUILD, RUNTIME).</p>
+<pre><code>V3_IZ = {&quot;cagri&quot;: 0}
+
+
+class KutuCoz(trt.IPluginV3, trt.IPluginV3OneCore, trt.IPluginV3OneBuild, trt.IPluginV3OneRuntime):
+    def __init__(self, img=IMG, strides=None):
+        for sinif in (trt.IPluginV3, trt.IPluginV3OneCore, trt.IPluginV3OneBuild, trt.IPluginV3OneRuntime):
+            sinif.__init__(self)
+        self.plugin_namespace, self.plugin_name, self.plugin_version = NS, OP_AD, &quot;1&quot;
+        self.num_outputs = 3
+        self.img, self.strides = int(img), [int(s) for s in (strides or STRIDES)]
+        self.meta = None
+
+    # --- CORE
+    def get_capability_interface(self, tur):
+        return self                                      # üç yetenek tek nesnede
+
+    def clone(self):
+        yeni = KutuCoz(self.img, self.strides)
+        return yeni
+
+    # --- BUILD
+    def get_output_data_types(self, input_types):
+        return [trt.float32, trt.float32, trt.int32]
+
+    def get_output_shapes(self, inputs, shape_inputs, eb):
+        d = inputs[0]                                    # DimsExprs (B, N, 4): simgesel, B dinamik olabilir
+        kutu, skor, kimlik = trt.DimsExprs(3), trt.DimsExprs(2), trt.DimsExprs(2)
+        kutu[0], kutu[1], kutu[2] = d[0], d[1], eb.constant(4)
+        skor[0], skor[1] = d[0], d[1]
+        kimlik[0], kimlik[1] = d[0], d[1]
+        return [kutu, skor, kimlik]
+
+    def supports_format_combination(self, pos, in_out, num_inputs):
+        desc = in_out[pos].desc
+        if desc.format != trt.TensorFormat.LINEAR:
+            return False
+        beklenen = [trt.float32, trt.float32, trt.float32, trt.float32, trt.int32]
+        return desc.type == beklenen[pos]
+
+    def configure_plugin(self, inp, out):
+        n = inp[0].desc.dims[1]
+        toplam = sum(g * g for g in (self.img // s for s in self.strides))
+        assert n == toplam, f&quot;girdi N={n}, eklentinin alanlarından N={toplam}&quot;
+
+    def get_workspace_size(self, inp, out):
+        return int(inp[0].desc.dims[1]) * 3 * 4          # çıpa tablosu: N * 3 * float32
+
+    def get_valid_tactics(self):
+        return []                                        # tek taktik (varsayılan)
+
+    def get_fields_to_serialize(self):
+        return trt.PluginFieldCollection([
+            trt.PluginField(&quot;img_size&quot;, np.array([self.img], dtype=np.int32), trt.PluginFieldType.INT32),
+            trt.PluginField(&quot;strides&quot;, np.array(self.strides, dtype=np.int32), trt.PluginFieldType.INT32)])
+
+    # --- RUNTIME
+    def attach_to_context(self, ctx):
+        return self.clone()                              # her yürütme bağlamına ayrı nesne
+
+    def on_shape_change(self, inp, out):
+        pass
+
+    def set_tactic(self, taktik):
+        pass
+
+    def enqueue(self, input_desc, output_desc, inputs, outputs, workspace, stream):
+        b, n = int(input_desc[0].dims[0]), int(input_desc[0].dims[1])
+        nc = int(input_desc[1].dims[2])
+        if self.meta is None:
+            self.meta = meta_dizisi(self.img, self.strides)
+        V3_IZ[&quot;cagri&quot;] += 1
+        with cp.cuda.ExternalStream(stream):
+            cekirdekleri_calistir(inputs[0], inputs[1], outputs[0], outputs[1], outputs[2], workspace,
+                                  b, n, nc, self.meta, len(self.strides))</code></pre>
+  <p>Creator, ONNX ayrıştırıcının ve serileştirilmiş planın eklentiyi bulduğu yerdir. <code>CREATOR</code> modül düzeyinde tutulur (Python nesnesi). <code>register_creator(creator, ad_alanı)</code> kaydı yapar.</p>
+<pre><code>class KutuCozCreator(trt.IPluginCreatorV3One):
+    def __init__(self):
+        trt.IPluginCreatorV3One.__init__(self)
+        self.name, self.plugin_namespace, self.plugin_version = OP_AD, NS, &quot;1&quot;
+        self.field_names = trt.PluginFieldCollection([
+            trt.PluginField(&quot;img_size&quot;, np.array([], dtype=np.int32), trt.PluginFieldType.INT32),
+            trt.PluginField(&quot;strides&quot;, np.array([], dtype=np.int32), trt.PluginFieldType.INT32)])
+
+    def create_plugin(self, name, field_collection, phase):
+        a = {f.name: f.data for f in field_collection}
+        return KutuCoz(int(a[&quot;img_size&quot;][0]), a[&quot;strides&quot;].tolist())
+
+
+CREATOR = KutuCozCreator()                                # Python nesnesi canlı kalmalı (yoksa kayıt boşa düşer)
+
+
+def v3_kaydet():
+    trt.get_plugin_registry().register_creator(CREATOR, NS)</code></pre>
+
+  <h3>Bölüm Q: <code>tensorrt.plugin</code> (QDP) ile aynı işlem</h3>
+  <p><code>@trtp.register</code> çıktı tip ve şeklini bildirir; <code>@trtp.impl</code> çalıştırır. Biçim birleşimi, serileştirme alanları, creator ve sınıf iskeleti kütüphane tarafından üretilir (kaynak: <code>tensorrt_bindings/plugin/_plugin_class.py</code>). Bedeli: çalışma alanı isteği yoktur; tabloyu eklenti kendi tutar (<code>QDP_IZ["tab"]</code>); G2'de QDP motorunun yürütme belleği \(0{,}0\) KiB'dir.</p>
+<pre><code>QDP_AD = OP_AD + &quot;Q&quot;
+QDP_IZ = {&quot;cagri&quot;: 0, &quot;meta&quot;: None, &quot;tab&quot;: {}}
+
+
+@trtp.register(f&quot;{NS}::{QDP_AD}&quot;)
+def qdp_tanim(dist: trtp.TensorDesc, cls: trtp.TensorDesc, img_size: int,
+              strides: npt.NDArray[np.int32]) -&gt; Tuple[trtp.TensorDesc, trtp.TensorDesc, trtp.TensorDesc]:
+    kutu = trtp.from_shape_expr((dist.shape_expr[0], dist.shape_expr[1], 4), dtype=trt.float32)
+    skor = trtp.from_shape_expr((dist.shape_expr[0], dist.shape_expr[1]), dtype=trt.float32)
+    kimlik = trtp.from_shape_expr((dist.shape_expr[0], dist.shape_expr[1]), dtype=trt.int32)
+    return kutu, skor, kimlik
+
+
+@trtp.impl(f&quot;{NS}::{QDP_AD}&quot;)
+def qdp_calistir(dist: trtp.Tensor, cls: trtp.Tensor, img_size: int, strides: npt.NDArray[np.int32],
+                 outputs: Tuple[trtp.Tensor], stream: int) -&gt; None:
+    b, n, nc = int(dist.shape[0]), int(dist.shape[1]), int(cls.shape[2])
+    QDP_IZ[&quot;cagri&quot;] += 1
+    if QDP_IZ[&quot;meta&quot;] is None:
+        QDP_IZ[&quot;meta&quot;] = meta_dizisi(int(img_size), [int(s) for s in strides])
+    if n not in QDP_IZ[&quot;tab&quot;]:
+        QDP_IZ[&quot;tab&quot;][n] = cp.empty(n * 3, dtype=cp.float32)      # QDP&#x27;de çalışma alanı isteği yok: tabloyu kendimiz tutarız
+    tab = QDP_IZ[&quot;tab&quot;][n]
+    with cp.cuda.ExternalStream(stream):
+        cekirdekleri_calistir(dist.data_ptr, cls.data_ptr, outputs[0].data_ptr, outputs[1].data_ptr,
+                              outputs[2].data_ptr, tab.data.ptr, b, n, nc, QDP_IZ[&quot;meta&quot;], len(strides))</code></pre>
+
+  <h3>Bölüm O: ONNX'e özel düğüm ve eklentisiz taban çizgisi</h3>
+  <p>Özel düğümde operatör adı creator'ın adıdır (<code>IyexBoxDecode</code>); alan adı ve sürüm <code>plugin_namespace</code> ve <code>plugin_version</code> öznitelikleridir; diğer öznitelikler creator'ın alanlarına gider. <code>domain</code> (<code>trt.plugins</code>) ONNX'in kendi biçimi için yazılır. Taban çizgisi aynı çözümün 10 standart düğümle yazılışıdır.</p>
+<pre><code>def girdi_cikti_bilgisi():
+    gi = [helper.make_tensor_value_info(&quot;dist&quot;, TensorProto.FLOAT, [&quot;B&quot;, N, 4]),
+          helper.make_tensor_value_info(&quot;cls&quot;, TensorProto.FLOAT, [&quot;B&quot;, N, NC])]
+    co = [helper.make_tensor_value_info(&quot;kutu&quot;, TensorProto.FLOAT, [&quot;B&quot;, N, 4]),
+          helper.make_tensor_value_info(&quot;skor&quot;, TensorProto.FLOAT, [&quot;B&quot;, N]),
+          helper.make_tensor_value_info(&quot;kimlik&quot;, TensorProto.INT32, [&quot;B&quot;, N])]
+    return gi, co
+
+
+def onnx_ozel(yol, op_ad):
+    &quot;&quot;&quot;Tek düğümlü graf: op_type=op_ad, domain=trt.plugins; alan adı ve sürüm düğüm özniteliğidir.&quot;&quot;&quot;
+    gi, co = girdi_cikti_bilgisi()
+    dugum = helper.make_node(op_ad, [&quot;dist&quot;, &quot;cls&quot;], [&quot;kutu&quot;, &quot;skor&quot;, &quot;kimlik&quot;], name=op_ad.lower(),
+                             domain=&quot;trt.plugins&quot;, plugin_namespace=NS, plugin_version=&quot;1&quot;,
+                             img_size=IMG, strides=STRIDES)
+    g = helper.make_graph([dugum], &quot;ozel_dugum&quot;, gi, co)
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid(&quot;&quot;, 17), helper.make_opsetid(&quot;trt.plugins&quot;, 1)])
+    m.ir_version = 9
+    onnx.save(m, str(yol))
+    return m
+
+
+def onnx_standart(yol):
+    &quot;&quot;&quot;Aynı çözümün standart ONNX operatörleriyle yazılışı (eklentisiz taban çizgisi).&quot;&quot;&quot;
+    tab = cipa_tablosu()
+    gi, co = girdi_cikti_bilgisi()
+    init = [helper.make_tensor(&quot;anc&quot;, TensorProto.FLOAT, [N, 2], tab[:, :2].ravel().tolist()),
+            helper.make_tensor(&quot;adim&quot;, TensorProto.FLOAT, [N, 1], tab[:, 2].tolist())]
+    D = helper.make_node
+    dugumler = [
+        D(&quot;Split&quot;, [&quot;dist&quot;], [&quot;lt&quot;, &quot;rb&quot;], axis=-1, split=[2, 2], name=&quot;bol&quot;),
+        D(&quot;Sub&quot;, [&quot;anc&quot;, &quot;lt&quot;], [&quot;a1&quot;], name=&quot;cikar&quot;),
+        D(&quot;Mul&quot;, [&quot;a1&quot;, &quot;adim&quot;], [&quot;xy1&quot;], name=&quot;carp1&quot;),
+        D(&quot;Add&quot;, [&quot;anc&quot;, &quot;rb&quot;], [&quot;a2&quot;], name=&quot;topla&quot;),
+        D(&quot;Mul&quot;, [&quot;a2&quot;, &quot;adim&quot;], [&quot;xy2&quot;], name=&quot;carp2&quot;),
+        D(&quot;Concat&quot;, [&quot;xy1&quot;, &quot;xy2&quot;], [&quot;kutu&quot;], axis=-1, name=&quot;birlestir&quot;),
+        D(&quot;ReduceMax&quot;, [&quot;cls&quot;], [&quot;mx&quot;], axes=[-1], keepdims=0, name=&quot;en_buyuk&quot;),
+        D(&quot;Sigmoid&quot;, [&quot;mx&quot;], [&quot;skor&quot;], name=&quot;sigmoid&quot;),
+        D(&quot;ArgMax&quot;, [&quot;cls&quot;], [&quot;am&quot;], axis=-1, keepdims=0, name=&quot;argmax&quot;),
+        D(&quot;Cast&quot;, [&quot;am&quot;], [&quot;kimlik&quot;], to=TensorProto.INT32, name=&quot;tur&quot;),
+    ]
+    g = helper.make_graph(dugumler, &quot;standart&quot;, gi, co, initializer=init)
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid(&quot;&quot;, 17)])
+    m.ir_version = 9
+    onnx.save(m, str(yol))
+    return m</code></pre>
+
+  <h3>Bölüm D: derleme, motor, karşılaştırma</h3>
+<pre><code>def derle(onnx_yolu):
+    &quot;&quot;&quot;ONNX -&gt; plan. Döner: (plan baytı, ağ katman sayısı, derleme süresi sn, günlük).&quot;&quot;&quot;
+    L = Gunluk()
+    b = trt.Builder(L)
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    if not pr.parse_from_file(str(onnx_yolu)):
+        raise RuntimeError([pr.get_error(i).desc() for i in range(pr.num_errors)])
+    cfg = b.create_builder_config()
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 &lt;&lt; 30)
+    p = b.create_optimization_profile()
+    p.set_shape(&quot;dist&quot;, (PROFIL[0], N, 4), (PROFIL[1], N, 4), (PROFIL[2], N, 4))
+    p.set_shape(&quot;cls&quot;, (PROFIL[0], N, NC), (PROFIL[1], N, NC), (PROFIL[2], N, NC))
+    cfg.add_optimization_profile(p)
+    t = time.perf_counter()
+    plan = b.build_serialized_network(net, cfg)
+    sure = time.perf_counter() - t
+    if plan is None:
+        raise RuntimeError(&quot;derleme başarısız: &quot; + &quot; | &quot;.join(m for s, m in L.kayit if s &lt;= 1)[:400])
+    return bytes(plan), net.num_layers, sure, L
+
+
+class Motor:
+    def __init__(self, plan, ad):
+        self.ad = ad
+        self.L = Gunluk()
+        self.rt = trt.Runtime(self.L)
+        self.eng = self.rt.deserialize_cuda_engine(plan)
+        assert self.eng is not None, [m for s, m in self.L.kayit if s &lt;= 1]
+        self.ctx = self.eng.create_execution_context()
+        self.akis = torch.cuda.Stream()
+
+    def hazirla(self, dist, cls):
+        b = dist.shape[0]
+        ok = self.ctx.set_input_shape(&quot;dist&quot;, tuple(dist.shape)) and self.ctx.set_input_shape(&quot;cls&quot;, tuple(cls.shape))
+        assert ok, f&quot;set_input_shape batch {b} reddedildi&quot;
+        self.dist, self.cls = dist, cls
+        self.kutu = torch.empty((b, N, 4), device=&quot;cuda&quot;, dtype=torch.float32)
+        self.skor = torch.empty((b, N), device=&quot;cuda&quot;, dtype=torch.float32)
+        self.kimlik = torch.empty((b, N), device=&quot;cuda&quot;, dtype=torch.int32)
+        for ad, t in ((&quot;dist&quot;, dist), (&quot;cls&quot;, cls), (&quot;kutu&quot;, self.kutu), (&quot;skor&quot;, self.skor), (&quot;kimlik&quot;, self.kimlik)):
+            self.ctx.set_tensor_address(ad, t.data_ptr())
+
+    def kos(self):
+        assert self.ctx.execute_async_v3(self.akis.cuda_stream), &quot;execute_async_v3 başarısız&quot;</code></pre>
+<pre><code>def girdiler(batch, tohum=0):
+    g = torch.Generator().manual_seed(tohum)
+    dist = (torch.rand(batch, N, 4, generator=g) * 6.0 + 0.1).cuda()
+    cls = (torch.randn(batch, N, NC, generator=g) * 2.5).cuda()
+    return dist, cls
+
+
+def karsilastir(m, dist, cls, tab):
+    m.hazirla(dist, cls)
+    with torch.cuda.stream(m.akis):
+        m.kos()
+    m.akis.synchronize()
+    k, s, c = ref_coz(dist, cls, tab)
+    return (float((m.kutu - k).abs().max()), float((m.skor - s).abs().max()), int((m.kimlik != c).sum()))</code></pre>
+
+  <h3>Bölüm G1: creator kayıtsız ve kayıtlı ayrıştırma</h3>
+<pre><code>def gpu1():
+    tab = torch.tensor(cipa_tablosu()).cuda()
+    cekirdekleri_calistir_isinma()
+
+    baslik(&quot;G1&quot;, &quot;özel düğüm: creator kayıtsızken ONNX ayrıştırma, sonra kayıt&quot;)
+    onnx_ozel(GECICI / &quot;0016_v3.onnx&quot;, OP_AD)
+    m = onnx.load(str(GECICI / &quot;0016_v3.onnx&quot;))
+    d = m.graph.node[0]
+    print(f&quot;düğüm: op_type={d.op_type} domain={d.domain!r}  öznitelikler=&quot;
+          f&quot;{[(a.name, helper.get_attribute_value(a) if a.type != 7 else list(a.ints)) for a in d.attribute]}&quot;)
+    print(f&quot;opset: {[(o.domain, o.version) for o in m.opset_import]}&quot;)
+    L = Gunluk()
+    b = trt.Builder(L)
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    ok = pr.parse_from_file(str(GECICI / &quot;0016_v3.onnx&quot;))
+    print(f&quot;creator KAYITSIZ: ayrıştırma ok={ok}  hata={[pr.get_error(i).desc()[:140] for i in range(pr.num_errors)][:1]}&quot;)
+    v3_kaydet()
+    creator = trt.get_plugin_registry().get_creator(OP_AD, &quot;1&quot;, NS)
+    print(f&quot;kayıttan sonra: get_creator(&#x27;{OP_AD}&#x27;, &#x27;1&#x27;, &#x27;{NS}&#x27;) -&gt; {type(creator).__name__}  &quot;
+          f&quot;alanlar={[(f.name, f.type.name) for f in creator.field_names]}&quot;)
+    L = Gunluk()
+    b = trt.Builder(L)
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    ok = pr.parse_from_file(str(GECICI / &quot;0016_v3.onnx&quot;))
+    ly = net.get_layer(0)
+    print(f&quot;creator KAYITLI: ayrıştırma ok={ok}  ağ katman sayısı={net.num_layers}  katman türü={ly.type.name}  &quot;
+          f&quot;çıktı sayısı={ly.num_outputs}  çıktı şekilleri={[tuple(ly.get_output(i).shape) for i in range(ly.num_outputs)]}&quot;)</code></pre>
+<pre class="cikti"><code>=== G1. özel düğüm: creator kayıtsızken ONNX ayrıştırma, sonra kayıt ===
+düğüm: op_type=IyexBoxDecode domain=&#x27;trt.plugins&#x27;  öznitelikler=[(&#x27;img_size&#x27;, 640), (&#x27;plugin_namespace&#x27;, b&#x27;iyex&#x27;), (&#x27;plugin_version&#x27;, b&#x27;1&#x27;), (&#x27;strides&#x27;, [8, 16, 32])]
+opset: [(&#x27;&#x27;, 17), (&#x27;trt.plugins&#x27;, 1)]
+creator KAYITSIZ: ayrıştırma ok=False  hata=[&#x27;creator &amp;&amp; &quot;Plugin not found, are the plugin name, version, and namespace correct?&quot;&#x27;]
+kayıttan sonra: get_creator(&#x27;IyexBoxDecode&#x27;, &#x27;1&#x27;, &#x27;iyex&#x27;) -&gt; KutuCozCreator  alanlar=[(&#x27;img_size&#x27;, &#x27;INT32&#x27;), (&#x27;strides&#x27;, &#x27;INT32&#x27;)]
+creator KAYITLI: ayrıştırma ok=True  ağ katman sayısı=1  katman türü=PLUGIN_V3  çıktı sayısı=3  çıktı şekilleri=[(-1, 8400, 4), (-1, 8400), (-1, 8400)]</code></pre>
+
+  <h3>Bölüm G2-G3: motorlar ve sayısal doğrulama</h3>
+  <p>Üç motor derlenir: V3 eklentisi, QDP eklentisi, standart operatörler. Ağ katmanı, motor katmanı, yürütme belleği ve eklenti çağrı sayacı yazdırılır. Derleme sırasında eklenti çağrılmadı (<code>v3=0 qdp=0</code>): TensorRT bu eklentiler için derleme anında <code>enqueue</code> çalıştırmadı.</p>
+<pre class="cikti"><code>=== G2. derleme: eklentili (V3 ve QDP) ve eklentisiz (standart operatörler) ===
+v3  : plan=    13.3 KiB  ağ katmanı=  1  motor katmanı=  2  yürütme belleği=    98.5 KiB  derleme çağrısında eklenti çağrısı: v3=0 qdp=0
+qdp : plan=    12.8 KiB  ağ katmanı=  1  motor katmanı=  2  yürütme belleği=     0.0 KiB  derleme çağrısında eklenti çağrısı: v3=0 qdp=0
+std : plan=   185.2 KiB  ağ katmanı= 30  motor katmanı=  9  yürütme belleği=   525.0 KiB  derleme çağrısında eklenti çağrısı: v3=0 qdp=0
+V3 get_workspace_size(N=8400) = 100800 bayt (yürütme belleğine dahil: V3 yürütme belleği - QDP yürütme belleği = 100864 bayt)
+v3 motor katman adları: [&#x27;__mye27_0_myl0_0&#x27;, &#x27;iyexboxdecode_myl0_1&#x27;]
+qdp motor katman adları: [&#x27;__mye26_0_myl0_0&#x27;, &#x27;iyexboxdecodeq_myl0_1&#x27;]
+std motor katman adları: [&#x27;__mye934_0_myl0_0&#x27;, &#x27;__myl_Topk_myl0_1&#x27;, &#x27;__mye4236_myl0_2&#x27;, &#x27;__mye4238_myl0_3&#x27;, &#x27;__myl_CastReshCast_myl0_4&#x27;, &#x27;__myl_MaxrReshSigm_myl0_5&#x27;, &#x27;__myl_MoveSlicSlicAddMulSubMulConc_myl0_6&#x27;, &#x27;exit^bb^signal^1_myl0_7&#x27;, &#x27;exit^bb^wait^1_myl0_8&#x27;]</code></pre>
+<pre class="cikti"><code>=== G3. sayısal doğrulama: PyTorch karşılığına göre (rastgele girdi, tohum 0) ===
+motor batch   çıktı şekli (kutu)  max|kutu-ref|  max|skor-ref|  kimlik farklı
+v3        1         (1, 8400, 4)      0.000e+00      0.000e+00              0
+v3        4         (4, 8400, 4)      0.000e+00      0.000e+00              0
+v3        8         (8, 8400, 4)      0.000e+00      0.000e+00              0
+qdp       1         (1, 8400, 4)      0.000e+00      0.000e+00              0
+qdp       4         (4, 8400, 4)      0.000e+00      0.000e+00              0
+qdp       8         (8, 8400, 4)      0.000e+00      0.000e+00              0
+std       1         (1, 8400, 4)      0.000e+00      1.192e-07              0
+std       4         (4, 8400, 4)      0.000e+00      1.192e-07              0
+std       8         (8, 8400, 4)      0.000e+00      1.192e-07              0
+batch 9 (profil üst sınırı 8): set_input_shape sonucu=False
+v3 ile std motor farkı (batch 8): kutu 0.000e+00  skor 1.192e-07  kimlik 0</code></pre>
+
+  <h3>Bölüm G4-G5: serileştirme ve süre</h3>
+  <p>Süre için her yöntem 9 tur, her turda 100 çağrı (10 ısınma) çalıştırıldı; yöntemler turlarda serpiştirildi. <code>cekirdek</code> sütunu yalnız iki çekirdeğin süresidir (TensorRT ve eklenti arayüzü olmadan).</p>
+<pre><code>    baslik(&quot;G5&quot;, &quot;gecikme (tek çağrı, eşzamanlı; 9 tur serpiştirilmiş, her turun medyanı, en küçüğü)&quot;)
+    sonuc = {}
+    for bt in (1, 8):
+        dd, cc = girdiler(bt)
+        for mt in motorlar.values():
+            mt.hazirla(dd, cc)
+
+        def torch_fn():
+            ref_coz(dd, cc, tab)
+            torch.cuda.synchronize()
+
+        def motor_fn(mt):
+            def f():
+                with torch.cuda.stream(mt.akis):
+                    mt.kos()
+                mt.akis.synchronize()
+            return f
+
+        def cekirdek_fn():
+            kutu = torch.empty((bt, N, 4), device=&quot;cuda&quot;)
+            skor = torch.empty((bt, N), device=&quot;cuda&quot;)
+            kimlik = torch.empty((bt, N), device=&quot;cuda&quot;, dtype=torch.int32)
+            meta = meta_dizisi(IMG, STRIDES)
+            tb = torch.empty((N, 3), device=&quot;cuda&quot;)
+            def f():
+                cekirdekleri_calistir(dd.data_ptr(), cc.data_ptr(), kutu.data_ptr(), skor.data_ptr(), kimlik.data_ptr(),
+                                      tb.data_ptr(), bt, N, NC, meta, 3)
+                cp.cuda.Stream.null.synchronize()
+            return f
+
+        yarislar = {&quot;torch&quot;: torch_fn, &quot;std&quot;: motor_fn(motorlar[&quot;std&quot;]), &quot;v3&quot;: motor_fn(motorlar[&quot;v3&quot;]),
+                    &quot;qdp&quot;: motor_fn(motorlar[&quot;qdp&quot;]), &quot;cekirdek&quot;: cekirdek_fn()}
+        tur = {k: [] for k in yarislar}
+        for _ in range(9):
+            for k, f in yarislar.items():
+                tur[k].append(sure_olc(f, tekrar=100, isinma=10))
+        sonuc[bt] = {k: min(v) for k, v in tur.items()}
+        print(f&quot;batch {bt}: &quot; + &quot;  &quot;.join(f&quot;{k}={min(v):.3f}&quot; for k, v in tur.items()) + &quot; ms (tur medyanlarının en küçüğü)&quot;)
+        print(f&quot;         &quot; + &quot;  &quot;.join(f&quot;{k}={max(v):.3f}&quot; for k, v in tur.items()) + &quot; ms (tur medyanlarının en büyüğü)&quot;)</code></pre>
+<pre class="cikti"><code>=== G4. serileştirme: planda ne saklanır ===
+v3: plan 13612 bayt; &#x27;IyexBoxDecode&#x27; geçiyor mu=True; &#x27;cekirdekleri_calistir&#x27; (Python kodu) geçiyor mu=False; &#x27;kutu_coz&#x27; (çekirdek adı) geçiyor mu=False; &#x27;img_size&#x27; alanı geçiyor mu=True
+qdp: plan 13156 bayt; &#x27;IyexBoxDecode&#x27; geçiyor mu=True; &#x27;cekirdekleri_calistir&#x27; (Python kodu) geçiyor mu=False; &#x27;kutu_coz&#x27; (çekirdek adı) geçiyor mu=False; &#x27;img_size&#x27; alanı geçiyor mu=True
+get_fields_to_serialize: [(&#x27;img_size&#x27;, &#x27;INT32&#x27;, [640]), (&#x27;strides&#x27;, &#x27;INT32&#x27;, [8, 16, 32])]</code></pre>
+<pre class="cikti"><code>=== G5. gecikme (tek çağrı, eşzamanlı; 9 tur serpiştirilmiş, her turun medyanı, en küçüğü) ===
+batch 1: torch=0.083  std=0.062  v3=0.043  qdp=0.091  cekirdek=0.023 ms (tur medyanlarının en küçüğü)
+         torch=0.307  std=0.347  v3=0.265  qdp=0.339  cekirdek=0.236 ms (tur medyanlarının en büyüğü)
+batch 8: torch=0.111  std=0.154  v3=0.057  qdp=0.170  cekirdek=0.037 ms (tur medyanlarının en küçüğü)
+         torch=0.504  std=0.699  v3=0.383  qdp=0.535  cekirdek=0.240 ms (tur medyanlarının en büyüğü)
+eklenti çağrı sayacı (V3 / QDP, tüm koşular): 1984 / 1983
+torch tepe ayrılan bellek: 117.4 MiB</code></pre>
+
+  <h3>Bölüm Y: yeni süreçte yükleme</h3>
+<pre><code>def yukle():
+    tab = torch.tensor(cipa_tablosu()).cuda()
+    baslik(&quot;Y1&quot;, &quot;yeni süreç: V3 planı, creator kayıtsız&quot;)
+    plan_v3 = (GECICI / &quot;0016_v3.plan&quot;).read_bytes()
+    L = Gunluk()
+    eng = trt.Runtime(L).deserialize_cuda_engine(plan_v3)
+    hata = [m for s, m in L.kayit if s &lt;= 1]
+    print(f&quot;deserialize_cuda_engine -&gt; {&#x27;None&#x27; if eng is None else &#x27;motor&#x27;};  ilk hata iletisi: {hata[0][:170] if hata else &#x27;-&#x27;}&quot;)
+    if eng is not None:
+        L.kayit.clear()
+        ctx = eng.create_execution_context()
+        hata = [m for s, m in L.kayit if s &lt;= 1]
+        print(f&quot;create_execution_context -&gt; {&#x27;None&#x27; if ctx is None else &#x27;bağlam&#x27;};  ilk hata iletisi: {hata[0][:200] if hata else &#x27;-&#x27;}&quot;)
+    baslik(&quot;Y2&quot;, &quot;creator kaydı sonrası&quot;)
+    v3_kaydet()
+    for ad in (&quot;v3&quot;, &quot;qdp&quot;):
+        plan = (GECICI / f&quot;0016_{ad}.plan&quot;).read_bytes()
+        mt = Motor(plan, ad)
+        for bt in (1, 8):
+            dd, cc = girdiler(bt)
+            e1, e2, e3 = karsilastir(mt, dd, cc, tab)
+            print(f&quot;{ad}: yüklenen plan, batch {bt}: max|kutu-ref|={e1:.3e} max|skor-ref|={e2:.3e} kimlik farklı={e3}&quot;)
+    print(f&quot;süreç kimliği: {os.getpid()} (derleyen süreçten farklı); eklenti çağrıları V3={V3_IZ[&#x27;cagri&#x27;]} QDP={QDP_IZ[&#x27;cagri&#x27;]}&quot;)</code></pre>
+<pre class="cikti"><code>=== Y1. yeni süreç: V3 planı, creator kayıtsız ===
+deserialize_cuda_engine -&gt; motor;  ilk hata iletisi: -
+create_execution_context -&gt; None;  ilk hata iletisi: IPluginRegistry::getCreator: Error Code 4: API Usage Error (Cannot find plugin: IyexBoxDecodeiyex, version: 1, namespace:iyex. In nvinfer1::PluginRegistry::getCreatorInternal at C:\_src\runtime\dispat</code></pre>
+<pre class="cikti"><code>=== Y2. creator kaydı sonrası ===
+v3: yüklenen plan, batch 1: max|kutu-ref|=0.000e+00 max|skor-ref|=0.000e+00 kimlik farklı=0
+v3: yüklenen plan, batch 8: max|kutu-ref|=0.000e+00 max|skor-ref|=0.000e+00 kimlik farklı=0
+qdp: yüklenen plan, batch 1: max|kutu-ref|=0.000e+00 max|skor-ref|=0.000e+00 kimlik farklı=0
+qdp: yüklenen plan, batch 8: max|kutu-ref|=0.000e+00 max|skor-ref|=0.000e+00 kimlik farklı=0
+süreç kimliği: 26296 (derleyen süreçten farklı); eklenti çağrıları V3=2 QDP=2</code></pre>
+  <figure>
+    <img src="../kod/cikti/0016_gecikme.png" alt="Batch 1 ve batch 8 için tek çağrı süreleri: PyTorch, TensorRT standart, eklenti V3, eklenti QDP, yalnız çekirdekler" style="max-width:100%">
+    <figcaption>Şekil 3. G5'in çubuk grafiği (<code>--asama sekil</code>). Değerler 9 turun en küçük medyanıdır; tur medyanlarının en büyüğü 3-10 kat yüksekti, bu yüzden yalnız sıralamayı ve oranları oku.</figcaption>
+  </figure>
+
+  <h3>C++ ile Python eklentisi: fark</h3>
+  <ul>
+    <li><strong>Arayüz aynı.</strong> C++ eklentisi de <code>IPluginV3</code> ve <code>IPluginV3OneCore/Build/Runtime</code> uygular (TensorRT Developer Guide: "Adding Custom Layers Using the C++ API"); Python sürümü aynı yöntem adlarını taşır (K1).</li>
+    <li><strong>Çalıştırma yükü.</strong> Python eklentisi her <code>enqueue</code>'da Python'a döner: bu derste yaklaşık \(20\ \mu\text{s}\) sabit yük ölçüldü (V3), QDP'de daha yüksek (G5). C++ eklentisinin yükü bu derste ölçülmedi (derleyici yok).</li>
+    <li><strong>Dağıtım.</strong> Bu derste yazılan Python (JIT) eklentisi, planı yükleyen süreçte Python ve creator ister (Y1, Y2). TensorRT belgesi, Python tanımlı eklentilerin motora gömülerek Python'dan bağımsız çalıştırılabildiğini söyler; kurulu pakette bunun yolu <code>@trtp.aot_impl</code>'dir (<code>IPluginV3QuickAOTBuild</code>, K1). AOT yolu bu derste yazılmadı ve çalıştırılmadı.</li>
+  </ul>
+</section>
+
+
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Creator'ı kaydetmeden ONNX ayrıştırmak</span>Belirti: <code>parse_from_file</code> <code>False</code> döner; iletide "Plugin not found, are the plugin name, version, and namespace correct?" yazar (G1). Neden: ayrıştırıcı düğümün <code>op_type</code>, <code>plugin_version</code> ve <code>plugin_namespace</code> değerlerini kayıt defterinde arar. Düzeltme: <code>register_creator</code>'ı ayrıştırmadan önce çağır; adı, sürümü ve alan adını düğümle creator'da aynı yaz (<code>IyexBoxDecode</code>, <code>1</code>, <code>iyex</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Planın Python'suz çalışacağını sanmak</span>Belirti: yeni süreçte <code>deserialize_cuda_engine</code> motor döndürür, ama <code>create_execution_context</code> <code>None</code> verir; ileti "Cannot find plugin: ..." (Y1). Neden: plan yalnız eklenti adını, sürümünü, alan adını ve <code>get_fields_to_serialize</code> alanlarını taşır; <code>cekirdekleri_calistir</code> ve <code>kutu_coz</code> dizgileri planda yoktur (G4). Düzeltme: yükleyen süreçte aynı creator'ı kaydet (Y2: sonuç birebir); Python'dan bağımsız dağıtım gerekiyorsa AOT yolunu ya da C++ eklentisini seç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Tek turluk süreye bakıp karar vermek</span>Belirti: aynı motorun süresi koşudan koşuya 3-10 kat oynar. Neden: GPU canlı uygulamayla paylaşılıyor. Ölçülen: batch 1'de V3 \(0{,}043\) ms (en küçük tur) ve \(0{,}265\) ms (en büyük tur). Düzeltme: yöntemleri turlara serpiştir, her turda medyan al, en küçüğü raporla ve oranları yorumla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Eklentiden büyük kazanç beklemek</span>Belirti: "tek çekirdek her zaman en hızlı" varsayımı. Neden: TensorRT standart grafı zaten kaynaştırır (30 ağ katmanı, 9 motor katmanı); batch 1'de eklenti yalnız \(1{,}44\) kat hızlıdır (\(0{,}043\) ve \(0{,}062\) ms) ve QDP sürümü standart motordan yavaştır (\(0{,}091\) ms). Batch 1'de çekirdek süresi alt sınırın \(\%15\)'idir; kalan başlatma ve Python yüküdür. Düzeltme: eklentiyi yazmadan önce eklentisiz motoru ölç; kazancı hedef batch'te ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Çalışma alanını QDP'de aramak</span>Belirti: <code>tensorrt.plugin</code> ile yazılan eklentide çalışma alanı bildirimi bulunmaz. Neden: QDP sınıf iskeletinde <code>get_workspace_size</code> yoktur (<code>_plugin_class.py</code> okundu); V3 motorunun yürütme belleği \(98{,}5\) KiB, QDP motorunun \(0{,}0\) KiB'dir (G2). Düzeltme: gerçek çalışma alanı gerekiyorsa elle <code>IPluginV3</code> yaz; QDP'de ara tamponu kendin ayır ve tut (kod: <code>QDP_IZ["tab"]</code>); bu tampon TensorRT'nin bellek yönetiminin dışındadır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Profil dışı şekle güvenmek</span>Belirti: batch 9 istenir. Neden: eklenti dinamik batch'i ifadeyle taşır ama sınırı optimizasyon profili koyar; <code>set_input_shape</code> batch 9 için <code>False</code> döndü (G3). Düzeltme: profil üst sınırını gerçek en büyük batch'e göre seç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: "Fark sıfır" sonucunu her girdi için kanıt saymak</span>Belirti: rastgele girdide kutu, skor ve kimlik farkı \(0\). Neden: bu 3 batch ve tohum 0'da ölçülen bir sonuçtur; eşit logitler (argmax bağı), çok büyük logitler ve NaN bu derste denenmedi. Düzeltme: eşitlik, aşırı değer ve NaN içeren sınır girdileriyle de karşılaştır; bağda hangi indeksin seçileceğini referansla birlikte sabitle.</div>
+</section>
+
+
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">1. Girdi 640, adımlar 8/16/32. Çalışma alanı \(3N\) float32 ise kaç bayttır ve \(i = 8100\) hangi seviyededir?</p>
+    <button>\(100\,800\) bayt; seviye 2 (adım 32)</button>
+    <button>\(33\,600\) bayt; seviye 1 (adım 16)</button>
+    <button>\(100\,800\) bayt; seviye 1 (adım 16)</button>
+    <button>\(25\,200\) bayt; seviye 2 (adım 32)</button>
+    <p class="aciklama">Doğru: \(N = 8400\), \(W = 8400\cdot3\cdot4 = 100\,800\). Kaydırmalar \((0, 6400, 8000)\); \(8100 \ge 8000\) olduğundan seviye 2 (adım 32). \(33\,600\) yalnız \(N\cdot 4\)'tür; \(25\,200\) başka bir çözünürlüğün (girdi 320, \(N=2100\)) sayısıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. Yeni süreçte creator kaydı yapılmadan plan yüklendi. Bu derste ne gözlendi?</p>
+    <button><code>deserialize_cuda_engine</code> motor döndürdü; <code>create_execution_context</code> <code>None</code> döndürdü ve ileti eklentiyi bulamadığını söyledi</button>
+    <button><code>deserialize_cuda_engine</code> <code>None</code> döndürdü</button>
+    <button>Motor çalıştı, ama çıktılar sıfırdı</button>
+    <button>Plan Python kodunu taşıdığı için her şey sorunsuz çalıştı</button>
+    <p class="aciklama">Doğru: Y1. Plan eklenti adı, sürüm, alan adı ve alanları saklar; kod saklamaz (G4). Creator aranması bağlam kurulurken olur. Üçüncü seçenek yanlıştır: çalıştırmaya hiç ulaşılmadı; dördüncü G4'e aykırıdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Çekirdek neden 80 sigmoid yerine tek sigmoid hesaplar?</p>
+    <button>\(\sigma\) kesin artandır (\(\sigma' = \sigma(1-\sigma) > 0\)); bu yüzden \(\max\sigma(c_k) = \sigma(\max c_k)\) ve argmax değişmez</button>
+    <button>\(\sigma\) azalandır; bu yüzden en küçük logit en büyük skoru verir</button>
+    <button>Sigmoid sınıflar arasında toplamı 1 yapar, tek hesap yeter</button>
+    <button>Tek sigmoid yaklaşıktır; hata \(10^{-3}\) olur</button>
+    <p class="aciklama">Doğru: Bölüm 3 türetmesi. İkinci seçenek türevin işaretini ters alır; üçüncüsü softmax'ı anlatır (sigmoid toplamı 1 yapmaz); dördüncüsü yanlıştır: G3'te skor farkı \(0\) ölçüldü, bu hesap yaklaşık değil tam eşdeğerdir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Batch 8'de en küçük tur medyanları: V3 \(0{,}057\) ms, standart motor \(0{,}154\) ms, yalnız çekirdekler \(0{,}037\) ms. Hangi yorum doğrudur?</p>
+    <button>V3 standart motordan \(\approx 2{,}7\) kat hızlıdır; V3 ile çekirdek farkı \(\approx 0{,}020\) ms Python ve TensorRT yüküdür; mutlak değerler paylaşılan GPU'da oynar</button>
+    <button>V3 standart motordan \(\approx 1{,}4\) kat hızlıdır</button>
+    <button>Eklenti çekirdekten hızlıdır, çünkü TensorRT çekirdeği optimize eder</button>
+    <button>Fark yalnız \(0{,}020\) ms olduğundan eklenti işe yaramaz</button>
+    <p class="aciklama">Doğru: \(0{,}154/0{,}057 = 2{,}70\); \(0{,}057 - 0{,}037 = 0{,}020\) ms. \(1{,}4\) kat batch 1'in oranıdır (\(0{,}062/0{,}043\)). Eklentinin içindeki çekirdek aynı çekirdektir; eklenti ek yük getirir, hızlandırmaz. Son seçenek farkı yanlış okur: eklentinin rakibi standart motordur (\(0{,}154\) ms).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">5. Elle <code>IPluginV3</code> ile <code>tensorrt.plugin</code> (QDP) arasında bu derste ölçülen fark hangisidir?</p>
+    <button>V3'te \(100\,800\) bayt çalışma alanı bildirilir (yürütme belleği \(98{,}5\) KiB); QDP'de çalışma alanı isteği yoktur (yürütme belleği \(0{,}0\) KiB) ve QDP daha yavaş çıktı</button>
+    <button>QDP plana kendi Python kodunu gömer, V3 gömmez</button>
+    <button>V3 yalnız batch 1'i destekler, QDP dinamik batch'i</button>
+    <button>İkisinin sayısal sonucu farklıdır</button>
+    <p class="aciklama">Doğru: G2 ve G5. İkinci seçenek G4'e aykırıdır (iki plana da kod girmedi). İki motor da batch 1, 4 ve 8'de çalıştı (G3). Sayısal fark ikisinde de \(0\)'dır.</p>
+  </div>
+</section>
+
+
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Küçük görüntü.</strong> Girdi 320, adımlar 8/16/32. \(N\), seviye kaydırmaları, çalışma alanı baytı ve \(i = 1650\) için çıpa, ardından \(\mathbf d = (1;\,2;\,3;\,1)\) ile kutu nedir?
+      <details><summary>Cevap</summary>
+      <p>Izgaralar \(40, 20, 10\); \(N = 1600 + 400 + 100 = 2100\); kaydırmalar \((0, 1600, 2000, 2100)\); \(W = 2100\cdot12 = 25\,200\) bayt. \(i = 1650\): seviye 1 (\(1600 \le 1650 < 2000\)), \(j = 50\), \(g = 20\): \(g_y = 2\), \(g_x = 10\); çıpa \((10{,}5;\;2{,}5)\), adım \(16\). \(x_1 = (10{,}5 - 1)\cdot16 = 152\), \(y_1 = (2{,}5 - 2)\cdot16 = 8\), \(x_2 = (10{,}5 + 3)\cdot16 = 216\), \(y_2 = (2{,}5 + 1)\cdot16 = 56\). Bölüm E6 aynı sayıları verir.</p></details></li>
+    <li><strong>Dört seviye.</strong> Girdi 640, adımlar 4/8/16/32. \(N\) ve çalışma alanı nedir? Kodda neler değişir?
+      <details><summary>Cevap</summary>
+      <p>\(N = 160^2 + 80^2 + 40^2 + 20^2 = 25600 + 6400 + 1600 + 400 = 34\,000\); \(W = 34\,000\cdot12 = 408\,000\) bayt (E6). Değişenler: ONNX düğümünün <code>strides</code> özniteliği ve girdi şekillerindeki \(N\) (<code>configure_plugin</code> bunu <code>assert n == toplam</code> ile denetler). Çekirdek değişmez: seviye sayısı <code>nlev</code> ve <code>meta</code> dizisinden okunur.</p></details></li>
+    <li><strong>Bant genişliği alt sınırı.</strong> Batch 4 için okunan artı yazılan bayt ve \(896\) GB/s'de alt sınır süresi nedir? Ölçülen batch 1 (\(23\ \mu\text{s}\)) ve batch 8 (\(37\ \mu\text{s}\)) süreleri neden alt sınır gibi doğrusal artmaz?
+      <details><summary>Cevap</summary>
+      <p>\(360\cdot4\cdot8400 = 12\,096\,000\) bayt; \(T_{alt} = 12{,}096\times10^{6}/896\times10^{9} = 13{,}5\ \mu\text{s}\). Alt sınır \(B=1\)'de \(3{,}38\), \(B=8\)'de \(27{,}0\ \mu\text{s}\); ölçülen \(23\) ve \(37\ \mu\text{s}\). Fark \(23 - 3{,}4 = 19{,}6\) ve \(37 - 27{,}0 = 10\ \mu\text{s}\): küçük batch'te sabit başlatma payı baskındır, büyük batch'te bant genişliği. Batch 4'ün çekirdek süresi bu derste ölçülmedi; \(23\) ile \(37\) arasında beklenir, kodla ölçerek doğrula.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "TensorRT'ye Python ile eklenti yazdım: 1984 çağrı, sıfır fark ve plana kodun girmediğini ölçmek". Üç şekil: (1) Şekil 1 (yaşam döngüsü); (2) Şekil 3 (süre çubukları); (3) Y1 çıktısı (creator kayıtsızken bağlamın <code>None</code> dönmesi).</p>
+</section>
+
+
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/deeplearning/tensorrt/">TensorRT Developer Guide ve Python API</a>: bu derste okunan sayfa <a href="https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/extending-custom-layers.html">Extending TensorRT with Custom Layers</a> (eklenti gerekçesi; standart eklentilerde <code>initLibNvInferPlugins</code> ve kayıt; C++ <code>IPluginV3</code>; Python eklentileri TensorRT 10.6'dan beri; "Advanced Plugin Topics" ve "Plugin API Description" alt sayfaları anılır, bu derste okunmadı). Arayüz üyeleri, <code>tensorrt.plugin</code> işlevleri ve kayıt defteri içeriği kurulu pakette (TensorRT 11.5.0.63) <code>dir()</code> ve kaynak okumasıyla doğrulandı (Bölüm K1, K2).</li>
+    <li>RTX 5070 Ti bant genişliği (896 GB/s): Ders 0001'in kaynak notu (Blackwell whitepaper Tablo 5 ve sürücü sorgusu).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 16, şu adımı anlamadım". Her ölçümü kendi makinende yeniden üret; süreler değişir, sayılar (N, bayt, çalışma alanı, katman sayısı, sayısal fark) değişmez.</p>
+</section>
+
+<nav class="alt">
+  <a href="0015-tensorrt-nicemleme-hassasiyet.html">← TensorRT'de hassasiyet ve INT8/FP8 kalibrasyonu</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0017-openvino-nncf.html">OpenVINO ve NNCF →</a>
+</nav>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 18 — torch.export, AOTInductor ve ExecuTorch</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0017-openvino-nncf.html">← OpenVINO ve NNCF</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0019-proje-yolo-tensorrt-fp16-int8.html">Proje: YOLO'yu TensorRT ile FP16 ve INT8 derlemek →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 18 / 31</p>
+  <h1>torch.export, AOTInductor ve ExecuTorch</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> <code>torch.compile</code>'ın çıkarım için sınırını (Python süreci, ilk çağrı derlemesi) açıklarsın; <code>torch.export</code> ile MobileNetV3-small'dan <code>ExportedProgram</code> yakalar, <code>run_decompositions</code> ile Core ATen kümesine indirir ve operatör sayılarını elle doğrularsın; <code>Dim</code> ile dinamik batch bildirir, koruma (guard) ve veri bağımlı denetim akışı hatalarını okur, <code>torch.cond</code> ile giderirsin; AOTInductor ile <code>.pt2</code> paketi üretir ve ayrı süreçte yüklersin; ExecuTorch'ta <code>to_edge</code> ve <code>to_executorch</code> aşamalarını, XNNPACK temsilcisini ve <code>.pte</code> dosyasını çalıştırır, çıktıyı PyTorch ile karşılaştırırsın; PT2E ile INT8 <code>.pte</code> üretir; Torch-TensorRT'yi ve "hangi yol ne zaman" tablosunu yazarsın.</p>
+</header>
+
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 3, Ders 0028): <code>torch.compile</code> graf kırılması (graph break) nedir ve neden çıkarım dağıtımında sorun olur?</summary>
+  <p><code>torch.compile</code> Python kodunu izler; izleyemediği yerde grafı keser, o parçayı Python'da çalıştırır ve sonrasını yeni graf olarak derler. Sonuç: hâlâ Python süreci gerekir, ilk çağrıda derleme süresi ödenir. Bu derste <code>torch.export</code> kırılma yerine hata verir; elinde ya tam graf vardır ya hata.</p></details>
+  <details><summary>Soru 2 (Ders 0012): ONNX dışa aktarmada dinamik batch'i nasıl bildirmiştin?</summary>
+  <p>Girdinin 0. ekseni "dinamik eksen" diye adlandırılmıştı. <code>torch.export</code>'ta karşılığı <code>Dim("batch", min=1, max=64)</code>: ad ve aralık birlikte bildirilir ve derleyici bu aralığı kanıtlamaya çalışır (Bölüm 2).</p></details>
+  <details><summary>Soru 3 (Ders 0006 ve 0007): PTQ'da kalibrasyon verisi neden gerçek dağılımdan gelmelidir?</summary>
+  <p>Kalibrasyon etkinleştirme aralıklarını (\(s\) ve \(z\)) belirler. Dağılım yanlışsa aralıklar yanlıştır. Bu derste kalibrasyon rastgele girdidir; bu yüzden INT8 sonuçlarını doğruluk değil sayısal sadakat olarak okursun (Hata 6).</p></details>
+</section>
+
+
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>PyTorch'ta eğittiğin model üretimde üç engelle karşılaşır. <strong>Python süreci:</strong> telefon, mikrodenetleyici ve Python'suz sunucu hizmeti Python çalıştıramaz. <strong>İlk çağrı derlemesi:</strong> <code>torch.compile</code> derlemeyi ilk çağrıda yapar; her süreç başlangıcında bu bedeli öder. <strong>Operatör çeşitliliği:</strong> PyTorch'ta binlerce operatör var; uç cihaz çalışma zamanı hepsini taşıyamaz. Bu üç engelin çözümü sırasıyla: modeli çevrimdışı yakalamak (<code>torch.export</code>), çevrimdışı derlemek (AOTInductor), küçük bir operatör kümesine indirip taşınabilir dosyaya yazmak (ExecuTorch). Bu derste MobileNetV3-small (\(2{,}54\) milyon parametre; rastgele ağırlık) ile hepsini çalıştırırsın. Ölçülen sayılar (AMD CPU, makine başka işlerle paylaşılıyor; GPU kullanılmadı):</p>
+  <ul>
+    <li><strong>Yakalama:</strong> <code>torch.export</code> \(1{,}44\) s; 157 düğüm, 12 operatör. <code>run_decompositions</code> sonrası 295 düğüm, 12 operatör; 261 işlem düğümünün hepsi Core ATen etiketli (Bölüm Y).</li>
+    <li><strong>AOTInductor:</strong> derleme \(98{,}4\) s (bir kez, çevrimdışı); <code>.pt2</code> paketi \(10{,}54\) MiB; ayrı süreçte yükleme \(0{,}72\) s; aynı girdide PyTorch çıktısından fark \(2\times10^{-7}\) (SQNR \(118{,}2\) dB).</li>
+    <li><strong>ExecuTorch:</strong> XNNPACK'li <code>.pte</code> \(9{,}73\) MiB, gecikme p50 \(9{,}32\) ms; temsilcisiz taşınabilir <code>.pte</code> p50 \(113{,}97\) ms: \(12{,}2\) kat yavaş (H5).</li>
+    <li><strong>PT2E INT8 <code>.pte</code>:</strong> \(2{,}61\) MiB; FP32 <code>.pte</code>'den \(3{,}73\) kat küçük; sınıf uyumu 46/50 (rastgele ağırlıkta; doğruluk değil).</li>
+    <li><strong>İki sürpriz:</strong> AOTI paketi <code>Dim</code> üst sınırı 64'ün üstündeki batch 65'e hata vermeden çalıştı (H4); ExecuTorch'un FP32 <code>.pte</code> gecikmesi PyTorch eager ile aynı mertebede çıktı: bu CPU'da hızlanma ölçülmedi (B).</li>
+  </ul>
+  <p class="kutu uyari"><span class="etiket">Ölçüm uyarısı</span>Makine paylaşımlı: aynı ölçümde p95, p50'nin 2-3 katı çıkabilir (AOTI: \(10{,}84\) ve \(33{,}53\) ms). Sekiz ile on bir milisaniye arasındaki farklar gürültüdür; yalnız büyük oranlar (portable ve XNNPACK arasındaki \(12\) kat) güvenilirdir. Model rastgele başlatılmıştır: ImageNet ağırlığı yok. Bu derste doğruluk değil, biçim dönüşümünün sayısal sadakati (aynı girdide çıktı farkı, SQNR), dosya boyutu ve gecikme ölçülür.</p>
+</section>
+
+
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>PyTorch modeli üç aşamada "bitmiş ürüne" dönüşür. <strong>1. Yakala:</strong> <code>torch.export.export(model, örnek_girdi)</code> modeli bir kez çalıştırır ve işlemleri bir graf olarak kaydeder: <code>ExportedProgram</code>. Python denetim akışı (<code>if</code>, <code>for</code>) çalışma sırasında bir yol seçtiyse yalnız o yol grafa girer; seçim girdi değerine bağlıysa export hata verir. <strong>2. İndir:</strong> <code>run_decompositions</code> grafı Core ATen'e indirir: küçük, kararlı bir operatör kümesi (bu derste 12 ayrı operatör yetti). <strong>3. Hedefe yaz:</strong> aynı graf iki yola girer. AOTInductor onu C++ koduna çevirir, derler ve <code>.pt2</code> paketine koyar (sunucu CPU/GPU). ExecuTorch onu <code>to_edge</code> ile Edge dilinde ifade eder, bir <em>temsilciye</em> (delegate; örn. XNNPACK) devreder ve <code>to_executorch</code> ile <code>.pte</code> programına yazar (uç cihaz). Şekil 1 hattı gösterir.</p>
+<figure>
+<svg viewBox="0 0 740 300" role="img" aria-label="Hat: nn.Module torch.export ile ExportedProgram, run_decompositions ile Core ATen; oradan AOTInductor ile pt2 paketi ya da to_edge, XNNPACK bölümleme ve to_executorch ile pte dosyası">
+<defs><marker id="ok18a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="cizgi" x="10" y="20" width="110" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="65" y="42" text-anchor="middle">nn.Module</text><text class="kucuk soluk" x="65" y="60" text-anchor="middle">MobileNetV3-small</text>
+<line class="cizgi" x1="120" y1="48" x2="140" y2="48" marker-end="url(#ok18a)"/>
+<rect class="zemin2" x="142" y="20" width="140" height="56" rx="5"/>
+<text class="kucuk" x="212" y="40" text-anchor="middle">torch.export.export</text><text class="kucuk soluk" x="212" y="58" text-anchor="middle">157 düğüm, 1,44 s</text>
+<line class="cizgi" x1="282" y1="48" x2="302" y2="48" marker-end="url(#ok18a)"/>
+<rect class="zemin2" x="304" y="20" width="170" height="56" rx="5"/>
+<text class="kucuk" x="389" y="40" text-anchor="middle">run_decompositions</text><text class="kucuk soluk" x="389" y="58" text-anchor="middle">Core ATen: 295 düğüm</text>
+<line class="cizgi" x1="474" y1="48" x2="494" y2="48" marker-end="url(#ok18a)"/>
+<rect class="cizgi" x="496" y="20" width="234" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="613" y="40" text-anchor="middle">ExportedProgram</text><text class="kucuk soluk" x="613" y="58" text-anchor="middle">graf + parametreler + aralık kısıtları</text>
+<line class="cizgi" x1="613" y1="76" x2="613" y2="110"/>
+<line class="cizgi" x1="613" y1="110" x2="150" y2="110"/>
+<line class="cizgi" x1="150" y1="110" x2="150" y2="136" marker-end="url(#ok18a)"/>
+<line class="cizgi" x1="613" y1="110" x2="613" y2="136" marker-end="url(#ok18a)"/>
+<rect class="zemin1" x="20" y="138" width="260" height="56" rx="5"/>
+<text class="kucuk" x="150" y="158" text-anchor="middle">AOTInductor: aoti_compile_and_package</text><text class="kucuk soluk" x="150" y="176" text-anchor="middle">C++ üret + MSVC ile derle: 98,4 s</text>
+<line class="cizgi" x1="150" y1="194" x2="150" y2="220" marker-end="url(#ok18a)"/>
+<rect class="cizgi" x="20" y="222" width="260" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="150" y="242" text-anchor="middle">.pt2 paketi: 10,54 MiB</text><text class="kucuk soluk" x="150" y="260" text-anchor="middle">ayrı süreçte aoti_load_package: 0,72 s</text>
+<rect class="zemin1" x="330" y="138" width="400" height="56" rx="5"/>
+<text class="kucuk" x="530" y="158" text-anchor="middle">ExecuTorch: to_edge, XnnpackPartitioner, to_executorch</text><text class="kucuk soluk" x="530" y="176" text-anchor="middle">1 temsilci çağrısı (20 düğüm kaldı), 11,8 s</text>
+<line class="cizgi" x1="530" y1="194" x2="530" y2="220" marker-end="url(#ok18a)"/>
+<rect class="cizgi" x="330" y="222" width="400" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="530" y="242" text-anchor="middle">.pte programı: 9,73 MiB (FP32), 2,61 MiB (INT8)</text><text class="kucuk soluk" x="530" y="260" text-anchor="middle">ExecuTorch çalışma zamanı: p50 9,32 ms (FP32)</text>
+</svg>
+<figcaption>Şekil 1. Bu dersin hattı. Sarı kutular modeli dönüştürür; boş kutular dosya ve çalışma biçimidir. Aynı <code>ExportedProgram</code> iki hedefe gider: sunucu için AOTInductor, uç cihaz için ExecuTorch. Süreler bu makinede ölçülmüştür.</figcaption>
+</figure>
+  <p>İkinci sezgi <strong>simgesel şekildir</strong>. <code>Dim("batch")</code> verdiğinde export batch boyutunu bir sayı değil bir sembol (<code>s77</code>) olarak izler. Her işlem şekli sembol ifadesi olarak kaydeder (birleştirme: <code>s17 + s77</code>). Kodda şekle bağlı bir karar varsa (<code>if x.shape[0] &gt; 4</code>) derleyici bir <em>koruma</em> (guard) üretir ve bu korumanın senin bildirdiğin aralıkta her zaman doğru olması gerekir. Veriye bağlı karar (<code>if x.sum() &gt; 0</code>) için sembol yoktur: değeri çalışma anına kadar bilinmez. Bu durumu <code>torch.cond</code> çözer: iki dalı da yakalar, hangisinin çalışacağını grafın içinde seçer.</p>
+  <p>Üçüncü sezgi <strong>temsilcidir</strong>. ExecuTorch'un taşınabilir çekirdekleri küçük ve yavaştır (her operatör genel C++). XNNPACK temsilcisi grafın büyük parçasını tek bir "çağrı" düğümüne devreder; o düğümün içinde ayrı, çok iyi optimize edilmiş çekirdekler çalışır. Aynı model temsilcisiz \(113{,}97\) ms, temsilciyle \(9{,}32\) ms sürdü (Bölüm X).</p>
+</section>
+
+
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(B\): batch (simgesel boyut); \([\ell, u]\): bildirilen aralık; \(N\): parametre sayısı; \(C\): çıktı kanalı sayısı; \(s\): nicemleme ölçeği; \(\mathrm{SQNR} = 10\log_{10}(\|y\|^2/\|y-\hat y\|^2)\) (ortak notlardaki tanım). Nicemleme gösterimi Ders 0006'dakiyle aynıdır.</p>
+
+  <h3>1. Simgesel şekil ve aralık yayılımı</h3>
+  <ol class="adim">
+    <li>Her boyut ya sabit tamsayıdır ya sembol. <code>Dim("a", min=1, max=8)</code> sembolü \(a\) ve kısıt \(1 \le a \le 8\) kaydeder.</li>
+    <li>İşlem şekil kuralını sembol ifadesine uygular. Birleştirme (<code>cat</code>, eksen 0) için çıktı satırı \(a + b\).</li>
+    <li>Aralık aralık aritmetiğiyle yayılır: toplamın en küçüğü \(\ell_a + \ell_b\), en büyüğü \(u_a + u_b\). Yani \(a + b \in [\ell_a + \ell_b,\; u_a + u_b]\). Çarpma için pozitif aralıklarda \([\ell_a\ell_b,\; u_au_b]\).</li>
+    <li>Çalışma zamanında yalnız giriş doğrulanır: <code>a &lt;= 8</code> ve <code>a &gt;= 1</code>. Çıktı kısıtı girişin sonucudur.</li>
+  </ol>
+
+  <h3>2. Sıfır-bir özelleşmesi (0/1 specialization)</h3>
+  <ol class="adim">
+    <li>Boyut 0 ve 1 çok sayıda işlemde özel davranır (boş tensör; yayınlama (broadcast) kuralında 1). Derleyici örnek girdide boyut 1 ise onu sembol yapmaz: sabit 1 sayar.</li>
+    <li>Sonuç: örnek batch 1 iken <code>Dim("batch")</code> bildirirsen "kodun bunu sabit 1'e özelleştirdi" hatası alırsın (H1). Örnek batch'i en az 2 ver; aralık yine \([1, 64]\) kalır.</li>
+  </ol>
+
+  <h3>3. Koruma (guard) kanıtı</h3>
+  <ol class="adim">
+    <li>Kod <code>if x.shape[0] &gt; 4</code> ise ve örnek \(B = 8\) ise izleme "doğru" dalı alır ve koruma \(B > 4\), yani \(B \ge 5\) kaydeder.</li>
+    <li>Bildirilen aralık \([1, 64]\) bu korumayı karşılamaz (\(B = 1\) için yanlış). Export bunu kanıtlayamayınca hata verir ve düzeltmeyi yazar: <code>Dim("b", min=5, max=64)</code>.</li>
+    <li>Genel kural: korumalar \(\bigwedge_i g_i(B)\) ise bildirilen aralık bunların altkümesi olmalıdır: \([\ell, u] \subseteq \{B : \bigwedge_i g_i(B)\}\).</li>
+  </ol>
+
+  <h3>4. Veriye bağlı denetim ve <code>torch.cond</code></h3>
+  <ol class="adim">
+    <li><code>x.sum() &gt; 0</code> bir tensör değeridir. <code>if</code> onu Python <code>bool</code>'a çevirir; export bunun için "bilinmeyen sembol" \(u_0\) yaratır (<em>unbacked</em>: arkasında örnek değer olmayan sembol) ve \(u_0 = 1\) koşulunu korumak ister. Değeri bilinmediği için koruma kanıtlanamaz: <code>GuardOnDataDependentSymNode</code>.</li>
+    <li><code>torch.cond(p, f_doğru, f_yanlış, (x,))</code> iki dalı ayrı alt grafa yakalar. Çıktıları aynı yapıda (şekil, tür) olmalıdır. Çalışma anında yalnız biri çalışır: \(y = p\,?\,f_1(x) : f_2(x)\).</li>
+    <li>Bedel: iki alt graf da derlenir (dosya büyür); biri çalışır (gecikme yalnız seçilen dalın).</li>
+  </ol>
+
+  <h3>5. Core ATen'e ayrışma ve operatör sayıları</h3>
+  <ol class="adim">
+    <li><code>export</code> eğitim IR'sini verir: <code>conv2d</code>, <code>batch_norm</code>, <code>hardswish_</code> gibi yüksek düzey operatörler. <code>run_decompositions</code> bunları daha ilkel operatörlere açar.</li>
+    <li>Hardswish: \(x\cdot\mathrm{clamp}(x+3,0,6)/6\). Ayrışma \(\texttt{add} \to \texttt{clamp} \to \texttt{clamp} \to \texttt{mul} \to \texttt{div}\) (iki <code>clamp</code>; Bölüm A çıktısı). Hardsigmoid: \(\texttt{add} \to \texttt{clamp} \to \texttt{clamp} \to \texttt{div}\).</li>
+    <li>MobileNetV3-small'da 19 Hardswish, 9 Hardsigmoid, 9 SE ölçekleme çarpması (<code>mul</code>) ve 6 artık toplama (<code>add_</code>) var. Beklenen: \(\texttt{add} = 19 + 9 + 6 = 34\); \(\texttt{clamp} = 2\,(19 + 9) = 56\); \(\texttt{mul} = 19 + 9 = 28\); \(\texttt{div} = 19 + 9 = 28\). Çıktıdaki sayılarla aynı.</li>
+    <li>BatchNorm eğitim dışı kipte <code>_native_batch_norm_legit_no_training</code> olur ve üç değer döndürür; kullanılan yalnız birincisi (<code>getitem</code> düğümü): 34 BN, 34 <code>getitem</code>.</li>
+  </ol>
+
+  <h3>6. AOT derlemenin maliyet modeli</h3>
+  <ol class="adim">
+    <li>Her süreç başlangıcında derleyen yolda başlangıç maliyeti \(T_{derle}\) (\(\approx 98{,}4\) s) ödenir. Çevrimdışı derlemede bu bir kez ödenir; her süreç yalnız \(T_{yükle}\) öder (\(\approx 0{,}72\) s).</li>
+    <li>\(k\) kez başlatılan hizmette toplam başlangıç \(k\,T_{derle}\) yerine \(T_{derle} + k\,T_{yükle}\). Oran: \(T_{derle}/T_{yükle} = 98{,}4/0{,}72 \approx 137\). (Not: bu derste <code>torch.compile</code> doğrudan ölçülmedi; \(T_{derle}\) AOTInductor derleme süresidir ve <code>torch.compile</code>'ın önbelleksiz ilk çağrısının aynı bileşeniyle kıyaslanabilir, eşdeğeri değil.)</li>
+  </ol>
+
+  <h3>7. Dosya boyutu ve SQNR</h3>
+  <ol class="adim">
+    <li>FP32: \(4N\) bayt. INT8 (BN katlanır, kanal başına ölçek): \(\underbrace{N_w}_{\text{int8 ağırlık}} + 4C + 4N_b\) bayt (\(N_w\): conv ve doğrusal ağırlık sayısı, \(N_b\): sapma sayısı).</li>
+    <li>SQNR'den genlik oranına: \(\|y - \hat y\|/\|y\| = 10^{-\mathrm{SQNR}/20}\). \(20{,}2\) dB için \(10^{-1{,}01} = 0{,}098\): çıktının yaklaşık \(\%9{,}8\)'i kadar bağıl hata. \(118{,}2\) dB için \(10^{-5{,}91} = 1{,}23\times10^{-6}\).</li>
+  </ol>
+</section>
+
+
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <p>Aşağıdaki her sayı kod çıktısında vardır; kod aynı hesabı yapar (Bölüm E).</p>
+  <h3>Adım 1: iki girdiyi birleştir, \(a, b \in [1, 8]\)</h3>
+  <ul>
+    <li>Çıktı satırı \(a + b\). En küçük \(1 + 1 = 2\), en büyük \(8 + 8 = 16\).</li>
+    <li>\(a = 3,\ b = 5\): \(8\) satır. Kod: <code>(8, 4)</code>. \(a = 1,\ b = 8\): \(9\) satır. Kod: <code>(9, 4)</code>.</li>
+    <li>\(a = 9\): aralık dışı. Kod: "Expected input at *args[0].shape[0] to be &lt;= 8, but got 9".</li>
+  </ul>
+  <h3>Adım 2: <code>torch.cond</code> iki dal</h3>
+  <ul>
+    <li>\(x = (1;\ 2;\ -0{,}5)\): toplam \(1 + 2 - 0{,}5 = 2{,}5 > 0\); dal <code>sin</code>: \(\sin 1 = 0{,}841471\), \(\sin 2 = 0{,}909297\), \(\sin(-0{,}5) = -0{,}479426\).</li>
+    <li>\(x = (-1;\ -2;\ 0{,}5)\): toplam \(-2{,}5 \le 0\); dal <code>cos</code>: \(\cos(-1) = 0{,}540302\), \(\cos(-2) = -0{,}416147\), \(\cos(0{,}5) = 0{,}877583\).</li>
+    <li>Aynı <code>ExportedProgram</code> iki girdide iki farklı dalı çalıştırdı; graf tek ve içinde bir <code>cond</code> düğümü var.</li>
+  </ul>
+  <h3>Adım 3: parametre ve bayt hesabı</h3>
+  <ul>
+    <li>\(N = N_w + N_{BN} + N_b = 2525832 + 12112 + 4912 = 2542856\) (kod toplamı: \(2542856\)).</li>
+    <li>FP32: \(4N = 10171424\) bayt (\(9{,}700\) MiB). Ölçülen XNNPACK FP32 <code>.pte</code>: \(10199456\) bayt; fark \(28032\) bayt (\(\%0{,}28\)): kaynağı ayrıştırılmadı.</li>
+    <li>INT8 tahmini: \(2525832 + 4\cdot10968 + 4\cdot4912 = 2525832 + 43872 + 19648 = 2589352\) bayt. Ölçülen INT8 <code>.pte</code>: \(2737440\) bayt; tahminden \(148088\) bayt (\(\%5{,}7\)) fazla. Farkın kaynağını ayrıştırmadım: temsilci dışı kalan 19 düğüm, etkinleştirme nicemleme parametreleri ve flatbuffer üstbilgisi aday nedenlerdir.</li>
+  </ul>
+  <h3>Adım 4: PT2E sayaçları</h3>
+  <ul>
+    <li>Gözlemci sayısı \(163\). Çıktıdaki nicemleme düğümleri: <code>quantize_per_tensor</code> \(109\), <code>dequantize_per_channel</code> \(54\). \(109 + 54 = 163\): her gözlemci bir nicemleme düğümü olur.</li>
+    <li>Kanal başına çözme \(54 = 52 + 2\): 52 evrişim ve 2 doğrusal katmanın ağırlığı (Bölüm 3'te \(C = 10968\) kanal ölçeği bunlar için).</li>
+  </ul>
+</section>
+
+
+
+<section id="kod">
+  <h2>Kod: yakala, paketle, uç cihaz biçimine yaz, ölç</h2>
+  <p>Dosya: <code>asama-8/kod/0018_torch_export_executorch.py</code>. Aşamalar: <code>elle</code> (E), <code>yakala</code> (Y), <code>ayrisma</code> (A), <code>aoti</code> (O), <code>executorch</code> (X), <code>pt2e</code> (P), <code>sekil</code> (S). Çıktılar <code>kod/cikti/0018_cikti.txt</code> dosyasındaki gerçek çıktıdır. Model: <code>torchvision.models.mobilenet_v3_small(weights=None)</code>, tohum 0, rastgele; sınıflandırıcı std \(0{,}1\), BN istatistikleri rastgele girdiyle ısıtıldı (ısıtmadan çıktı \(\sim10^{-8}\) mertebesine söner; bu gözlem yazım sırasında yapıldı, çıktı dosyasında yok). Sürümler: torch 2.15.0, executorch 1.6.0 (pip), torchao 0.18.0.</p>
+<pre><code>.venv-gpu\Scripts\python.exe -X utf8 kod\0018_torch_export_executorch.py --asama elle
+.venv-gpu\Scripts\python.exe -X utf8 kod\0018_torch_export_executorch.py --asama yakala
+.venv-gpu\Scripts\python.exe -X utf8 kod\0018_torch_export_executorch.py --asama ayrisma
+.venv-gpu\Scripts\python.exe -X utf8 kod\0018_torch_export_executorch.py --asama aoti
+.venv-gpu\Scripts\python.exe -X utf8 kod\0018_torch_export_executorch.py --asama executorch
+.venv-gpu\Scripts\python.exe -X utf8 kod\0018_torch_export_executorch.py --asama pt2e
+.venv-gpu\Scripts\python.exe -X utf8 kod\0018_torch_export_executorch.py --asama sekil</code></pre>
+  <p><strong>Araç notu.</strong> Bu ders GPU kullanmaz: AOTInductor'ın CUDA yolu Triton ister ve Windows'ta Triton yok; <code>aoti</code> aşaması CPU için MSVC (<code>cl.exe</code>) ile derler (betik <code>vcvars64.bat</code>'ı kendisi bulup ortama alır). ExecuTorch, <code>pip install executorch</code> ile kuruldu (1.6.0, Windows cp312 tekerleği; <code>torch==2.15.0</code> bağımlılığı kuruluyla örtüştü). XNNPACK serileştirmesi için <code>flatc</code> gerekir; betik venv'in <code>Scripts</code> klasörünü <code>PATH</code>'e ekler (H8). Önceki derslerin (0001-0011) kodu bu derste gerekmedi. <strong>Çalıştırılmadı:</strong> Torch-TensorRT (kurulu değil; yalnız anlatılır), ExecuTorch'un Vulkan, Qualcomm ve Arm arka uçları (cihaz yok), AOTI'nin C++ yükleyicisi (yükleme Python API ile yapıldı), Jetson.</p>
+
+  <h3>Bölüm E: elle örneğin sayıları</h3>
+<pre class="cikti">=== ELLE 1: simgesel şekil cebiri (iki girdiyi birleştir) ===
+  x            torch.Size([s77, 4])
+  y            torch.Size([s17, 4])
+  cat          torch.Size([s17 + s77, 4])
+  aralıklar: {'s77': (1, 8), 's17': (1, 8)}
+  çıktı satırı = s17 + s77; beklenen en küçük 1+1=2, en büyük 8+8=16
+  örnek çalıştırma: x(3,4), y(5,4) -&gt; (8, 4)   x(1,4), y(8,4) -&gt; (9, 4)
+  a=9 (aralık dışı): Expected input at *args[0].shape[0] to be &lt;= 8, but got 9
+
+=== ELLE 2: veri bağımlı dal -&gt; torch.cond ===
+  x=[1.0, 2.0, -0.5]  toplam=2.5  dal=sin  çıktı=[0.841471, 0.909297, -0.479426]
+  x=[-1.0, -2.0, 0.5]  toplam=-2.5  dal=cos  çıktı=[0.540302, -0.416147, 0.877583]
+  elle: sin(1)=0,841471  sin(2)=0,909297  sin(-0,5)=-0,479426 ; cos(-1)=0,540302  cos(-2)=-0,416147  cos(0,5)=0,877583
+  cond düğümü: ['cond']
+
+=== ELLE 3: parametre sayısı, FP32 ve INT8 bayt tahmini ===
+  toplam parametre N = 2542856  (conv+doğrusal ağırlığı 2525832, BN (gama, beta) 12112, sapma 4912)
+  FP32 bayt = 4N = 10171424  (9.700 MiB); BN ortalama/varyans tamponları ayrıca
+  BN tamponları (running_mean+running_var) = 12112 sayı = 48448 bayt
+  FP32 durum bayt = 4(N+tampon) = 10219872
+  INT8 kaba tahmin (BN katlanır): ağırlık 2525832 B + kanal başına FP32 ölçek 4x10968=43872 B + sapma 4x4912=19648 B = 2589352 B</pre>
+
+  <h3>Bölüm Y: yakalama, Core ATen, dinamik batch, hatalar</h3>
+  <p><code>torch.export.export(m, (x,))</code> modeli <code>ExportedProgram</code>'a çevirir; <code>ep.module()</code> aynı graftan çağrılabilir bir modül verir. <code>run_decompositions()</code> yeni bir <code>ExportedProgram</code> döndürür (yerinde değiştirmez). Çıktıda önce hatalar, sonra düzeltmeler görünür.</p>
+<pre class="cikti">torch 2.15.0+cu132
+=== torch.export: tam graf yakalama ===
+export süresi 1.44 s
+ExportedProgram (eğitim IR'si): 157 işlem düğümü, 12 ayrı operatör
+    52  aten.conv2d.default
+    34  aten.batch_norm.default
+    19  aten.hardswish_.default
+    10  aten.adaptive_avg_pool2d.default
+     9  aten.relu.default
+     9  aten.hardsigmoid.default
+  parametre+tampon girdisi: 244 ; kullanıcı girdisi: 1
+  çıktı farkı ep.module() - eager (maks mutlak): 0.000e+00
+
+=== run_decompositions: Core ATen ===
+Core ATen: 295 düğüm, 12 ayrı operatör
+    56  aten.clamp.default
+    52  aten.convolution.default
+    34  aten._native_batch_norm_legit_no_training.default
+    34  &lt;built-in function getitem&gt;
+    34  aten.add.Tensor
+    28  aten.mul.Tensor
+    28  aten.div.Tensor
+    14  aten.relu.default
+    10  aten.mean.dim
+     2  aten.permute.default
+     2  aten.addmm.default
+     1  aten.view.default
+torch.Tag.core etiketli düğüm: 261; etiketsiz: 0 []
+  çıktı farkı (ayrışmış) : 0.000e+00
+
+=== dinamik batch (Dim) ===
+HATA (örnek batch=1, Dim işaretli): Constraints violated (batch)! | - You marked batch as dynamic but your code specialized it to be a constant (1). If you're using mark_dynamic, either remove it or use maybe_mark_dynamic. If you're using Dim.DYNAMIC, replace it with either Dim.STATIC or Dim.AUTO. | Suggested fixes:
+aralık kısıtı: {'s77': (1, 64)}
+  batch= 1: çıktı (1, 1000)  fark 0.000e+00
+  batch= 2: çıktı (2, 1000)  fark 0.000e+00
+  batch= 8: çıktı (8, 1000)  fark 0.000e+00
+  batch=64: çıktı (64, 1000)  fark 0.000e+00
+  batch=65: Expected input at *args[0].shape[0] to be &lt;= 64, but got 65
+
+=== koruma (guard) ve veri bağımlılığı hataları ===
+şekil koşulu if x.shape[0] &gt; 4: Constraints violated (b)! | - Not all values of b = L['x'].size()[0] in the specified range b &lt;= 64 satisfy the generated guard 5 &lt;= L['x'].size()[0] and L['x'].size()[0] &lt;= 64 | Suggested fixes: | b = Dim('b', min=5, max=64)
+veri koşulu if x.sum() &gt; 0: Could not guard on data-dependent expression Eq(u0, 1) (unhinted: Eq(u0, 1)).  (Size-like symbols: none)</pre>
+
+  <h3>Bölüm A: ayrışmanın operatör kaydı</h3>
+<pre class="cikti">=== Core ATen ayrışması: tek operatörlü modüller ===
+  Hardswish     : add -&gt; clamp -&gt; clamp -&gt; mul -&gt; div
+  Hardsigmoid   : add -&gt; clamp -&gt; clamp -&gt; div
+  BatchNorm2d   : _native_batch_norm_legit_no_training -&gt; &lt;built-in function getitem&gt;
+=== MobileNetV3-small: eğitim IR'sindeki bütün operatörler ===
+    52  aten.conv2d.default
+    34  aten.batch_norm.default
+    19  aten.hardswish_.default
+    10  aten.adaptive_avg_pool2d.default
+     9  aten.relu.default
+     9  aten.hardsigmoid.default
+     9  aten.mul.Tensor
+     6  aten.add_.Tensor
+     5  aten.relu_.default
+     2  aten.linear.default
+     1  aten.flatten.using_ints
+     1  aten.dropout_.default
+  elle: add = 3'ün eklenmesi: hardswish 19 + hardsigmoid 9 + artık toplama 6 = 34
+  elle: mul = hardswish 19 + SE ölçekleme 9 = 28; div = hardswish 19 + hardsigmoid 9 = 28</pre>
+
+  <h3>Bölüm O: AOTInductor paketi ve ayrı süreçte yükleme</h3>
+  <p><code>torch._inductor.aoti_compile_and_package(ep, package_path=...)</code> paketi yazar; <code>torch._inductor.aoti_load_package(yol)</code> yükler. Yükleme <code>--asama aoti_yukle</code> iç aşamasında, ayrı bir Python sürecinde yapılır; o süreç <code>torchvision</code>'ı içe aktarmaz (model sınıfı orada yoktur; çıktıdaki "içe aktarıldı mı: False" satırı).</p>
+<pre class="cikti">=== AOTInductor: .pt2 paketi (CPU) ===
+derleme süresi 98.4 s; paket mobilenet.pt2: 10.54 MiB
+paket içi dosya sayısı 10; uzantılar: {'.cpp': 2, '.json': 2, '.pyd': 1, '': 5}
+  mobilenet/data/aotinductor/model/ckajrvhtsokyreug2wrnpkklhivbzea7dxhznsxrgihf2swd2d5o.wrapper.cpp  0.27 MiB
+  mobilenet/data/aotinductor/model/c4rb6zt4gawfz6ij6mjggsa2nvorntubcri4il3k57ai6mtrvdyc.kernel.cpp  0.15 MiB
+  mobilenet/data/aotinductor/model/ckajrvhtsokyreug2wrnpkklhivbzea7dxhznsxrgihf2swd2d5o.wrapper.pyd  10.11 MiB
+--- ayrı süreç ---
+yükleme 721 ms; 'torchvision' içe aktarıldı mı: False
+  batch= 1: çıktı (1, 1000)  maks fark (eager'a göre) 2.002e-07  SQNR 118.2 dB
+  batch= 8: çıktı (8, 1000)  maks fark (eager'a göre) 3.725e-07  SQNR 118.2 dB
+  batch=33: çıktı (33, 1000)  maks fark (eager'a göre) 7.451e-07  SQNR 117.6 dB
+  batch=65 (Dim üst sınırı 64'ün üstü): HATA YOK; çıktı (65, 1000); maks fark 7.451e-07
+AOTI paketi (4 iş parçacığı) batch=1: p50 10.84 ms, p95 33.53 ms
+eager (4 iş parçacığı) batch=1: p50 8.27 ms, p95 15.68 ms
+ExportedProgram.module() batch=1: p50 8.13 ms, p95 16.61 ms</pre>
+
+  <h3>Bölüm X: ExecuTorch, temsilcisiz ve XNNPACK'li</h3>
+  <p>Klasik yol: <code>to_edge(ep)</code> Edge dilinde graf kurar; <code>.to_executorch()</code> <code>.pte</code> baytlarını üretir. Kısa yol: <code>to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])</code> önce bölümler ve temsilciye devreder. Çalıştırma: <code>Runtime.get().load_program(yol).load_method("forward").execute([x])</code>.</p>
+<pre class="cikti">executorch 1.6.0 (pip)
+=== a) temsilcisiz: to_edge -&gt; to_executorch (taşınabilir çekirdekler) ===
+  Edge dilinde 351 düğüm, 13 ayrı operatör; ilk 5:
+      56  dim_order_ops._to_dim_order_copy.default
+      56  aten.clamp.default
+      52  aten.convolution.default
+      34  aten._native_batch_norm_legit_no_training.default
+      34  &lt;built-in function getitem&gt;
+  dönüştürme 5.1 s
+  taşınabilir .pte: boyut 10247560 B (9.77 MiB); maks fark 9.537e-07; SQNR 110.7 dB; gecikme p50 113.97 ms, p95 126.05 ms
+
+=== b) XNNPACK temsilcisi: to_edge_transform_and_lower ===
+  bölümlemeden sonra graf: 20 düğüm; temsilci çağrısı: 1; kalan:
+      18  dim_order_ops._to_dim_order_copy.default
+       1  executorch_call_delegate
+       1  &lt;built-in function getitem&gt;
+  dönüştürme 11.8 s
+  program yöntemleri: ['x'] -&gt; forward
+  XNNPACK .pte: boyut 10199456 B (9.73 MiB); maks fark 4.470e-07; SQNR 116.7 dB; gecikme p50 9.32 ms, p95 11.12 ms
+
+=== c) torch kıyas: aynı girdide eager (4 iş parçacığı) ===
+  eager: p50 7.72 ms, p95 14.44 ms</pre>
+
+  <h3>Bölüm P: PT2E ile INT8</h3>
+  <p>Sıra: <code>export(...).module()</code> → <code>prepare_pt2e(gm, XNNPACKQuantizer)</code> (gözlemci ekler) → kalibrasyon (32 rastgele girdi) → <code>convert_pt2e</code> (nicemle/çöz düğümleri) → tekrar <code>export</code> → XNNPACK'e bölümle → <code>.pte</code>. Nicemleyici ağırlıkta kanal başına simetrik, etkinleştirmede tensör başına ayarlanır.</p>
+<pre class="cikti">=== PT2E: export -&gt; prepare -&gt; kalibrasyon -&gt; convert -&gt; lower ===
+  prepare_pt2e: 163 gözlemci (activation_post_process)
+  kalibrasyon+convert 6.3 s
+  nicemleme düğümleri: {'quantized_decomposed.dequantize_per_channel.default': 54, 'quantized_decomposed.dequantize_per_tensor.default': 124, 'quantized_decomposed.quantize_per_tensor.default': 109}
+  FP32'ye göre (nicemlenmiş graf, ExecuTorch öncesi): SQNR 20.7 dB; en büyük sınıf aynı mı: True
+  temsilci çağrısı: 1; temsilci dışı kalan düğüm: 19
+  INT8 .pte: boyut 2737440 B (2.61 MiB); maks fark 2.996e-02; SQNR 20.2 dB; gecikme p50 7.40 ms, p95 9.18 ms
+  50 yeni girdide FP32-XNNPACK ile INT8-XNNPACK en büyük sınıf uyumu: 46/50; SQNR ortalama 18.0 dB (en küçük 15.6)</pre>
+
+  <h3>Bölüm S: şekil</h3>
+  <figure>
+  <img src="../kod/cikti/0018_gecikme_boyut.png" alt="Gecikme (ms, batch 1) ve dosya boyutu çubukları: eager, ExportedProgram, AOTI, ExecuTorch taşınabilir, XNNPACK FP32, XNNPACK INT8" style="max-width:100%">
+  <figcaption>Şekil 2. Aynı modelin CPU'da altı çalışma biçimindeki gecikmesi (p50; çubuk p95) ve dört dosyanın boyutu. Taşınabilir <code>.pte</code> bariz biçimde yavaştır; geri kalan beşinin farkı bu makinede gürültü içindedir.</figcaption>
+  </figure>
+
+  <h3>B: ölçümün okunması</h3>
+<figure>
+<svg viewBox="0 0 740 300" role="img" aria-label="Logaritmik eksende p50 gecikme çubukları ve p95 çizgileri: eager 8,27; ExportedProgram 8,13; AOTI 10,84; ExecuTorch taşınabilir 113,97; XNNPACK FP32 9,32; XNNPACK INT8 7,40 milisaniye">
+<line class="eksen" x1="100" y1="250" x2="700" y2="250"/>
+<line class="ince" x1="100" y1="30" x2="100" y2="250"/><line class="ince" x1="222" y1="30" x2="222" y2="250"/><line class="ince" x1="345" y1="30" x2="345" y2="250"/><line class="ince" x1="506" y1="30" x2="506" y2="250"/><line class="ince" x1="629" y1="30" x2="629" y2="250"/>
+<text class="kucuk soluk" x="100" y="268" text-anchor="middle">5 ms</text><text class="kucuk soluk" x="222" y="268" text-anchor="middle">10</text><text class="kucuk soluk" x="345" y="268" text-anchor="middle">20</text><text class="kucuk soluk" x="506" y="268" text-anchor="middle">50</text><text class="kucuk soluk" x="629" y="268" text-anchor="middle">100</text>
+<text class="kucuk" x="94" y="52" text-anchor="end">eager</text><rect class="zemin1" x="100" y="38" width="89" height="20"/><line class="s1" x1="189" y1="48" x2="302" y2="48"/>
+<text class="kucuk" x="94" y="87" text-anchor="end">ep.module()</text><rect class="zemin1" x="100" y="73" width="86" height="20"/><line class="s1" x1="186" y1="83" x2="312" y2="83"/>
+<text class="kucuk" x="94" y="122" text-anchor="end">AOTI .pt2</text><rect class="zemin1" x="100" y="108" width="137" height="20"/><line class="s1" x1="237" y1="118" x2="436" y2="118"/>
+<text class="kucuk" x="94" y="157" text-anchor="end">ET taşınabilir</text><rect class="zemin2" x="100" y="143" width="552" height="20"/><line class="s1" x1="652" y1="153" x2="669" y2="153"/>
+<text class="kucuk" x="94" y="192" text-anchor="end">ET XNNPACK FP32</text><rect class="zemin1" x="100" y="178" width="110" height="20"/><line class="s1" x1="210" y1="188" x2="241" y2="188"/>
+<text class="kucuk" x="94" y="227" text-anchor="end">ET XNNPACK INT8</text><rect class="zemin1" x="100" y="213" width="69" height="20"/><line class="s1" x1="169" y1="223" x2="207" y2="223"/>
+<text class="kucuk soluk" x="700" y="290" text-anchor="end">Çubuk p50, çizgi p95'e uzanır. Log ekseni. ET = ExecuTorch.</text>
+</svg>
+<figcaption>Şekil 3. Aynı ölçümler logaritmik eksende. Beş çubuk 7 ile 11 ms arasında toplanır (aralarındaki fark gürültü içinde); taşınabilir <code>.pte</code> \(113{,}97\) ms ile \(12{,}2\) kat uzaktadır. AOTI'nin uzun p95 çizgisi (\(33{,}53\) ms) paylaşımlı makinenin etkisidir.</figcaption>
+</figure>
+  <p>Okuma. (1) Sağlam sonuç: temsilci ya da değil, \(12\) kat. (2) Sağlam sonuç: INT8 dosyası \(3{,}73\) kat küçük. (3) Ölçülemeyen sonuç: INT8 gecikme kazancı (\(7{,}40\) ve \(9{,}32\) ms; p95 \(9{,}18\) ve \(11{,}12\) ms). Batch 1'de ve küçük bir ağda ölçüm gürültüsü kazançtan büyük olabilir; kesin yargı için yinelenen ölçüm ve gerçek hedef cihaz gerekir. (4) AOTI ve <code>ep.module()</code> eager'dan hızlı çıkmadı: MobileNet bu CPU'da bellek ve çekirdek başlatma bakımından sınırlı olabilir; bu bir hipotezdir, ölçülmedi.</p>
+</section>
+
+
+
+<section id="tablo">
+  <h2>Hangi yol ne zaman</h2>
+  <p>Aşağıdaki tablo bu dersin önerisidir; yalnız "Bu makinede" sütunu ölçüldü. Diğer satırlar donanım gerektirir ve çalıştırılmadı.</p>
+  <table>
+    <tr><th>Hedef</th><th>Önerilen yol</th><th>Neden</th><th>Bu makinede</th></tr>
+    <tr><td>Sunucu GPU (NVIDIA)</td><td>TensorRT (Ders 0014-0016) ya da Torch-TensorRT; yedek: AOTInductor CUDA</td><td>Katman kaynaştırma ve nicemleme, NVIDIA'ya özgü çekirdekler; <code>torch.compile(backend="tensorrt")</code> PyTorch grafını TensorRT'ye verir</td><td>Torch-TensorRT kurulu değil, çalıştırılmadı</td></tr>
+    <tr><td>Sunucu CPU, Python'suz hizmet</td><td>AOTInductor <code>.pt2</code></td><td>Çevrimdışı derleme, tek dosya, C++ yükleyici</td><td>CPU paketi üretildi ve ayrı süreçte çalıştı (O)</td></tr>
+    <tr><td>Jetson</td><td>TensorRT (ONNX üzerinden ya da Torch-TensorRT)</td><td>Jetson'da GPU var ve TensorRT'nin ana hedefi</td><td>Cihaz yok</td></tr>
+    <tr><td>Telefon</td><td>ExecuTorch: XNNPACK (CPU), Vulkan (GPU), Qualcomm (NPU)</td><td>Küçük çalışma zamanı, <code>.pte</code> tek dosya, temsilci seçimi cihaza göre</td><td>XNNPACK ölçüldü (X); diğerleri cihaz ister</td></tr>
+    <tr><td>Mikrodenetleyici</td><td>ExecuTorch: Arm arka ucu (kurulu pakette <code>backends/arm</code>, <code>cortex_m</code>)</td><td>Bellek planının çevrimdışı yapıldığı küçük çalışma zamanı (belge okunmadı; ders önerisi)</td><td>Cihaz yok</td></tr>
+    <tr><td>Intel CPU, tümleşik GPU, NPU</td><td>OpenVINO (Ders 0017)</td><td>Intel'e özgü INT8 çekirdekleri</td><td>Ders 0017'de ölçüldü</td></tr>
+  </table>
+  <p><strong>Torch-TensorRT.</strong> Düşünce: <code>torch.compile</code>'ın arka ucu TensorRT olur. Dynamo grafı yakalar, TensorRT'nin desteklediği parçalar TensorRT motoruna gider, kalanı PyTorch'ta çalışır. <code>torch.export</code> ile birlikte kullanıldığında <code>ExportedProgram</code> TensorRT'ye derlenebilir. Bu makinede paket kurulu değil; derste çalıştırma yoktur. Çıkarım yolu GPU'da <code>.pt2</code> yerine TensorRT motorudur.</p>
+  <p><strong>Temsilciler.</strong> Temsilci, grafın bir parçasını belirli bir donanıma özgü çekirdeklere devreden arka uçtur; bölümleyici (partitioner) hangi düğümlerin devredileceğini seçer, kalan düğümler taşınabilir çekirdeklerde çalışır. XNNPACK: CPU (Arm ve x86). Vulkan: mobil GPU. Qualcomm: Qualcomm NPU (Hexagon). Arm: Arm tabanlı NPU ve Cortex-M mikrodenetleyici. Bu derste yalnız XNNPACK çalıştırıldı; diğer üçü cihaz ister ve bu betikte denenmedi.</p>
+  <p><strong>ExecuTorch 1.0.</strong> Ekim 2025'te kararlı sürüm 1.0 yayımlandı (kurulum tarihi ve sürüm geçmişi belgelerden okunmadı; bu bilgi ders müfredatından gelir; kurulan sürüm 1.6.0 ve <code>pip index</code> 1.0.0'dan 1.6.0'a on sürüm listeler). Kurulu pakette arka uç klasörleri: <code>xnnpack</code>, <code>vulkan</code>, <code>qualcomm</code>, <code>arm</code>, <code>apple</code>, <code>mediatek</code>, <code>openvino</code>, <code>cuda</code> ve diğerleri.</p>
+</section>
+
+
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Örnek batch 1 iken <code>Dim</code> bildirmek</span>Belirti: "You marked batch as dynamic but your code specialized it to be a constant (1)" (Bölüm Y). Neden: 0/1 özelleşmesi (Matematik 2). Düzeltme: örnek girdiye batch \(\ge 2\) ver; aralık \([1, 64]\) olarak kalır ve batch 1 çalışır (çıktıda <code>batch= 1: ... fark 0.000e+00</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Şekle bağlı koşul ile aralığı uyuşturmamak</span>Belirti: <code>if x.shape[0] &gt; 4</code> ile "Constraints violated (b)!" ve önerilen düzeltme <code>b = Dim('b', min=5, max=64)</code>. Neden: koruma \(B \ge 5\) ister, aralık 1'den başlar. Düzeltme: ya aralığı önerildiği gibi daralt, ya koşulu graftan çıkar (örn. her iki dalı sayısal olarak yazılabilir biçimde ifade et).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Veriye bağlı <code>if</code> yazmak</span>Belirti: <code>GuardOnDataDependentSymNode: Could not guard on data-dependent expression Eq(u0, 1)</code>. Neden: <code>x.sum() &gt; 0</code> çalışma anına kadar bilinmez. Düzeltme: <code>torch.cond(x.sum() &gt; 0, f1, f2, (x,))</code> (Elle örnek, Adım 2). İki dal aynı şekil ve türde çıktı vermelidir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Aralığın çalışma zamanında hep denetleneceğini sanmak</span>Belirti: <code>ep.module()</code> batch 65'e "Expected input ... to be &lt;= 64" hatası verir; AOTI paketi ise batch 65'i hatasız çalıştırdı (çıktı \((65, 1000)\), fark \(7{,}45\times10^{-7}\)). Neden: AOTI paketi bu sürümde (torch 2.15.0, CPU) üst sınırı çalışma zamanında zorla denetlemedi. Burada sonuç doğru çıktı, ama bildirilen aralığın dışına dayanmak, bu ölçümde garanti olarak görülmedi; nedeni ayrıştırılmadı. Düzeltme: aralık denetimini çağıran kod yapsın; ya da paketi gerçek üst sınırla derle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>to_executorch</code>'ı temsilcisiz çalıştırmak</span>Belirti: <code>.pte</code> doğru çalışır (SQNR \(110{,}7\) dB) ama p50 \(113{,}97\) ms (XNNPACK'te \(9{,}32\) ms). Neden: <code>to_edge(ep).to_executorch()</code> grafı taşınabilir çekirdeklere bırakır; 351 düğümün 34'ü <code>getitem</code>, 317'si Edge operatörü. Düzeltme: <code>to_edge_transform_and_lower</code> ile bölümleyici ver; graf 20 düğüme iner (1 temsilci çağrısı).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: PT2E sonucunu doğruluk sanmak</span>Belirti: SQNR \(20{,}2\) dB, sınıf uyumu \(46/50\). Neden: ağırlık rastgele, kalibrasyon rastgele girdi: bu sayılar nicemlemenin gürültüsünü gösterir, görev doğruluğunu değil. Düzeltme: gerçek modelde gerçek kalibrasyon kümesiyle ve görev ölçütüyle (Ders 0007) ölç; bu dersteki kod yalnız boru hattının çalıştığını gösterir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Windows'ta derleyiciyi ortama almamak</span>Belirti: <code>InductorError: InvalidCxxCompiler: Compiler: cl is not found</code> (bu dersin yazımında alındı). Neden: AOTInductor C++ üretir ve <code>cl.exe</code> ister. Düzeltme: "x64 Native Tools" isteminden çalıştır ya da <code>vcvars64.bat</code> ortamını al (kodda <code>vc_ortami</code>). Ek: yükleyici süreç kapanırken (<code>.pyd</code> paketinin geçici klasörünü silerken "Erişim engellendi" uyarısı verdi ve süreç çıkış kodu 139 (segmentasyon hatası) ile bitti); kodda çıktı yazıldıktan sonra <code>os._exit(0)</code> ile bu kapanış atlandı. Bu torch 2.15.0 ve Windows'a özgü bir gözlemdir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: <code>flatc</code> yolda değil</span>Belirti: XNNPACK <code>to_executorch</code> sırasında <code>FileNotFoundError: [WinError 2]</code> (bu dersin yazımında alındı). Neden: serileştirici <code>flatc</code> ikilisini <code>PATH</code>'te arar; pip onu venv'in <code>Scripts</code> klasörüne koyar. Düzeltme: <code>Scripts</code>'i <code>PATH</code>'e ekle (kodun başında).</div>
+</section>
+
+
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Örnek girdi batch 1 ve <code>dynamic_shapes=({0: Dim("batch", min=1, max=64)},)</code> ile export "kodun bunu sabit 1'e özelleştirdi" hatası verdi. Doğru düzeltme hangisidir?</p>
+    <button>Aralığı \(\min = 0\) yap</button>
+    <button>Örnek girdide batch'i en az 2 ver; aralık \([1, 64]\) kalsın</button>
+    <button><code>Dim</code> yerine <code>torch.cond</code> kullan</button>
+    <button>Modeli <code>train()</code> kipine al</button>
+    <p class="aciklama">Doğru: ikinci seçenek (Hata 1). Birinci: 0 boyutu da özel davranır, çözüm değil. Üçüncü: <code>cond</code> veriye bağlı dallar içindir, şekil sembolü için değil. Dördüncü: kip, boyut özelleşmesiyle ilgisizdir. Çıktıda batch 2 örneğiyle yakalanan program batch 1, 2, 8 ve 64'te çalıştı.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. <code>if x.shape[0] &gt; 4: return x*2</code> içeren modeli \(B \in [1, 64]\) ile export ettin ve hata aldın. Hata iletisinin önerdiği düzeltme neden doğru?</p>
+    <button>\(B\) hep 4'ten büyük olduğu için kod gereksiz</button>
+    <button>Koşul veriye bağlı olduğu için <code>cond</code> zorunlu</button>
+    <button>Aralığın üst sınırı 64 olamaz</button>
+    <button>Örnek \(B = 8\) "doğru" dalı seçti ve koruma \(B \ge 5\) kaydetti; aralığın \([5, 64]\) olması gerekir</button>
+    <p class="aciklama">Doğru: dördüncü (Matematik 3). Birinci yanlış: \(B = 1, 2, 3, 4\) aralıkta. İkinci: şekil koşulu veriye bağlı değildir, simgesel şeklin işlevidir; önerilen düzeltme <code>Dim("b", min=5, max=64)</code>'tür. Üçüncü: 64 hata iletisinde sorun değildir (<code>L['x'].size()[0] &lt;= 64</code> korumanın parçası).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Aynı grafa, toplamı \(-2{,}5\) olan girdi \(x = (-1;\ -2;\ 0{,}5)\) verildi (<code>torch.cond(x.sum() &gt; 0, sin, cos, ...)</code>). Çıktı ne olur ve iki dalın bedeli nedir?</p>
+    <button>\((0{,}5403;\ -0{,}4161;\ 0{,}8776)\), cos dalı; iki alt graf da pakette, yalnız biri çalışır</button>
+    <button>\((-0{,}8415;\ -0{,}9093;\ 0{,}4794)\), sin dalı; yalnız doğru dal pakete girer</button>
+    <button>Hata: <code>cond</code> negatif toplamı desteklemez</button>
+    <button>İki dalın toplamı: \(\sin x + \cos x\)</button>
+    <p class="aciklama">Doğru: birinci (Matematik 4; Elle örnek Adım 2). Toplam \(-2{,}5 \le 0\), cos dalı: \(\cos(-1) = 0{,}5403\), \(\cos(-2) = -0{,}4161\), \(\cos(0{,}5) = 0{,}8776\). İkinci yanlış dal ve sayıdır. Üçüncü: negatif toplamla sorun yoktur (iki girdi de çalıştı). Dördüncü: <code>cond</code> yalnız seçilen dalı çalıştırır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. <code>to_edge(ep).to_executorch()</code> ile üretilen <code>.pte</code> doğru çıktı verdi (SQNR \(110{,}7\) dB) ama p50 \(113{,}97\) ms; XNNPACK temsilcili sürüm \(9{,}32\) ms. Oran ve neden?</p>
+    <button>\(1{,}2\) kat; ölçüm gürültüsü</button>
+    <button>\(12{,}2\) kat; XNNPACK bellekte daha az yer tutar</button>
+    <button>\(12{,}2\) kat; temsilcisiz graf taşınabilir çekirdeklerle 317 Edge operatörü olarak çalışır, XNNPACK ise tek çağrıda optimize çekirdekleri kullanır</button>
+    <button>\(0{,}08\) kat; temsilci daha yavaştır</button>
+    <p class="aciklama">Doğru: üçüncü (Hata 5). \(113{,}97/9{,}32 = 12{,}2\). Birinci yanlış: p95 bile \(126{,}05\) ve \(11{,}12\) ms ile ayrı. İkinci: boyut neredeyse aynı (\(9{,}77\) ve \(9{,}73\) MiB). Dördüncü: oran tersine çevrilmiş.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. PT2E çıktısında 163 gözlemci, 109 <code>quantize_per_tensor</code> ve 54 <code>dequantize_per_channel</code> var. 54 sayısı neye karşılık gelir ve INT8 <code>.pte</code> neden \(3{,}73\) kat küçük?</p>
+    <button>54 aktivasyon; ağırlıklar FP32 kalır, küçülme BN'den</button>
+    <button>54 = 52 evrişim + 2 doğrusal ağırlık (kanal başına); ağırlıklar 4 bayttan 1 bayta iner</button>
+    <button>54 BN katmanı; küçülme budamadan</button>
+    <button>54 rastgele sayıdır; boyut kalibrasyona bağlıdır</button>
+    <p class="aciklama">Doğru: ikinci (Elle örnek Adım 4). \(52 + 2 = 54\). Ağırlıklar \(4N_w\)'den \(N_w + 4C\)'ye iner; kalan 19 temsilci dışı düğüm ve üstbilgi \(2737440\) baytı tahminin (\(2589352\)) üstüne çıkarır. Birinci yanlış: 34 BN katmanı vardı ve 54 değil; ağırlıklar nicemlendi. Üçüncü: budama yapılmadı. Dördüncü: boyut ağırlık sayısından gelir.</p>
+  </div>
+</section>
+
+
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Aralık yayılımı.</strong> <code>x</code> için <code>Dim("a", min=1, max=8)</code>, <code>y</code> için <code>Dim("b", min=2, max=5)</code>; çıktı <code>torch.cat([x, y], 0)</code>. Çıktı satırı ifadesi ve aralığı nedir? \(a = 8,\ b = 6\) çalışır mı?
+      <details><summary>Cevap</summary>
+      <p>İfade \(a + b\); aralık \([1 + 2,\; 8 + 5] = [3, 13]\). \(b = 6\) bildirilen \(b \le 5\)'i aşar: giriş denetimi hata verir (Elle örnek Adım 1'deki \(a = 9\) gibi). Doğrulama: ders kodundaki <code>Birlestir</code> sınıfını bu aralıklarla çalıştır.</p></details></li>
+    <li><strong>INT8 bayt tahmini.</strong> Bir modelde conv ve doğrusal ağırlık sayısı \(N_w = 3\,200\,000\), toplam çıktı kanalı \(C = 14\,000\), sapma sayısı \(N_b = 6\,000\). FP32 ve INT8 bayt tahminini ve oranı bul (BN katlanmış varsay).
+      <details><summary>Cevap</summary>
+      <p>FP32: \(4(N_w + N_b) = 4\cdot3\,206\,000 = 12\,824\,000\) bayt. INT8: \(N_w + 4C + 4N_b = 3\,200\,000 + 56\,000 + 24\,000 = 3\,280\,000\) bayt. Oran \(12\,824\,000/3\,280\,000 = 3{,}91\). Bu derste ölçülen oran \(3{,}73\) (üstbilgi ve temsilci dışı düğümler oranı düşürür).</p></details></li>
+    <li><strong>SQNR'den hata oranı.</strong> Bir <code>.pte</code> PyTorch'a göre SQNR \(20{,}2\) dB, AOTI paketi \(118{,}2\) dB verdi. İkisinin bağıl genlik hatası nedir ve oranları kaçtır?
+      <details><summary>Cevap</summary>
+      <p>\(10^{-20{,}2/20} = 10^{-1{,}01} = 0{,}0977\); \(10^{-118{,}2/20} = 10^{-5{,}91} = 1{,}23\times10^{-6}\). Oran \(0{,}0977/1{,}23\times10^{-6} \approx 79\,400\), yani \(10^{98/20} = 10^{4{,}9}\) (iki SQNR farkı \(98\) dB). INT8 nicemleme hatası, FP32 yeniden derleme hatasından yaklaşık \(8\times10^{4}\) kat büyüktür.</p></details></li>
+  </ol>
+</section>
+
+
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.pytorch.org">PyTorch belgeleri (<code>torch.export</code>, AOTInductor, ExecuTorch)</a>. Bu derste anılan arayüzler (<code>torch.export.export</code>, <code>Dim</code>, <code>run_decompositions</code>, <code>torch.cond</code>, <code>aoti_compile_and_package</code>, <code>aoti_load_package</code>, <code>to_edge</code>, <code>to_edge_transform_and_lower</code>, <code>XnnpackPartitioner</code>, <code>prepare_pt2e</code>, <code>convert_pt2e</code>) kurulu paketlerden (torch 2.15.0, executorch 1.6.0, torchao 0.18.0) çalıştırılarak ve hata iletileri okunarak doğrulandı; belge sayfaları ayrıca okunmadı. ExecuTorch 1.0 tarihi (Ekim 2025) ve Torch-TensorRT anlatımı belge okumasına değil ders müfredatına dayanır.</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 18, şu adımı anlamadım". Her ölçümü kendi makinende yeniden üret; süreler değişir, sayılar (düğüm sayısı, operatör sayısı, dosya boyutu, gözlemci sayısı, SQNR'nin büyüklük sırası) kalır.</p>
+</section>
+
+<nav class="alt">
+  <a href="0017-openvino-nncf.html">← OpenVINO ve NNCF</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0019-proje-yolo-tensorrt-fp16-int8.html">Proje: YOLO'yu TensorRT ile FP16 ve INT8 derlemek →</a>
+</nav>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 14 — TensorRT motoru: derleme ve katman füzyonu</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0013-onnx-runtime-saglayicilar.html">← ONNX Runtime ve yürütme sağlayıcıları</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0015-tensorrt-nicemleme-hassasiyet.html">TensorRT'de hassasiyet ve INT8/FP8 kalibrasyonu →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 3 · Ders 14 / 31</p>
+  <h1>TensorRT motoru: derleme ve katman füzyonu</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir ONNX modelini TensorRT Python API'siyle motora (<code>.plan</code>) derlersin ve her adımın yerini bilirsin: ayrıştırıcı, güçlü tipli ağ, oluşturucu yapılandırması, optimizasyon profili, çalışma alanı sınırı, zamanlama önbelleği. Evrişim ve BatchNorm katlamasını elle türetir, motorun katman bilgisinden füzyonu okur ve 122 (ya da 179) ONNX düğümünün 58 motor katmanına nasıl indiğini sayarsın. Motoru yükler, <code>execute_async_v3</code> ile koşar, PyTorch ile sayısal olarak karşılaştırır, gecikme / GPU hesap süresi / verimi ayrı ayrı ölçersin.</p>
+</header>
+
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0012): ResNet-50'yi <code>torch.onnx.export</code> ile dışa aktarınca grafta kaç düğüm vardır ve <code>BatchNormalization</code> düğümü neden görünmez?</summary>
+  <p>Dinamik şekilli dışa aktarımda (<code>dynamo=True</code>) 122 düğüm çıkar: 53 <code>Conv</code>, 49 <code>Relu</code>, 16 <code>Add</code>, 1 <code>MaxPool</code>, 1 <code>ReduceMean</code>, 1 <code>Reshape</code>, 1 <code>Gemm</code>. Dışa aktarıcı çıkarım kipinde BatchNorm'u evrişimin ağırlığına ve sapmasına katlar. Bu derste aynı modeli BatchNorm'u <em>ayrı bırakan</em> eski dışa aktarıcıyla da üreteceğiz (179 düğüm) ve katlamayı TensorRT'nin yapıp yapmadığına bakacağız.</p></details>
+  <details><summary>Soru 2 (Ders 0013): ONNX Runtime'da TensorRT sağlayıcısı bu makinede neden yüklenmedi ve plan önbelleği ne işe yarar?</summary>
+  <p>Sağlayıcı DLL'i <code>nvinfer_10.dll</code> ister; kurulu TensorRT 11.5'tir (<code>nvinfer_11.dll</code>). ORT sessizce CUDA sağlayıcısına düştü. Ders 0013'te TensorRT Python API'siyle derlenen ResNet-50 motoru 52,0 sn sürdü, aynı planı diskten yüklemek 0,09 sn. Bu derste o derleme adımını açar, her parçasını ayrı ayrı inceleriz.</p></details>
+  <details><summary>Soru 3 (Ders 0001): Roofline modelinde bir eleman bazlı işlem (ReLU, toplama) neden bellek bant genişliğiyle sınırlıdır ve süresi nasıl kestirilir?</summary>
+  <p>İşlem başına bayt başına yapılan FLOP (\(I\)) çok küçüktür; \(P = \min(P_{tepe}, I\cdot B)\) ile başarım \(I\cdot B\) tarafında kalır. Süre, taşınan bayt bölü bant genişliğidir: \(t \approx \text{bayt}/B\). RTX 5070 Ti için \(B = 896\) GB/s (Ders 0001). Füzyonun kazancı tam olarak bu: ara tensörün belleğe yazılıp geri okunmasını kaldırmak.</p></details>
+</section>
+
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>ONNX Runtime (Ders 0013) çalışma zamanında grafı yeniden yazar ve düğümleri çekirdeklere dağıtır. TensorRT farklı bir sözleşme sunar: <strong>derleme ile koşuyu ayırır</strong>. Derleme sırasında hedef GPU'da adaylar tek tek ölçülür, en hızlısı seçilir ve sonuç tek bir dosyaya (<em>plan</em>) yazılır. Koşuda yalnız o plan yüklenir. Bu yaklaşımın bedeli ve getirisi bu derste ölçülür:</p>
+  <ul>
+    <li><strong>Getiri: füzyon ve çekirdek seçimi.</strong> Bu makinede ResNet-50, batch 32, GPU hesap süresi: TensorRT FP32 10,84 ms, PyTorch FP32 29,34 ms (aynı GPU, aynı girdi; PyTorch'ta TF32 kapalı, TensorRT'te açık: adil kıyas Bölüm 11'de). FP16 motor 3,72 ms. Ölçümler Bölüm 11'dedir.</li>
+    <li><strong>Bedel 1: derleme süresi.</strong> Soğuk derleme 21,9 sn; zamanlama önbelleğiyle 7,4 sn (2,98 kat). Bu süre her model sürümünde ve her GPU modelinde yeniden ödenir.</li>
+    <li><strong>Bedel 2: taşınabilirlik.</strong> TensorRT belgesine göre varsayılan olarak plan yalnız onu derleyen TensorRT sürümünde ve derlendiği aygıt türünde çalışır; plan sürümü ve hesap yeteneğini kaydeder, uyuşmazlıkta yükleme başarısız olur (Engine Compatibility sayfası, "Compatibility Checks"). Bu makinede yalnız bir GPU ve bir sürüm olduğundan bu kural <em>denenmedi</em>; belgeden aktarıldı.</li>
+    <li><strong>Bedel 3: şekil sözleşmesi.</strong> Dinamik girdide plan, derleme sırasında verilen (min, opt, max) aralığı için üretilir. Aralık dışı şekil koşulamaz (Bölüm 13).</li>
+  </ul>
+  <p>Not: bu makinede <code>trtexec</code> ikilisi yok. Python API'nin eşdeğeri kullanıldı. <code>trtexec</code>'in yaptığı üç iş, yani ONNX'ten motor derleme, katman bilgisi dökme ve gecikme/verim ölçme, aşağıda tek tek Python'la yapılır ve komut karşılıkları Bölüm 6'da yazılıdır (çalıştırılmadı).</p>
+</section>
+
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>TensorRT'yi bir <em>derleyici</em> gibi düşün. Girdisi bir ağ tanımıdır, çıktısı hedef GPU için hazır bir ikili plandır. Şekil 1 hattı gösterir. Dört kavramı ayır:</p>
+  <ul>
+    <li><strong>Ağ tanımı (<code>INetworkDefinition</code>).</strong> ONNX ayrıştırıcısı (<code>OnnxParser</code>) grafı TensorRT katmanlarına çevirir. Bu makinede ResNet-50'nin 122 ONNX düğümü 126 ağ katmanı olur (Bölüm 7). TensorRT 11'de ağ <em>güçlü tiplidir</em>: her tensörün türünü ağın kendisi taşır; FP16 isteyen FP16 türlü bir model verir. TensorRT belgesine göre (Precision Control sayfası) 11.0'dan beri yalnız güçlü tipli ağlar desteklenir; <code>FP16</code> ya da <code>INT8</code> oluşturucu bayrağı bu sürümde yoktur (Bölüm 4 çıktısı: paketten okundu).</li>
+    <li><strong>Oluşturucu yapılandırması (<code>IBuilderConfig</code>).</strong> Çalışma alanı sınırı, optimizasyon profili, zamanlama önbelleği, ayrıntı düzeyi burada ayarlanır.</li>
+    <li><strong>Plan.</strong> Serileştirilmiş motor: ağırlıklar ve seçilmiş çekirdekler. <code>Runtime.deserialize_cuda_engine</code> onu bellekte <code>ICudaEngine</code> yapar; her eşzamanlı koşu için ayrı bir <code>IExecutionContext</code> açılır.</li>
+    <li><strong>Koşu.</strong> <code>execute_async_v3(akış)</code> işi bir CUDA akışına <em>kuyruğa atar</em> ve döner. Süre ölçmek için akışı eşzamanlamak sana kalır (Bölüm 11).</li>
+  </ul>
+<figure>
+<svg viewBox="0 0 740 250" role="img" aria-label="TensorRT iş akışı: ONNX, ayrıştırıcı, ağ tanımı, oluşturucu, plan dosyası, çalışma zamanı, motor, yürütme bağlamı">
+<defs>
+<marker id="ok14a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text class="kucuk soluk" x="10" y="16">Derleme zamanı (dakikalar; bir kez)</text>
+<rect class="cizgi" x="10" y="26" width="92" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="56" y="50" text-anchor="middle">model.onnx</text>
+<text class="kucuk soluk" x="56" y="68" text-anchor="middle">girdi: batch dinamik</text>
+<line class="cizgi" x1="102" y1="54" x2="132" y2="54" marker-end="url(#ok14a)"/>
+<rect class="cizgi" x="134" y="26" width="104" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="186" y="50" text-anchor="middle">OnnxParser</text>
+<text class="kucuk soluk" x="186" y="68" text-anchor="middle">hata: get_error(i)</text>
+<line class="cizgi" x1="238" y1="54" x2="268" y2="54" marker-end="url(#ok14a)"/>
+<rect class="cizgi" x="270" y="26" width="118" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="329" y="46" text-anchor="middle">INetworkDefinition</text>
+<text class="kucuk soluk" x="329" y="64" text-anchor="middle">güçlü tipli, 126 katman</text>
+<line class="cizgi" x1="388" y1="54" x2="418" y2="54" marker-end="url(#ok14a)"/>
+<rect class="cizgi" x="420" y="26" width="148" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="494" y="46" text-anchor="middle">Builder + BuilderConfig</text>
+<text class="kucuk soluk" x="494" y="64" text-anchor="middle">çalışma alanı, profil, önbellek</text>
+<line class="cizgi" x1="568" y1="54" x2="598" y2="54" marker-end="url(#ok14a)"/>
+<rect class="cizgi" x="600" y="26" width="128" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="664" y="46" text-anchor="middle">plan (bayt dizisi)</text>
+<text class="kucuk soluk" x="664" y="64" text-anchor="middle">GPU ve sürüme bağlı</text>
+<text class="kucuk soluk" x="10" y="124">Çalışma zamanı (milisaniyeler; her süreç başlangıcında)</text>
+<rect class="cizgi" x="10" y="134" width="118" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="69" y="158" text-anchor="middle">Runtime</text>
+<text class="kucuk soluk" x="69" y="176" text-anchor="middle">deserialize_cuda_engine</text>
+<line class="cizgi" x1="128" y1="162" x2="158" y2="162" marker-end="url(#ok14a)"/>
+<rect class="cizgi" x="160" y="134" width="118" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="219" y="158" text-anchor="middle">ICudaEngine</text>
+<text class="kucuk soluk" x="219" y="176" text-anchor="middle">ağırlıklar, 58 katman</text>
+<line class="cizgi" x1="278" y1="162" x2="308" y2="162" marker-end="url(#ok14a)"/>
+<rect class="cizgi" x="310" y="134" width="152" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="386" y="158" text-anchor="middle">IExecutionContext</text>
+<text class="kucuk soluk" x="386" y="176" text-anchor="middle">set_input_shape, adresler</text>
+<line class="cizgi" x1="462" y1="162" x2="492" y2="162" marker-end="url(#ok14a)"/>
+<rect class="cizgi" x="494" y="134" width="234" height="56" rx="5" fill="none"/>
+<text class="kucuk" x="611" y="158" text-anchor="middle">execute_async_v3(akış)</text>
+<text class="kucuk soluk" x="611" y="176" text-anchor="middle">kuyruğa atar; eşzamanlama sende</text>
+<path class="cizgi" d="M664,82 C664,106 69,104 69,132" fill="none" stroke-dasharray="4 3" marker-end="url(#ok14a)"/>
+<text class="kucuk soluk" x="370" y="108" text-anchor="middle">plan dosyaya yazılır, sonra yüklenir</text>
+<text class="kucuk soluk" x="10" y="226">Derleme bir kez yapılır; plan her koşuda yeniden derlenmez. Tipik ihmal: planı kaydetmeyip her başlangıçta derlemek.</text>
+</svg>
+<figcaption>Şekil 1. TensorRT 11 iş akışı. Üst sıra derleme, alt sıra çalışma zamanıdır. Plan, ikisini bağlayan tek üründür. Ağ "güçlü tipli" kurulur; bu derste ağ <code>create_network(0)</code> ile açılır ve <code>flags=1</code> (STRONGLY_TYPED) çıkar.</figcaption>
+</figure>
+
+  <p>İkinci düşünce füzyondur. Ayrı çalışan <code>Conv → BN → ReLU → Add</code> zincirinde her ara tensör GPU belleğine yazılır ve sonraki çekirdek geri okur. Bu işlemler bellek bant genişliğiyle sınırlıdır (Ders 0001), yani süre baytla orantılıdır. Füzyon bu gidiş-dönüşleri çekirdeğin içine alır. BatchNorm daha da ileri gider: çıkarımda sabit bir ölçek ve kaymadır, o yüzden evrişimin <em>ağırlığına</em> katlanır ve çalışma zamanında hiç hesaplanmaz (Bölüm 1).</p>
+<figure>
+<svg viewBox="0 0 740 270" role="img" aria-label="Füzyon öncesi ve sonrası: Conv, BatchNorm, Relu ayrı çekirdekler ve bellek gidiş-dönüşü; füzyonda tek çekirdek">
+<defs>
+<marker id="ok14b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text class="kucuk soluk" x="10" y="16">Füzyonsuz: üç çekirdek, ara tensör iki kez ana bellekten geçer</text>
+<rect class="cizgi" x="10" y="26" width="80" height="44" rx="5" fill="none"/><text class="kucuk" x="50" y="53" text-anchor="middle">Conv</text>
+<rect class="cizgi" x="150" y="26" width="80" height="44" rx="5" fill="none"/><text class="kucuk" x="190" y="53" text-anchor="middle">BN</text>
+<rect class="cizgi" x="290" y="26" width="80" height="44" rx="5" fill="none"/><text class="kucuk" x="330" y="53" text-anchor="middle">ReLU</text>
+<rect class="cizgi" x="430" y="26" width="80" height="44" rx="5" fill="none"/><text class="kucuk" x="470" y="53" text-anchor="middle">Add</text>
+<line class="cizgi" x1="90" y1="48" x2="148" y2="48" marker-end="url(#ok14b)"/>
+<line class="cizgi" x1="230" y1="48" x2="288" y2="48" marker-end="url(#ok14b)"/>
+<line class="cizgi" x1="370" y1="48" x2="428" y2="48" marker-end="url(#ok14b)"/>
+<text class="kucuk soluk" x="119" y="40" text-anchor="middle">t1</text>
+<text class="kucuk soluk" x="259" y="40" text-anchor="middle">t2</text>
+<text class="kucuk soluk" x="399" y="40" text-anchor="middle">t3</text>
+<text class="kucuk" x="530" y="53">her t: yaz + oku = 2|t| bayt</text>
+<text class="kucuk soluk" x="10" y="100">Füzyonlu: tek çekirdek, ara değerler yazmaçta (kayıtta); yalnız son çıktı yazılır</text>
+<rect class="cizgi" x="10" y="110" width="500" height="52" rx="5" fill="none"/>
+<text class="kucuk" x="260" y="132" text-anchor="middle">Conv (w' = w·s, b' = β + (b−μ)·s) + ReLU + Add, tek çekirdek</text>
+<text class="kucuk soluk" x="260" y="150" text-anchor="middle">BN ağırlığa katlanır (derleme zamanı); ReLU ve Add çekirdek sonunda uygulanır</text>
+<text class="kucuk" x="530" y="140">yalnız |çıktı| yazılır</text>
+<text class="kucuk soluk" x="10" y="194">Bu makinede (ResNet-50, bu derste ölçülen):</text>
+<text class="kucuk" x="10" y="214">ONNX 122 düğüm: 53 Conv + 49 Relu + 16 Add + MaxPool + ReduceMean + Reshape + Gemm</text>
+<text class="kucuk" x="10" y="232">Motor 58 katman: 53 Conv çekirdeği + MaxPool + ortalama + Gemm + 2 yardımcı</text>
+<text class="kucuk soluk" x="10" y="254">Relu ve Add düğümlerinin adı hiçbir motor katmanında geçmez: evrişim çekirdeğine gömülmüştür.</text>
+</svg>
+<figcaption>Şekil 2. Füzyonun mantığı. BatchNorm ağırlığa katlanır (Bölüm 1); ReLU ve artık toplama evrişim çekirdeğinin son adımı olur. Kaç düğümün hangi katmana girdiği Bölüm 9 çıktısındadır.</figcaption>
+</figure>
+
+  <p>Üçüncü düşünce bellektir. Dışa aktarılmış grafta her düğümün çıktısı ayrı bir tensördür; hepsini ayrı tutmak batch 32'de 3228,5 MiB eder. Ama bir tensör yalnız kullanılacağı ana kadar yaşar; sonra belleği başka tensöre verilir. Derleyici bu ömür çizelgesini çıkarır. Bu makinede ölçülen etkinleştirme belleği 245,0 MiB'dir (Bölüm 8).</p>
+</section>
+
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(x\): girdi; \(w, b\): evrişim ağırlığı ve sapması; \(z = w * x + b\): evrişim çıktısı (tek çıktı kanalı için). BatchNorm: \(\mu, \sigma^2\) hareketli ortalama ve varyans, \(\gamma, \beta\) öğrenilen ölçek ve kayma, \(\epsilon\) küçük sabit. \(|t|\): bir tensörün bayt sayısı; \(B\): GPU bellek bant genişliği (896 GB/s). \(\mathcal{T}(l)\): \(l\) katmanı için aday çekirdek (taktik) kümesi; \(t_l(\tau)\): \(\tau\) taktiğinin ölçülen süresi; \(W\): çalışma alanı sınırı. \(M\): ağdaki düğüm sayısı (katman indisi \(l\)). Kaynaklar: ONNX <code>BatchNormalization</code> operatörü tanımı (<code>https://onnx.ai</code>); TensorRT Developer Guide (<code>https://docs.nvidia.com/deeplearning/tensorrt/</code>). Türetme bu derstedir ve FP64'te kodla doğrulandı (Bölüm 2).</p>
+
+  <h3>1. BatchNorm'u evrişime katlamak</h3>
+  <p>ONNX <code>BatchNormalization</code> çıkarım kipinde şunu hesaplar (kanal başına):</p>
+  \[ y \;=\; \gamma\,\frac{z - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta. \]
+  <ol class="adim">
+    <li>Kanal başına sabit \(s = \gamma/\sqrt{\sigma^2+\epsilon}\) tanımla. Üç sayı (\(\gamma,\sigma^2,\epsilon\)) tek sabite iner; \(y = s\,(z-\mu) + \beta\).</li>
+    <li>\(z = w * x + b\) yerine koy: \(y = s\,(w * x + b - \mu) + \beta = (s\,w) * x + \big(\beta + s\,(b-\mu)\big)\). Evrişim doğrusal olduğu için \(s\) ağırlığa girer.</li>
+    <li>Sonuç: \(w' = s\,w\) (çıktı kanalı başına \(s\) ile ölçeklenir), \(b' = \beta + s\,(b - \mu)\). Katlanmış evrişim \(y = w' * x + b'\) BatchNorm'lu zincirle aynı değeri verir; fark yalnız kayan noktalı yuvarlamadır.</li>
+    <li>Katlama <em>derleme zamanında</em> yapılır; çalışma zamanında BatchNorm için ne çekirdek ne ara tensör kalır. ReLU doğrusal değildir, katlanamaz; evrişim çekirdeğinin son adımına eklenir (Şekil 2).</li>
+  </ol>
+
+  <h3>2. Füzyonun bellek trafiği ve süre sınırı</h3>
+  <p>Ayrı çalışan bir eleman bazlı işlem, girdisini okur (\(|t|\)) ve çıktısını yazar (\(|t|\)); bant genişliğiyle sınırlı olduğundan süresi en az</p>
+  \[ t_{\text{eleman}} \;\ge\; \frac{2\,|t|}{B}. \]
+  <p>ResNet-50'nin ilk evrişim çıktısı \((64,112,112)\) FP32'dir: \(|t| = 64\cdot112\cdot112\cdot4 = 3\,211\,264\) bayt/örnek (Bölüm 2 çıktısı). Batch 32'de \(|t| = 102\,760\,448\) bayt; tek bir ayrı BN ya da ReLU geçişi \(2|t| = 205\,520\,896\) bayt taşır: \(205\,520\,896/(896\times10^9) = 0{,}229\) ms. Bu tek tensörde iki ek geçiş (BN, ReLU) en az \(0{,}459\) ms eder. Bu bir <em>alt sınırdır</em> ve ölçülmüş bir "füzyonsuz" süre değildir: bu derste füzyonu kapatan bir motor derlenmedi.</p>
+
+  <h3>3. Taktik seçimi, çalışma alanı ve zamanlama önbelleği</h3>
+  <p>Her katman \(l\) için TensorRT aday kümesini \(\mathcal{T}(l)\) kurar, her adayı hedef GPU'da çalıştırıp süresini ölçer ve çalışma alanı sınırına uyanlar arasından en hızlıyı seçer:</p>
+  \[ \tau_l^\star \;=\; \arg\min_{\tau \in \mathcal{T}(l),\ \text{ws}(\tau)\le W} t_l(\tau). \]
+  <p>İki sonuç çıkar. (i) Küme boşsa seçim yoktur: derleme "Could not find any implementation" ile düşer. Bölüm 6'da \(W\) 256 MiB ve altında bu hatayı gördük. (ii) Derleme süresi yaklaşık \(\sum_l |\mathcal{T}(l)|\cdot t_{\text{ölçüm}}\) ile büyür. Zamanlama önbelleği \((\text{katman imzası}) \mapsto (\tau^\star, t)\) eşlemesini saklar; aynı imza gelince ölçüm atlanır. Ölçülen: soğuk 21,9 sn, sıcak 7,4 sn.</p>
+
+  <h3>4. Etkinleştirme belleği: ömre göre yeniden kullanım</h3>
+  <p>Düğümler \(i = 1,\dots,M\) sırayla koşar. \(t\) tensörü üretildiği düğümden son tüketildiği düğüme kadar yaşar. \(i\). adımda canlı tensörlerin kümesi \(\mathcal{C}_i\) ise, hiçbir yeniden kullanım şeması bundan az bellekle çalışamaz:</p>
+  \[ M_{\text{etk}} \;\ge\; \max_{i}\ \sum_{t\in\mathcal{C}_i} |t|, \qquad M_{\text{ayrı}} = \sum_{t} |t|. \]
+  <p>Bu, <em>aynı grafta</em> geçerli bir alt sınırdır. TensorRT füzyonla grafı değiştirir (BN ve ReLU çıktıları hiç oluşmaz), bu yüzden onun belleği, orijinal grafın tepe canlı kümesinin altına inebilir. Bölüm 3 ve 8 sayıları bunu gösterir: 3228,5 MiB (hepsi ayrı), 294,0 MiB (orijinal grafın tepe canlı kümesi), 245,0 MiB (motor).</p>
+
+  <h3>5. Dinamik şekil ve optimizasyon profili</h3>
+  <p>Profil üç şekil verir: \(d_{\min} \le d_{\text{opt}} \le d_{\max}\). Taktikler <em>opt</em> şekilde ölçülür; koşulabilir şekil kümesi \(d_{\min} \le d \le d_{\max}\) (her boyut için). Bu derste batch için \((1, 8, 32)\) verildi. Batch 33 koşulamaz (Bölüm 13).</p>
+
+  <h3>6. Üç ayrı süre</h3>
+  <p>Aynı koşu için üç sayı vardır ve karıştırılmaz:</p>
+  <ul>
+    <li><strong>GPU hesap süresi</strong> \(t_{\text{gpu}}\): CUDA olayları arasındaki süre; yalnız çekirdekler.</li>
+    <li><strong>Uçtan uca gecikme</strong> \(L = t_{\text{H2D}} + t_{\text{gpu}} + t_{\text{D2H}} + t_{\text{ek}}\): ana bellekten girdi kopyası, koşu, çıktı kopyası, eşzamanlama. Tek isteğin bekleme süresi budur.</li>
+    <li><strong>Verim</strong> \(X = B_{\text{batch}}/t\): art arda kuyruğa atılan koşularda görüntü/sn. Kararlı durumda \(t \to t_{\text{gpu}}\) olduğundan \(X \approx B_{\text{batch}}/t_{\text{gpu}}\).</li>
+  </ul>
+</section>
+
+
+<section id="ornek">
+  <h2>Elle örnek</h2>
+  <h3>Adım 1: Conv + BatchNorm + ReLU, tek kanal</h3>
+  <p>1×1 evrişim, 2 girdi kanalı, 1 çıktı kanalı: \(w = (2,\,-1)\), \(b = 2\). BatchNorm: \(\gamma = 1{,}5\), \(\beta = 0{,}2\), \(\mu = 1\), \(\sigma^2 = 3{,}96\), \(\epsilon = 0{,}04\) (elle hesap kolay olsun diye; ResNet'te \(\epsilon = 10^{-5}\)). Girdi \(x = (3,\,4)\).</p>
+  <ul>
+    <li>Evrişim: \(z = 2\cdot3 + (-1)\cdot4 + 2 = 4\).</li>
+    <li>Ölçek: \(s = 1{,}5/\sqrt{3{,}96 + 0{,}04} = 1{,}5/2 = 0{,}75\).</li>
+    <li>BN: \(y = 0{,}75\,(4 - 1) + 0{,}2 = 2{,}45\). ReLU: \(2{,}45\) (pozitif).</li>
+  </ul>
+  <h3>Adım 2: katlanmış evrişim</h3>
+  <ul>
+    <li>\(w' = s\,w = 0{,}75\cdot(2,\,-1) = (1{,}5,\,-0{,}75)\).</li>
+    <li>\(b' = \beta + s\,(b - \mu) = 0{,}2 + 0{,}75\,(2 - 1) = 0{,}95\).</li>
+    <li>\(y' = 1{,}5\cdot3 - 0{,}75\cdot4 + 0{,}95 = 4{,}5 - 3 + 0{,}95 = 2{,}45\). Eşit.</li>
+  </ul>
+  <p>Kod çıktısı (Bölüm 1): <code>BN(y) = 2.4500</code>, <code>y' = 2.4500</code>, <code>eşit: True</code>. ResNet-50'nin gerçek <code>conv1</code>+<code>bn1</code> çifti FP64'te katlanınca en büyük fark \(6{,}2\times10^{-15}\) çıktı (Bölüm 2): katlama yuvarlama düzeyinde tam.</p>
+  <h3>Adım 3: ömre göre bellek, dört düğümlü zincir</h3>
+  <p>Zincir \(t_0 \to t_1 \to t_2 \to t_3\); bayt boyutları 8, 4, 4, 2 KiB; üç düğüm.</p>
+  <ul>
+    <li>Düğüm 1 koşarken \(t_0\) ve \(t_1\) canlı: \(8 + 4 = 12\) KiB.</li>
+    <li>Düğüm 2: \(t_1 + t_2 = 4 + 4 = 8\) KiB. Düğüm 3: \(t_2 + t_3 = 4 + 2 = 6\) KiB.</li>
+    <li>Tepe canlı küme \(= 12\) KiB; hepsi ayrı \(= 8+4+4+2 = 18\) KiB; oran \(18/12 = 1{,}5\).</li>
+  </ul>
+  <p>Kod, ResNet-50 grafında aynı algoritmayı koşar (Bölüm 3): hepsi ayrı 3228,5 MiB, tepe canlı küme 294,0 MiB, oran 11,0.</p>
+  <h3>Adım 4: bir ayrı eleman bazlı geçişin bant sınırı</h3>
+  <p>İlk evrişim çıktısı, batch 32: \(|t| = 32\cdot3\,211\,264 = 102\,760\,448\) bayt. Bir geçiş: \(2|t|/B = 205\,520\,896/(896\times10^9) = 2{,}29\times10^{-4}\) s \(= 0{,}229\) ms. Tüm ağın ölçülen GPU süresi 10,84 ms'dir; bu tek tensörde BN ve ReLU'nun ayrı geçişi için alt sınır \(0{,}459\) ms, toplamın yaklaşık \(\%4,2\)'idir. Tek füzyonun kazancı küçüktür; ağ boyunca (49 ReLU, 16 Add, 53 BN) birikir.</p>
+</section>
+
+
+<section id="kod">
+  <h2>Kod: derleme, motor, füzyon sayımı, ölçüm</h2>
+  <p>Dosya: <code>asama-8/kod/0014_tensorrt_motor.py</code>. Dört aşama vardır: <code>elle</code> (CPU), <code>derle</code>, <code>olc</code> (GPU) ve <code>sekil</code>. GPU aşamaları <code>gpu_calistir.py</code> ile koşar (tek GPU süreci, bellek kapısı); her aşama 10 dakikanın altındadır (derleme dahil). Ders 0012'nin ONNX dışa aktarma yolu (<code>dynamo=True</code>) aynen kullanıldı; BatchNorm'lu sürüm için <code>dynamo=False</code> ve <code>TrainingMode.PRESERVE</code> eklendi. Çalıştırma (cwd = <code>asama-8</code>):</p>
+<pre><code>.venv-gpu\Scripts\python.exe -X utf8 kod\0014_tensorrt_motor.py --asama elle     # Bölüm 1-3
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0014_tensorrt_motor.py --asama derle   # Bölüm 4-7
+python ..\araclar\gpu_calistir.py .venv-gpu\Scripts\python.exe -X utf8 kod\0014_tensorrt_motor.py --asama olc     # Bölüm 8-14
+.venv-gpu\Scripts\python.exe -X utf8 kod\0014_tensorrt_motor.py --asama sekil     # şekiller</code></pre>
+  <p><strong>Önemli ölçüm uyarısı.</strong> Bu makinede canlı bir görüntü işleme uygulaması aynı GPU'yu kullanır ve ders betikleri sırayla çalışır. Mutlak milisaniyeler koşudan koşuya değişir. Karşılaştırmalar aynı süreçte, art arda ölçülmüş sayılardır; medyan alınır. Büyük farklar (2-3 kat) yorumlanır, yüzde birkaç farklar yorumlanmaz.</p>
+
+  <h3>Bölüm 1-3: katlama ve bellek ömrü (CPU)</h3>
+<pre><code>def katla(w, b, gam, bet, mu, var, eps):
+    &quot;&quot;&quot;Conv+BN katlama: w&#x27; = w*gam/sqrt(var+eps), b&#x27; = bet + (b-mu)*gam/sqrt(var+eps).&quot;&quot;&quot;
+    s = gam / np.sqrt(var + eps)
+    return w * s.reshape(-1, *([1] * (w.ndim - 1))), bet + (b - mu) * s</code></pre><pre class="cikti"><code>=== 1. Conv+BatchNorm katlama: elle örnek ===
+x=[3.0, 4.0]  w=[2.0, -1.0]  b=2.0
+evrişim y = 4.0   s = gam/sqrt(var+eps) = 0.75   BN(y) = (y-mu)*s+bet = 2.4500
+katlanmış w&#x27; = [1.5, -0.75]  b&#x27; = 0.9500   y&#x27; = 2.4500   ReLU(y&#x27;) = 2.4500
+eşit: True
+
+=== 2. ResNet-50 conv1+bn1 katlama doğrulaması (FP64) ===
+max|BN(conv(x)) - conv&#x27;(x)| = 6.217e-15   (FP64, eps=1e-05)
+conv1 çıktısı (64, 112, 112): FP32 ara tensör 3211264 bayt/örnek; katlanmazsa BN için 6422528 bayt trafik
+
+=== 3. Ara tensör belleği: hepsi ayrı mı, ömre göre yeniden kullanım mı ===
+r50_bn: 179 düğüm, ara tensör 179 adet; hepsi ayrı (32 örnek): 4585.7 MiB; tepe canlı küme: 294.5 MiB  (oran 15.6x)
+r50_f32: 122 düğüm, ara tensör 122 adet; hepsi ayrı (32 örnek): 3228.5 MiB; tepe canlı küme: 294.0 MiB  (oran 11.0x)</code></pre>
+  <p>Bölüm 3 aynı grafın ONNX gösterimini <code>shape_inference</code> ile boyutlandırır: BatchNorm'lu graf 179, BatchNorm'suz graf 122 ara tensör üretir; tepe canlı küme her ikisinde yaklaşık 294 MiB'dir. BatchNorm'lu grafın "hepsi ayrı" toplamı (4585,7 MiB) bu yüzden daha büyüktür.</p>
+
+  <h3>Bölüm 4-5: ortam, ağ kipi, ayrıştırıcı hatası</h3>
+  <p><code>create_network(0)</code> ile açılan ağın <code>flags</code> değeri 1'dir: <code>STRONGLY_TYPED</code> açıktır. <code>BuilderFlag</code> içinde <code>FP16</code> ve <code>INT8</code> yoktur; <code>TF32</code> vardır ve varsayılan açıktır. Ayrıştırıcıya tanımadığı bir operatör (alan adı <code>ozel</code>, operatör <code>BenimOp</code>) verince <code>parse</code> <code>False</code> döner; hata nesnesi düğüm sırasını, adını ve nedenini taşır.</p>
+<pre class="cikti"><code>=== 4. Ortam ve ağ kipi ===
+TensorRT 11.5.0.63  torch 2.15.0+cu132  GPU NVIDIA GeForce RTX 5070 Ti  hesap yeteneği (12, 0)
+BuilderFlag içinde FP16/INT8/FP8/OBEY_PRECISION_CONSTRAINTS var mı: {&#x27;FP16&#x27;: False, &#x27;INT8&#x27;: False, &#x27;FP8&#x27;: False, &#x27;OBEY_PRECISION_CONSTRAINTS&#x27;: False, &#x27;TF32&#x27;: True}
+NetworkDefinitionCreationFlag: [&#x27;PREFER_AOT_PYTHON_PLUGINS&#x27;, &#x27;PREFER_JIT_PYTHON_PLUGINS&#x27;, &#x27;STRONGLY_TYPED&#x27;]
+create_network(0): flags=1  STRONGLY_TYPED açık mı: True
+varsayılan çalışma alanı sınırı: 15.89 GiB  optimizasyon düzeyi: 3
+BuilderFlag.TF32 varsayılan olarak açık mı: True
+
+=== 5. ONNX ayrıştırıcı: desteklenmeyen düğümü okumak ===
+parse sonucu: False  hata sayısı: 1
+  hata 0: kod=ErrorCode.INVALID_NODE  düğüm=1 (ozel1, BenimOp)  ileti=creator &amp;&amp; &quot;Plugin not found, are the plugin name, version, and namespace correct?&quot;</code></pre>
+  <h3>Bölüm 6-7: derleme işlevi, çalışma alanı sınırı, zamanlama önbelleği</h3>
+  <p>Aşağıdaki işlev bütün derlemelerin ortak yoludur: ayrıştır, yapılandır (çalışma alanı, ayrıntılı profil bilgisi, isteğe bağlı TF32 kapatma, profil, zamanlama önbelleği), derle, süreyi ölç. Zamanlama önbelleği bayt olarak girer ve bayt olarak çıkar; böylece dosyaya yazılıp sonraki derlemede yeniden kullanılabilir.</p>
+<pre><code>def derle(yol, onbellek=b&quot;&quot;, calisma=2 &lt;&lt; 30, profil=PROFIL, tf32=True, girdi=GIRDI, bicim=(3, 224, 224)):
+    &quot;&quot;&quot;ONNX -&gt; serileştirilmiş plan. Döner: (plan baytı, saniye, zamanlama önbelleği baytı, günlük, ayrıştırma düğüm sayısı).&quot;&quot;&quot;
+    L = Gunluk.olustur()
+    b = trt.Builder(L)
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    if not pr.parse_from_file(yol):
+        raise RuntimeError([pr.get_error(i).desc() for i in range(pr.num_errors)])
+    cfg = b.create_builder_config()
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, calisma)
+    cfg.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    if not tf32:
+        cfg.clear_flag(trt.BuilderFlag.TF32)
+    p = b.create_optimization_profile()
+    p.set_shape(girdi, (profil[0], *bicim), (profil[1], *bicim), (profil[2], *bicim))
+    cfg.add_optimization_profile(p)
+    tc = cfg.create_timing_cache(onbellek)
+    cfg.set_timing_cache(tc, False)
+    t = time.perf_counter()
+    plan = b.build_serialized_network(net, cfg)
+    sure = time.perf_counter() - t
+    if plan is None:
+        raise RuntimeError(&quot;derleme başarısız: &quot; + &quot; | &quot;.join(m for s, m in L.kayit if s &lt;= 1)[:300])
+    return bytes(plan), sure, bytes(tc.serialize()), L, net.num_layers</code></pre>
+  <p><code>trtexec</code> karşılıkları (bu makinede <em>çalıştırılmadı</em>, ikili yok; belge adı: TensorRT Developer Guide): <code>trtexec --onnx=model.onnx --minShapes=girdi:1x3x224x224 --optShapes=girdi:8x3x224x224 --maxShapes=girdi:32x3x224x224 --memPoolSize=workspace:2048 --timingCacheFile=zaman.cache --saveEngine=model.plan --dumpLayerInfo --profilingVerbosity=detailed</code>. Yukarıdaki <code>derle</code> işlevi bunun Python eşdeğeridir; <code>Motor</code> ve <code>gpu_suresi</code>/<code>uctan_uca</code> ise <code>trtexec</code>'in ölçüm kısmını (GPU hesap süresi, uçtan uca gecikme, verim ayrı raporlanır) yerine getirir.</p>
+<pre class="cikti"><code>=== 6. Çalışma alanı sınırı: ResNet-50 layer1 (3 bloklu), batch 1-8-32 profili ===
+çalışma alanı  2 GiB: derleme  12.5 sn  plan  0.92 MiB  katman 13  batch 32 GPU süresi 2.865 ms
+çalışma alanı 256 MiB: HATA derleme başarısız: IBuilder::buildSerializedNetwork: Error Code 10: Internal Error (Could not find any implementation for node {ForeignNode[/0/downsample/downsample.0/Conv.../2/relu_2/Relu]}. In nvinf
+çalışma alanı 64 MiB: HATA derleme başarısız: IBuilder::buildSerializedNetwork: Error Code 10: Internal Error (Could not find any implementation for node {ForeignNode[/0/downsample/downsample.0/Conv.../2/relu_2/Relu]}. In nvinf
+çalışma alanı 16 MiB: HATA derleme başarısız: IBuilder::buildSerializedNetwork: Error Code 10: Internal Error (Could not find any implementation for node {ForeignNode[/0/downsample/downsample.0/Conv.../2/relu_2/Relu]}. In nvinf
+çalışma alanı  1 MiB: HATA derleme başarısız: IBuilder::buildSerializedNetwork: Error Code 10: Internal Error (Could not find any implementation for node {ForeignNode[/0/downsample/downsample.0/Conv.../2/relu_2/Relu]}. In nvinf
+
+=== 7. ResNet-50 derlemesi: zamanlama önbelleği, BN&#x27;li ve FP16 ===
+f32_soguk  ONNX r50_f32: 122 düğüm -&gt; ağ 126 katman; derleme   21.9 sn; plan   97.7 MiB; önbellek   24.3 KiB; günlük iletisi (ciddiyet:adet) {2: 1, 3: 28, 4: 4575}
+           günlük: orijinal 126 katman -&gt; Myelin sonrası 1; geçişler {&#x27;ReduceToPoolingFusion&#x27;: 1, &#x27;ConstShuffleFusion&#x27;: 1}; etkinleştirme belleği 245.0 MiB; ağırlık 97.4 MiB; derleyici arka ucu True
+f32_sicak  ONNX r50_f32: 122 düğüm -&gt; ağ 126 katman; derleme    7.4 sn; plan   97.7 MiB; önbellek   24.3 KiB; günlük iletisi (ciddiyet:adet) {2: 1, 3: 28, 4: 2762}
+           günlük: orijinal 126 katman -&gt; Myelin sonrası 1; geçişler {&#x27;ReduceToPoolingFusion&#x27;: 1, &#x27;ConstShuffleFusion&#x27;: 1}; etkinleştirme belleği 245.0 MiB; ağırlık 97.4 MiB; derleyici arka ucu True
+bn_sicak   ONNX r50_bn: 179 düğüm -&gt; ağ 281 katman; derleme   10.1 sn; plan   97.7 MiB; önbellek   32.1 KiB; günlük iletisi (ciddiyet:adet) {2: 1, 3: 28, 4: 5328}
+           günlük: orijinal 259 katman -&gt; Myelin sonrası 1; geçişler {&#x27;IdentityToCastTransform&#x27;: 4, &#x27;ConstShuffleFusion&#x27;: 13, &#x27;ConvScaleFusion&#x27;: 49, &#x27;ReduceToPoolingFusion&#x27;: 1}; etkinleştirme belleği 245.0 MiB; ağırlık 97.4 MiB; derleyici arka ucu True
+f16_soguk  ONNX r50_f16: 122 düğüm -&gt; ağ 126 katman; derleme   28.5 sn; plan   49.2 MiB; önbellek   27.1 KiB; günlük iletisi (ciddiyet:adet) {2: 1, 3: 28, 4: 4604}
+           günlük: orijinal 126 katman -&gt; Myelin sonrası 1; geçişler {&#x27;ReduceToPoolingFusion&#x27;: 1, &#x27;ConstShuffleFusion&#x27;: 1}; etkinleştirme belleği 134.8 MiB; ağırlık 48.7 MiB; derleyici arka ucu True
+f32_tf32yok ONNX r50_f32: 122 düğüm -&gt; ağ 126 katman; derleme   19.3 sn; plan   98.2 MiB; önbellek  103.0 KiB; günlük iletisi (ciddiyet:adet) {2: 1, 3: 28, 4: 4237}
+           günlük: orijinal 126 katman -&gt; Myelin sonrası 1; geçişler {&#x27;ReduceToPoolingFusion&#x27;: 1, &#x27;ConstShuffleFusion&#x27;: 1}; etkinleştirme belleği 269.5 MiB; ağırlık 97.4 MiB; derleyici arka ucu True
+soğuk/sıcak oran (FP32): 2.98</code></pre>
+  <p>Sayıları oku. (1) Çalışma alanı: ResNet-50'nin 3 bloklu <code>layer1</code> parçası 2 GiB sınırında derlendi; 256, 64, 16 ve 1 MiB'de <em>hiç</em> derlenmedi ("Could not find any implementation"). Eşik 256 MiB ile 2 GiB arasındadır; tam değeri aramadık. Nedeni bu derste doğrulanmadı; makul açıklama: bu motor kümesi (ForeignNode) ara tensörlerini çalışma alanından alır ve batch 32'de <code>layer1</code> tensörleri (256 kanal, \(56\times56\), \(\approx98\) MiB her biri) birkaçı birlikte 256 MiB'ı aşar. Sınır küçültmek derlemeyi hızlandırmaz, yalnız başarısız kılabilir; varsayılan 15,89 GiB (Bölüm 4) bu yüzden bırakılır ya da en az ağın etkinleştirme belleği kadar verilir. (2) Zamanlama önbelleği: FP32 soğuk 21,9 sn, aynı modeli önbellekle 7,4 sn (2,98 kat). (3) BatchNorm'lu 179 düğümlü ONNX de önbellekle 10,1 sn'de derlendi ve <em>aynı büyüklükte plan</em> (97,7 MiB) verdi: BN ağırlığa katlandı. (4) FP16 plan 49,2 MiB'dir: ağırlıklar yarıya indi. (5) TF32 kapalı FP32 planı 98,2 MiB ve 67 katmandır; TF32'li planda 58 katman vardır (Bölüm 8).</p>
+
+  <h3>Bölüm 8: motoru yüklemek ve koşturmak</h3>
+  <p><code>Motor</code> sınıfı planı yükler (<code>deserialize_cuda_engine</code>), yürütme bağlamını açar, girdi şeklini <code>set_input_shape</code> ile bildirir ve girdi/çıktı tamponlarının adreslerini <code>set_tensor_address</code> ile verir. Tamponlar torch CUDA tensörleridir; böylece ayrıca bir CUDA bağı gerekmez. <code>kos</code> yalnız kuyruğa atar; <code>cikarim</code> ise kopyalar, koşar ve akışı eşzamanlar.</p>
+<pre><code>class Motor:
+    &quot;&quot;&quot;Planı yükler; tek profil, tek akış; girdi/çıktı tamponları torch CUDA tensörüdür.&quot;&quot;&quot;
+
+    def __init__(self, plan, girdi=GIRDI, cikti=CIKTI_AD):
+        self.L = Gunluk.olustur()
+        self.rt = trt.Runtime(self.L)
+        t = time.perf_counter()
+        self.eng = self.rt.deserialize_cuda_engine(plan)
+        self.yukleme_sn = time.perf_counter() - t
+        self.ctx = self.eng.create_execution_context()
+        self.girdi, self.cikti = girdi, cikti
+        self.akis = torch.cuda.Stream()
+        self.tip = {trt.float32: torch.float32, trt.float16: torch.float16}[self.eng.get_tensor_dtype(girdi)]
+
+    def hazirla(self, batch, bicim=(3, 224, 224)):
+        self.ctx.set_input_shape(self.girdi, (batch, *bicim))
+        cs = tuple(self.ctx.get_tensor_shape(self.cikti))
+        self.x = torch.empty((batch, *bicim), device=&quot;cuda&quot;, dtype=self.tip)
+        self.y = torch.empty(cs, device=&quot;cuda&quot;, dtype=self.tip)
+        self.ctx.set_tensor_address(self.girdi, self.x.data_ptr())
+        self.ctx.set_tensor_address(self.cikti, self.y.data_ptr())
+
+    def kos(self):
+        &quot;&quot;&quot;Yalnız kuyruğa atar (girdi self.x içinde, GPU&#x27;da).&quot;&quot;&quot;
+        ok = self.ctx.execute_async_v3(self.akis.cuda_stream)
+        assert ok, &quot;execute_async_v3 başarısız&quot;
+
+    def cikarim(self, x_gpu):
+        self.x.copy_(x_gpu)
+        self.akis.wait_stream(torch.cuda.current_stream())
+        self.kos()
+        self.akis.synchronize()
+        return self.y.float().clone()</code></pre><pre class="cikti"><code>=== 8. Motor özeti (trtexec yerine Python API) ===
+f32  plan   97.7 MiB  yükleme   30.1 ms  girdi tipi DataType.FLOAT  profil min/opt/max (1, 3, 224, 224)/(8, 3, 224, 224)/(32, 3, 224, 224)  ONNX düğüm 122 -&gt; motor katmanı 58  etkinleştirme belleği (max profil) 245.0 MiB  donanım uyumluluğu HardwareCompatibilityLevel.NONE
+bn   plan   97.7 MiB  yükleme   11.7 ms  girdi tipi DataType.FLOAT  profil min/opt/max (1, 3, 224, 224)/(8, 3, 224, 224)/(32, 3, 224, 224)  ONNX düğüm 179 -&gt; motor katmanı 58  etkinleştirme belleği (max profil) 245.0 MiB  donanım uyumluluğu HardwareCompatibilityLevel.NONE
+f16  plan   49.2 MiB  yükleme    9.6 ms  girdi tipi DataType.HALF  profil min/opt/max (1, 3, 224, 224)/(8, 3, 224, 224)/(32, 3, 224, 224)  ONNX düğüm 122 -&gt; motor katmanı 58  etkinleştirme belleği (max profil) 134.8 MiB  donanım uyumluluğu HardwareCompatibilityLevel.NONE
+f32n plan   98.2 MiB  yükleme   17.7 ms  girdi tipi DataType.FLOAT  profil min/opt/max (1, 3, 224, 224)/(8, 3, 224, 224)/(32, 3, 224, 224)  ONNX düğüm 122 -&gt; motor katmanı 67  etkinleştirme belleği (max profil) 269.5 MiB  donanım uyumluluğu HardwareCompatibilityLevel.NONE
+karşılaştırma (batch 32, FP32): ara tensörlerin hepsi ayrı 3228.5 MiB, tepe canlı küme 294.0 MiB, motor f32 245.0 MiB</code></pre>
+  <p>Okuma: tüm motorlarda 122 (ya da 179) düğüm <strong>58 katmana</strong> iner; TF32'siz FP32 motorda 67 katmandır. Etkinleştirme belleği FP32'de 245,0 MiB, FP16'da 134,8 MiB; ilkini Bölüm 3'ün 3228,5 MiB ve 294,0 MiB sayılarıyla kıyasla. <code>hardware_compatibility_level = NONE</code>: plan varsayılan taşınabilirlik ayarındadır (aygıta ve sürüme bağlı).</p>
+
+  <h3>Bölüm 9: katman bilgisinden füzyon sayımı</h3>
+  <p><code>engine.create_engine_inspector().get_engine_information(JSON)</code> katman listesini verir (profil ayrıntısı <code>DETAILED</code> olduğu için). Her katman adı, o katmana giren ONNX düğümlerini " + " ile birleştirir. İşlev adı kesip işlem türünü çıkarır ve desenleri sayar. <code>trtexec --dumpLayerInfo</code> aynı bilgiyi döker.</p>
+<pre><code>def ad_op(segment):
+    &quot;&quot;&quot;&#x27;/layer1/layer1.0/conv1/Conv_3&#x27; -&gt; &#x27;Conv&#x27;; &#x27;node_Conv_5&#x27; -&gt; &#x27;Conv&#x27;.&quot;&quot;&quot;
+    son = segment.strip().split(&quot;/&quot;)[-1]
+    son = re.sub(r&quot;_\d+$&quot;, &quot;&quot;, son)
+    for op in (&quot;BatchNormalization&quot;, &quot;Conv&quot;, &quot;Relu&quot;, &quot;Add&quot;, &quot;MaxPool&quot;, &quot;GlobalAveragePool&quot;, &quot;ReduceMean&quot;,
+               &quot;Flatten&quot;, &quot;Reshape&quot;, &quot;Gemm&quot;, &quot;Identity&quot;):
+        if op in son:
+            return op
+    return son</code></pre><pre><code>def katman_ozeti(eng):
+    &quot;&quot;&quot;Motor katman bilgisi (JSON): katman listesi ve füzyon sayımı.&quot;&quot;&quot;
+    ins = eng.create_engine_inspector()
+    bilgi = json.loads(ins.get_engine_information(trt.LayerInformationFormat.JSON))
+    katman = bilgi[&quot;Layers&quot;]
+    adlar = [k[&quot;Name&quot;] if isinstance(k, dict) else k for k in katman]
+    tip = collections.Counter((k.get(&quot;LayerType&quot;) or k.get(&quot;ParameterType&quot;) or &quot;?&quot;) if isinstance(k, dict) else &quot;?&quot;
+                              for k in katman)
+    yeniden = [a for a in adlar if a.startswith(&quot;Reformatting&quot;)]
+    asil = [a for a in adlar if not a.startswith(&quot;Reformatting&quot;)]
+    desen = collections.Counter(tuple(ad_op(s) for s in a.split(&quot; + &quot;)) for a in asil)
+    return adlar, asil, yeniden, tip, desen, katman</code></pre><pre class="cikti"><code>=== 9. Katman bilgisi ve füzyon (engine inspector, DETAILED) ===
+[bn] motor katmanı 58 (yeniden biçimleme 0); ONNX düğüm 179; füzyonlu katman (ad içinde &#x27; + &#x27;) 49; katman adlarında geçen ONNX düğümü 107
+     katman türleri: {&#x27;correlation&#x27;: 53, &#x27;shape_call&#x27;: 1, &#x27;kgen&#x27;: 1, &#x27;maxpool&#x27;: 1, &#x27;avgpool&#x27;: 1, &#x27;gemm&#x27;: 1}
+      49 x Conv + BatchNormalization
+       4 x Conv
+       1 x __mye2610_0_myl0
+       1 x __myl_Move_myl0
+       1 x MaxPool
+       1 x GlobalAveragePool
+     ilk 6 katman adı: [&#x27;__mye2610_0_myl0_0&#x27;, &#x27;__myl_Move_myl0_1&#x27;, &#x27;/conv1/Conv + /bn1/BatchNormalization_myl0_2&#x27;, &#x27;/maxpool/MaxPool_myl0_3&#x27;, &#x27;/layer1/layer1.0/conv1/Conv + /layer1/layer1.0/bn1/BatchNormalization_&#x27;, &#x27;/layer1/layer1.0/conv2/Conv + /layer1/layer1.0/bn2/BatchNormalization_&#x27;]
+[f32] motor katmanı 58 (yeniden biçimleme 0); ONNX düğüm 122; füzyonlu katman (ad içinde &#x27; + &#x27;) 0; katman adlarında geçen ONNX düğümü 58
+     katman türleri: {&#x27;correlation&#x27;: 53, &#x27;shape_call&#x27;: 1, &#x27;kgen&#x27;: 1, &#x27;maxpool&#x27;: 1, &#x27;avgpool&#x27;: 1, &#x27;gemm&#x27;: 1}
+      53 x Conv
+       1 x __mye2229_0_myl0
+       1 x __myl_Move_myl0
+       1 x node_max_pool2d_myl0
+       1 x node_mean_myl0
+       1 x node_linear_myl0
+     ilk 6 katman adı: [&#x27;__mye2229_0_myl0_0&#x27;, &#x27;__myl_Move_myl0_1&#x27;, &#x27;node_Conv_754_myl0_2&#x27;, &#x27;node_max_pool2d_myl0_3&#x27;, &#x27;node_Conv_756_myl0_4&#x27;, &#x27;node_Conv_758_myl0_5&#x27;]
+     ONNX işlem türleri: {&#x27;Conv&#x27;: 53, &#x27;Relu&#x27;: 49, &#x27;MaxPool&#x27;: 1, &#x27;Add&#x27;: 16, &#x27;ReduceMean&#x27;: 1, &#x27;Reshape&#x27;: 1, &#x27;Gemm&#x27;: 1}  -&gt; Conv+MaxPool+ReduceMean+Gemm dışında kalan 66 düğümün adı hiçbir katmanda geçmez
+[f16] motor katmanı 58 (yeniden biçimleme 0); ONNX düğüm 122; füzyonlu katman (ad içinde &#x27; + &#x27;) 0; katman adlarında geçen ONNX düğümü 58
+     katman türleri: {&#x27;correlation&#x27;: 53, &#x27;shape_call&#x27;: 1, &#x27;kgen&#x27;: 1, &#x27;maxpool&#x27;: 1, &#x27;avgpool&#x27;: 1, &#x27;gemm&#x27;: 1}
+      53 x Conv
+       1 x __mye2229_0_myl0
+       1 x __myl_MoveReplConc_myl0
+       1 x node_max_pool2d_myl0
+       1 x node_mean_myl0
+       1 x node_linear_myl0</code></pre>
+  <p>Bulgular, sırayla:</p>
+  <ul>
+    <li><strong>122 düğüm → 58 katman.</strong> 53 Conv, 1 MaxPool, 1 ortalama (<code>node_mean</code>), 1 Gemm ve 2 yardımcı katman. 66 düğüm (49 Relu + 16 Add + 1 Reshape) hiçbir katman adında geçmez: bunlar evrişim çekirdeklerine ya da komşu katmanlara gömülmüştür. Bu çıkarım adlardan ve sayıdan yapıldı; çekirdeğin içi bu derste açılmadı. Doğrulama dolaylıdır: çıktı PyTorch ile uyuşur (Bölüm 10).</li>
+    <li><strong>BatchNorm'lu graf (179 düğüm):</strong> 49 katmanın adı <code>Conv + BatchNormalization</code>. Derleme günlüğü (Bölüm 7) 49 kez <code>ConvScaleFusion</code> geçişi çalıştığını söyler: "Fusing conv with BatchNormalization". Dört <code>downsample</code> evrişiminin adında BN geçmez; BN yine ortadan kalkmıştır (179 → 58, çıktı BN'siz modelle \(5{,}4\times10^{-3}\) içinde). Hangi geçişin dördünü aldığı günlükten çıkmadı; tahmin yazmıyorum.</li>
+    <li><strong>"Myelin sonrası 1 katman".</strong> Bölüm 7 günlüğünde derleyici arka ucu ağın tamamını önce tek düğüme (<code>ForeignNode</code>) çevirir, sonra içinde çekirdek üretir. Bu yüzden katman adları <code>node_Conv_754_myl0_2</code> gibidir ve füzyon kararları ad listesinden okunur, ayrı bir <code>Conv+Relu</code> adı aranmaz.</li>
+    <li><strong>FP16 motorda desen aynıdır</strong> (58 katman): füzyon türe bağlı değildir; plan boyutu yarıya iner.</li>
+  </ul>
+
+  <h3>Bölüm 10: PyTorch ile sayısal karşılaştırma</h3>
+  <p>64 CIFAR-10 test görüntüsü 224×224'e büyütülüp ImageNet istatistikleriyle normalize edildi (ImageNet bu makinede yok; amaç doğruluk ölçmek değil, iki hesabın aynı çıktıyı verdiğini göstermek). Referans: PyTorch FP32, TF32 kapalı, GPU. Karşılaştırma ölçüsü: en büyük ve ortalama mutlak logit farkı; ilk sınıf (top-1) aynılığı; ilk 5 sınıfın <em>kümesi</em> aynılığı.</p>
+<pre class="cikti"><code>=== 10. Sayısal karşılaştırma: PyTorch FP32 (TF32 kapalı, GPU) ile ===
+TensorRT f32                 max|Δlogit| 2.87e-02  ort|Δlogit| 2.68e-03  top-1 aynı %100.0  top-5 kümesi aynı %100.0  (logit aralığı -8.7..18.8)
+TensorRT f32n                max|Δlogit| 2.48e-05  ort|Δlogit| 3.12e-06  top-1 aynı %100.0  top-5 kümesi aynı %100.0  (logit aralığı -8.7..18.8)
+TensorRT bn                  max|Δlogit| 3.10e-02  ort|Δlogit| 2.68e-03  top-1 aynı %100.0  top-5 kümesi aynı %100.0  (logit aralığı -8.7..18.8)
+TensorRT bn - TensorRT f32   max|Δlogit| 5.41e-03
+TensorRT f16                 max|Δlogit| 7.04e-02  ort|Δlogit| 6.35e-03  top-1 aynı %100.0  top-5 kümesi aynı %98.4  (logit aralığı -8.7..18.8)
+PyTorch FP16                 max|Δlogit| 4.94e-02  ort|Δlogit| 3.95e-03  top-1 aynı %100.0  top-5 kümesi aynı %98.4  (logit aralığı -8.7..18.8)</code></pre>
+  <p>Sayıları oku. Varsayılan FP32 motor (TF32 açık) referanstan en çok \(2{,}87\times10^{-2}\) sapar; TF32'yi kapatınca \(2{,}48\times10^{-5}\), yani \(\approx1000\) kat küçülür. Fark, TF32'nin 10 bitlik mantisinden gelir; bu açıklama farkın büyüklüğüyle uyumludur (kapatmanın etkisi doğrudan ölçüldü). Top-1 tüm motorlarda %100 aynıdır. FP16 motor top-5 kümesinde 64 görüntünün birinde ayrışır (%98,4); PyTorch FP16 de aynı değeri verir, yani bu FP16'nın doğası, TensorRT'nin hatası değil. BatchNorm'lu motor ile BN'siz motor arasındaki fark \(5{,}4\times10^{-3}\): iki ayrı katlama yolu (derleyici katlaması, dışa aktarıcı katlaması), TF32 düzeyinde uyuşur.</p>
+
+  <h3>Bölüm 11: gecikme, GPU hesap süresi, verim</h3>
+  <p><code>gpu_suresi</code> yalnız çekirdekleri CUDA olaylarıyla ölçer; <code>uctan_uca</code> ana bellekten kopyayı ve çıktı kopyasını da içerir; <code>surekli_verim</code> koşuları art arda kuyruğa atıp sonunda bir kez eşzamanlar. PyTorch için <code>torch_sure</code> aynı olay yöntemini kullanır.</p>
+<pre><code>def gpu_suresi(motor, tekrar=100, isinma=20):
+    &quot;&quot;&quot;GPU hesap süresi (ms): yalnız çekirdekler, CUDA olayları arasında; medyan.&quot;&quot;&quot;
+    sure = []
+    for i in range(isinma + tekrar):
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record(motor.akis)
+        motor.kos()
+        e1.record(motor.akis)
+        motor.akis.synchronize()
+        if i &gt;= isinma:
+            sure.append(e0.elapsed_time(e1))
+    return statistics.median(sure)</code></pre><pre><code>def uctan_uca(motor, x_ana, tekrar=100, isinma=20):
+    &quot;&quot;&quot;Gecikme (ms): ana bellekten girdi kopyası + kuyruğa atma + çıktı kopyası + eşzamanlama; medyan.&quot;&quot;&quot;
+    sure = []
+    x_pin = x_ana.to(motor.tip).pin_memory()
+    y_pin = torch.empty(motor.y.shape, dtype=motor.tip).pin_memory()
+    for i in range(isinma + tekrar):
+        t = time.perf_counter()
+        with torch.cuda.stream(motor.akis):
+            motor.x.copy_(x_pin, non_blocking=True)
+            motor.kos()
+            y_pin.copy_(motor.y, non_blocking=True)
+        motor.akis.synchronize()
+        if i &gt;= isinma:
+            sure.append((time.perf_counter() - t) * 1e3)
+    return statistics.median(sure)</code></pre><pre class="cikti"><code>=== 11. Gecikme, GPU hesap süresi, verim (medyan; 100 koşu, 20 ısınma) ===
+                 batch    GPU ms  uçtan uca ms  sürekli ms  görüntü/sn
+TensorRT f32         1     1.696         2.539       2.169         461
+TensorRT f32n        1     2.735         3.411       2.904         344
+TensorRT bn          1     2.117         2.652       2.127         470
+TensorRT f16         1     1.529         2.010       1.922         520
+torch fp32           1     6.152             -           -         163
+torch fp16           1    14.435             -           -          69
+TensorRT f32        32    10.837        12.448      11.205        2856
+TensorRT f32n       32    15.276        16.690      15.513        2063
+TensorRT bn         32    10.906        12.569      11.318        2827
+TensorRT f16        32     3.716         4.775       3.859        8292
+torch fp32          32    29.336             -           -        1091
+torch fp16          32    14.511             -           -        2205
+torch fp32 TF32     32    25.272             -           -        1266</code></pre>
+<figure>
+<img src="../kod/cikti/0014_fuzyon_gecikme.png" alt="ResNet-50: ONNX düğüm sayısı ve motor katman sayısı; GPU hesap süresi" style="max-width:100%;height:auto">
+<figcaption>Şekil 3. Sol: derleme öncesi düğüm sayısı ve sonrası motor katman sayısı (üç ONNX sürümü, hepsi 58). Sağ: GPU hesap süresi, batch 1 ve 32, log ölçek.</figcaption>
+</figure>
+  <p>Sayıları oku (batch 32). TensorRT FP32 10,84 ms; PyTorch FP32 29,34 ms: \(29,34/10,84 = 2,71\) kat. Bu kıyas adil değildir: TensorRT FP32 motorda TF32 açıktır, PyTorch referansında kapalıdır. PyTorch'ta TF32'yi açınca süre 25,27 ms olur; adil oran \(25{,}27/10,84 = 2,33\) kat. TF32 kapalı TensorRT 15,28 ms, yani TF32 açıkken \(15,28/10,84 = 1,41\) kat hızlı; bunun bedeli Bölüm 10'daki sapmadır. FP16 motor 3,72 ms, FP32'den \(10,84/3,72 = 2,92\) kat hızlı. PyTorch FP16 14,51 ms: TensorRT FP16 onun \(14{,}51/3,72 = 3,91\) katı hızlıdır.</p>
+  <p>Üç süre farklıdır. Batch 32 FP32: GPU hesap süresi 10,84 ms; uçtan uca gecikme 12,45 ms (fark 1,61 ms: girdi kopyası \(32\cdot3\cdot224\cdot224\cdot4 = 19{,}3\) MB ve çıktı kopyası); art arda koşuda koşu başına 11,21 ms. Verim: GPU süresinden \(32/0,01084\ \text{sn} = 2953\) görüntü/sn; uçtan uca gecikmeden \(32/0,01245 = 2571\); ölçülen sürekli verim 2856. Bir kullanıcıya "motor 2953 görüntü/sn" demek, her isteğin kopya ve eşzamanlama bedelini saklar. Batch 1'de bu üç sayı yakındır (1,70 / 2,54 / 2,17 ms) ve küçük batch'te iş çok kısa olduğundan koşular arasındaki değişim büyüktür; PyTorch FP16'nın batch 1'de FP32'den yavaş çıkması (14,43 ms ve 6,15 ms) bu paylaşılan GPU'da tekrar edilmedi, yorum yapılmaz.</p>
+
+  <h3>Bölüm 12-14: katman profili, dinamik şekil sınırı, bellek</h3>
+  <p><code>IProfiler</code> arayüzü her katman için süre bildirir (<code>trtexec</code>'in katman profili aynı mekanizmadır). Profilleyiciyle koşu hafif yavaşlar: katman süreleri toplamı profilsiz GPU süresinden büyük çıkar.</p>
+<pre class="cikti"><code>=== 12. Katman profili: IProfiler (batch 32, FP32 motor) ===
+profilli koşuda katman sayısı 58; katman süreleri toplamı 11.096 ms; profilsiz GPU süresi 10.837 ms
+   0.688 ms  % 6.2  node_Conv_770_myl0_11
+   0.571 ms  % 5.1  node_Conv_842_myl0_47
+   0.390 ms  % 3.5  node_Conv_774_myl0_13
+   0.334 ms  % 3.0  node_Conv_812_myl0_32
+   0.324 ms  % 2.9  node_Conv_772_myl0_12
+adında Conv geçen katmanların payı: %97.3; diğer: %2.7
+
+=== 13. Dinamik şekil: profil sınırı ===
+set_input_shape batch 32: sonuç True  motor günlüğü: []
+set_input_shape batch 33: sonuç False  motor günlüğü: [&#x27;IExecutionContext::setInputShape: Error Code 3: API Usage Error (Parameter check failed, condition: satisfyProfile. Set dimension [33,3,224,224] for tensor girdi does not satisfy a&#x27;]
+set_input_shape batch 64: sonuç False  motor günlüğü: [&#x27;IExecutionContext::setInputShape: Error Code 3: API Usage Error (Parameter check failed, condition: satisfyProfile. Set dimension [64,3,224,224] for tensor girdi does not satisfy a&#x27;]
+
+=== 14. Bellek ===
+torch tepe ayrılan bellek (bu süreç, torch tamponları): 0.54 GiB
+şekiller: 0014_fuzyon_gecikme.png, 0014_derleme_calisma_alani.png</code></pre>
+<figure>
+<img src="../kod/cikti/0014_derleme_calisma_alani.png" alt="Zamanlama önbelleğiyle derleme süresi; çalışma alanı sınırının layer1 koşusuna etkisi" style="max-width:100%;height:auto">
+<figcaption>Şekil 4. Sol: derleme süreleri (soğuk, önbellekle sıcak, BatchNorm'lu, FP16). Sağ: çalışma alanı sınırı; yalnız 2 GiB başarıyla derlendi, diğer sınırlar çıkarılmadı (çubuk yok).</figcaption>
+</figure>
+  <p>Okuma. (1) 58 katmanın toplamı 11,10 ms; profilsiz GPU süresi 10,84 ms: profilleyici \(\%2,4\) ek yük getirir; profil süresini mutlak gecikme saymak yanlıştır, katmanların <em>sırasını</em> bulmak içindir. (2) Adında Conv geçen katmanlar toplamın \(\%97,3\)'ini alır; en yavaş katman \(\%6\)'dır: süre ağ boyunca yayılmıştır, tek bir "darboğaz katman" yoktur. Katman adında Conv geçmesi, çekirdeğin ReLU ve Add'i de içerdiği anlamına gelir (Bölüm 9). (3) Dinamik şekil: <code>set_input_shape</code> profil dışında <code>False</code> döner ve motor günlüğüne "does not satisfy" yazar; <em>istisna atmaz</em>. Dönüş değerine bakmayan kod, bir sonraki <code>execute_async_v3</code>'te belirsiz hatayla karşılaşır.</p>
+</section>
+
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: FP16 için bayrak aramak</span>Belirti: eski örnekteki <code>config.set_flag(trt.BuilderFlag.FP16)</code> bu sürümde <code>AttributeError</code> verir. Neden: TensorRT 11.5'te <code>BuilderFlag</code> içinde <code>FP16</code>, <code>INT8</code>, <code>FP8</code> yoktur (Bölüm 4); ağ güçlü tiplidir. Düzeltme: FP16 türlü ONNX üret (bu derste <code>modeli.half()</code> ile dışa aktarıldı, plan 49,2 MiB oldu). TF32 ise hâlâ bir bayraktır ve varsayılan açıktır; kapatmak doğruluğu \(\approx1000\) kat iyileştirir, hızı \(1,41\) kat düşürür (Bölüm 10-11).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Profil dışı şekil ve yoksayılan dönüş değeri</span>Belirti: batch 33 ile koşu garip hatayla düşer. Neden: profil \((1, 8, 32)\)'dir; <code>set_input_shape((33,...))</code> <code>False</code> döner ve yalnız motor günlüğüne yazar (Bölüm 13). Düzeltme: dönüş değerini denetle (<code>assert ctx.set_input_shape(...)</code>); profili gerçek üst sınıra göre kur; opt şekli en sık görülen batch'e koy (taktikler opt şekilde ölçülür).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Çalışma alanını küçültüp "bellek tasarrufu" beklemek</span>Belirti: derleme "Could not find any implementation for node" ile düşer. Neden: ResNet-50 <code>layer1</code> parçası 2 GiB sınırında derlendi, 256 MiB ve altında hiçbir sınırda derlenmedi (Bölüm 6). Sınır, <em>derleme sırasında</em> taktiklerin kullanabileceği belleği kısıtlar; çalışma belleğini küçültmenin yolu değildir (o, etkinleştirme belleğidir: ağın tamamı için 245,0 MiB). Düzeltme: varsayılanı (15,89 GiB) kullan ya da ağın etkinleştirme belleğinin üstünde bir sınır ver.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Füzyonu katman adlarında <code>Conv + Relu</code> arayıp "füzyon yok" demek</span>Belirti: BN'siz ONNX'ten derlenmiş motorun katman listesinde yalnız <code>node_Conv_754_myl0_2</code> gibi adlar vardır; hiçbir adda Relu ya da Add geçmez. Neden: TensorRT 11'in derleyici arka ucu ağı tek düğüme çevirip içinde çekirdek üretir; 49 Relu ve 16 Add evrişim çekirdeklerine gömülür (122 düğüm → 58 katman, Bölüm 9). Düzeltme: füzyonu <em>sayıyla</em> doğrula: ONNX düğüm sayısı, motor katman sayısı, <code>Conv + BatchNormalization</code> adlı katman sayısı ve derleme günlüğündeki <code>ConvScaleFusion</code> sayısı; son olarak çıktıyı referansla karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Soğuk derleme süresini sürekli maliyet saymak (ya da tersi)</span>Belirti: CI'da derleme 22 sn, yerelde 7 sn. Neden: zamanlama önbelleği taktik ölçümlerini saklar; yalnız aynı imzalı katmanlarda işe yarar: BatchNorm'lu ONNX önbellekle 10,1 sn, TF32 kapalı model 19,3 sn sürdü (taktikler başka). Düzeltme: önbellek dosyasını model ve TensorRT sürümü başına sakla; önbelleğin GPU modeline ve sürüme bağlı olduğunu unutma.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Planı başka GPU'ya ya da başka TensorRT sürümüne taşımak</span>Belirti: dağıtımda plan yüklenmez. Neden: TensorRT belgesine göre plan, sürümü ve hesap yeteneğini kaydeder; varsayılan olarak yalnız derlendiği sürümde ve aygıt türünde çalışır (Engine Compatibility sayfası). Bu makinede ikinci bir GPU ya da sürüm olmadığından kural <em>denenmedi</em>. Düzeltme: planı hedef GPU'da ve hedef sürümde derle; ya da belgedeki donanım/sürüm uyumluluğu seçeneklerini bilerek kullan (daha yavaş olabilir).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Eşzamanlamadan süre ölçmek ve profil süresini gecikme saymak</span>Belirti: gecikme gerçek dışı küçük ya da büyük. Neden: <code>execute_async_v3</code> kuyruğa atıp döner; akışı eşzamanlamadan zamanlayıcıyı durdurursan yalnız kuyruğa atmayı ölçersin. <code>IProfiler</code> ile koşu da kendi yükünü ekler (katman toplamı 11,10 ms, profilsiz 10,84 ms). Düzeltme: her ölçüm <code>akis.synchronize()</code> ile biter; GPU süresi için CUDA olayı, uçtan uca için kopyalar dahil ana saat kullan; ikisini ayrı raporla.</div>
+</section>
+
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">1. Bir evrişim: \(w = (2,-1)\), \(b = 2\). BatchNorm: \(\gamma = 1{,}5\), \(\beta = 0{,}2\), \(\mu = 1\), \(\sigma^2+\epsilon = 4\). Girdi \(x = (1, 2)\). BN'li zincirin çıktısı (ReLU'dan önce) nedir?</p>
+    <button>\(0{,}95\)</button>
+    <button>\(2{,}45\)</button>
+    <button>\(0{,}2\)</button>
+    <button>\(1{,}7\)</button>
+    <p class="aciklama">Doğru: \(z = 2\cdot1 - 1\cdot2 + 2 = 2\); \(s = 1{,}5/\sqrt4 = 0{,}75\); \(y = 0{,}75\,(2-1) + 0{,}2 = 0{,}95\). Katlanmış: \(w' = (1{,}5,-0{,}75)\), \(b' = 0{,}2 + 0{,}75\,(2-1) = 0{,}95\); \(y' = 1{,}5 - 1{,}5 + 0{,}95 = 0{,}95\). \(2{,}45\) dersteki \(x=(3,4)\) girdisinin sonucudur; \(0{,}2\) \(\beta\)'dır (ölçekli terim unutulmuş, yalnız kayma kalmış); \(1{,}7\) ortalamayı çıkarmayı unutmaktır: \(s\,z + \beta = 0{,}75\cdot2 + 0{,}2\) (doğrusu \(s\,(z-\mu)+\beta\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">2. TensorRT 11.5'te bir ResNet-50'nin FP16 motorunu elde etmenin doğru yolu hangisidir?</p>
+    <button>FP16 türlü bir ONNX modeli verip güçlü tipli ağ olarak derlemek</button>
+    <button><code>config.set_flag(trt.BuilderFlag.FP16)</code> çağırmak</button>
+    <button><code>create_network(0)</code> yerine <code>create_network(FP16)</code> çağırmak</button>
+    <button>Planı derleyip <code>engine.precision = FP16</code> atamak</button>
+    <p class="aciklama">Doğru: Bölüm 4 çıktısına göre <code>BuilderFlag</code> içinde <code>FP16</code> yok ve ağ güçlü tipli (<code>flags=1</code>); tür modelden gelir. Bu derste FP16 ONNX'ten derlenen plan 49,2 MiB oldu (FP32: 97,7 MiB). İkinci seçenek eski sürüm örneğidir; üçüncü ve dördüncü API'de yoktur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. ResNet-50'nin <code>layer1</code> çıkışı \((256, 56, 56)\) FP32. Batch 8'de bu tensör için <em>ayrı</em> bir eleman bazlı BN geçişinin bant sınırı alt değeri nedir (\(B = 896\) GB/s)?</p>
+    <button>\(0{,}057\) ms</button>
+    <button>\(0{,}029\) ms</button>
+    <button>\(0{,}46\) ms</button>
+    <button>\(5{,}7\) ms</button>
+    <p class="aciklama">Doğru: \(|t| = 8\cdot256\cdot56\cdot56\cdot4 = 25\,690\,112\) bayt; yaz + oku \(2|t| = 51\,380\,224\) bayt; \(51\,380\,224/(896\times10^9) = 5{,}73\times10^{-5}\) s \(= 0{,}057\) ms. \(0{,}029\) ms yalnız okumayı (ya da yalnız yazmayı) sayar; \(0{,}46\) ve \(5{,}7\) ms bir ve iki basamak büyüktür (birim hatası).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Plan, RTX 5070 Ti'de (hesap yeteneği 12,0) varsayılan ayarlarla (<code>hardware_compatibility_level = NONE</code>, sürüm uyumluluğu kapalı) derlendi. Aynı TensorRT sürümünün kurulu olduğu, hesap yeteneği 8,9 olan başka bir GPU'ya götürülürse ne beklenir?</p>
+    <button>Yükleme başarısız olur: plan sürümü ve hesap yeteneğini kaydeder, uyuşmazlıkta <code>deserialize</code> hata verir</button>
+    <button>Plan sessizce yeniden derlenir</button>
+    <button>Plan çalışır, yalnız daha yavaş olur</button>
+    <button>Plan yalnız FP16 katmanlarda çalışır</button>
+    <p class="aciklama">Doğru: TensorRT belgesi (Engine Compatibility, "Compatibility Checks"): planlar TensorRT sürümünü ve hesap yeteneğini kaydeder ve uyuşmazlıkta yükleme başarısız olur; donanım uyumluluğu yalnız ilgili düzey açıkça seçilirse gevşer (ve daha yavaş olabilir). Bu makinede ikinci GPU olmadığından bu davranış denenmedi, belgeden aktarılıyor. Sessiz yeniden derleme TensorRT'de yoktur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">5. Batch 32, FP32 motor: GPU hesap süresi 10,84 ms, uçtan uca gecikme 12,45 ms. "Motorun verimi" olarak kararlı durum için hangi sayı doğrudur (\(X \approx B_{\text{batch}}/t_{\text{gpu}}\))?</p>
+    <button>\(2953\) görüntü/sn</button>
+    <button>\(2571\) görüntü/sn</button>
+    <button>\(10,84\) görüntü/sn</button>
+    <button>\(9228\) görüntü/sn</button>
+    <p class="aciklama">Doğru: \(32/(10,84\times10^{-3}) = 2953\). Art arda kuyruğa atılan koşuda ölçülen değer 2856 bu değere yakındır. \(2571\) uçtan uca gecikmeden hesaplanır: tek isteğin bekleme süresine dayanır, kopya bedelini dahil eder ve kararlı durum verimini küçümser. \(10,84\) ms'nin sayısal değeri bir süredir, hız değil. Sonuncu seçenek \(B\) yerine 100 kullanır.</p>
+  </div>
+</section>
+
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Katlamayı elle yap.</strong> 1×1 evrişim, \(w = (1, 3)\), \(b = 0\); BatchNorm \(\gamma = 2\), \(\beta = -1\), \(\mu = 0{,}5\), \(\sigma^2 + \epsilon = 1\). Girdi \(x = (1,1)\). \(w'\), \(b'\) ve iki yoldan çıktıyı hesapla.
+      <details><summary>Cevap</summary>
+      <p>\(s = 2/\sqrt1 = 2\). BN'li yol: \(z = 1 + 3 + 0 = 4\); \(y = 2\,(4 - 0{,}5) - 1 = 6\). Katlanmış: \(w' = 2\cdot(1,3) = (2, 6)\); \(b' = \beta + s\,(b-\mu) = -1 + 2\,(0 - 0{,}5) = -2\); \(y' = 2 + 6 - 2 = 6\). Eşit. Kodla sınamak için <code>katla</code> işlevini bu sayılarla çağır.</p></details></li>
+    <li><strong>Bellek tasarrufunu hesapla.</strong> Bölüm 3 ve 8 sayılarıyla: motorun etkinleştirme belleği "hepsi ayrı" toplamın kaçta biridir? Orijinal grafın tepe canlı kümesine göre ne kadar küçüktür ve bu farkı hangi mekanizma açıklar?
+      <details><summary>Cevap</summary>
+      <p>\(3228{,}5/245{,}0 = 13{,}2\): motor, hepsi ayrı toplamın \(\approx1/13\)'ünü kullanır. Tepe canlı kümeye göre \(294{,}0/245{,}0 = 1{,}20\): motor \(\%17\) daha küçüktür. Matematik 4. adıma göre canlı küme, <em>aynı grafta</em> hiçbir şemanın aşamayacağı alt sınırdır; motor grafı değiştirdiği için (BN'siz, ReLU ve Add evrişim çekirdeğinde) o sınırın altına inebilir. Hangi tensörlerin hiç oluşmadığı bu derste ayrıca sayılmadı; açıklama hesapla uyumludur ama bu hesapla doğrulanmadı. Daha güçlü sınama: füzyonu kapatan bir motor derleyip belleği ölçmek.</p></details></li>
+    <li><strong>TF32 pazarlığı.</strong> Bölüm 10 ve 11 sayılarıyla TF32'yi açmanın kazancını (hız) ve bedelini (sapma) say. Bir sınıflandırıcıda TF32'yi açık bırakmayı nasıl savunursun, hangi koşulda kapatırsın?
+      <details><summary>Cevap</summary>
+      <p>Kazanç: batch 32'de \(15,28/10,84 = 1,41\) kat hızlanma. Bedel: en büyük logit farkı \(2{,}87\times10^{-2}\) (TF32 kapalıyken \(2{,}48\times10^{-5}\)), yani \(\approx1000\) kat. Logit aralığı \(-8{,}7 \ldots 18{,}8\) olduğundan bu fark küçüktür ve 64 görüntüde top-1 ve top-5 kümesi aynı kaldı. Savunma: sınıflandırma kararı marjı bu sapmadan büyükse. Kapatma koşulu: logit'ler bir eşikle karşılaştırılıyorsa ya da küçük farkların önemli olduğu bir sonraki aşamaya (ör. kalibrasyon, regresyon çıktısı) veriliyorsa. Karar 64 görüntüye değil kendi doğrulama kümene bakarak verilir; burada yalnız bir örnektir.</p></details></li>
+  </ol>
+  <p><strong>Medium yazısı fikri.</strong> Başlık: "TensorRT 11'de <code>BuilderFlag.FP16</code> yok: güçlü tipli ağ ve 122 düğümün 58 katmana inişi". Üç şekil: (1) Şekil 1 gibi derleme hattı; (2) Şekil 3 sol (düğüm → katman); (3) Şekil 4 sol (önbellekle derleme süresi).</p>
+</section>
+
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/deeplearning/tensorrt/">TensorRT Developer Guide ve Python API</a>: bu derste okunan sayfalar <a href="https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/engine-compatibility.html">Engine Compatibility</a> (planın sürüme ve aygıta bağlılığı, uyumluluk düzeyleri, "Compatibility Checks"), <a href="https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/precision-control.html">Precision Control</a> (11.0'dan beri yalnız güçlü tipli ağlar; <code>TF32</code> bayrağı) ve <a href="https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/advanced.html">Advanced Topics</a> (yalnız dizin sayfası olarak görüldü). Sürüm (11.5.0.63), <code>BuilderFlag</code> üyeleri, <code>STRONGLY_TYPED</code> bayrağı, çalışma alanı varsayılanı ve hata kodları paketten ve çalıştırmadan okundu. Zamanlama önbelleği ve <code>trtexec</code> seçenekleri için belge gövdesi bu derste okunmadı; <code>trtexec</code> komutu yalnız karşılık olarak yazıldı, çalıştırılmadı.</li>
+    <li><a href="https://onnx.ai">ONNX belgesi</a>: <code>BatchNormalization</code> operatörü (çıkarım kipi formülü, Bölüm 1); türetme ve katlama FP64'te kodla doğrulandı (Bölüm 2).</li>
+  </ul>
+  <p class="kutu">Takıldığın adımı not al ve sor: "Ders 14, şu adımı anlamadım". Her ölçümü kendi makinende yeniden üret; süreler değişir, sayılar (katman sayısı, boyutlar, sapmalar) çok az değişir.</p>
+</section>
+
+<nav class="alt">
+  <a href="0013-onnx-runtime-saglayicilar.html">← ONNX Runtime ve yürütme sağlayıcıları</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0015-tensorrt-nicemleme-hassasiyet.html">TensorRT'de hassasiyet ve INT8/FP8 kalibrasyonu →</a>
+</nav>
+
+</main>
+</body>
+</html>
