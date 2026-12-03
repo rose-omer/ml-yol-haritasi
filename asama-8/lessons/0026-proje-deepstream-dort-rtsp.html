@@ -1,0 +1,1531 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 26 — Proje: dört RTSP akışını DeepStream ile işlemek</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0025-deepstream-hatti.html">← DeepStream ile çok akışlı analitik</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0027-jetson-guc-bellek-sicaklik.html">Jetson: güç modu, bellek ve sıcaklık →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 26 / 31</p>
+  <h1>Proje: dört RTSP akışını DeepStream ile işlemek</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> dört akışlı bir hattın deneyini tasarlarsın (değişkenler, çıktılar, ölçüm penceresi, donanım satırı); yük \(\rho=\lambda T_b/B\) ve kayıp \(1-1/\rho\) modeliyle akış sayısı sınırını ölçmeden tahmin eder ve ölçümle karşılaştırırsın; uçtan uca gecikmeyi üç parçaya ayırırsın; GPU yüzdesi, NVDEC yüzdesi, bellek ve aşama doluluğundan darboğazın yerini okursun; FP16 ve INT8 motorun hat içindeki kazancını Amdahl ile denetlersin; sonuç tablosunu ve <code>nsys</code> komutunu yazarsın. DeepStream bu makinede çalışmaz: hat mantığını Python'da ölçer, DeepStream tarafını metin olarak verirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0025): <code>nvinfer</code> <code>interval=k</code> iken bir batch'in süresi için model hangi formülü verdi?</summary>
+  <p>\(ar t_{batch} = (t_{on}+t_{TRT}+t_{coz})/(k+1) + t_{ek}\): atlanan batch'te ön işlem de, motor da, çözümleyici de çalışmaz; yalnız sabit \(t_{ek}\) kalır. Bu derste izleyici süresi \(t_{trk}\) her batch'e eklenir ve model yük hesabının girdisi olur (Matematik 2).</p></details>
+  <details><summary>Soru 2 (Ders 0024): kuyruk dolu ve kaynak canlı ise ne olur?</summary>
+  <p>Canlı kaynak beklemez; kuyruk dolunca kare atılır (ya da eskisi itilir). Bu derste atma kuralı "yeni gelen kare atılır"dır ve kare kaybı oranı bu atmanın ölçüsüdür.</p></details>
+  <details><summary>Soru 3 (Ders 0015): TensorRT 11'de INT8 motoru nasıl elde edilir?</summary>
+  <p>Oluşturucu bayrağı ve <code>IInt8Calibrator</code> yoktur; ağ güçlü tiplidir ve nicemleme ONNX'teki QuantizeLinear / DequantizeLinear (Q/DQ) düğümleriyle açıktır. Bu derste Q/DQ'yu ModelOpt ekler; motor yine Python API ile derlenir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0023-0025 parçaları verdi: kod çözme, kuyruk, batch, motor, çözümleyici, izleme. Bir sahaya "dört kamera çalışıyor" demek için bu parçaların birlikte, kamera hızında ve uzun süre çalıştığını göstermek gerekir. Gösterim bir <strong>deneydir</strong>: hangi değişkenleri oynattın, neyi ölçtün, ölçüm ne kadar güvenilir, sonuç hangi karara götürür. Bu ders o deneyi kurar.</p>
+  <p>Üç soru ana sorudur. (1) Bu donanım kaç akışı <em>kare kaybetmeden</em> işler? (2) Gecikme nerede birikir? (3) Akış sayısı 4'ten 8'e ve 16'ya çıkınca hangi aşama önce tıkanır ve bunun için neye bakılır: GPU yüzdesi mi, NVDEC yüzdesi mi, aşama süresi mi?</p>
+  <p class="kutu uyari"><span class="etiket">Bu makinede ne var</span>DeepStream, GStreamer, <code>nsys</code>, <code>mediamtx</code> ve Jetson cihazı yok. Ölçülen: yerel H.264 dosyası 30 kare/s kamera saatiyle "canlı" yayınlanır (RTSP ve ağ yok), NVDEC ile çözülür, batch'lenir, TensorRT motorundan geçer, çözümlenir, izlenir. Bu bir DeepStream <em>ölçümü değildir</em>; hattın mantığının ve kuyruk davranışının Python karşılığıdır. <strong>Çalıştırılmadı:</strong> <code>deepstream-app</code>, <code>nvstreammux</code>, <code>nvtracker</code> (NvDCF), <code>nsys profile</code>, <code>nvidia-smi dmon</code>, Jetson. Onların yapılandırma ve komut metinleri yalnız yazıldı. GPU ayrıca başka süreçlerle paylaşılıyor (canlı uygulama), bu yüzden ölçümler ±%10-30 oynar; oynama ölçülüp raporlandı.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Hat bir boru gibidir; borunun hızını en dar yer belirler, kayıp ise taşan suyun gittiği yerdir.</strong> Kamera her \(1/30\) saniyede bir kare "verir" ve beklemez. Hat kareyi o hızda tüketemezse kuyruk dolar ve yeni kareler atılır. Tüketebiliyorsa kuyruk boştur ve gecikme yalnız işlem süresidir. İki durum arasındaki eşik tek bir sayıdır: yük \(\rho\) (gelen iş / hattın yapabildiği iş). \(\rho<1\) iken kayıp sıfır, \(\rho>1\) iken kayıp \(1-1/\rho\).</p>
+  <p><strong>Ölçüm noktaları.</strong> Dört zaman damgası gecikmeyi üç parçaya böler: kameranın kareyi verdiği an \(t_0\); kod çözmeden sonra kuyruğa girdiği an \(t_1\); batch'in toplanıp işlem başladığı an \(t_2\); çıktı (meta veri ve iz) hazır olduğu an \(t_3\). Gecikme \(t_3-t_0\). Tek tek ölçülmeyen toplam, "model 6 ms" gibi bir sayıdan çok farklı çıkabilir.</p>
+  <figure>
+<svg viewBox="0 0 760 300" role="img" aria-label="Dört akış, kuyruk, ön işlem, TensorRT, çözümleyici ve izleyici aşamaları; zaman damgaları t0, t1, t2, t3; nvidia-smi izleme kolu">
+<defs><marker id="ok26" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="currentColor"/></marker></defs>
+<style>
+ .k{fill:none;stroke:currentColor;stroke-width:1.5}
+ .d{fill:currentColor;opacity:.08;stroke:currentColor;stroke-width:1.5}
+ .t{font:13px sans-serif;fill:currentColor}
+ .s{font:11px sans-serif;fill:currentColor}
+ .a{stroke:currentColor;stroke-width:1.5;fill:none;marker-end:url(#ok26)}
+ .z{stroke:currentColor;stroke-width:1;stroke-dasharray:4 3;fill:none}
+</style>
+<g>
+ <rect class="d" x="10" y="20" width="110" height="34"/><text class="t" x="18" y="42">akış 0 · NVDEC</text>
+ <rect class="d" x="10" y="64" width="110" height="34"/><text class="t" x="18" y="86">akış 1 · NVDEC</text>
+ <rect class="d" x="10" y="108" width="110" height="34"/><text class="t" x="18" y="130">akış 2 · NVDEC</text>
+ <rect class="d" x="10" y="152" width="110" height="34"/><text class="t" x="18" y="174">akış N-1 · NVDEC</text>
+ <text class="s" x="14" y="206">her akış 30 kare/s "kamera saati"</text>
+ <path class="a" d="M120 37 L170 100"/><path class="a" d="M120 81 L170 104"/><path class="a" d="M120 125 L170 110"/><path class="a" d="M120 169 L170 118"/>
+ <rect class="k" x="170" y="80" width="86" height="50"/><text class="t" x="178" y="102">kuyruk</text><text class="s" x="178" y="120">Q_max = 16 kare</text>
+ <path class="a" d="M256 105 L290 105"/>
+ <rect class="d" x="290" y="80" width="110" height="50"/><text class="t" x="298" y="102">batch + ön işlem</text><text class="s" x="298" y="120">B = 4, τ = 40 ms</text>
+ <path class="a" d="M400 105 L430 105"/>
+ <rect class="d" x="430" y="80" width="90" height="50"/><text class="t" x="438" y="102">TensorRT</text><text class="s" x="438" y="120">FP16 / INT8</text>
+ <path class="a" d="M520 105 L550 105"/>
+ <rect class="d" x="550" y="80" width="110" height="50"/><text class="t" x="558" y="102">çözümle + iz</text><text class="s" x="558" y="120">meta, IoU izleyici</text>
+ <path class="a" d="M660 105 L700 105"/><text class="t" x="704" y="109">çıktı</text>
+ <path class="z" d="M63 14 L63 8 L710 8 L710 92"/><text class="s" x="300" y="22">t0 kamera saati → t3 çıktı = gecikme</text>
+ <line class="z" x1="170" y1="140" x2="170" y2="236"/><text class="s" x="150" y="250">t1 kuyruğa girdi</text>
+ <line class="z" x1="290" y1="140" x2="290" y2="236"/><text class="s" x="270" y="264">t2 batch hazır</text>
+ <line class="z" x1="660" y1="140" x2="660" y2="236"/><text class="s" x="640" y="250">t3 çıktı</text>
+ <text class="s" x="190" y="232">t1-t0: kod çözme + yayın</text><text class="s" x="330" y="232">t2-t1: kuyruk + batch bekleme</text><text class="s" x="500" y="232">t3-t2: işlem</text>
+ <rect class="k" x="430" y="160" width="230" height="38" rx="4"/><text class="s" x="440" y="176">nvidia-smi (0,5 s): GPU %, NVDEC %, bellek, güç</text><text class="s" x="440" y="190">aşama doluluğu = aşama süresi toplamı / pencere</text>
+</g>
+</svg>
+  <figcaption>Şekil 1. Ders kodundaki hattın yapısı ve dört zaman damgası. Kaynaklar paketi \(t_0=t_{bas}+k/30\) anında "alır" (kamera saati), NVDEC çözer; kuyruk dolunca yeni kare atılır. Parçalar: \(t_1-t_0\) kod çözme ve yayın, \(t_2-t_1\) kuyruk ve batch bekleme, \(t_3-t_2\) işlem. DeepStream'deki karşılıkları: <code>nvurisrcbin</code>, <code>nvstreammux</code>, <code>nvinfer</code>, <code>nvtracker</code>; bu şekil DeepStream'i değil Python hattını gösterir.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(N\) akış sayısı, \(f=30\) kamera kare hızı (kare/s), \(\lambda=Nf\) giren kare hızı. \(B\) batch üst sınırı (4), \(\bar B\) ölçülen ortalama batch boyutu. \(k\) <code>interval</code>. Aşama süreleri bir batch için ms: \(t_{on}\) ön işlem (NV12 → RGB, ölçek, dolgu), \(t_{TRT}\) motor, \(t_{coz}\) çözümleyici ve meta veri, \(t_{trk}\) izleyici. \(T_b\) bir batch'in ana hat süresi. \(C\) hattın kapasitesi (kare/s), \(\rho\) yük, \(\ell\) kare kaybı oranı. \(Q_{max}\) kaynak kuyruğunun uzunluğu (16 kare). \(u_s\) aşama \(s\)'nin doluluğu (süre toplamı / pencere). \(L\) uçtan uca gecikme. Kaynak: Ders 0025 (batch süresi modeli, <code>nvstreammux</code> bekleme formülü); bu dersin kapasite ve Little yasası adımları temel kuyruk kuramıdır ve burada ölçümle doğrulanır, yeni bir yayına dayanmaz.</p>
+
+  <h3>Matematik 1: deney tasarımı ve çıktı tanımları</h3>
+  <ol class="adim">
+    <li><strong>Değişkenler.</strong> Akış sayısı \(N\in\{4,8,16\}\); motor \(\in\{\mathrm{FP16},\mathrm{INT8}\}\); <code>interval</code> \(k\in\{0,1\}\); hat biçimi: tek iş parçacığı (1a) ya da üç aşamalı kuyruklu (3a). Toplam 13 koşu; <code>batch-size</code> hep 4 (motor profili 1..4; akış sayısı 16 iken batch akış sayısına eşit olmaz: Hata 5).</li>
+    <li><strong>Pencere.</strong> Her koşu: 0,5 s kaynak başlangıcı, 2 s ısınma, 10 s ölçüm penceresi \([w_0,w_1)\), sonra 1 s boşaltma. Pencereye yalnız <em>kamera saati</em> pencere içinde olan kareler girer; boşaltma, o karelerin işlenmesini bekler.</li>
+    <li><strong>Beklenen kare.</strong> Akış \(i\)'nin ilk paketi \(t_i\) anında, \(j\). paketi \(t_i+j/f\) anında gelir (fazlar rastgele, tohum 26). Penceredeki kare sayısı \(n_i=\lceil f(w_1-t_i)\rceil-\lceil f(w_0-t_i)\rceil\) ve toplam \(\sum_i n_i\approx N f\cdot10\).</li>
+    <li><strong>Çıktılar.</strong> Toplam FPS \(=\) pencerede işlenen kare sayısı / 10. Akış başına FPS aynı sayı akış başına. Kayıp \(\ell = 1-\text{işlenen}/\sum_i n_i\). Gecikme \(L=t_3-t_0\), p50 ve p95. Doluluk \(u_s=\sum \text{süre}_s/10\ \mathrm{s}\). GPU %, NVDEC %, bellek ve güç: <code>nvidia-smi --query-gpu=...</code> (0,5 s aralık), pencere içindeki örnekler: yüzdeler ortalama, bellek en büyük değer.</li>
+  </ol>
+
+  <h3>Matematik 2: kapasite, yük ve kayıp</h3>
+  <ol class="adim">
+    <li><strong>Kapasite.</strong> Seri hat bir batch'i \(T_b\) sürede işler ve batch'te \(\bar B\) kare vardır. Hat hiç boş kalmazsa saniyede \(1/T_b\) batch çıkar: \(C=\bar B/T_b\). Ders 0025'in aralık modeline göre \(T_b = (t_{on}+t_{TRT}+t_{coz})/(k+1) + t_{trk}\); burada \(t_{on}, t_{TRT}, t_{coz}\) çıkarım yapılan batch'in süreleridir, atlanan batch'te çalışmazlar (izleyici her kare için çalışır; çıkarım yapılmayan karede yalnız tahmin yapar).</li>
+    <li><strong>Korunum.</strong> Kararlı durumda çıkış hızı \(\mu\), giren hızı \(\lambda\)'yı ve kapasiteyi aşamaz: \(\mu\le\min(\lambda,C)\). Her çıkan kare bir kez işlenmiştir; her işlenen kare ya çıkar ya da (sınırlı kuyrukta) atılır.</li>
+    <li><strong>\(\lambda\le C\) (\(\rho=\lambda/C\le1\)).</strong> Kuyruk dalgalanmayı emer, atma ihmal edilir: \(\mu=\lambda\), \(\ell=0\). Hat doluluğu \(u=\rho\).</li>
+    <li><strong>\(\lambda>C\) (\(\rho>1\)).</strong> Kuyruk dolar ve dolu kalır; hat hiç boş kalmaz (\(u=1\)): \(\mu=C\). Atılan hız \(\lambda-C\), kayıp oranı
+      \[ \ell=\frac{\lambda-C}{\lambda}=1-\frac1\rho,\qquad \rho=\frac{\lambda T_b}{\bar B}=\frac{N f\,T_b}{\bar B}. \]</li>
+    <li><strong>Akış sınırı.</strong> Kayıpsız en çok akış sayısı \(N_{max}=\lfloor C/f\rfloor\). Kare kaybı ve kare gecikmesi birlikte kabul edilebilir olsun diye \(\rho\le0{,}8\) gibi bir pay bırakılır (kuyruk dalgalanması için).</li>
+    <li><strong>Üç aşamalı hat (3a).</strong> Aşamalar ayrı iş parçacıklarında ve aralarında kuyruk varsa (GStreamer'da <code>queue</code> öğeleri) kapasite en yavaş aşamayla belirlenir: \(C_{3a}=\bar B/\max(t_{on},\ t_{TRT},\ t_{coz}+t_{trk})\) (çarpan \(1/(k+1)\) ile). Bu bir üst sınırdır: Python'da GIL ve tek GPU aşamaları yine birbirine bağlar; model bunu yok sayar ve ölçümle karşılaştırılacak.</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: akış sınırı tahmini</span>\(T_b\) bir kez ölçülür (4 akışta); \(N=8\) ve \(16\) için \(\rho=30N\,T_b/\bar B\) hesaplanır ve \(\ell=\max(0,1-1/\rho)\) önceden tahmin edilir. Ölçüm D bu tahmini sınar. Tahmin hatası, \(T_b\)'nin koşular arası oynamasından gelir (bu makinede GPU paylaşımlı); Ölçüm F bunu da gösterir.</div>
+
+  <h3>Matematik 3: gecikmenin üç parçası ve Little yasası</h3>
+  <ol class="adim">
+    <li>\(L=(t_1-t_0)+(t_2-t_1)+(t_3-t_2)\): kod çözme ve yayın, kuyruk ve batch bekleme, işlem.</li>
+    <li><strong>Little yasası.</strong> Kararlı bir kuyrukta ortalama eleman sayısı, ortalama bekleme ile çıkış hızının çarpımıdır: \(\bar q=\mu\,W\). Dolu kuyrukta \(\bar q\approx Q_{max}\) ve \(\mu=C\) olduğundan \(W\approx Q_{max}/C\). Elle: \(Q_{max}=16\), \(C=176{,}2\) kare/s için \(16/176{,}2=90{,}8\) ms (Elle örnek).</li>
+    <li>Kuyruk boşken bekleme batch toplamadan gelir: ilk kare en çok \(\tau\) bekler; ortalama kare başına bekleme Ders 0025 Matematik 2'nin \(\bar w\) formülüdür (\(\tau\ge T\) için \(T(N-1)/(2N)\); \(N=4\): 12,5 ms).</li>
+    <li><strong>Kod çözme parçası.</strong> NVDEC çıktısı paketten sonra hemen gelmez: kod çözücü birkaç kareyi içeride tutar. Tutulan kare sayısı \(D\) ise \(t_1-t_0\approx D/f\). Ölçüm E bu parçanın \(N\)'den bağımsız olduğunu gösterir (\(D\) yaklaşık 4).</li>
+  </ol>
+
+  <h3>Matematik 4: NVDEC yüzdesi, bellek ve GPU yüzdesi</h3>
+  <ol class="adim">
+    <li><strong>NVDEC.</strong> Kod çözme sabit bir kare maliyetiyse \(u_{dec}=\lambda_{dec}/C_{dec}\), \(\lambda_{dec}=Nf\) (atılan kareler de çözülür: kaynak kuyruğa koymadan önce çözer). Ölçülen yüzdeden kapasite: \(C_{dec}=Nf/u_{dec}\).</li>
+    <li><strong>Bellek.</strong> Her akışın kod çözücüsü kendi yüzeylerini ayırır: \(M(N)=a+bN\), \(b\) akış başına MB. \(a\) CUDA bağlamı, motor ve tamponlardır. En küçük kareler doğrusu (Ölçüm F).</li>
+    <li><strong>GPU %.</strong> <code>nvidia-smi</code> tüm süreçlerin toplam doluluğunu verir. Bu makinede başka bir uygulama GPU'yu kullanıyor; koşusuz "taban" ölçülür ve rapora yazılır. Bizim payımız \(u_{GPU}-u_{taban}\), taban dalgalandığı için kaba bir değerdir.</li>
+  </ol>
+
+  <h3>Matematik 5: FP16 → INT8 kazancı (Amdahl)</h3>
+  <ol class="adim">
+    <li>Hatta yalnız motor aşaması değişirse: \(T_b'=T_b\,(1-f_{TRT}+f_{TRT}/s)\), \(f_{TRT}=t_{TRT}/T_b\), \(s=t_{TRT}^{FP16}/t_{TRT}^{INT8}\).</li>
+    <li>Hat hızlanması \(S=T_b/T_b'=1/(1-f_{TRT}+f_{TRT}/s)\); \(s\to\infty\) için üst sınır \(1/(1-f_{TRT})\).</li>
+    <li>Kaynak 30 kare/s ile sınırlıysa ve hat doymamışsa toplam FPS motora bağlı değildir; kazanç boş zamanda (doluluk düşer) ve doymuş hatta kayıp azalmasında görünür.</li>
+  </ol>
+
+  <h3>Matematik 6: IoU izleyici</h3>
+  <ol class="adim">
+    <li>İki kutunun IoU'su \(I/(A_1+A_2-I)\) (Ders 0025). İzleyici her kare kutuyu hızla ilerletir: \(\hat b_t=b_{t-1}+v\).</li>
+    <li>Çıkarım karesinde izler ile algılar sınıf eşitliği ve IoU \(\ge0{,}3\) koşuluyla, en yüksek IoU'dan başlayarak açgözlü eşleşir. Eşleşen iz: \(v=(b_{yeni}-b_{son})/g\), \(g\) son ölçümden beri geçen kare sayısı (<code>interval</code> varsa 1'den büyük).</li>
+    <li>Eşleşmeyen algı yeni iz olur; 5 çıkarım karesi eşleşmeyen iz silinir. Maliyet \(O(TD)\) (iz sayısı \(T\), algı sayısı \(D\)). Bu, <code>nvtracker</code>'ın (NvDCF, IOU ya da DeepSORT) yerine <em>geçmez</em>; yalnız "izleyici de bir aşamadır ve süresi vardır" noktasını ölçer.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: sekiz akış, bir hat</h2>
+  <p>Ders 0025'te ölçülen dört akışlı hat (batch 4, <code>interval=0</code>, FP16) için \(T_b=22{,}7\) ms idi. Bu hatta akış sayısını 8'e çıkarırsan ne olur? Bölüm A aynı sayıları kodla da hesaplar.</p>
+
+  <h3>Adım 1: talep ve kapasite</h3>
+  <ul>
+    <li>Talep \(\lambda=Nf=8\cdot30=240\) kare/s.</li>
+    <li>Kapasite \(C=\bar B/T_b=4/0{,}0227=176{,}2\) kare/s (ölçülen ortalama batch 4 kabul edilir).</li>
+  </ul>
+
+  <h3>Adım 2: yük ve kayıp</h3>
+  <ul>
+    <li>\(\rho=\lambda/C=240/176{,}2=1{,}362\). Birim denetimi: kare başına hizmet süresi \(22{,}7/4=5{,}675\) ms; \(240\cdot0{,}005675=1{,}362\), aynı sayı.</li>
+    <li>\(\rho>1\): kayıp \(\ell=1-1/1{,}362=1-0{,}734=0{,}266\), yani %26,6. Çıkış \(\mu=C=176{,}2\) kare/s; akış başına \(176{,}2/8=22{,}03\) kare/s (kare kaybı akışlara adil bölünürse).</li>
+  </ul>
+
+  <h3>Adım 3: gecikme</h3>
+  <ul>
+    <li>Kuyruk dolu: \(W\approx Q_{max}/C=16/176{,}2=0{,}0908\) s \(=90{,}8\) ms. Bu, işlem süresinin (22,7 ms) ve kod çözme parçasının <em>üstüne</em> binen bekleme.</li>
+  </ul>
+
+  <h3>Adım 4: akış sınırı ve INT8</h3>
+  <ul>
+    <li>Kayıpsız en çok akış \(\lfloor176{,}2/30\rfloor=5\) (\(\rho=150/176{,}2=0{,}85\)); \(\rho\le0{,}8\) payıyla 4 akış.</li>
+    <li>Yalnız TensorRT aşaması \(\%24\) ise (\(f=0{,}236\)) ve INT8 onu \(s=1{,}46\) kat hızlandırırsa Amdahl: \(1/(1-0{,}236+0{,}236/1{,}46)=1/(0{,}764+0{,}1616)=1/0{,}9256=1{,}080\). Hat yalnız %8 hızlanır; sınır \(1/(1-f)=1{,}309\).</li>
+  </ul>
+
+  <h3>Adım 5: izleyici, bir iz, dört kare</h3>
+  <ul>
+    <li>Kare 0: kutu \((100,100,200,200)\) → yeni iz, hız 0. Kare 1: ölçüm \((110,100,210,200)\); tahmin \((100,\ldots)\), IoU \(=\) kesişim \(90\cdot100=9000\) / birleşim \(20000-9000=11000\) \(=0{,}8182\ge0{,}3\): eşleşir; hız \(=(110-100)/1=10\) piksel/kare.</li>
+    <li>Kare 2 (<code>interval</code>, çıkarım yok): tahmin \((120,100,220,200)\).</li>
+    <li>Kare 3: tahmin \((130,100,230,200)\); ölçüm \((131,100,231,200)\). Kesişim genişliği \(\min(230,231)-\max(130,131)=230-131=99\), yüksekliği 100: kesişim \(9900\). Birleşim \(10000+10000-9900=10100\). IoU \(=9900/10100=0{,}9802\). Son ölçüm kare 1'dedir, \(g=2\): yeni hız \((131-110)/2=10{,}5\).</li>
+  </ul>
+  <figure>
+<svg viewBox="0 0 520 250" role="img" aria-label="Yük rho ve kare kaybı: 1 eksi 1 bölü rho eğrisi ve dört ölçüm noktası">
+<style>
+ .e{stroke:currentColor;stroke-width:1.5;fill:none}
+ .g{stroke:currentColor;stroke-width:.5;opacity:.35;fill:none}
+ .c{stroke:currentColor;stroke-width:2.2;fill:none}
+ .p{fill:currentColor}
+ .t{font:12px sans-serif;fill:currentColor}
+</style>
+<line class="e" x1="60" y1="200" x2="470" y2="200"/><line class="e" x1="60" y1="200" x2="60" y2="14"/>
+<line class="g" x1="160" y1="200" x2="160" y2="20"/><line class="g" x1="60" y1="110" x2="470" y2="110"/><line class="g" x1="60" y1="20" x2="470" y2="20"/>
+<text class="t" x="52" y="204" text-anchor="end">0</text><text class="t" x="52" y="114" text-anchor="end">50</text><text class="t" x="52" y="24" text-anchor="end">100</text>
+<text class="t" x="60" y="218" text-anchor="middle">0</text><text class="t" x="160" y="218" text-anchor="middle">1</text><text class="t" x="260" y="218" text-anchor="middle">2</text><text class="t" x="360" y="218" text-anchor="middle">3</text><text class="t" x="460" y="218" text-anchor="middle">4</text>
+<text class="t" x="265" y="238" text-anchor="middle">tahmin edilen yük ρ = λ·T_b/B  (T_b: 4 akışlı koşudan)</text>
+<text class="t" x="6" y="108" transform="rotate(-90 12 108)" text-anchor="middle">kare kaybı %</text>
+<polyline class="c" points="60,200 160,200 185,164 210,140 260,110 310,92 360,80 410,71.5 460,65"/>
+<text class="t" x="300" y="64">ℓ = 1 − 1/ρ</text>
+<circle class="p" cx="145" cy="199.5" r="4"/><text class="t" x="95" y="190">8 akış, k=1</text>
+<circle class="p" cx="225" cy="126.6" r="4"/><text class="t" x="232" y="140">8 akış, k=0</text>
+<circle class="p" cx="230" cy="109.1" r="4"/><text class="t" x="238" y="106">16 akış, k=1</text>
+<circle class="p" cx="390" cy="65.4" r="4"/><text class="t" x="330" y="104">16 akış, k=0</text>
+</svg>
+  <figcaption>Şekil 2. Eğri: \(\ell=\max(0,1-1/\rho)\). Noktalar: FP16 motor, tek iş parçacıklı hat; yatay değer 4 akışlı koşunun \(T_b\)'sinden önceden hesaplanan \(\rho\), dikey değer sonradan ölçülen kayıptır (Ölçüm F: 0,3; 40,8; 50,5; 74,8). Noktaların eğrinin biraz üstünde kalması \(T_b\)'nin yük altında büyümesindendir (GPU ve CPU paylaşımı).</figcaption>
+  </figure>
+  <p><em>Kod doğrulaması.</em> Bölüm A: \(C=176{,}2\); \(\rho=1{,}362\); kayıp \(0{,}266\); \(16/176{,}2=90{,}8\) ms; izleyici IoU \(0{,}9802\) ve hız \(10{,}50\). Hepsi yukarıdaki elle sayılarla aynıdır.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: ölçümler</h2>
+  <p>Dosya: <code>asama-8/kod/0026_dort_akis_proje.py</code> (tek dosyada dört akışlı hat, <code>nvidia-smi</code> izleme sınıfı <code>Izle</code>, gecikme ayrıştırması, model tahmini ve darboğaz tabloları). Ders 0025'in kodu <em>içe aktarılır</em>: <code>Motor</code>, <code>onisle</code>, <code>cozumle</code>, <code>meta_yap</code>, <code>KareMeta</code>, <code>BatchMeta</code>, <code>video_yaz</code> ve (onun üzerinden) Ders 0023'ün <code>nv12_rgb_gpu</code>'su; yeniden yazılmadı. Çalıştırma (cwd = <code>ml-yol-haritasi</code>), GPU'yu kullanan her aşama <code>gpu_calistir.py</code> ile:</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 -u asama-8\kod\0026_dort_akis_proje.py --asama hazirla  &gt; asama-8\kod\cikti\0026_cikti.txt
+asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 -u asama-8\kod\0026_dort_akis_proje.py --asama olc     &gt;&gt; asama-8\kod\cikti\0026_cikti.txt
+asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 -u asama-8\kod\0026_dort_akis_proje.py --asama profil  &gt;&gt; asama-8\kod\cikti\0026_cikti.txt
+asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0026_dort_akis_proje.py --asama sekil &gt;&gt; asama-8\kod\cikti\0026_cikti.txt</code></pre>
+  <p><strong>Donanım ve sürüm satırı (rapor satırı):</strong> RTX 5070 Ti 16 GB (başka süreçlerle paylaşımlı; koşu başında taban GPU %53, bellek 7077 MB), sürücü 621.14, Windows 11, Python 3.12.10, PyTorch 2.15.0+cu132, TensorRT 11.5.0.63, PyAV 19.0.2 (<code>h264_cuvid</code>), Ultralytics 8.4, ModelOpt 0.48.0; model YOLO11n 640 × 640, batch 1..4; veri coco128'in ilk 100 görüntüsünden üretilmiş 1080p H.264, 300 kare. DeepStream, GStreamer, <code>nsys</code>, Jetson: yok.</p>
+
+  <h3>Ölçümler</h3>
+  <ul>
+    <li><strong>hazırla:</strong> video, FP16 plan (Ders 0025'ten kopya), FP32 ONNX, ModelOpt ile INT8 Q/DQ ONNX (100 kare kalibrasyon), INT8 plan.</li>
+    <li><strong>A:</strong> kapasite, yük, kayıp ve izleyici elle örneği.</li>
+    <li><strong>B, C:</strong> INT8 ve FP16 çıktı uyumu; motorun tek başına hızı.</li>
+    <li><strong>D:</strong> 13 koşu: \(N\in\{4,8,16\}\), FP16/INT8, \(k\in\{0,1\}\), 1a ve 3a; <code>nvidia-smi</code> izleme.</li>
+    <li><strong>E:</strong> gecikme ayrıştırması ve Little yasası denetimi. <strong>F:</strong> \(\rho\) ve kayıp tahmini; koşu içi tutarlılık; bellek doğrusu. <strong>G:</strong> darboğaz tablosu ve NVDEC kapasitesi. <strong>H:</strong> Amdahl ve gürültü. <strong>I:</strong> yapılandırma ve komut metinleri (çalıştırılmadı). <strong>J:</strong> <code>torch.profiler</code>.</li>
+  </ul>
+
+  <h3>Kod</h3>
+<pre><code>"""Ders 0026: Proje, dört akışı DeepStream ile işlemek (bu makinede DeepStream, GStreamer, Jetson, nsys YOK).
+
+Bu betik DeepStream'i çalıştırmaz. Yaptığı (hat mantığının Python karşılığı; kaynak: yerel dosya, kamera saati 30 kare/s):
+  hazirla: video, FP16 ve INT8 (ModelOpt Q/DQ) TensorRT motoru (batch 1..4).             [GPU]
+  olc    : A elle örnek (kapasite, yük, kayıp, izleyici)      [CPU]
+           B INT8/FP16 uyumu; C motor tek başına hızı          [GPU]
+           D canlı hız (30 kare/s) kaynaklı çok akışlı hat: akış sayısı 4/8/16, motor, aralık, tek/üç aşamalı
+             -&gt; toplam ve akış başına FPS, GPU/NVDEC %, bellek, gecikme, kare kaybı, aşama doluluğu
+           E gecikme ayrıştırması; F model tahmini ve ölçüm; G darboğaz tablosu; H Amdahl denetimi
+           nvidia-smi izleme kaydı: cikti/0026_izleme.csv
+  profil : torch.profiler ile batch başına GPU çekirdek tablosu (nsys yerine).             [GPU]
+  sekil  : PNG                                                                             [CPU]
+  metinler: yapılandırma, nsys ve nvidia-smi dmon komutları yazdırılır: BU MAKİNEDE ÇALIŞTIRILMADI.
+
+Önceki ders kodu içe aktarılır: 0025 (Motor, onisle, çözümleyici, meta sınıfları, video), 0023 (NV12 -&gt; RGB).
+
+Çalıştırma (cwd = ml-yol-haritasi):
+  PY=asama-8/.venv-gpu/Scripts/python.exe ; GC="$PY araclar/gpu_calistir.py $PY -X utf8 -u asama-8/kod/0026_dort_akis_proje.py"
+  $GC --asama hazirla  &gt; asama-8/kod/cikti/0026_cikti.txt
+  $GC --asama olc     &gt;&gt; asama-8/kod/cikti/0026_cikti.txt
+  $GC --asama profil  &gt;&gt; asama-8/kod/cikti/0026_cikti.txt
+  $PY -X utf8 asama-8/kod/0026_dort_akis_proje.py --asama sekil &gt;&gt; asama-8/kod/cikti/0026_cikti.txt
+Geçici dosyalar yalnız asama-8/kod/cikti/tmp0026/ altında.
+"""
+import argparse
+import collections
+import importlib
+import json
+import math
+import os
+import queue
+import shutil
+import statistics as st
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("YOLO_VERBOSE", "False")
+KOK = Path(__file__).resolve().parent
+sys.path.insert(0, str(KOK))
+sys.path.insert(0, str(KOK.parent / ".denetim" / "0015_paketler"))     # ModelOpt (0015'teki gibi)
+CIKTI = KOK / "cikti"
+TMP = CIKTI / "tmp0026"
+TMP.mkdir(parents=True, exist_ok=True)
+ESKI = CIKTI / "tmp0025"
+
+import av
+import torch
+
+torch.manual_seed(26)
+np.random.seed(26)
+m25 = importlib.import_module("0025_deepstream_hatti")      # Motor, onisle, cozumle, meta_yap, KareMeta, BatchMeta...
+VIDEO, ONNX16, ONNX32 = TMP / "akis.mp4", TMP / "yolo11n.onnx", TMP / "yolo11n_f32.onnx"
+ONNXQ = TMP / "yolo11n_int8_qdq.onnx"
+PLAN16, PLAN8 = TMP / "yolo11n_fp16_b1-4.plan", TMP / "yolo11n_int8_b1-4.plan"
+m25.TMP, m25.VIDEO, m25.ONNX, m25.PLAN = TMP, VIDEO, ONNX16, PLAN16
+SONUC = TMP / "sonuc.json"
+H, W, FPS, NET, R = m25.H, m25.W, m25.FPS, m25.NET, m25.R
+BATCH = 4
+ISINMA, SURE, ARTIK = 2.0, 10.0, 1.0          # ısınma, ölçüm penceresi, pencere sonrası boşaltma (s)
+QMAX = 16                                      # kaynak -&gt; batch kuyruğu uzunluğu (kare)
+TIMEOUT_MS = 40                                # batched-push-timeout karşılığı
+
+
+def baslik(t):
+    print(f"=== {t} ===")
+
+
+# ------------------------------------------------------------------ hazırlık
+def hazirla_dosyalar():
+    for ad in ("akis.mp4", "yolo11n.onnx", "yolo11n_fp16_b1-4.plan"):
+        if not (TMP / ad).exists() and (ESKI / ad).exists():
+            shutil.copy(ESKI / ad, TMP / ad)
+    m25.video_yaz()
+    m25.onnx_uret()
+    trt, sn, kat = m25.motor_derle()
+    return trt, sn, kat
+
+
+def onnx_f32():
+    if ONNX32.exists():
+        return
+    from ultralytics import YOLO
+    pt = TMP / "yolo11n_f32.pt"
+    shutil.copy(m25.YOLO_PT, pt)
+    m25.sessiz(lambda: YOLO(str(pt)).export(format="onnx", half=False, dynamic=True, device=0, simplify=False,
+                                             imgsz=NET, opset=17))
+
+
+def kalib_verisi():
+    """Hattın gerçek ön işleminden (NV12 -&gt; RGB -&gt; ölçek -&gt; asimetrik dolgu) 100 farklı kare."""
+    kareler = m25.kareler_oku(300)[::3]
+    cikis = []
+    for i in range(0, len(kareler), 10):
+        nv = torch.from_numpy(np.stack(kareler[i:i + 10])).cuda()
+        cikis.append(m25.onisle(nv).float().cpu().numpy())
+    return np.concatenate(cikis)
+
+
+def int8_nicemle():
+    if ONNXQ.exists():
+        return 0.0
+    import modelopt.onnx.quantization as q
+    cal = kalib_verisi()
+    t = time.perf_counter()
+    m25.sessiz(q.quantize, str(ONNX32), quantize_mode="int8", calibration_data={"images": cal},
+               calibration_method="max", calibration_eps=["cpu"], output_path=str(ONNXQ),
+               high_precision_dtype="fp16", log_level="ERROR")
+    return time.perf_counter() - t
+
+
+def motor_derle_onnx(trt, onnx_yolu, plan_yolu):
+    if plan_yolu.exists():
+        return 0.0
+    L = trt.Logger(trt.Logger.WARNING)
+    b = trt.Builder(L)
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    if not pr.parse_from_file(str(onnx_yolu)):
+        raise RuntimeError([pr.get_error(i).desc() for i in range(pr.num_errors)])
+    cfg = b.create_builder_config()
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 &lt;&lt; 30)
+    p = b.create_optimization_profile()
+    p.set_shape(net.get_input(0).name, (1, 3, NET, NET), (BATCH, 3, NET, NET), (BATCH, 3, NET, NET))
+    cfg.add_optimization_profile(p)
+    t = time.perf_counter()
+    plan = b.build_serialized_network(net, cfg)
+    if plan is None:
+        raise RuntimeError("derleme başarısız")
+    plan_yolu.write_bytes(bytes(plan))
+    return time.perf_counter() - t
+
+
+def motor_ac(trt, plan):
+    m25.PLAN = plan
+    return m25.Motor(trt)
+
+
+def asama_hazirla():
+    print(f"torch {torch.__version__}, PyAV {av.__version__}, GPU {torch.cuda.get_device_name(0)}")
+    t0 = time.perf_counter()
+    trt, sn16, kat = hazirla_dosyalar()
+    print(f"TensorRT {trt.__version__}; video {VIDEO.stat().st_size / 1e6:.1f} MB (300 kare, 1080p, H.264, 30 kare/s)")
+    print(f"FP16: ONNX {ONNX16.stat().st_size / 1e6:.1f} MB; plan {PLAN16.stat().st_size / 1e6:.1f} MB; "
+          + (f"derleme {sn16:.0f} s, {kat} katman" if kat else "plan önbellekten (Ders 0025'ten kopya)"))
+    onnx_f32()
+    sq = int8_nicemle()
+    import onnx
+    m = onnx.load(str(ONNXQ))
+    ops = collections.Counter(n.op_type for n in m.graph.node)
+    print(f"INT8: ModelOpt Q/DQ (yöntem max, 100 kare kalibrasyon, kalan katmanlar FP16); ONNX {ONNXQ.stat().st_size / 1e6:.1f} MB; "
+          f"QuantizeLinear {ops['QuantizeLinear']}, DequantizeLinear {ops['DequantizeLinear']}, Conv {ops['Conv']}"
+          + (f"; nicemleme {sq:.0f} s" if sq else "; önbellekten"))
+    sn8 = motor_derle_onnx(trt, ONNXQ, PLAN8)
+    print(f"INT8 plan {PLAN8.stat().st_size / 1e6:.1f} MB; " + (f"derleme {sn8:.0f} s" if sn8 else "önbellekten"))
+    print(f"[hazırlık {time.perf_counter() - t0:.0f} sn]")
+
+
+# ------------------------------------------------------------------ izleme (nvidia-smi sorgusu; Linux'ta dmon)
+class Izle:
+    """nvidia-smi --query-gpu ... -lms 500: GPU %, NVDEC %, bellek MB, güç W. Ham örnekler CSV'ye yazılır.
+    Linux eşdeğeri (burada çalıştırılmadı): nvidia-smi dmon -s um -d 1 -o T   (sütunlar: sm, mem, enc, dec, fb)."""
+    SUTUN = "utilization.gpu,utilization.decoder,memory.used,power.draw"
+
+    def __init__(self):
+        self.ornek = []
+        self.p = subprocess.Popen(["nvidia-smi", f"--query-gpu={self.SUTUN}", "--format=csv,noheader,nounits", "-lms", "500"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.th = threading.Thread(target=self.oku, daemon=True)
+        self.th.start()
+
+    def oku(self):
+        for satir in self.p.stdout:
+            try:
+                v = [float(x) for x in satir.split(",")]
+            except ValueError:
+                continue
+            self.ornek.append((time.perf_counter(), *v))
+
+    def pencere(self, a, b):
+        s = [o for o in self.ornek if a &lt;= o[0] &lt;= b]
+        if not s:
+            return dict(n=0, gpu=float("nan"), dec=float("nan"), bellek=float("nan"), guc=float("nan"))
+        return dict(n=len(s), gpu=st.mean(o[1] for o in s), dec=st.mean(o[2] for o in s),
+                    bellek=max(o[3] for o in s), guc=st.mean(o[4] for o in s))
+
+    def kapat(self):
+        self.p.terminate()
+
+
+# ------------------------------------------------------------------ basit IoU izleyici (nvtracker'ın YERİNE; NvDCF değil)
+def iou_matris(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    iw = np.clip(np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]), 0, None)
+    ih = np.clip(np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]), 0, None)
+    ic = iw * ih
+    aa = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    ab = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return ic / (aa[:, None] + ab[None, :] - ic)
+
+
+class IzleyiciIoU:
+    """Her kare: tahmin (kutu += hız). Çıkarım karesinde: açgözlü IoU eşleştirme (aynı sınıf, IoU &gt;= esik)."""
+
+    def __init__(self, esik=0.3, en_cok_kayip=5):
+        self.esik, self.en_cok = esik, en_cok_kayip
+        self.iz, self.sonraki = [], 0
+
+    def guncelle(self, kutu=None, sinif=None):
+        for t in self.iz:
+            t["kutu"] = t["kutu"] + t["hiz"]
+            t["gecen"] += 1
+        if kutu is None:
+            return len(self.iz)
+        kutu = np.asarray(kutu, float).reshape(-1, 4)
+        esles_t, esles_d = set(), set()
+        if self.iz and len(kutu):
+            m = iou_matris([t["kutu"] for t in self.iz], kutu)
+            for idx in np.dstack(np.unravel_index(np.argsort(-m, axis=None), m.shape))[0]:
+                i, j = int(idx[0]), int(idx[1])
+                if m[i, j] &lt; self.esik:
+                    break
+                if i in esles_t or j in esles_d or self.iz[i]["sinif"] != sinif[j]:
+                    continue
+                t = self.iz[i]
+                t["hiz"] = (kutu[j] - t["son"]) / t["gecen"]
+                t["kutu"], t["son"], t["gecen"], t["kayip"] = kutu[j].copy(), kutu[j].copy(), 0, 0
+                esles_t.add(i)
+                esles_d.add(j)
+        for i, t in enumerate(self.iz):
+            if i not in esles_t:
+                t["kayip"] += 1
+        self.iz = [t for t in self.iz if t["kayip"] &lt;= self.en_cok]
+        for j in range(len(kutu)):
+            if j not in esles_d:
+                self.iz.append(dict(id=self.sonraki, kutu=kutu[j].copy(), son=kutu[j].copy(), hiz=np.zeros(4),
+                                    gecen=0, kayip=0, sinif=sinif[j]))
+                self.sonraki += 1
+        return len(self.iz)
+
+
+# ------------------------------------------------------------------ canlı hızlı kaynak
+def canli_kaynak(no, kuyruk, dur, acik, dec_busy, t_bas):
+    """Kamera saati: paket k, t_bas + k/FPS anında 'gelir'. Kod çözme (NVDEC, h264_cuvid) o andan sonra başlar.
+    Kuyruk doluysa kare atılır (canlı kaynak beklemez)."""
+    c = av.open(str(VIDEO))
+    s = c.streams.video[0]
+    cc = av.codec.CodecContext.create("h264_cuvid", "r")
+    cc.extradata = s.codec_context.extradata
+    c.seek(int(((no * 2.5) % 10.0) / s.time_base), stream=s)
+    bekleyen = collections.deque()
+    k = n_pk = 0
+    while not dur.is_set():
+        for pk in c.demux(s):
+            if dur.is_set():
+                break
+            if pk.size == 0:
+                continue
+            due = t_bas + n_pk / FPS
+            n_pk += 1
+            kalan = due - time.perf_counter()
+            if kalan &gt; 0:
+                time.sleep(kalan)
+            bekleyen.append(due)
+            a = time.perf_counter()
+            kareler = [fr.to_ndarray(format="nv12") for fr in cc.decode(pk)]
+            if acik[0]:
+                dec_busy[no] += time.perf_counter() - a
+            for arr in kareler:
+                d = bekleyen.popleft()
+                try:
+                    kuyruk.put_nowait((no, k, d, time.perf_counter(), arr))
+                except queue.Full:
+                    pass
+                k += 1
+        c.seek(0, stream=s)
+    c.close()
+
+
+class Hat:
+    """kaynaklar -&gt; kuyruk -&gt; [toplama + ön işlem] -&gt; [TensorRT] -&gt; [çözümleyici + meta + izleyici] -&gt; çıktı.
+    asamali=False: üç iş tek iş parçacığında ardışık; True: üç iş parçacığı, aralarında kuyruk (GStreamer queue gibi)."""
+
+    def __init__(self, motor, etiket, n, aralik, asamali):
+        self.motor, self.etiket, self.n, self.k, self.asamali = motor, etiket, n, aralik, asamali
+
+    # --- aşama işleri
+    def topla(self, kuyruk):
+        try:
+            parti = [kuyruk.get(timeout=0.2)]
+        except queue.Empty:
+            return None
+        son = time.perf_counter() + TIMEOUT_MS / 1000
+        while len(parti) &lt; BATCH:
+            kalan = son - time.perf_counter()
+            if kalan &lt;= 0:
+                break
+            try:
+                parti.append(kuyruk.get(timeout=kalan))
+            except queue.Empty:
+                break
+        return parti
+
+    def ekle(self, ad, t):
+        if self.acik[0]:
+            self.acc[ad] += t
+
+    def is_on(self, parti, nb):
+        t_hazir = time.perf_counter()
+        inf = (nb % (self.k + 1)) == 0
+        x = None
+        if inf:
+            nv = torch.from_numpy(np.stack([p[4] for p in parti])).cuda(non_blocking=True)
+            x = m25.onisle(nv)
+            torch.cuda.synchronize()
+        self.ekle("on", time.perf_counter() - t_hazir)
+        return parti, x, inf, t_hazir
+
+    def is_trt(self, x):
+        t = time.perf_counter()
+        y = self.motor.cikarim(x) if x is not None else None
+        self.ekle("trt", time.perf_counter() - t)
+        return y
+
+    def is_son(self, parti, y, inf, t_hazir):
+        a = time.perf_counter()
+        kms = []
+        for j, p in enumerate(parti):
+            if inf:
+                kms.append(m25.meta_yap(p[0], p[1], m25.cozumle(y[j]), self.etiket))
+            else:
+                kms.append(m25.KareMeta(p[0], p[1], cikarim_yapildi=False))
+        b = time.perf_counter()
+        for p, km in zip(parti, kms):
+            if inf:
+                kutu = [[o.left, o.top, o.left + o.width, o.top + o.height] for o in km.nesneler]
+                self.izleyici[p[0]].guncelle(kutu, [o.class_id for o in km.nesneler])
+            else:
+                self.izleyici[p[0]].guncelle()
+        c = time.perf_counter()
+        self.ekle("par", b - a)
+        self.ekle("trk", c - b)
+        for p in parti:
+            self.kayit.append((p[0], p[2], p[3], t_hazir, c))
+        if self.acik[0]:
+            self.acc["nb"] += 1
+            self.acc["b"] += len(parti)
+            self.acc["inf"] += int(inf)
+
+    # --- iş parçacığı gövdeleri
+    def seri(self, kuyruk, dur):
+        nb = 0
+        while not dur.is_set():
+            parti = self.topla(kuyruk)
+            if parti is None:
+                continue
+            parti, x, inf, th = self.is_on(parti, nb)
+            nb += 1
+            y = self.is_trt(x)
+            self.is_son(parti, y, inf, th)
+
+    def al(self, q, dur):
+        while not dur.is_set():
+            try:
+                return q.get(timeout=0.2)
+            except queue.Empty:
+                pass
+        return None
+
+    def ver(self, q, x, dur):
+        while not dur.is_set():
+            try:
+                q.put(x, timeout=0.2)
+                return
+            except queue.Full:
+                pass
+
+    def a1(self, kuyruk, q1, dur):
+        nb = 0
+        while not dur.is_set():
+            parti = self.topla(kuyruk)
+            if parti is None:
+                continue
+            self.ver(q1, self.is_on(parti, nb), dur)
+            nb += 1
+
+    def a2(self, q1, q2, dur):
+        while True:
+            it = self.al(q1, dur)
+            if it is None:
+                return
+            parti, x, inf, th = it
+            self.ver(q2, (parti, self.is_trt(x), inf, th), dur)
+
+    def a3(self, q2, dur):
+        while True:
+            it = self.al(q2, dur)
+            if it is None:
+                return
+            self.is_son(*it)
+
+    def kos(self, izle):
+        n = self.n
+        kuyruk, dur = queue.Queue(maxsize=QMAX), threading.Event()
+        self.acik = [False]
+        self.acc = collections.defaultdict(float)
+        self.kayit = []
+        self.izleyici = [IzleyiciIoU() for _ in range(n)]
+        dec_busy = [0.0] * n
+        faz = np.random.default_rng(26).random(n) / FPS            # kameralar eşzamanlı değil
+        xw = torch.zeros(BATCH, 3, NET, NET, device="cuda", dtype=self.motor.tip)
+        for _ in range(5):
+            self.motor.cikarim(xw)
+        torch.cuda.reset_peak_memory_stats()
+        t_bas = time.perf_counter() + 0.5
+        kaynaklar = [threading.Thread(target=canli_kaynak, args=(i, kuyruk, dur, self.acik, dec_busy, t_bas + faz[i]), daemon=True)
+                     for i in range(n)]
+        if self.asamali:
+            q1, q2 = queue.Queue(maxsize=2), queue.Queue(maxsize=2)
+            isler = [threading.Thread(target=self.a1, args=(kuyruk, q1, dur), daemon=True),
+                     threading.Thread(target=self.a2, args=(q1, q2, dur), daemon=True),
+                     threading.Thread(target=self.a3, args=(q2, dur), daemon=True)]
+        else:
+            isler = [threading.Thread(target=self.seri, args=(kuyruk, dur), daemon=True)]
+        for t in kaynaklar + isler:
+            t.start()
+        w0, w1 = t_bas + ISINMA, t_bas + ISINMA + SURE
+        time.sleep(max(0, w0 - time.perf_counter()))
+        self.acik[0] = True
+        time.sleep(max(0, w1 - time.perf_counter()))
+        self.acik[0] = False
+        iz = izle.pencere(w0, w1)
+        time.sleep(ARTIK)
+        dur.set()
+        for t in kaynaklar + isler:
+            t.join(timeout=8)
+        kayit_son = list(self.kayit)
+        return self.ozet(kayit_son, dec_busy, w0, w1, iz, t_bas, faz)
+
+    def ozet(self, kayit, dec_busy, w0, w1, iz, t_bas, faz):
+        n = self.n
+        beklenen = []
+        for i in range(n):
+            t0 = t_bas + faz[i]
+            beklenen.append(math.ceil((w1 - t0) * FPS - 1e-9) - math.ceil((w0 - t0) * FPS - 1e-9))
+        ic = [r for r in kayit if w0 &lt;= r[1] &lt; w1]
+        sayi = [sum(1 for r in ic if r[0] == i) for i in range(n)]
+        lat = np.array([(r[4] - r[1]) * 1000 for r in ic])
+        d_dec = np.array([(r[2] - r[1]) * 1000 for r in ic])
+        d_bek = np.array([(r[3] - r[2]) * 1000 for r in ic])
+        d_isl = np.array([(r[4] - r[3]) * 1000 for r in ic])
+        a = self.acc
+        nb = max(a["nb"], 1)
+        return dict(
+            n=n, motor=self.motor_adi,
+            aralik=self.k, asamali=self.asamali,
+            toplam=len(ic) / SURE, akis=[s / SURE for s in sayi], beklenen=sum(beklenen), islenen=len(ic),
+            kayip=1 - len(ic) / sum(beklenen),
+            p50=float(np.percentile(lat, 50)), p95=float(np.percentile(lat, 95)),
+            p50_dec=float(np.percentile(d_dec, 50)), p50_bek=float(np.percentile(d_bek, 50)), p50_isl=float(np.percentile(d_isl, 50)),
+            gpu=iz["gpu"], dec=iz["dec"], bellek=iz["bellek"], guc=iz["guc"], izle_n=iz["n"],
+            torch_mb=torch.cuda.max_memory_allocated() / 2 ** 20,
+            ana_dol={k: a[k] / SURE for k in ("on", "trt", "par", "trk")},
+            batch_ms={k: 1000 * a[k] / nb for k in ("on", "trt", "par", "trk")},
+            ort_batch=a["b"] / nb, inf_orani=a["inf"] / nb, nb=int(a["nb"]),
+            dec_dol=[d / SURE for d in dec_busy],
+        )
+
+
+# ------------------------------------------------------------------ bölümler
+def bolumA():
+    baslik("A. Elle örnek: kapasite, yük ve kayıp; IoU izleyici")
+    N, f, B, Tb = 8, 30, 4, 22.7e-3
+    lam = N * f
+    C = B / Tb
+    rho = lam / C
+    kayip = max(0.0, 1 - 1 / rho)
+    print(f"Talep λ = N·f = {N}·{f} = {lam} kare/s; batch B = {B}; batch süresi T_b = {Tb * 1000:.1f} ms (Ders 0025, E: k = 0)")
+    print(f"Kapasite C = B/T_b = {B}/{Tb:.4f} = {C:.1f} kare/s; yük ρ = λ/C = {rho:.3f}; kayıp = 1 - 1/ρ = {kayip:.3f}")
+    print(f"Çıkış = min(λ, C) = {min(lam, C):.1f} kare/s; akış başına {min(lam, C) / N:.2f} kare/s; dolu kuyrukta bekleme = Q_max/C = {QMAX}/{C:.1f} = {1000 * QMAX / C:.1f} ms")
+    print("Birim denetimi: T_b = 22,7 ms ve B = 4 -&gt; kare başına hizmet süresi 5,675 ms; 240 kare/s · 5,675 ms = 1,362 (ρ ile aynı)")
+    iz = IzleyiciIoU()
+    a0, a1 = [100, 100, 200, 200], [110, 100, 210, 200]
+    iz.guncelle([a0], [0])
+    iz.guncelle([a1], [0])
+    t = iz.iz[0]
+    print(f"İzleyici, kare 0: kutu {a0}; kare 1: {a1} -&gt; hız = (son - önceki)/aralık = {t['hiz'].tolist()}")
+    iz.guncelle()
+    print(f"  kare 2 (çıkarım yok, aralık = 1): tahmin kutusu {t['kutu'].tolist()}")
+    yeni = [131, 100, 231, 200]
+    tahmin = (t["kutu"] + t["hiz"]).tolist()
+    m = iou_matris([tahmin], [yeni])[0, 0]
+    iz.guncelle([yeni], [0])
+    print(f"  kare 3 (çıkarım): tahmin {tahmin}; ölçüm {yeni}; kesişim genişliği 99 x 100 = 9900; birleşim 20000 - 9900 = 10100; "
+          f"IoU = {m:.4f} (&gt;= 0,3: eşleşir); yeni hız = (131 - 110)/2 = {t['hiz'][0]:.2f}; iz sayısı {len(iz.iz)}, kimlik {t['id']}")
+    return rho
+
+
+def int8_uyum(m16, m8, etiket):
+    baslik("B. INT8 ve FP16 çıktı uyumu (FP16 başvuru); C. motor tek başına")
+    kareler = m25.kareler_oku(300)[::5]                               # 60 kare
+    esles = n16 = n8 = 0
+    dc = []
+    for i in range(0, len(kareler), 4):
+        nv = torch.from_numpy(np.stack(kareler[i:i + 4])).cuda()
+        x = m25.onisle(nv)
+        y16, y8 = m16.cikarim(x).clone(), m8.cikarim(x).clone()
+        for j in range(x.shape[0]):
+            d16, d8 = m25.cozumle(y16[j]).tolist(), m25.cozumle(y8[j]).tolist()
+            n16 += len(d16)
+            n8 += len(d8)
+            if d16 and d8:
+                m = iou_matris([d[:4] for d in d16], [d[:4] for d in d8])
+                kul16, kul8 = set(), set()
+                for idx in np.dstack(np.unravel_index(np.argsort(-m, axis=None), m.shape))[0]:
+                    a, b = int(idx[0]), int(idx[1])
+                    if m[a, b] &lt; 0.5:
+                        break
+                    if a in kul16 or b in kul8 or d16[a][5] != d8[b][5]:
+                        continue
+                    kul16.add(a)
+                    kul8.add(b)
+                    dc.append(abs(d16[a][4] - d8[b][4]))
+                esles += len(kul16)
+    print(f"{len(kareler)} kare (her 5. kare; 100 görüntünün tamamı kalibrasyonda da vardı: genelleme kanıtı DEĞİL)")
+    print(f"FP16 {n16} nesne, INT8 {n8} nesne; eşleşen (aynı sınıf, IoU &gt;= 0,5) {esles}; "
+          f"eşleşen / FP16 = {esles / n16:.3f}; eşleşen / INT8 = {esles / n8:.3f}; eşleşenlerde ort. |Δ güven| = {np.mean(dc):.4f}")
+    res = {}
+    for ad, mo in (("FP16", m16), ("INT8", m8)):
+        for b in (1, 4):
+            xx, yy = mo.hazirla(b)
+
+            def kos():
+                mo.ctx.execute_async_v3(mo.akis.cuda_stream)
+            for _ in range(20):
+                kos()
+            mo.akis.synchronize()
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record(mo.akis)
+            for _ in range(200):
+                kos()
+            e1.record(mo.akis)
+            mo.akis.synchronize()
+            ms = e0.elapsed_time(e1) / 200
+            res[(ad, b)] = ms
+            print(f"yalnız TensorRT {ad}, girdi {mo.tip}, batch {b}: {ms:.3f} ms/batch ({1000 * b / ms:.0f} kare/s)")
+    return res
+
+
+def yaz_satir(r):
+    ak = r["akis"]
+    ad = f"{r['n']:2d} {r['motor']:&gt;4s} {r['aralik']} {'3a' if r['asamali'] else '1a'}"
+    print(f"{ad}  {r['toplam']:6.1f}  {min(ak):5.1f}/{max(ak):5.1f}  {r['gpu']:4.0f} {r['dec']:4.0f}  {r['bellek'] - r['base_mem']:6.0f} {r['torch_mb']:5.0f}  "
+          f"{r['p50']:6.0f}/{r['p95']:&lt;6.0f} {100 * r['kayip']:5.1f}  {100 * sum(r['ana_dol'].values()):5.0f} {100 * st.mean(r['dec_dol']):4.1f}  "
+          f"{r['ort_batch']:4.2f} {r['batch_ms']['on']:5.1f} {r['batch_ms']['trt']:5.1f} {r['batch_ms']['par']:5.1f} {r['batch_ms']['trk']:5.2f}")
+
+
+def bolumD(motorlar, etiket, izle):
+    baslik("D. Canlı hızlı (30 kare/s) kaynaklı çok akışlı hat")
+    print(f"Kaynak: yerel dosya, kamera saati {FPS} kare/s, akış başına NVDEC (h264_cuvid) iş parçacığı, 16 akışta 4 video x 4 farklı faz; "
+          f"batch {BATCH}, batched-push-timeout {TIMEOUT_MS} ms, kaynak kuyruğu {QMAX} kare (dolunca yeni kare atılır); izleyici: basit IoU.")
+    print(f"Ölçüm: {ISINMA:.0f} s ısınma + {SURE:.0f} s pencere; 1a = tek iş parçacığı (ardışık), 3a = üç aşamalı (kuyruklu).")
+    # taban çizgisi: bizim işimiz yokken GPU
+    t0 = time.perf_counter()
+    time.sleep(4.0)
+    tb = izle.pencere(t0, time.perf_counter())
+    print(f"Taban (hat çalışmıyor, başka süreçler açık): GPU %{tb['gpu']:.0f}, NVDEC %{tb['dec']:.0f}, bellek {tb['bellek']:.0f} MB, güç {tb['guc']:.0f} W ({tb['n']} örnek)")
+    kos = [(4, "fp16", 0, False), (4, "fp16", 1, False), (4, "int8", 0, False), (4, "int8", 1, False),
+           (8, "fp16", 0, False), (8, "fp16", 1, False), (8, "int8", 1, False),
+           (16, "fp16", 0, False), (16, "fp16", 1, False), (16, "int8", 1, False),
+           (8, "fp16", 0, True), (16, "fp16", 1, True), (16, "int8", 1, True)]
+    print("n motor k mod  topFPS  akış min/maks  GPU% DEC%  bellekΔMB torchMB  gecikme p50/p95 ms  kayıp%  ana%  dec%  ort.B  ms/batch: ön  TRT  çöz  takip")
+    sonuc = []
+    for n, mo, k, asamali in kos:
+        h = Hat(motorlar[mo], etiket, n, k, asamali)
+        h.motor_adi = mo
+        r = h.kos(izle)
+        r["base_mem"], r["base_gpu"] = tb["bellek"], tb["gpu"]
+        r["motor"] = mo
+        sonuc.append(r)
+        yaz_satir(r)
+    SONUC.write_text(json.dumps(dict(taban=tb, kosular=sonuc)), encoding="utf-8")
+    print("Not: 'ana%' ana (aşama) iş parçacıklarının toplam doluluğudur; 3a'da toplam 100'ü aşabilir. 'dec%' kod çözme iş parçacıklarının ortalama doluluğu.")
+    print("Not: GPU% nvidia-smi'nin tüm GPU'yu gösteren değeridir; taban çizgisi başka süreçlerden gelir (yukarıda). Bellek Δ = tepe memory.used - taban (±1 GB oynar).")
+    return sonuc, tb
+
+
+def bul(sonuc, n, mo, k, asamali=False):
+    for r in sonuc:
+        if (r["n"], r["motor"], r["aralik"], r["asamali"]) == (n, mo, k, asamali):
+            return r
+
+
+def bolumE(sonuc):
+    baslik("E. Gecikme ayrıştırması (medyan, ms): kod çözme + yayın | kuyruk + batch bekleme | işlem")
+    for n, mo, k, a in [(4, "fp16", 0, False), (4, "fp16", 1, False), (4, "int8", 1, False), (8, "fp16", 0, False), (16, "fp16", 0, False), (16, "fp16", 1, True)]:
+        r = bul(sonuc, n, mo, k, a)
+        print(f"n={n:2d} {mo} k={k} {'3a' if a else '1a'}: {r['p50_dec']:5.1f} + {r['p50_bek']:5.1f} + {r['p50_isl']:5.1f} (medyan toplamı ~ {r['p50_dec'] + r['p50_bek'] + r['p50_isl']:5.1f}); "
+              f"uçtan uca p50 {r['p50']:.0f}, p95 {r['p95']:.0f}")
+    print("Dolu kuyruk: Little yasası ile bekleme ~ Q_max / çıkış hızı (Q_max = %d kare); ölçülen 'kuyruk + batch bekleme' medyanı ile karşılaştırma:" % QMAX)
+    for r in sonuc:
+        if not r["asamali"] and r["n"] &gt;= 8 and r["kayip"] &gt; 0.05:
+            print(f"  n={r['n']:2d} {r['motor']} k={r['aralik']}: Q_max/çıkış = {QMAX}/{r['toplam']:.1f} = {1000 * QMAX / r['toplam']:6.1f} ms; ölçülen {r['p50_bek']:6.1f} ms")
+    print("Gecikme tanımı: çıktı zamanı - kamera saatindeki kare zamanı (paketin 'geldiği' an). Ekrana basılı saat yöntemi bu makinede uygulanmadı (kaynak dosya).")
+
+
+def bolumF(sonuc):
+    baslik("F. Model: N = 4 aşama süreleri ile N = 8 ve 16 için yük ve kayıp tahmini (ölçümden bağımsız)")
+    print("ρ = λ·T_b/B_ort; kayıp tahmini = max(0, 1 - 1/ρ); 3a kapasite tahmini = B/max(aşama süresi) (GIL ve GPU çekişmesi yok sayılır)")
+    print("motor k   n   λ     T_b(N=4) ms   ρ     tahmin kayıp%  ölçülen kayıp%   | 3a tahmin kare/s  3a ölçülen kare/s")
+    for mo, k in [("fp16", 0), ("fp16", 1), ("int8", 1)]:
+        r4 = bul(sonuc, 4, mo, k)
+        tb = sum(r4["batch_ms"].values())
+        stage_max = max(r4["batch_ms"]["on"], r4["batch_ms"]["trt"], r4["batch_ms"]["par"] + r4["batch_ms"]["trk"])
+        for n in (8, 16):
+            r = bul(sonuc, n, mo, k)
+            if r is None:
+                continue
+            lam = n * FPS
+            rho = lam * tb / 1000 / r4["ort_batch"]
+            tah = max(0.0, 1 - 1 / rho)
+            ra = bul(sonuc, n, mo, k, True)
+            s3 = ""
+            if ra is not None:
+                kap = 1000 * r4["ort_batch"] / stage_max
+                s3 = f"| {min(lam, kap):9.1f} {ra['toplam']:19.1f}"
+            print(f"{mo:&gt;4s} {k}  {n:2d}  {lam:4d}  {tb:9.2f}   {rho:5.2f}  {100 * tah:9.1f}  {100 * r['kayip']:13.1f}   {s3}")
+    r = bul(sonuc, 4, "fp16", 0)
+    print(f"N = 4, FP16, k = 0: ana iş parçacığı doluluğu {100 * sum(r['ana_dol'].values()):.0f} % ; ρ = {4 * FPS * sum(r['batch_ms'].values()) / 1000 / r['ort_batch']:.3f} (tahmin) - doluluk ile aynı olmalı")
+    print("Koşu içi tutarlılık (doymuş koşularda): C = B_ort/T_b aynı koşunun kendi aşama sürelerinden; ölçülen çıkışla karşılaştır")
+    print("n  motor k   λ    T_b(koşu) ms   C=B/T_b   ölçülen çıkış   kayıp tahmini%  ölçülen kayıp%")
+    for r in sonuc:
+        if r["asamali"] or r["n"] &lt; 8 or r["kayip"] &lt; 0.01:
+            continue
+        tb = sum(r["batch_ms"].values())
+        C = 1000 * r["ort_batch"] / tb
+        lam = r["n"] * FPS
+        print(f"{r['n']:2d} {r['motor']:&gt;4s} {r['aralik']} {lam:5d}  {tb:9.2f}   {C:8.1f}   {r['toplam']:11.1f}     {100 * max(0, 1 - C / lam):9.1f}    {100 * r['kayip']:11.1f}")
+    xs = np.array([r["n"] for r in sonuc if not r["asamali"]], float)
+    ys = np.array([r["bellek"] - r["base_mem"] for r in sonuc if not r["asamali"]], float)
+    egim, kesim = np.polyfit(xs, ys, 1)
+    sapma = float(np.std(ys - (kesim + egim * xs)))
+    print(f"GPU belleği (nvidia-smi, taban çıkarılmış) ~ a + b·N: a = {kesim:.0f} MB, b = {egim:.0f} MB/akış (10 tek iş parçacıklı koşu; artık std {sapma:.0f} MB); "
+          f"torch ayırması (motor + tamponlar) tüm koşularda {min(r['torch_mb'] for r in sonuc):.0f}-{max(r['torch_mb'] for r in sonuc):.0f} MB")
+
+
+def bolumG(sonuc):
+    baslik("G. Darboğaz: aşama doluluğu (%) ve NVDEC; N = 4, 8, 16 (tek iş parçacığı, FP16)")
+    print("n  k  λ     ön işlem  TensorRT  çözümleyici  izleyici | kod çözme (ort/maks iş parçacığı)  NVDEC%(nvidia-smi)  ima edilen NVDEC kapasitesi kare/s  darboğaz")
+    for k in (0, 1):
+        for n in (4, 8, 16):
+            r = bul(sonuc, n, "fp16", k)
+            d = r["ana_dol"]
+            ad = {"on": "ön işlem", "trt": "TensorRT", "par": "çözümleyici", "trk": "izleyici"}
+            en = max(d, key=d.get)
+            ana = sum(d.values())
+            dd = r["dec_dol"]
+            nvdec_kap = n * FPS / (max(r["dec"], 0.5) / 100)
+            kar = f"ana iş parçacığı doymuş ({ad[en]} en büyük pay)" if ana &gt; 0.95 else "doymuş aşama yok"
+            print(f"{n:2d} {k}  {n * FPS:3d}  {100 * d['on']:7.1f} {100 * d['trt']:9.1f} {100 * d['par']:11.1f} {100 * d['trk']:9.1f}   | {100 * st.mean(dd):5.1f}/{100 * max(dd):5.1f}"
+                  f"                      {r['dec']:5.0f}                 {nvdec_kap:8.0f}      {kar}")
+    print("İma edilen NVDEC kapasitesi = kod çözülen kare/s (30·N: atılan kareler de çözülür) / (NVDEC % / 100); doğrusal bir ilişki varsayar. Ders 0025'in 1020,7 kare/s tavanı ana belleğe kopya ve iş parçacığı sınırlıdır, NVDEC kapasitesi değildir.")
+
+
+def bolumH(sonuc, ms):
+    baslik("H. FP16 -&gt; INT8 kazancı: Amdahl denetimi (N = 4, k = 0) ve ölçüm gürültüsü")
+    a, b = bul(sonuc, 4, "fp16", 0), bul(sonuc, 4, "int8", 0)
+    ta, tb = sum(a["batch_ms"].values()), sum(b["batch_ms"].values())
+    f = a["batch_ms"]["trt"] / ta
+    s = a["batch_ms"]["trt"] / b["batch_ms"]["trt"]
+    print(f"Hat içinde TensorRT payı f = {a['batch_ms']['trt']:.2f}/{ta:.2f} = {f:.3f}; hat içi TensorRT hızlanması s = {a['batch_ms']['trt']:.2f}/{b['batch_ms']['trt']:.2f} = {s:.2f}")
+    print(f"Amdahl: 1/((1 - f) + f/s) = {1 / ((1 - f) + f / s):.3f}; ölçülen T_b oranı = {ta:.2f}/{tb:.2f} = {ta / tb:.3f}; "
+          f"yalnız motor (batch 4, ayrı ölçüm): {ms[('FP16', 4)]:.3f}/{ms[('INT8', 4)]:.3f} = {ms[('FP16', 4)] / ms[('INT8', 4)]:.2f}")
+    print("Değişmeyen aşamaların çıkarım batch'i başına süresi (ms): her iki motorda aynı kod koşar, fark gürültüdür (ya da çıktıya bağlı çözümleyici yükü)")
+    print("n motor k    ön işlem   çözümleyici   TensorRT")
+    farklar = []
+    for r in sonuc:
+        if r["asamali"] or r["n"] != 4:
+            continue
+        o = r["inf_orani"]
+        print(f"{r['n']:1d} {r['motor']:&gt;4s} {r['aralik']}    {r['batch_ms']['on'] / o:7.2f}   {r['batch_ms']['par'] / o:10.2f}   {r['batch_ms']['trt'] / o:8.2f}")
+    on = [r["batch_ms"]["on"] / r["inf_orani"] for r in sonuc if not r["asamali"] and r["n"] == 4]
+    print(f"Ön işlem (aynı kod, aynı iş) 4 koşuda en küçük {min(on):.2f}, en büyük {max(on):.2f} ms: yayılım %{100 * (max(on) / min(on) - 1):.0f}")
+    print(f"Toplam FPS (30 kare/s kaynakta tavan 120): FP16 {a['toplam']:.1f}, INT8 {b['toplam']:.1f} (doymamış hatta FPS motora bağlı değildir; kazanç boş zamandadır)")
+
+
+def metinler():
+    baslik("I. Yapılandırma ve komutlar (DeepStream, GStreamer, nsys, Jetson BU MAKİNEDE ÇALIŞTIRILMADI)")
+    print("""--- config_infer_yolo11n_int8.txt (fark: FP16 dosyasından; çalıştırılmadı) ---
+network-mode=1
+int8-calib-file=yolo11n_calib.table
+model-engine-file=yolo11n.onnx_b4_gpu0_int8.engine
+interval=1
+--- deepstream_app_config.txt (dört RTSP; çalıştırılmadı) ---
+[source0]
+enable=1
+type=4
+uri=rtsp://KAMERA1/akis
+num-sources=1
+latency=200
+rtsp-reconnect-interval-sec=5
+[streammux]
+batch-size=4
+batched-push-timeout=33333
+width=1920
+height=1080
+live-source=1
+nvbuf-memory-type=0
+--- nsys (çalıştırılmadı; Linux/Jetson) ---
+nsys profile -t cuda,nvtx,osrt -s none --cuda-memory-usage=true -d 30 -o dort_akis deepstream-app -c deepstream_app_config.txt
+nsys stats --report cuda_gpu_kern_sum,nvtx_pushpop_sum dort_akis.nsys-rep
+--- nvidia-smi dmon (çalıştırılmadı; Linux) ---
+nvidia-smi dmon -s um -d 1 -o T -f dmon_dort_akis.log
+--- Jetson (çalıştırılmadı) ---
+sudo tegrastats --interval 1000 --logfile tegrastats.log""")
+
+
+def asama_olc():
+    t_basla = time.perf_counter()
+    izle = Izle()
+    time.sleep(1.0)
+    print(f"torch {torch.__version__}, PyAV {av.__version__}, GPU {torch.cuda.get_device_name(0)}, sürücü "
+          + subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+          + f", Python {sys.version.split()[0]}")
+    import tensorrt as trt
+    print(f"TensorRT {trt.__version__}; DeepStream/GStreamer/Jetson/nsys yok; kaynaklar yerel dosya (RTSP değil)")
+    from ultralytics import YOLO
+    adlar = YOLO(str(m25.YOLO_PT)).names
+    etiket = [adlar[i] for i in range(len(adlar))]
+    bolumA()
+    m16, m8 = motor_ac(trt, PLAN16), motor_ac(trt, PLAN8)
+    ms = int8_uyum(m16, m8, etiket)
+    sonuc, tb = bolumD({"fp16": m16, "int8": m8}, etiket, izle)
+    bolumE(sonuc)
+    bolumF(sonuc)
+    bolumG(sonuc)
+    bolumH(sonuc, ms)
+    metinler()
+    izle.kapat()
+    with open(CIKTI / "0026_izleme.csv", "w", encoding="utf-8") as f:
+        f.write("zaman_s,gpu_yuzde,nvdec_yuzde,bellek_mb,guc_w\n")
+        t0 = izle.ornek[0][0]
+        for o in izle.ornek:
+            f.write(f"{o[0] - t0:.2f},{o[1]:.0f},{o[2]:.0f},{o[3]:.0f},{o[4]:.1f}\n")
+    print(f"İzleme kaydı: cikti/0026_izleme.csv ({len(izle.ornek)} örnek, 0,5 s aralık)")
+    print(f"[toplam {time.perf_counter() - t_basla:.0f} sn; tepe GPU belleği (torch) {torch.cuda.max_memory_allocated() / 2 ** 20:.0f} MB]")
+
+
+def asama_profil():
+    from torch.profiler import ProfilerActivity, profile, record_function
+    import tensorrt as trt
+    baslik("J. torch.profiler: batch 4, FP16 motor (nsys yerine; nsys bu makinede yok)")
+    m16 = motor_ac(trt, PLAN16)
+    kareler = m25.kareler_oku(8)
+    nv = torch.from_numpy(np.stack(kareler[:4])).cuda()
+    from ultralytics import YOLO
+    adlar = YOLO(str(m25.YOLO_PT)).names
+    etiket = [adlar[i] for i in range(len(adlar))]
+
+    def adim():
+        with record_function("on_isleme"):
+            x = m25.onisle(nv)
+            torch.cuda.synchronize()
+        with record_function("tensorrt"):
+            y = m16.cikarim(x)
+        with record_function("cozumleyici"):
+            for j in range(4):
+                m25.meta_yap(0, 0, m25.cozumle(y[j]), etiket)
+    for _ in range(10):
+        adim()
+    torch.cuda.synchronize()
+    t = time.perf_counter()
+    for _ in range(20):
+        adim()
+    duvar = (time.perf_counter() - t) / 20 * 1000
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+        for _ in range(20):
+            adim()
+        torch.cuda.synchronize()
+    ka = p.key_averages()
+    print(f"Adım başına duvar süresi (profilsiz) {duvar:.2f} ms")
+    etk = ("on_isleme", "tensorrt", "cozumleyici")
+    for ad in etk:
+        for a in ka:
+            if a.key == ad and a.cpu_time_total &gt; 0:
+                print(f"  etiket {ad:12s}: CPU süresi {a.cpu_time_total / 20 / 1000:6.2f} ms/adım (iç içe çağrılar dahil)")
+    gpu = [a for a in ka if a.key not in etk and not a.key.startswith(("aten::", "cuda", "cu")) and a.device_time_total &gt; 0]
+    gpu.sort(key=lambda a: -a.device_time_total)
+    top = sum(a.device_time_total for a in gpu) / 20 / 1000
+    print(f"GPU'da çalışan çekirdek ve kopya türü {len(gpu)} (aten:: işlemleri çift sayılmasın diye çıkarıldı); toplam GPU süresi {top:.2f} ms/adım (duvar süresinin %{100 * top / duvar:.0f}'i)")
+    for a in gpu[:8]:
+        print(f"  {a.device_time_total / 20 / 1000:6.3f} ms/adım  x{a.count // 20:&lt;4d} {a.key[:70]}")
+
+
+def asama_sekil():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    d = json.loads(SONUC.read_text(encoding="utf-8"))
+    ks = d["kosular"]
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
+    for mo, k, c in [("fp16", 0, "tab:blue"), ("fp16", 1, "tab:orange"), ("int8", 1, "tab:green")]:
+        xs = [r for r in ks if r["motor"] == mo and r["aralik"] == k and not r["asamali"]]
+        ax[0].plot([r["n"] for r in xs], [r["toplam"] for r in xs], "o-", color=c, label=f"{mo} k={k}")
+        ax[1].plot([r["n"] for r in xs], [100 * r["kayip"] for r in xs], "o-", color=c, label=f"{mo} k={k}")
+    ax[0].plot([4, 8, 16], [120, 240, 480], "k--", label="talep 30·N")
+    ax[0].set_xlabel("akış sayısı N")
+    ax[0].set_ylabel("toplam kare/s")
+    ax[1].set_xlabel("akış sayısı N")
+    ax[1].set_ylabel("kare kaybı %")
+    ax[0].legend()
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0026_olcekleme.png", dpi=110)
+    print("PNG yazıldı: cikti/0026_olcekleme.png")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--asama", required=True, choices=["hazirla", "olc", "profil", "sekil"])
+    a = ap.parse_args()
+    {"hazirla": asama_hazirla, "olc": asama_olc, "profil": asama_profil, "sekil": asama_sekil}[a.asama]()</code></pre>
+
+  <h3>Çıktı</h3>
+<pre class="cikti">torch 2.15.0+cu132, PyAV 19.0.2, GPU NVIDIA GeForce RTX 5070 Ti
+TensorRT 11.5.0.63; video 10.3 MB (300 kare, 1080p, H.264, 30 kare/s)
+FP16: ONNX 5.3 MB; plan 7.4 MB; plan önbellekten (Ders 0025'ten kopya)
+INT8: ModelOpt Q/DQ (yöntem max, 100 kare kalibrasyon, kalan katmanlar FP16); ONNX 5.7 MB; QuantizeLinear 189, DequantizeLinear 189, Conv 88; nicemleme 17 s
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv activation scales to fp32.
+[12/03/2026-16:09:00] [TRT] [W]  (foreignNode) Converting conv weight scales to fp32.
+INT8 plan 5.9 MB; derleme 72 s
+[hazırlık 97 sn]
+torch 2.15.0+cu132, PyAV 19.0.2, GPU NVIDIA GeForce RTX 5070 Ti, sürücü 621.14, Python 3.12.10
+TensorRT 11.5.0.63; DeepStream/GStreamer/Jetson/nsys yok; kaynaklar yerel dosya (RTSP değil)
+=== A. Elle örnek: kapasite, yük ve kayıp; IoU izleyici ===
+Talep λ = N·f = 8·30 = 240 kare/s; batch B = 4; batch süresi T_b = 22.7 ms (Ders 0025, E: k = 0)
+Kapasite C = B/T_b = 4/0.0227 = 176.2 kare/s; yük ρ = λ/C = 1.362; kayıp = 1 - 1/ρ = 0.266
+Çıkış = min(λ, C) = 176.2 kare/s; akış başına 22.03 kare/s; dolu kuyrukta bekleme = Q_max/C = 16/176.2 = 90.8 ms
+Birim denetimi: T_b = 22,7 ms ve B = 4 -&gt; kare başına hizmet süresi 5,675 ms; 240 kare/s · 5,675 ms = 1,362 (ρ ile aynı)
+İzleyici, kare 0: kutu [100, 100, 200, 200]; kare 1: [110, 100, 210, 200] -&gt; hız = (son - önceki)/aralık = [10.0, 0.0, 10.0, 0.0]
+  kare 2 (çıkarım yok, aralık = 1): tahmin kutusu [120.0, 100.0, 220.0, 200.0]
+  kare 3 (çıkarım): tahmin [130.0, 100.0, 230.0, 200.0]; ölçüm [131, 100, 231, 200]; kesişim genişliği 99 x 100 = 9900; birleşim 20000 - 9900 = 10100; IoU = 0.9802 (&gt;= 0,3: eşleşir); yeni hız = (131 - 110)/2 = 10.50; iz sayısı 1, kimlik 0
+[12/03/2026-16:28:44] [TRT] [W] WARNING The logger passed into createInferRuntime differs from one already registered for an existing builder, runtime, or refitter. So the current new logger is ignored, and TensorRT will use the existing one which is returned by nvinfer1::getLogger() instead.
+=== B. INT8 ve FP16 çıktı uyumu (FP16 başvuru); C. motor tek başına ===
+60 kare (her 5. kare; 100 görüntünün tamamı kalibrasyonda da vardı: genelleme kanıtı DEĞİL)
+FP16 278 nesne, INT8 276 nesne; eşleşen (aynı sınıf, IoU &gt;= 0,5) 255; eşleşen / FP16 = 0.917; eşleşen / INT8 = 0.924; eşleşenlerde ort. |Δ güven| = 0.0526
+yalnız TensorRT FP16, girdi torch.float16, batch 1: 6.078 ms/batch (165 kare/s)
+yalnız TensorRT FP16, girdi torch.float16, batch 4: 5.982 ms/batch (669 kare/s)
+yalnız TensorRT INT8, girdi torch.float32, batch 1: 5.768 ms/batch (173 kare/s)
+yalnız TensorRT INT8, girdi torch.float32, batch 4: 5.699 ms/batch (702 kare/s)
+=== D. Canlı hızlı (30 kare/s) kaynaklı çok akışlı hat ===
+Kaynak: yerel dosya, kamera saati 30 kare/s, akış başına NVDEC (h264_cuvid) iş parçacığı, 16 akışta 4 video x 4 farklı faz; batch 4, batched-push-timeout 40 ms, kaynak kuyruğu 16 kare (dolunca yeni kare atılır); izleyici: basit IoU.
+Ölçüm: 2 s ısınma + 10 s pencere; 1a = tek iş parçacığı (ardışık), 3a = üç aşamalı (kuyruklu).
+Taban (hat çalışmıyor, başka süreçler açık): GPU %53, NVDEC %0, bellek 7077 MB, güç 101 W (8 örnek)
+n motor k mod  topFPS  akış min/maks  GPU% DEC%  bellekΔMB torchMB  gecikme p50/p95 ms  kayıp%  ana%  dec%  ort.B  ms/batch: ön  TRT  çöz  takip
+ 4 fp16 0 1a   117.4   29.3/ 29.4    66    5    1120   214     184/315      2.2     81  6.2  4.00   9.9   7.5   9.4  0.76
+ 4 fp16 1 1a   120.0   30.0/ 30.0    62    5     920   204     163/196      0.0     42  5.9  4.00   5.2   3.9   4.6  0.48
+ 4 int8 0 1a   120.0   30.0/ 30.0    63    5     669   223     175/211      0.0     73  6.0  4.00   9.5   6.6   7.4  0.82
+ 4 int8 1 1a   120.0   30.0/ 30.0    63    5    1247   214     165/197      0.0     42  6.3  4.00   5.3   3.9   4.3  0.48
+ 8 fp16 0 1a   142.2   12.9/ 22.6    71   11    2017   214     266/302     40.8     98  7.6  4.00   9.1   7.8  10.1  0.66
+ 8 fp16 1 1a   239.3   29.9/ 30.0    72   11    2077   204     168/194      0.3     89  7.6  4.00   4.8   4.3   5.4  0.36
+ 8 int8 1 1a   240.0   30.0/ 30.0    71   11    1956   214     160/177      0.0     78  7.6  4.00   4.4   3.9   4.3  0.34
+16 fp16 0 1a   120.8    2.2/ 12.6    71   21    3897   214     295/329     74.8     98  8.9  4.00  10.5   8.4  12.7  0.77
+16 fp16 1 1a   237.6   10.0/ 20.1    72   21    3692   204     211/242     50.5     96  8.9  4.00   5.1   4.1   6.6  0.46
+16 int8 1 1a   257.4   11.4/ 20.8    71   22    3939   214     205/232     46.4     96  8.8  4.00   5.2   3.9   5.4  0.44
+ 8 fp16 0 3a   186.7   20.0/ 26.6    77   10    2043   235     312/360     22.2    270  8.4  4.00  21.1  16.5  19.7  0.83
+16 fp16 1 3a   287.2   12.2/ 23.1    72   23    4024   216     266/310     40.2    215 10.0  4.00  10.3   6.5  12.4  0.81
+16 int8 1 3a   400.1   22.3/ 27.8    76   24    4177   223     203/236     16.6    230  9.8  4.00  10.0   5.7   6.9  0.46
+Not: 'ana%' ana (aşama) iş parçacıklarının toplam doluluğudur; 3a'da toplam 100'ü aşabilir. 'dec%' kod çözme iş parçacıklarının ortalama doluluğu.
+Not: GPU% nvidia-smi'nin tüm GPU'yu gösteren değeridir; taban çizgisi başka süreçlerden gelir (yukarıda). Bellek Δ = tepe memory.used - taban (±1 GB oynar).
+=== E. Gecikme ayrıştırması (medyan, ms): kod çözme + yayın | kuyruk + batch bekleme | işlem ===
+n= 4 fp16 k=0 1a: 135.7 +  21.9 +  26.1 (medyan toplamı ~ 183.8); uçtan uca p50 184, p95 315
+n= 4 fp16 k=1 1a: 135.6 +  14.1 +   6.2 (medyan toplamı ~ 155.9); uçtan uca p50 163, p95 196
+n= 4 int8 k=1 1a: 135.8 +  18.8 +   6.2 (medyan toplamı ~ 160.7); uçtan uca p50 165, p95 197
+n= 8 fp16 k=0 1a: 136.2 + 102.2 +  26.7 (medyan toplamı ~ 265.2); uçtan uca p50 266, p95 302
+n=16 fp16 k=0 1a: 136.8 + 125.5 +  31.4 (medyan toplamı ~ 293.7); uçtan uca p50 295, p95 329
+n=16 fp16 k=1 3a: 137.0 +  46.2 +  82.3 (medyan toplamı ~ 265.5); uçtan uca p50 266, p95 310
+Dolu kuyruk: Little yasası ile bekleme ~ Q_max / çıkış hızı (Q_max = 16 kare); ölçülen 'kuyruk + batch bekleme' medyanı ile karşılaştırma:
+  n= 8 fp16 k=0: Q_max/çıkış = 16/142.2 =  112.5 ms; ölçülen  102.2 ms
+  n=16 fp16 k=0: Q_max/çıkış = 16/120.8 =  132.5 ms; ölçülen  125.5 ms
+  n=16 fp16 k=1: Q_max/çıkış = 16/237.6 =   67.3 ms; ölçülen   57.4 ms
+  n=16 int8 k=1: Q_max/çıkış = 16/257.4 =   62.2 ms; ölçülen   53.1 ms
+Gecikme tanımı: çıktı zamanı - kamera saatindeki kare zamanı (paketin 'geldiği' an). Ekrana basılı saat yöntemi bu makinede uygulanmadı (kaynak dosya).
+=== F. Model: N = 4 aşama süreleri ile N = 8 ve 16 için yük ve kayıp tahmini (ölçümden bağımsız) ===
+ρ = λ·T_b/B_ort; kayıp tahmini = max(0, 1 - 1/ρ); 3a kapasite tahmini = B/max(aşama süresi) (GIL ve GPU çekişmesi yok sayılır)
+motor k   n   λ     T_b(N=4) ms   ρ     tahmin kayıp%  ölçülen kayıp%   | 3a tahmin kare/s  3a ölçülen kare/s
+fp16 0   8   240      27.53    1.65       39.5           40.8   |     240.0               186.7
+fp16 0  16   480      27.53    3.30       69.7           74.8   
+fp16 1   8   240      14.13    0.85        0.0            0.3   
+fp16 1  16   480      14.13    1.70       41.0           50.5   |     480.0               287.2
+int8 1   8   240      13.89    0.83        0.0            0.0   
+int8 1  16   480      13.89    1.67       40.0           46.4   |     480.0               400.1
+N = 4, FP16, k = 0: ana iş parçacığı doluluğu 81 % ; ρ = 0.826 (tahmin) - doluluk ile aynı olmalı
+Koşu içi tutarlılık (doymuş koşularda): C = B_ort/T_b aynı koşunun kendi aşama sürelerinden; ölçülen çıkışla karşılaştır
+n  motor k   λ    T_b(koşu) ms   C=B/T_b   ölçülen çıkış   kayıp tahmini%  ölçülen kayıp%
+ 8 fp16 0   240      27.57      145.1         142.2          39.5           40.8
+16 fp16 0   480      32.49      123.1         120.8          74.4           74.8
+16 fp16 1   480      16.24      246.3         237.6          48.7           50.5
+16 int8 1   480      14.94      267.7         257.4          44.2           46.4
+GPU belleği (nvidia-smi, taban çıkarılmış) ~ a + b·N: a = 67 MB, b = 237 MB/akış (10 tek iş parçacıklı koşu; artık std 157 MB); torch ayırması (motor + tamponlar) tüm koşularda 204-235 MB
+=== G. Darboğaz: aşama doluluğu (%) ve NVDEC; N = 4, 8, 16 (tek iş parçacığı, FP16) ===
+n  k  λ     ön işlem  TensorRT  çözümleyici  izleyici | kod çözme (ort/maks iş parçacığı)  NVDEC%(nvidia-smi)  ima edilen NVDEC kapasitesi kare/s  darboğaz
+ 4 0  120     29.0      22.0        27.7       2.2   |   6.2/  6.4                          5                     2257      doymuş aşama yok
+ 8 0  240     32.1      27.5        35.8       2.3   |   7.6/ 10.1                         11                     2280      ana iş parçacığı doymuş (çözümleyici en büyük pay)
+16 0  480     31.7      25.4        38.3       2.3   |   8.9/ 13.4                         21                     2302      ana iş parçacığı doymuş (çözümleyici en büyük pay)
+ 4 1  120     15.4      11.6        13.8       1.4   |   5.9/  6.0                          5                     2303      doymuş aşama yok
+ 8 1  240     28.7      25.9        32.2       2.2   |   7.6/ 10.2                         11                     2222      doymuş aşama yok
+16 1  480     30.3      24.4        39.0       2.7   |   8.9/ 13.3                         21                     2291      ana iş parçacığı doymuş (çözümleyici en büyük pay)
+İma edilen NVDEC kapasitesi = kod çözülen kare/s (30·N: atılan kareler de çözülür) / (NVDEC % / 100); doğrusal bir ilişki varsayar. Ders 0025'in 1020,7 kare/s tavanı ana belleğe kopya ve iş parçacığı sınırlıdır, NVDEC kapasitesi değildir.
+=== H. FP16 -&gt; INT8 kazancı: Amdahl denetimi (N = 4, k = 0) ve ölçüm gürültüsü ===
+Hat içinde TensorRT payı f = 7.49/27.53 = 0.272; hat içi TensorRT hızlanması s = 7.49/6.58 = 1.14
+Amdahl: 1/((1 - f) + f/s) = 1.034; ölçülen T_b oranı = 27.53/24.35 = 1.131; yalnız motor (batch 4, ayrı ölçüm): 5.982/5.699 = 1.05
+Değişmeyen aşamaların çıkarım batch'i başına süresi (ms): her iki motorda aynı kod koşar, fark gürültüdür (ya da çıktıya bağlı çözümleyici yükü)
+n motor k    ön işlem   çözümleyici   TensorRT
+4 fp16 0       9.86         9.42       7.49
+4 fp16 1      10.35         9.25       7.78
+4 int8 0       9.52         7.43       6.58
+4 int8 1      10.59         8.51       7.73
+Ön işlem (aynı kod, aynı iş) 4 koşuda en küçük 9.52, en büyük 10.59 ms: yayılım %11
+Toplam FPS (30 kare/s kaynakta tavan 120): FP16 117.4, INT8 120.0 (doymamış hatta FPS motora bağlı değildir; kazanç boş zamandadır)
+=== I. Yapılandırma ve komutlar (DeepStream, GStreamer, nsys, Jetson BU MAKİNEDE ÇALIŞTIRILMADI) ===
+--- config_infer_yolo11n_int8.txt (fark: FP16 dosyasından; çalıştırılmadı) ---
+network-mode=1
+int8-calib-file=yolo11n_calib.table
+model-engine-file=yolo11n.onnx_b4_gpu0_int8.engine
+interval=1
+--- deepstream_app_config.txt (dört RTSP; çalıştırılmadı) ---
+[source0]
+enable=1
+type=4
+uri=rtsp://KAMERA1/akis
+num-sources=1
+latency=200
+rtsp-reconnect-interval-sec=5
+[streammux]
+batch-size=4
+batched-push-timeout=33333
+width=1920
+height=1080
+live-source=1
+nvbuf-memory-type=0
+--- nsys (çalıştırılmadı; Linux/Jetson) ---
+nsys profile -t cuda,nvtx,osrt -s none --cuda-memory-usage=true -d 30 -o dort_akis deepstream-app -c deepstream_app_config.txt
+nsys stats --report cuda_gpu_kern_sum,nvtx_pushpop_sum dort_akis.nsys-rep
+--- nvidia-smi dmon (çalıştırılmadı; Linux) ---
+nvidia-smi dmon -s um -d 1 -o T -f dmon_dort_akis.log
+--- Jetson (çalıştırılmadı) ---
+sudo tegrastats --interval 1000 --logfile tegrastats.log
+İzleme kaydı: cikti/0026_izleme.csv (385 örnek, 0,5 s aralık)
+[toplam 196 sn; tepe GPU belleği (torch) 223 MB]
+=== J. torch.profiler: batch 4, FP16 motor (nsys yerine; nsys bu makinede yok) ===
+Adım başına duvar süresi (profilsiz) 17.84 ms
+  etiket on_isleme   : CPU süresi   5.22 ms/adım (iç içe çağrılar dahil)
+  etiket tensorrt    : CPU süresi   7.58 ms/adım (iç içe çağrılar dahil)
+  etiket cozumleyici : CPU süresi  10.36 ms/adım (iç içe çağrılar dahil)
+GPU'da çalışan çekirdek ve kopya türü 115 (aten:: işlemleri çift sayılmasın diye çıkarıldı); toplam GPU süresi 3.34 ms/adım (duvar süresinin %19'i)
+   0.940 ms/adım  x4    Memcpy DtoH (Device -&gt; Pageable)
+   0.212 ms/adım  x16   _ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add
+   0.173 ms/adım  x20   _ZN2at6native29vectorized_elementwise_kernelILi4ENS0_13AUnaryFunctorIf
+   0.153 ms/adım  x4    _ZN2at6native40_GLOBAL__N__27eda9f4_8_Shape_cu_85d9f36c30CatArrayBatch
+   0.135 ms/adım  x4    _ZN2at6native54_GLOBAL__N__0d204121_21_UpSampleBilinear2d_cu_761054812
+   0.122 ms/adım  x20   _ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_kernel_impl_noc
+   0.121 ms/adım  x12   _ZN2at6native29vectorized_elementwise_kernelILi4ENS0_21CUDAFunctorOnSe
+   0.093 ms/adım  x8    _ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel
+PNG yazıldı: cikti/0026_olcekleme.png</pre>
+
+  <h3>Sonuç tablosu</h3>
+  <p>Çıktının D bölümünden (tek iş parçacıklı hat 1a, 3 aşamalı 3a; her satır tek 10 saniyelik pencere; aynı betiğin ilk koşusuyla farklar için Hata 6). Taban: GPU %53, NVDEC %0.</p>
+  <table>
+    <thead><tr><th>N</th><th>motor</th><th>k</th><th>hat</th><th>toplam FPS</th><th>akış başına (min/maks)</th><th>GPU %</th><th>NVDEC %</th><th>bellek Δ MB</th><th>p50/p95 ms</th><th>kayıp %</th><th>ana %</th></tr></thead>
+    <tbody>
+      <tr><td>4</td><td>FP16</td><td>0</td><td>1a</td><td>117,4</td><td>29,3/29,4</td><td>66</td><td>5</td><td>1120</td><td>184/315</td><td>2,2</td><td>81</td></tr>
+      <tr><td>4</td><td>FP16</td><td>1</td><td>1a</td><td>120,0</td><td>30,0/30,0</td><td>62</td><td>5</td><td>920</td><td>163/196</td><td>0,0</td><td>42</td></tr>
+      <tr><td>4</td><td>INT8</td><td>0</td><td>1a</td><td>120,0</td><td>30,0/30,0</td><td>63</td><td>5</td><td>669</td><td>175/211</td><td>0,0</td><td>73</td></tr>
+      <tr><td>4</td><td>INT8</td><td>1</td><td>1a</td><td>120,0</td><td>30,0/30,0</td><td>63</td><td>5</td><td>1247</td><td>165/197</td><td>0,0</td><td>42</td></tr>
+      <tr><td>8</td><td>FP16</td><td>0</td><td>1a</td><td>142,2</td><td>12,9/22,6</td><td>71</td><td>11</td><td>2017</td><td>266/302</td><td>40,8</td><td>98</td></tr>
+      <tr><td>8</td><td>FP16</td><td>1</td><td>1a</td><td>239,3</td><td>29,9/30,0</td><td>72</td><td>11</td><td>2077</td><td>168/194</td><td>0,3</td><td>89</td></tr>
+      <tr><td>8</td><td>INT8</td><td>1</td><td>1a</td><td>240,0</td><td>30,0/30,0</td><td>71</td><td>11</td><td>1956</td><td>160/177</td><td>0,0</td><td>78</td></tr>
+      <tr><td>16</td><td>FP16</td><td>0</td><td>1a</td><td>120,8</td><td>2,2/12,6</td><td>71</td><td>21</td><td>3897</td><td>295/329</td><td>74,8</td><td>98</td></tr>
+      <tr><td>16</td><td>FP16</td><td>1</td><td>1a</td><td>237,6</td><td>10,0/20,1</td><td>72</td><td>21</td><td>3692</td><td>211/242</td><td>50,5</td><td>96</td></tr>
+      <tr><td>16</td><td>INT8</td><td>1</td><td>1a</td><td>257,4</td><td>11,4/20,8</td><td>71</td><td>22</td><td>3939</td><td>205/232</td><td>46,4</td><td>96</td></tr>
+      <tr><td>8</td><td>FP16</td><td>0</td><td>3a</td><td>186,7</td><td>20,0/26,6</td><td>77</td><td>10</td><td>2043</td><td>312/360</td><td>22,2</td><td>270</td></tr>
+      <tr><td>16</td><td>FP16</td><td>1</td><td>3a</td><td>287,2</td><td>12,2/23,1</td><td>72</td><td>23</td><td>4024</td><td>266/310</td><td>40,2</td><td>215</td></tr>
+      <tr><td>16</td><td>INT8</td><td>1</td><td>3a</td><td>400,1</td><td>22,3/27,8</td><td>76</td><td>24</td><td>4177</td><td>203/236</td><td>16,6</td><td>230</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Çıktıyı okumak</h3>
+  <ul>
+    <li><strong>Kayıp eşiği.</strong> 4 akışta FP16, \(k=0\) hat %81 dolu (\(\rho=0{,}826\) tahmini ile 81 %): 120 kare/s'ye yetişemedi (117,4; %2,2 kayıp); \(k=1\) ve INT8 ile %42-73 doluluk, kayıp 0. 8 akışta FP16, \(k=0\): %98 doluluk, %40,8 kayıp; \(k=1\): %89 doluluk, %0,3 kayıp. 16 akış hiçbir tek iş parçacıklı koşuda kayıpsız çalışmadı (%46,4-74,8).</li>
+    <li><strong>Model tahmini (F).</strong> 4 akışlı \(T_b\) ile tahmin edilen kayıplar: 8 akış \(k=0\) %39,5 (ölçülen 40,8), 16 akış \(k=0\) %69,7 (74,8), 8 akış \(k=1\) %0,0 (0,3), 16 akış \(k=1\) %41,0 (50,5). Koşunun kendi \(T_b\)'siyle kapasite \(\bar B/T_b\): 145,1 / 123,1 / 246,3 / 267,7 kare/s; ölçülen çıkış 142,2 / 120,8 / 237,6 / 257,4 (%2-4 fark). Model, hizmet süresi bilindiğinde işliyor; zayıf nokta hizmet süresinin yük altında büyümesidir.</li>
+    <li><strong>Gecikme (E).</strong> Kod çözme ve yayın 4, 8, 16 akışta 135,6-137,0 ms; kuyruk ve batch bekleme 14-125 ms (doymuşta Little: \(Q_{max}\)/çıkış 112,5 / 132,5 / 67,3 / 62,2 ms, ölçülen 102,2 / 125,5 / 57,4 / 53,1: %5-15 küçük, çünkü toplanmakta olan batch kuyruktan çekilmiş karelerdir). İşlem 6-31 ms.</li>
+    <li><strong>Darboğaz (G).</strong> 4 → 8 → 16 akışta FP16, \(k=0\): ön işlem %29,0 → 32,1 → 31,7; TensorRT %22,0 → 27,5 → 25,4; çözümleyici %27,7 → 35,8 → 38,3; izleyici %2,2 → 2,3 → 2,3. Toplam ana iş parçacığı %81 → 98 → 98. Kod çözme iş parçacığı ortalama %6,2 → 7,6 → 8,9. NVDEC %5 → 11 → 21; ima edilen kapasite 2257, 2280, 2302 kare/s (doğrusal). Yani tıkanan yer kod çözme değil; <em>ana iş parçacığında</em> en büyük pay çözümleyicidedir (Python'da <code>cozumle</code> GPU'dan CPU'ya iner ve NMS yapar). Bu, DeepStream'de aynı sırada olacağı anlamına gelmez: orada çözümleyici C++'tır.</li>
+    <li><strong>Bellek (F).</strong> \(M(N)=67+237N\) MB (artık std 157 MB): akış başına yaklaşık 0,24 GB, torch'un ayırdığı yalnız 204-235 MB. 16 akışta 3,7-3,9 GB (3a: 4,0-4,2 GB); Kendin yap 2'de varsayılan 6 GB bütçenin altında. Bellek yükü modelde değil, her akışın kod çözücüsündedir.</li>
+    <li><strong>3a hat.</strong> Üç aşamalı hat tek iş parçacıklıdan 8 akış \(k=0\)'da %31 (186,7/142,2), 16 akış \(k=1\)'de %21 (287,2/237,6), 16 akış INT8 \(k=1\)'de %55 (400,1/257,4) daha fazla kare işledi; kayıp %16,6'ya indi ama gecikme yükseldi (p50 312 ms'ye kadar). Model üst sınırı (240 ve 480) tutmadı.</li>
+    <li><strong>INT8 (B, C, H).</strong> Yalnız motor, batch 4: 5,982 → 5,699 ms (1,05 kat). Hat içinde Amdahl \(f=0{,}272\), \(s=1{,}14\) ile 1,034; ölçülen \(T_b\) oranı 1,131 (değişmeyen aşamaların kendi yayılımı: çözümleyici 9,42 / 7,43 ms, ön işlem 9,86 / 9,52 ms). INT8 çıktısı FP16'nın nesnelerinin %91,7'sini eşledi, ortalama güven farkı 0,0526; kalibrasyon ve ölçüm kareleri örtüşüyor. Sonuç: bu küçük modelde INT8 bu hatta ölçülebilir bir kazanç getirmedi; getirdiği yer, hattın doluluğunun düşmesi ve doymuş 3a hatta kaybın azalmasıdır (16 akış \(k=1\), 3a: %40,2 → %16,6).</li>
+  </ul>
+
+  <h3>Profil (J): <code>nsys</code> yerine <code>torch.profiler</code></h3>
+  <p>Çıktının J bölümü bir batch (4 kare) için üç adımı ve GPU'da çalışan çekirdekleri verir. Profilsiz duvar süresi 17,84 ms/adım; GPU'da <em>PyTorch'un</em> çekirdek ve kopya süresi toplam 3,34 ms (%19): en büyüğü çözümleyicinin GPU'dan CPU'ya inişi (<code>Memcpy DtoH</code>, 4 çağrı, 0,94 ms). TensorRT'nin kendi çekirdekleri bu tabloda <em>görünmedi</em> (nedeni araştırılmadı; motoru ayrı akışta koşturduk); onun GPU süresi ayrı ölçümden bilinir: batch 4'te 5,98 ms (Ölçüm C). Yani adımın GPU'da geçirdiği süre en çok \(3{,}34+5{,}98\approx9{,}3\) ms'dir ve duvar süresinin yarısından azdır: seri hat çoğu zaman GPU'yu boş bekletir, çünkü ön işleme, motor ve çözümleyici arka arkaya çalışır ve araya Python ve senkronizasyon girer. Üç aşamalı hattın (3a) kazancının kaynağı budur. CPU süreleri (ön işlem 5,22; motor çağrısı ve bekleme 7,58; çözümleyici 10,36 ms) profilleme yükü nedeniyle duvar süresinden büyüktür; yalnız oranlarına bak. <code>nsys</code> bu makinede yok; Linux ya da Jetson'da komut I bölümünde yazılı (<code>nsys profile -t cuda,nvtx,osrt ...</code>) ve <strong>çalıştırılmadı</strong>.</p>
+  <figure>
+<svg viewBox="0 0 560 230" role="img" aria-label="Akış sayısı 4, 8 ve 16 için aşama doluluğu yığılmış çubukları ve NVDEC yüzdesi">
+<style>
+ .t{font:12px sans-serif;fill:currentColor}
+ .k{fill:none;stroke:currentColor;stroke-width:1.2}
+ .b1{fill:currentColor;opacity:.25}.b2{fill:currentColor;opacity:.45}.b3{fill:currentColor;opacity:.65}.b4{fill:currentColor;opacity:.9}
+ .n{fill:currentColor;opacity:.12;stroke:currentColor;stroke-width:1}
+</style>
+<text class="t" x="10" y="16">ana iş parçacığı doluluğu (%), FP16, k = 0, tek iş parçacıklı hat</text>
+<rect class="k" x="90" y="30" width="300" height="26"/><rect class="b1" x="90" y="30" width="87" height="26"/><rect class="b2" x="177" y="30" width="66" height="26"/><rect class="b3" x="243" y="30" width="83.1" height="26"/><rect class="b4" x="326.1" y="30" width="6.6" height="26"/>
+<text class="t" x="10" y="48">N = 4</text><text class="t" x="400" y="48">81 %</text>
+<rect class="k" x="90" y="66" width="300" height="26"/><rect class="b1" x="90" y="66" width="96.3" height="26"/><rect class="b2" x="186.3" y="66" width="82.5" height="26"/><rect class="b3" x="268.8" y="66" width="107.4" height="26"/><rect class="b4" x="376.2" y="66" width="6.9" height="26"/>
+<text class="t" x="10" y="84">N = 8</text><text class="t" x="400" y="84">98 %</text>
+<rect class="k" x="90" y="102" width="300" height="26"/><rect class="b1" x="90" y="102" width="95.1" height="26"/><rect class="b2" x="185.1" y="102" width="76.2" height="26"/><rect class="b3" x="261.3" y="102" width="114.9" height="26"/><rect class="b4" x="376.2" y="102" width="6.9" height="26"/>
+<text class="t" x="10" y="120">N = 16</text><text class="t" x="400" y="120">98 %</text>
+<rect class="b1" x="90" y="144" width="14" height="12"/><text class="t" x="108" y="154">ön işlem</text>
+<rect class="b2" x="180" y="144" width="14" height="12"/><text class="t" x="198" y="154">TensorRT</text>
+<rect class="b3" x="270" y="144" width="14" height="12"/><text class="t" x="288" y="154">çözümleyici</text>
+<rect class="b4" x="380" y="144" width="14" height="12"/><text class="t" x="398" y="154">izleyici</text>
+<text class="t" x="10" y="184">NVDEC % (nvidia-smi):</text>
+<rect class="n" x="150" y="172" width="15" height="16"/><text class="t" x="170" y="184">N = 4: 5</text>
+<rect class="n" x="260" y="172" width="33" height="16"/><text class="t" x="298" y="184">N = 8: 11</text>
+<rect class="n" x="380" y="172" width="63" height="16"/><text class="t" x="448" y="184">N = 16: 21</text>
+<text class="t" x="10" y="214">çubuk uzunluğu 3 piksel/% (300 piksel = %100); NVDEC çubukları aynı ölçekte</text>
+</svg>
+  <figcaption>Şekil 3. Ölçüm G: ana iş parçacığı doluluğunun aşamalara bölünmesi ve NVDEC yüzdesi. 8 ve 16 akışta ana iş parçacığı %98 doludur (hat doymuş); NVDEC %11 ve %21'dedir. Doluluk kayıp başlayınca değil, \(\rho\to1\) iken %100'e yaklaşır.</figcaption>
+  </figure>
+
+  <h3>DeepStream tarafı: yapılandırma ve komutlar (bu makinede ÇALIŞTIRILMADI)</h3>
+  <p>Çıktının I bölümündeki metinler DeepStream'e taşınacak parçalardır. Dört RTSP kamera için <code>deepstream_app_config.txt</code>'de <code>[source0]</code>...<code>[source3]</code> (her biri <code>type=4</code>, <code>uri=rtsp://...</code>) ya da <code>num-sources=4</code>, <code>[streammux]</code> <code>batch-size=4</code>, <code>batched-push-timeout</code> kare aralığı kadar (33333 µs), <code>live-source=1</code>; <code>[primary-gie]</code> <code>batch-size=4</code>; INT8 için <code>network-mode=1</code> ve <code>int8-calib-file</code> (DeepStream, ModelOpt'un Q/DQ ONNX'ini değil kendi kalibrasyon tablosunu bekler: hangi yolun hangi sürümde çalıştığı bu derste doğrulanmadı); <code>interval=0</code> ve <code>1</code> deneyi yalnız bu satırı değiştirir. Aşağıdaki liste gerçek donanımda ölçülecekleri ve ölçüm yollarını verir:</p>
+  <ul>
+    <li>Toplam ve akış başına FPS: <code>enable-perf-measurement=1</code>, <code>perf-measurement-interval-sec=5</code> (Ders 0025 yapılandırması).</li>
+    <li>GPU %, NVDEC %, bellek: <code>nvidia-smi dmon -s um -d 1 -o T</code> (çalıştırılmadı); bu makinedeki karşılığı <code>Izle</code> sınıfı (<code>--query-gpu=utilization.gpu,utilization.decoder,memory.used,power.draw -lms 500</code>).</li>
+    <li>Gecikme: kamerada zaman damgası (ya da ekrana basılı saat) ile çıkış zamanı farkı; bu makinede kaynak dosya olduğu için "kamera saati" yazılımsal olarak verildi, ekrana basılı saat yöntemi uygulanmadı.</li>
+    <li>Hat profili: <code>nsys profile -t cuda,nvtx,osrt -d 30 -o dort_akis deepstream-app -c deepstream_app_config.txt</code>, ardından <code>nsys stats</code> (çalıştırılmadı).</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: hızlı dosya kaynağıyla "FPS" ölçülür, canlı kaynak sanılır</span>Belirti: Ders 0025'te dosyadan okunan dört akış toplam 164,3 kare/s verdi; bu "dört kamerayı rahat taşır" demek değildir. Canlı kamera 30 kare/s verir ve beklemez; ölçüt toplam FPS değil <em>kare kaybı</em> ve gecikmedir, toplam FPS tavanı \(30N\)'dir. Bu derste kaynaklar kamera saatiyle yayınlandı: 4 akışta FP16, \(k=0\) hat 117,4 kare/s ile kayıp %2,2 verdi, yani 120'ye ulaşamadı. Çözüm: kaynağı gerçek hızla yayınla (ya da RTSP sunucusu aç) ve kayıp oranını ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: GPU yüzdesi darboğaz göstergesi sanılır</span>Belirti: 16 akışta hat %74,8 kare kaybederken <code>nvidia-smi</code> GPU'yu yalnız %71 gösterir ve hat çalışmadan taban %53'tür. GPU % tüm süreçlerin toplamıdır, örnekleme kaba bir yüzdedir ve ana iş parçacığı CPU'da %98 doludur. Çözüm: aşama doluluğunu (aşama süresi toplamı / pencere) ve NVDEC yüzdesini yan yana oku; GPU yüzdesini yalnız taban farkı ve eğilim olarak yorumla.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: uçtan uca gecikme model süresi sanılır</span>Belirti: modelin batch süresi 6 ms, ama 4 akışta, <code>interval=1</code> iken p50 gecikme 163 ms çıkar. Ölçüm E: 135,6 ms kod çözme ve yayın, 14,1 ms kuyruk ve batch bekleme, 6,2 ms işlem. İlk parça 8, 16 akışta da 136-137 ms kaldı (yaklaşık 4 kare aralığı): kod çözücü kareleri içeride tutuyor. Neden tuttuğu ve ayarla azaltılıp azaltılamayacağı bu derste ölçülmedi. Çözüm: gecikmeyi parçala; modeli hızlandırarak 6 ms'yi 3'e indirmek 163'ü 160'a indirir.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: INT8'den büyük kazanç beklenir, tek koşu karşılaştırılır</span>Belirti: INT8 motor batch 4'te 5,699 ms, FP16 5,982 ms: yalnız 1,05 kat. Hat içinde Amdahl 1,034 verir; ölçülen \(T_b\) oranı 1,131 çıktı, çünkü <em>değişmeyen</em> çözümleyici aşaması iki koşuda 9,42 ve 7,43 ms ölçüldü (%27 yayılım). Ayrıca INT8 çıktısı FP16'ya göre 255/278 nesneyi eşledi (%91,7) ve kalibrasyon kareleri ölçüm karelerini içeriyordu. Çözüm: kazancı aynı koşulda yinelenen koşularla (ve yayılımla) bildir; INT8'in doğruluk bedelini ayrı bir doğrulama kümesinde ölç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: batch boyutu akış sayısı sanılır ya da tersi</span>Belirti: motor profili 1..4 ile derlendi; 8 ve 16 akışta batch yine 4'tür ve hat \(N/4\) kat daha sık batch işler. Batch 8 ya da 16 için motor derlenmedi ve denenmedi; 16 akış sonuçları bu seçimin sonucudur, "16 akış bu GPU'da %74,8 kayıp verir" cümlesi doğru değildir. Çözüm: sonuç cümlesine "batch 4 ile" ekle; batch seçimini ayrı bir deney değişkeni yap (Kendin yap 1).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: tek koşu sonuç diye yazılır</span>Belirti: aynı betiğin ilk koşusunda 8 akış, FP16, \(k=0\) kaybı %23,3 (184,1 kare/s), ikinci koşusunda %40,8 (142,2 kare/s) çıktı; GPU başka süreçlerle paylaşılıyor ve arka planda başka işler vardı. Model, ikinci koşunun kendi \(T_b\)'siyle tutarlıdır (koşu içi \(C=145{,}1\), ölçülen çıkış 142,2 kare/s), ama \(T_b\)'nin kendisi iki koşu arasında 21,1 ms'den 27,6 ms'ye (%31) oynadı. Çözüm: sayı yerine aralık yaz, tekrar say, koşu koşullarını (taban GPU %) rapora ekle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Python'daki üç aşamalı hat DeepStream hızı sanılır</span>Belirti: aşama modeli 3a için 480 kare/s tahmin ediyordu (16 akış, FP16, \(k=1\)); ölçülen 287,2 kare/s. Python'da GIL ve tek GPU aşamaları birbirine bağlar; aşama süreleri tek iş parçacığına göre şişti (ön işlem 5,1 → 10,3 ms). DeepStream aşamaları ayrı yerel iş parçacıklarında koşar ve bu bağ daha zayıftır; ama ne kadar zayıf olduğu bu makinede ölçülemez. Çözüm: model üst sınırdır; 3a farkını "yönü gösterir" diye yaz, DeepStream hız vaadi olarak yazma.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Sekiz akış, 30 kare/s, batch 4, batch süresi 22,7 ms, kuyruk sınırlı. Beklenen kare kaybı nedir?</p>
+    <button>%0: sekiz akış her zaman sığar</button>
+    <button>%26,6</button>
+    <button>%40,8</button>
+    <button>%73,4</button>
+    <p class="aciklama">Doğru: \(C=4/0{,}0227=176{,}2\); \(\rho=240/176{,}2=1{,}362\); \(\ell=1-1/\rho=0{,}266\). %40,8 Ölçüm D'nin 8 akış, FP16, \(k=0\) kaybıdır (kendi \(T_b\)'si 27,6 ms); %73,4 çıkış payıdır (\(1/\rho\)), kayıp değil.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. 16 akışta NVDEC %21, ana iş parçacığı %98 dolu, hat %74,8 kare kaybediyor. Darboğaz nerede?</p>
+    <button>Kod çözmede: NVDEC dolmak üzere</button>
+    <button>GPU belleğinde: 3,9 GB kullanılıyor</button>
+    <button>Ana iş parçacığında (ön işlem, motor, çözümleyici); NVDEC'in ima edilen kapasitesi \(480/0{,}21\approx2300\) kare/s</button>
+    <button>İzleyicide: en pahalı aşama o</button>
+    <p class="aciklama">Doğru: NVDEC doğrusal ölçeklenir (\(C_{dec}=Nf/u_{dec}\approx2257-2303\) kare/s, dört, sekiz, on altı akışta aynı); \(480\) kare/s onun beşte birini kullanır. İzleyici yalnız %2,3'tür; en büyük pay çözümleyicidedir (%38,3).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. 4 akış, FP16, \(k=1\): p50 gecikme 163 ms, ama işlem süresi 6,2 ms. Gecikmenin büyük kısmı nerede?</p>
+    <button>Kod çözme ve yayın: yaklaşık 136 ms, akış sayısından bağımsız</button>
+    <button>Kuyruk ve batch bekleme: 14 ms ama 8 akışta 102 ms; asıl kısım odur</button>
+    <button>TensorRT'nin sıraya girmesi</button>
+    <button>İzleyici: \(O(TD)\) maliyet</button>
+    <p class="aciklama">Doğru: Ölçüm E: 135,6 + 14,1 + 6,2 ms. Kod çözme parçası 4, 8, 16 akışta 136-137 ms kaldı. Kuyruk bekleme gerçekten büyür (102 ms), ama 4 akışta 14 ms'dir; soru 4 akışı sorar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. Hat içinde TensorRT payı \(f=0{,}272\); INT8 hat içinde motoru \(s=1{,}14\) kat hızlandırdı. Hat hızlanması nedir?</p>
+    <button>1,14</button>
+    <button>1,37</button>
+    <button>1,27</button>
+    <button>1,034</button>
+    <p class="aciklama">Doğru: \(1/(1-0{,}272+0{,}272/1{,}14)=1/(0{,}728+0{,}2386)=1/0{,}9666=1{,}034\). 1,37 üst sınırdır (\(1/(1-f)=1/0{,}728\) ve \(s\to\infty\)); 1,14 yalnız motorun hızlanmasıdır. Ölçülen \(T_b\) oranı 1,131'di, ama farkın büyük kısmı değişmeyen aşamaların gürültüsüdür.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. 16 akış, FP16, \(k=1\), üç aşamalı (3a) hat için aşama modeli 480 kare/s tahmin etti; ölçülen 287,2 kare/s. En makul açıklama?</p>
+    <button>Model yanlıştır: aşamalar paralel çalışamaz</button>
+    <button>Model üst sınırdır; Python'da GIL ve tek GPU aşamaları birbirine bağlar, aşama süreleri şişer (ön işlem 5,1 → 10,3 ms)</button>
+    <button>NVDEC dolmuştur</button>
+    <button>Kuyruk uzunluğu 2 olduğu için kare kaybı doğal</button>
+    <p class="aciklama">Doğru: 3a hat tek iş parçacıklıdan %21 hızlı çıktı (287,2 / 237,6), yani paralellik vardı, ama tam değildi. NVDEC %23'te. Kuyruk uzunluğu kaybın nedeni değil, yükü emen tampondur.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle hesapla.</strong> FP16, \(k=1\), 4 akışta \(T_b=14{,}13\) ms, \(\bar B=4\) (Ölçüm F). 12 akışta \(\rho\) ve kayıp kaç olur?
+      <details><summary>Cevap</summary>
+      <p>\(\lambda=12\cdot30=360\); \(\rho=360\cdot0{,}01413/4=1{,}272\); \(\ell=1-1/1{,}272=0{,}214\), yani %21,4. 8 akış için \(\rho=0{,}85\), kayıp 0; 16 akış için \(\rho=1{,}70\), kayıp tahmini %41,0 (ölçülen %50,5). Eşiğin ötesinde tahmin, \(T_b\)'nin yük altında büyümesi yüzünden iyimser kalır.</p></details></li>
+    <li><strong>Bellek bütçesi.</strong> Ölçüm F'nin doğrusu \(M(N)=67+237N\) MB. 6 GB (6144 MB) sınırı için en çok kaç akış sığar ve bu sonuca ne kadar güvenebilirsin?
+      <details><summary>Cevap</summary>
+      <p>\(N\le(6144-67)/237=25{,}6\): 25 akış (\(67+237\cdot25=5992\) MB; 26 akışta 6229 MB). Güven sınırlı: doğru yalnız \(N=4,8,16\) noktalarından uyduruldu (artık std 157 MB), 16'nın ötesi ölçülmedi, nvidia-smi tabanı \(\pm1\) GB oynar ve 25 akışın ana iş parçacığı yükünü kaldırması gerekmez (kayıp çoktan başlamıştır).</p></details></li>
+    <li><strong>NVDEC okuması.</strong> Ölçümlerde \(C_{dec}\approx2300\) kare/s. <code>nvidia-smi</code> NVDEC %50 gösteriyorsa kaç adet 30 kare/s 1080p akış çözülüyor? Hat aynı anda kaç akışı kayıpsız işler (FP16, \(k=1\), \(C\approx246\))?
+      <details><summary>Cevap</summary>
+      <p>\(0{,}5\cdot2300/30\approx38\) akış çözülüyordur. Hat için \(N_{max}=\lfloor246/30\rfloor=8\) (koşu içi \(C=246{,}3\), \(\rho\le0{,}8\) payıyla 6-7). Yani NVDEC yüzdesi kodu çözülen akış sayısını söyler, kaç akışın işlenebildiğini değil; sınırı ana iş parçacığı koyar. Bu kapasite ve 38 akış bu makinede ölçülmedi; doğrusal ilişki varsayımıyla hesaplandı.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/metropolis/deepstream/dev-guide/text/DS_plugin_gst-nvstreammux.html">DeepStream SDK belgesi — Gst-nvstreammux</a> — <code>batch-size</code>, <code>batched-push-timeout</code> (mikrosaniye), <code>live-source</code>.</li>
+    <li><a href="https://docs.nvidia.com/metropolis/deepstream/dev-guide/text/DS_plugin_gst-nvinfer.html">DeepStream SDK belgesi — Gst-nvinfer</a> — <code>interval</code>, <code>network-mode</code>, <code>int8-calib-file</code>, <code>model-engine-file</code>, <code>batch-size</code>.</li>
+    <li><a href="https://docs.nvidia.com/metropolis/deepstream/dev-guide/text/DS_Quickstart.html">DeepStream SDK belgesi — Quickstart</a> — desteklenen platformlar.</li>
+    <li><a href="https://docs.nvidia.com/nsight-systems/UserGuide/index.html">Nsight Systems kullanıcı kılavuzu</a> — <code>nsys profile</code>, <code>nsys stats</code>; bu ders komutu yazdı, çalıştıramadı.</li>
+    <li><a href="https://docs.nvidia.com/deeplearning/tensorrt/">TensorRT Developer Guide</a> — güçlü tipli ağ, Q/DQ ile INT8, optimizasyon profili.</li>
+    <li>GStreamer belgesi (<code>queue</code> öğesi), Jetson Linux / <code>tegrastats</code> belgesi (Ders 0027'de kullanılacak) ve FFmpeg belgesi (<code>h264_cuvid</code>); resmî siteler.</li>
+    <li>Kapasite, yük ve Little yasası adımları temel kuyruk kuramıdır; kaynak notunda ayrı bir kaynağı yoktur ve bu derste ölçümle sınandı. <code>nvidia-smi</code> sorgu alanları (<code>utilization.gpu</code>, <code>utilization.decoder</code>, <code>memory.used</code>, <code>power.draw</code>) bu makinede çalıştırılarak denendi; <code>nvidia-smi dmon</code> bu makinede Windows'ta çalışmaz (yardım metni Linux der), komutu yalnız yazıldı.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri sor: "Ders 0026 (Aşama 8), şu adımı anlamadım". Öğretmenin burada; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0025-deepstream-hatti.html">← DeepStream ile çok akışlı analitik</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0027-jetson-guc-bellek-sicaklik.html">Jetson: güç modu, bellek ve sıcaklık →</a>
+</nav>
+
+</main>
+</body>
+</html>

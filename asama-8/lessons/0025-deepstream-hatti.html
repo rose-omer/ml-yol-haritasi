@@ -1,0 +1,1460 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 25 — DeepStream ile çok akışlı analitik</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0024-gstreamer-hatti.html">← GStreamer ile video hattı</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0026-proje-deepstream-dort-rtsp.html">Proje: dört RTSP akışını DeepStream ile işlemek →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 25 / 31</p>
+  <h1>DeepStream ile çok akışlı analitik</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> DeepStream'in GStreamer üstüne kurulu bir hat olduğunu ve NVMM belleğinde kalan karenin hangi kopyaları sildiğini bayt ve süre olarak hesaplar; <code>nvurisrcbin → nvstreammux → nvinfer → nvtracker → nvdsosd / nvmultistreamtiler</code> hattını ve <code>nvinfer</code> yapılandırma dosyasını yazarsın; <code>batch-size</code> ile <code>batched-push-timeout</code>'un beklenen batch boyutunu ve bekleme süresini nasıl belirlediğini türetir ve Monte Carlo ile doğrularsın; YOLO11 çıktısını (84 × 8400) kutuya çeviren özel çözümleyiciyi (custom parser) kapalı biçimde yazar, Ultralytics NMS'iyle aynı tensör üzerinde karşılaştırırsın; batch → kare → nesne meta veri hiyerarşisinden sınıf başına sayım çıkarır; <code>nvinfer</code> aralığının (interval) verimi nasıl değiştirdiğini ölçer ve modellersin. <strong>DeepStream, GStreamer ve Jetson bu makinede yok:</strong> hat ve yapılandırma metinleri çalıştırılmadı. Ölçümler, aynı yapıyı Python'da kuran bir modelle (gerçek NVDEC kod çözme, gerçek TensorRT FP16 YOLO11n motoru, 4 akış) yapıldı.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0024): 1080p NV12 kare kaç bayttır ve <code>queue</code>'nun varsayılan 10 MiB sınırı kaç kareye denk gelir?</summary>
+  <p>\(1{,}5\cdot1920\cdot1080 = 3\,110\,400\) bayt; \(\lceil 10\,485\,760/3\,110\,400\rceil = 4\) kare. Bu derste aynı sayı kopya bütçesinin birimi olacak (Matematik 1).</p></details>
+  <details><summary>Soru 2 (Ders 0024): <code>appsink</code> neden ve ne zaman kare atar, atılan kareyi bir ped prob'u görür mü?</summary>
+  <p><code>drop=true</code> ve <code>max-buffers</code> dolu iken yeni gelen eskiyi iter. Prob appsink'in sink ped'inde atmadan önce çalıştığı için atılan kareyi de görür. Bu derste atma kararı <code>nvinfer</code>'in aralığında (interval) ve <code>nvstreammux</code>'un zaman aşımında verilir.</p></details>
+  <details><summary>Soru 3 (Ders 0014): TensorRT motorunda optimizasyon profili neden <code>batch-size</code>'ı sınırlar?</summary>
+  <p>Dinamik şekilli motor yalnız profildeki en küçük ve en büyük şekil arasında çalışır; dışındaki şekil \(\texttt{setInputShape}\) hatası verir. <code>nvinfer</code>'in <code>batch-size</code> değeri motor profilinin üst sınırını aşamaz (Hata 5).</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0023-0024'te tek akışı elle kurduk: kod çöz, renk dönüştür, kuyruğa koy, modele ver. Dört, sekiz, on altı kamerada üç şey aynı anda zorlaşır. Birincisi: her kare ana belleğe inip geri GPU'ya çıkarsa bellek yolu darboğaz olur. İkincisi: bir akış için batch 1 ile çalışan model GPU'yu boş bırakır; akışlar batch'te birleşmeli, ama birleşmeyi beklemek gecikme ekler. Üçüncüsü: sonucu kare kare tutmak, sınıf sayımına ve ileti kuyruğuna bağlamak ayrı bir veri modeli ister.</p>
+  <p>DeepStream bu üç işi tek çatı altında toplar: kod çözücü çıktısı <strong>NVMM</strong> belleğinde (cihaz belleği) kalır, <code>nvstreammux</code> akışları batch'e birleştirir, <code>nvinfer</code> batch'i TensorRT motorundan geçirir, sonuç <strong>meta veri</strong> olarak karelere eklenir. Yapı GStreamer'dır: Ders 0024'teki öğe, ped, yetenek, kuyruk bilgisi aynen geçerlidir.</p>
+  <p class="kutu uyari"><span class="etiket">Bu makinede ne var</span>DeepStream, GStreamer ve Jetson cihazı yok. Hat metinleri (<code>gst-launch-1.0</code>, <code>pyservicemaker</code>, <code>nvinfer</code> yapılandırması, <code>deepstream-app</code> yapılandırması, C++ özel çözümleyici) <strong>bu makinede çalıştırılmadı ve derlenmedi</strong>. Ölçülen kısım: NVDEC ile kod çözme (PyAV <code>h264_cuvid</code>), TensorRT 11.5 FP16 motoru, batch oluşturma, çözümleyici, meta veri ve sayım; hepsi Python'da, DeepStream'in yapısını izleyen bir modelde. Bu model DeepStream değildir: NVMM yoktur (kareler ana belleğe iner), C++ yoktur, <code>nvstreammux</code> kodu yoktur. DeepStream'in kendi FPS'i bu derste ölçülmedi; Ders 0026'nın işi.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>DeepStream, GStreamer öğelerinin NVIDIA'ya özel bir kümesidir.</strong> Hat tanıdık: kaynak → birleştirici → çıkarım → takip → çizim → alıcı. Fark, öğeler arasında akan tamponun ne olduğudur. Normal GStreamer'da tampon ana bellektedir; DeepStream'de tampon NVMM'dir (kod çözücünün cihaz belleğine yazdığı kare), öğelerin yetenek dizgisinde <code>memory:NVMM</code> özelliği olarak görünür (hatırlanarak; kendi kurulumunda <code>gst-inspect-1.0 nvstreammux</code> ile doğrula). Kare GPU'da kalır, <code>nvinfer</code> aynı bellekten okur.</p>
+  <figure>
+<svg viewBox="0 0 760 330" role="img" aria-label="Dört nvurisrcbin, nvstreammux, nvinfer, nvtracker, tee ile iki dal: nvmultistreamtiler, nvdsosd, sink ve nvmsgconv, nvmsgbroker">
+<defs>
+<marker id="ok25a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="ince" x="6" y="8" width="748" height="260" rx="8"/>
+<text class="kucuk soluk" x="14" y="24">DeepStream hattı: tamponlar NVMM (cihaz belleği) olarak akar; GStreamer hattıdır</text>
+<rect class="zemin1" x="14" y="40" width="96" height="34" rx="5"/><text x="62" y="62" text-anchor="middle">nvurisrcbin 0</text>
+<rect class="zemin1" x="14" y="82" width="96" height="34" rx="5"/><text x="62" y="104" text-anchor="middle">nvurisrcbin 1</text>
+<rect class="zemin1" x="14" y="124" width="96" height="34" rx="5"/><text x="62" y="146" text-anchor="middle">nvurisrcbin 2</text>
+<rect class="zemin1" x="14" y="166" width="96" height="34" rx="5"/><text x="62" y="188" text-anchor="middle">nvurisrcbin 3</text>
+<text class="kucuk soluk" x="62" y="218" text-anchor="middle">RTSP/dosya + NVDEC</text>
+<rect class="zemin3" x="150" y="70" width="104" height="100" rx="5"/><text x="202" y="108" text-anchor="middle">nvstreammux</text><text class="kucuk soluk" x="202" y="126" text-anchor="middle">batch-size=4</text><text class="kucuk soluk" x="202" y="142" text-anchor="middle">timeout, ölçek</text>
+<path class="cizgi" d="M110,57 L150,90" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M110,99 L150,106" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M110,141 L150,132" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M110,183 L150,150" marker-end="url(#ok25a)"/>
+<rect class="zemin3" x="292" y="90" width="92" height="60" rx="5"/><text x="338" y="116" text-anchor="middle">nvinfer</text><text class="kucuk soluk" x="338" y="134" text-anchor="middle">TensorRT</text>
+<rect class="zemin1" x="418" y="90" width="82" height="60" rx="5"/><text x="459" y="116" text-anchor="middle">nvtracker</text><text class="kucuk soluk" x="459" y="134" text-anchor="middle">Aşama 5</text>
+<rect class="zemin2" x="534" y="90" width="52" height="60" rx="5"/><text x="560" y="124" text-anchor="middle">tee</text>
+<path class="cizgi" d="M254,120 L290,120" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M384,120 L416,120" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M500,120 L532,120" marker-end="url(#ok25a)"/>
+<rect class="zemin1" x="620" y="40" width="130" height="34" rx="5"/><text x="685" y="62" text-anchor="middle">nvmultistreamtiler</text>
+<rect class="zemin1" x="620" y="82" width="130" height="34" rx="5"/><text x="685" y="104" text-anchor="middle">nvdsosd + sink</text>
+<rect class="zemin1" x="620" y="150" width="130" height="34" rx="5"/><text x="685" y="172" text-anchor="middle">nvmsgconv</text>
+<rect class="zemin1" x="620" y="192" width="130" height="34" rx="5"/><text x="685" y="214" text-anchor="middle">nvmsgbroker</text>
+<path class="cizgi" d="M586,110 L618,60" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M586,120 L618,99" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M586,130 L618,167" marker-end="url(#ok25a)"/>
+<path class="cizgi" d="M685,184 L685,190" marker-end="url(#ok25a)"/>
+<text class="kucuk soluk" x="270" y="240" text-anchor="middle">batch meta: kare ve nesne bilgisi tamponla birlikte akar</text>
+<path class="ince" d="M150,246 L580,246"/>
+<rect class="kutu" x="14" y="284" width="14" height="14"/><text class="kucuk" x="34" y="296">NVMM tamponu: kare cihaz belleğinde kalır</text>
+<text class="kucuk soluk" x="380" y="296">ileti dalı: JSON'a çevir, aracıya (Kafka, MQTT vb.) gönder</text>
+</svg>
+<figcaption>Şekil 1. Dört kaynaklı DeepStream hattı. <code>nvstreammux</code> dört akışı bir batch'te toplar; <code>nvinfer</code> batch'i motordan geçirir ve meta veri ekler; <code>tee</code> hattı görüntü dalına (mozaik, çizim) ve ileti dalına (<code>nvmsgconv</code>, <code>nvmsgbroker</code>) böler. Öğe adları DeepStream belgesindeki adlardır; <code>tee</code> ve dalların bağlanışı tasarım örneğidir, çalıştırılmadı.</figcaption>
+  </figure>
+  <p><strong>Neden batch?</strong> Bir GPU, tek kareyi işlerken boşta kalır: bu makinede TensorRT FP16 YOLO11n batch 1 için 5,81 ms, batch 4 için 5,74 ms sürdü (Ölçüm E). Dört kare tek batch'te gelince kare başına süre 1,44 ms'ye düşer. <code>nvstreammux</code> bu birleştirmeyi yapar; bedeli, bir akışın karesinin diğer akışları <em>beklemesidir</em>.</p>
+  <p><strong>Neden meta veri?</strong> <code>nvinfer</code> görüntüyü değiştirmez; sonucu tamponun yanına bir nesne ağacı olarak ekler. Bu ağaç şöyledir (Şekil 2): bir batch, her akıştan bir kare; her karenin içinde nesneler; her nesnenin sınıfı, güveni, kutusu (ve takip varsa kimliği). Sayım, ileti, çizim bu ağacı gezer.</p>
+  <figure>
+<svg viewBox="0 0 720 200" role="img" aria-label="NvDsBatchMeta, NvDsFrameMeta ve NvDsObjectMeta hiyerarşisi">
+<defs>
+<marker id="ok25b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="zemin3" x="20" y="70" width="150" height="56" rx="6"/><text x="95" y="94" text-anchor="middle">NvDsBatchMeta</text><text class="kucuk soluk" x="95" y="112" text-anchor="middle">batch başına 1</text>
+<rect class="zemin1" x="250" y="20" width="160" height="50" rx="6"/><text x="330" y="42" text-anchor="middle">NvDsFrameMeta</text><text class="kucuk soluk" x="330" y="58" text-anchor="middle">source_id, frame_num</text>
+<rect class="zemin1" x="250" y="82" width="160" height="50" rx="6"/><text x="330" y="104" text-anchor="middle">NvDsFrameMeta</text><text class="kucuk soluk" x="330" y="120" text-anchor="middle">akış başına 1 kare</text>
+<rect class="zemin1" x="250" y="144" width="160" height="50" rx="6"/><text x="330" y="166" text-anchor="middle">NvDsFrameMeta</text><text class="kucuk soluk" x="330" y="182" text-anchor="middle">...</text>
+<rect class="zemin2" x="500" y="20" width="200" height="50" rx="6"/><text x="600" y="42" text-anchor="middle">NvDsObjectMeta</text><text class="kucuk soluk" x="600" y="58" text-anchor="middle">class_id, confidence, rect_params</text>
+<rect class="zemin2" x="500" y="82" width="200" height="50" rx="6"/><text x="600" y="104" text-anchor="middle">NvDsObjectMeta</text><text class="kucuk soluk" x="600" y="120" text-anchor="middle">object_id (takip varsa)</text>
+<path class="cizgi" d="M170,98 L248,48" marker-end="url(#ok25b)"/>
+<path class="cizgi" d="M170,98 L248,106" marker-end="url(#ok25b)"/>
+<path class="cizgi" d="M170,98 L248,166" marker-end="url(#ok25b)"/>
+<path class="cizgi" d="M410,45 L498,45" marker-end="url(#ok25b)"/>
+<path class="cizgi" d="M410,45 L498,106" marker-end="url(#ok25b)"/>
+</svg>
+<figcaption>Şekil 2. Meta veri hiyerarşisi: batch → kare → nesne. Ders kodundaki <code>BatchMeta</code>, <code>KareMeta</code>, <code>NesneMeta</code> sınıfları bu ağacın küçük karşılığıdır; alan adları DeepStream'inkilerle birebir değildir (yalnız <code>class_id</code>, <code>confidence</code> ve kutu fikri aynıdır). pyservicemaker'da kök sınıfın <code>BatchMetadata</code> olduğu ve karelerin <code>frame_items</code> ile gezildiği belgede yazar; nesne alanlarının adı sayfada doğrulanmadı.</figcaption>
+  </figure>
+  <p><strong>Interval (aralık).</strong> Her batch'i motordan geçirmek şart değildir. <code>nvinfer</code>'in <code>interval</code> özelliği "atlanacak ardışık batch sayısı"dır (belge): 0 her batch'te çıkarım, 1 bir atla bir çıkar, 3 dört batch'te bir çıkarım demektir. Atlanan batch'lerde nesne meta verisi yoktur; aradaki boşluğu takip öğesi doldurur (Aşama 5, Ders 0028-0033). Bu dersin Ölçüm E'si, aralığın hattı ne kadar hızlandırdığını sayıyla gösterir.</p>
+  <p><strong>Birincil ve ikincil çıkarım.</strong> <code>nvinfer</code> iki rolde çalışır. Birincil çıkarım (<code>process-mode=1</code>) bütün kareyi işler ve nesneleri bulur; bu dersin hattı budur. İkincil çıkarım (<code>process-mode=2</code>) birincilin bulduğu nesne kırpıntılarını ayrı bir motordan geçirir, örneğin araç bulunduktan sonra renk ya da tür sınıflandırması. İkincil <code>nvinfer</code> kendi yapılandırma dosyasında <code>gie-unique-id</code> ile kendini, <code>operate-on-gie-id</code> ile hangi birincilin nesnelerini işleyeceğini, <code>operate-on-class-ids</code> ile hangi sınıfları alacağını söyler; sonucu aynı nesnenin meta verisine ekler. Bu anahtar adları hatırlanarak yazıldı, bu makinede doğrulanmadı ve çalıştırılmadı; kendi sürümünde <code>gst-inspect-1.0 nvinfer</code> ile teyit et.</p>
+  <figure>
+<svg viewBox="0 0 520 220" role="img" aria-label="Aralık 0, 1 ve 3 için ölçülen toplam kare hızı çubukları">
+<line class="eksen" x1="60" y1="180" x2="500" y2="180"/>
+<line class="eksen" x1="60" y1="20" x2="60" y2="180"/>
+<rect class="s1" x="90" y="156" width="60" height="24"/><text class="kucuk" x="120" y="151" text-anchor="middle">84,7</text>
+<rect class="s2" x="200" y="134" width="60" height="46"/><text class="kucuk" x="230" y="129" text-anchor="middle">164,3</text>
+<rect class="s3" x="310" y="97" width="60" height="83"/><text class="kucuk" x="340" y="92" text-anchor="middle">296,3</text>
+<rect class="s4" x="420" y="41" width="60" height="139"/><text class="kucuk" x="450" y="36" text-anchor="middle">499,0</text>
+<text class="kucuk" x="120" y="198" text-anchor="middle">batch 1, k=0</text>
+<text class="kucuk" x="230" y="198" text-anchor="middle">batch 4, k=0</text>
+<text class="kucuk" x="340" y="198" text-anchor="middle">batch 4, k=1</text>
+<text class="kucuk" x="450" y="198" text-anchor="middle">batch 4, k=3</text>
+<text class="kucuk soluk" x="64" y="14">toplam kare/s (4 akış, dosya kaynağı)</text>
+</svg>
+<figcaption>Şekil 3. Ölçüm E'nin toplam kare/s değerleri (aşağıdaki çıktıdan). Çubuk yüksekliği değerle orantılıdır; her çubuk 8 saniyelik tek koşudur ve GPU başka süreçlerle paylaşıldığı için ±%10 oynayabilir.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(S\) akış sayısı, \(f\) kare hızı (FPS), \(T = 1/f\) kare aralığı. \(b\) bir karenin bayt boyutu; \(t_{kopya}\) onun ana bellekten GPU'ya kopya süresi. \(B\) <code>batch-size</code>, \(\tau\) <code>batched-push-timeout</code> (belgede mikrosaniye; burada ms), \(N\) batch'e giren akış sayısı (\(N = S = 4\)). \(k\) <code>interval</code> değeri. \(c_{on}, c_{TRT}, c_{coz}\) bir batch için ön işlem, motor ve çözümleyici süreleri. \(r\) ağ ölçeği, \(W, H\) kaynak boyutu, \(W_n = 640\) ağ girdisi. Kaynak: DeepStream SDK belgesi (<code>Gst-nvstreammux</code>, <code>Gst-nvinfer</code> sayfaları; adresler "Birincil kaynak" bölümünde); türetmeler bu dersin.</p>
+
+  <h3>Matematik 1: NVMM'nin sildiği kopyalar</h3>
+  <ol class="adim">
+    <li>Kod çözücü çıktısı 1080p NV12'dir: \(b_{NV12} = 1{,}5\,WH = 1{,}5\cdot1920\cdot1080 = 3\,110\,400\) bayt. RGB uint8: \(3WH = 6\,220\,800\). RGB float32: \(12WH = 24\,883\,200\). Ağ girdisi FP16 \(3\cdot640\cdot640\cdot2 = 2\,457\,600\).</li>
+    <li>\(S\) akış, \(f\) FPS: ana bellek → GPU kopya hızı \(S f b\) bayt/s, kopyanın GPU yoluna getirdiği süre payı \(S f\, t_{kopya}\).</li>
+    <li>NVMM'de kod çözücü kareyi zaten cihaz belleğine yazar; bu kopya \(0\)'dır. Ölçüm C bu makinede \(t_{kopya}\)'yı verir: sabitlenmiş bellekle \(0{,}089\) ms (35,1 GB/s), sayfalanabilir bellekle \(0{,}290\) ms (10,7 GB/s).</li>
+    <li>\(S=16\), \(f=30\): \(480\cdot3\,110\,400 = 1{,}49\) GB/s; süre payı \(480\cdot0{,}089\ \mathrm{ms} = 42{,}7\) ms/s \(\approx \%4{,}3\) (çıktıda %4,2: kopya süresi yuvarlanmadan hesaplandı).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: kopya bütçesi</span>Bu makinede (PCIe, ayrık GPU) NV12 kopyası 16 akışta bile süre payının yaklaşık %4'üdür; asıl kayıp kareyi <em>ana bellekte RGB float32'ye çevirip</em> kopyalamaktır: 11,94 GB/s. NVMM'nin değeri dGPU'da birkaç yüzde kopya süresi ve CPU yükü, Jetson'da ise CPU ile GPU'nun aynı DRAM'i paylaşması nedeniyle ek bir bant genişliği yükünü silmesidir (Ders 0027). Jetson'daki kazancı bu makine ölçemedi.</div>
+
+  <h3>Matematik 2: <code>nvstreammux</code> batch oluşumu</h3>
+  <p>Belge: <code>batched-push-timeout</code>, "ilk buffer geldikten sonra, batch dolmasa da itmek için beklenecek süredir"; <code>batch-size</code> batch'teki en çok kare sayısıdır. Model: \(N\) akış, hepsi \(f\) FPS, fazları bağımsız. Bir batch'in ilk buffer'ı \(t=0\)'da gelir. Diğer \(N-1\) akışın sonraki karesi \(u_i\sim U(0,T)\) anında gelir, \(p = \min(\tau/T,\,1)\).</p>
+  <ol class="adim">
+    <li>Bir akışın karesi batch'e girer iff \(u_i \le \tau\); olasılık \(p\). Girenlerin sayısı \(K\sim\mathrm{Bin}(N-1,p)\). Beklenen boyut: \(\mathbb{E}[\text{boyut}] = 1 + (N-1)\,p\).</li>
+    <li>Batch iki yoldan itilir: \(K=N-1\) ise (olasılık \(p^{N-1}\)) hepsi gelince, itme anı \(N-1\) düzgün sayının en büyüğüdür, ortalaması \(\tau_e\,(N-1)/N\) (\(\tau_e=\min(\tau,T)\)); aksi hâlde zaman aşımında, \(\tau\)'da.</li>
+    <li>Bir karenin beklemesi \(\text{itme} - \text{geliş}\)'tir. Kare başına beklemenin payı \(\mathbb{E}[\text{itme}\cdot\text{boyut}] - \mathbb{E}[\sum u_i\mathbf 1_{u_i\le\tau}]\); ikincisi \((N-1)\,p\,\tau_e/2\) (çünkü \(\mathbb{E}[u\,\mathbf 1_{u\le\tau}] = \tau^2/2T = p\tau/2\)).</li>
+    <li>Birincisi: \(\tau_e\,\mathbb{E}[(K+1)\mathbf 1_{K<N-1}] + \tau_e\tfrac{N-1}{N}\,N\,p^{N-1} = \tau_e\,[\,1 + (N-1)p - p^{N-1}\,]\).</li>
+    <li>Oran (beklenen toplam / beklenen kare sayısı):
+      \[ \bar w = \tau_e\,\frac{1 + (N-1)p - p^{N-1} - (N-1)p/2}{1 + (N-1)p}. \]
+    \(\tau \ge T\) için \(p=1\), \(\tau_e = T\): \(\bar w = T\,(N-1)/(2N)\).</li>
+  </ol>
+  <p>\(N=4\), \(T=33{,}33\) ms için \(\tau = 5, 10, 20, 33{,}3, 40\) ms: beklenen boyut \(1{,}45;\ 1{,}90;\ 2{,}80;\ 4{,}00;\ 4{,}00\), kare başına bekleme \(4{,}21;\ 7{,}49;\ 12{,}03;\ 12{,}50;\ 12{,}50\) ms. Ölçüm D, her biri için 400 000 döngülük Monte Carlo ile aynı sayıları verir (tablo çıktıda). <em>Sonuç:</em> \(\tau < T\) iken <code>batch-size=4</code> yazsan da GPU ortalama 1,45-2,8 karelik batch görür; \(\tau\)'yı \(T\) kadar yapmak batch'i doldurur ve bekleme 12,5 ms'de doyar (\(\tau>T\) daha fazla beklemez, çünkü sonraki kare gelir).</p>
+  <p><strong>Sınır.</strong> Model ardışık batch'leri bağımsız sayar. Gerçek canlı kameralar aynı hızda ve sabit fazdadır; ilk batch'ten sonra fazlar kilitlenir ve bekleme farklı olur. Model yalnız büyüklük mertebesini ve \(\tau\) seçiminin yönünü verir. Gerçek <code>nvstreammux</code> bu makinede çalışmadı.</p>
+
+  <h3>Matematik 3: YOLO11 çıktısı ve özel çözümleyici</h3>
+  <ol class="adim">
+    <li>Ağ girdisi \(640\times640\); üç ölçekte adım 8, 16, 32. Çapa sayısı \(80^2 + 40^2 + 20^2 = 6400 + 1600 + 400 = 8400\).</li>
+    <li>Çıktı tensörü \((4+80)\times8400\), kanal öncelikli: ilk 4 satır \((c_x, c_y, w, h)\) ağ pikselinde, sonraki 80 satır sınıf puanları. Nesnellik (objectness) satırı yoktur. C++ tamponunda \(i\). çapanın \(c\). sınıf puanı \(\texttt{buf}[(4+c)\cdot8400 + i]\); örnek \(c=2,\ i=100\): \(6\cdot8400+100 = 50\,500\).</li>
+    <li>Çapa başına puan \(s_i = \max_c\ \text{puan}_{c,i}\), sınıf \(\arg\max\). \(s_i\) eşiğin altındaysa atılır (<code>pre-cluster-threshold</code>).</li>
+    <li>Kutu: \(x_1 = c_x - w/2,\ y_1 = c_y - h/2,\ x_2 = c_x + w/2,\ y_2 = c_y + h/2\).</li>
+    <li>Kümeleme (<code>cluster-mode=2</code>, NMS): aynı sınıftan iki kutunun kesişimi \(I\), birleşimi \(U = A_1 + A_2 - I\), \(\mathrm{IoU} = I/U\). \(\mathrm{IoU} > \) eşik ise düşük puanlı elenir. Ölçüm B'de bu adımlar aynı TensorRT çıktısı üzerinde Ultralytics NMS'iyle karşılaştırıldı.</li>
+    <li>Kaynak koordinatı. \(r = \min(W_n/W,\ W_n/H) = \min(1/3,\ 0{,}5926) = 1/3\); ölçeklenmiş görüntü \(640\times360\). Belge: DeepStream varsayılan olarak görüntüyü <em>asimetrik</em> doldurur (<code>symmetric-padding</code> kapalı); dolgu sağ ve alta gider, ofset yoktur: \(x_{kaynak} = x_{ag}/r\). Simetrik dolguda \(y_{kaynak} = (y_{ag} - 140)/r\) olurdu (dolgu \((640-360)/2 = 140\) piksel).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: çözümleyici</span>Çözümleyici dört işi yapar: kanal öncelikli tampondan okuma, puan argmax'ı, eşik, \(c_x c_y w h \to\) köşe. NMS <code>nvinfer</code>'in <code>cluster-mode</code>'undadır; kutuyu kaynak piksele çevirmek ön işlemin dolgu kuralına bağlıdır. Yapılandırmadaki dolgu ile eğitimdeki (Ultralytics simetrik) dolgu farklıysa kutular kayar (Hata 1).</div>
+
+  <h3>Matematik 4: <code>interval</code> ve verim</h3>
+  <ol class="adim">
+    <li>Her batch'te kuyruk, yığınlama ve meta bakımı için sabit \(t_{ek}\) harcanır. Çıkarım yalnız her \((k+1)\). batch'te yapılır.</li>
+    <li>Atlanan batch'te ön işlem de, motor da, çözümleyici de çalışmaz (model kodunda böyle; DeepStream'de <code>nvinfer</code> atlanan batch'i çıkarımsız geçirir).</li>
+    <li>Ortalama batch süresi: \(\bar t_{batch} = \dfrac{c_{on} + c_{TRT} + c_{coz}}{k+1} + t_{ek}\).</li>
+    <li>Hat verimi: \(\mathrm{FPS}_{toplam} = \dfrac{\bar B}{\bar t_{batch}}\) (kod çözme tavanından küçükse). Akış başına çıkarım hızı \(f/(k+1)\); çıkarımsız kalan en uzun süre \(k\,T\), iki çıkarım arasındaki süre \((k+1)\,T\).</li>
+    <li>Bir akışın \(f=30\) FPS sürdürülebilmesi için \(S_{en\,cok} = \lfloor \mathrm{FPS}_{toplam}/f \rfloor\).</li>
+  </ol>
+  <p>Bu makinede (Ölçüm E, H): k=0 için \(\bar t = 22{,}8 + 1{,}5 = 24{,}3\) ms → 164,3 kare/s; k=1 için satırın kendi aşama toplamı \(24{,}8/2 + 1{,}5 = 13{,}9\) ms → 286,8 (ölçülen 296,3); k=3 için \(28{,}5/4 + 1{,}5 \approx 8{,}7\) ms → 461,3 (ölçülen 499,0, sapma %-8). \(f=30\) için \(S_{en\,cok}\): k=0'da \(\lfloor164{,}3/30\rfloor = 5\); k=1'de \(\lfloor296{,}3/30\rfloor = 9\); k=3'te 16.</p>
+  <p><strong>Sınır.</strong> Bu sayılar dosya kaynaklı, Python iş parçacıklı bir modelindir ve GPU başka süreçlerle paylaşıldı (aşama süreleri satırlar arasında 22,8-28,5 ms oynadı). Gerçek DeepStream'de ön işlem GPU'da NVMM üzerinde, kuyruk ve meta C++'tadır; \(t_{ek}\) çok daha küçük olur. 16 akış sayısı bu modelin tahminidir; 16 akış bu derste çalıştırılmadı.</p>
+
+  <h3>Matematik 5: darboğaz nerede?</h3>
+  <ol class="adim">
+    <li>Hat, ardışık aşamaların en yavaşı kadar hızlıdır: \(\mathrm{FPS} = \min(D,\ \bar B/\bar t_{batch})\); \(D\) kod çözme tavanı.</li>
+    <li>Ölçülen: yalnız kod çözme \(D = 1020{,}7\) kare/s (4 NVDEC iş parçacığı, NV12 ana belleğe inerek). Hat k=0'da 164,3; yani kod çözme tavanın \(\%16\)'sını kullanır: darboğaz çıkarım tarafındadır (ön işlem 8,4 + motor 6,7 + çözümleyici 7,7 ms).</li>
+    <li>Motor tek başına batch 4 için 5,74 ms; bu \(\bar B/c_{TRT} = 697\) kare/s eder. Hat 164,3'tür: aradaki fark ön işlem ve çözümleyicidir (Python'da kare başına döngü). DeepStream'de bu iki iş GPU çekirdeği ve C++ olduğu için fark daralır; ne kadar daralacağı bu derste ölçülmedi.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: dört çapa, bir batch</h2>
+  <p>Bölüm A'nın sentetik tensörüyle çözümleyiciyi elle yürüt. Tensörde dört çapa var (indeks 100-103).</p>
+
+  <h3>Adım 1: çapalar</h3>
+  <ul>
+    <li>Çapa 100: \((c_x,c_y,w,h) = (320,200,100,80)\), sınıf 0 (person), puan 0,80.</li>
+    <li>Çapa 101: \((330,205,100,80)\), sınıf 0, puan 0,60.</li>
+    <li>Çapa 102: \((320,200,100,80)\), sınıf 2 (car), puan 0,55.</li>
+    <li>Çapa 103: \((50,50,20,20)\), sınıf 5, puan 0,20.</li>
+  </ul>
+
+  <h3>Adım 2: eşik</h3>
+  <p>Eşik 0,25. Çapa 103'ün puanı 0,20 < 0,25: atılır. Kalan üç çapa.</p>
+
+  <h3>Adım 3: köşe kutuları</h3>
+  <ul>
+    <li>Çapa 100: \(x_1 = 320 - 50 = 270,\ y_1 = 200 - 40 = 160,\ x_2 = 370,\ y_2 = 240\). A = (270, 160, 370, 240), alan \(100\cdot80 = 8000\).</li>
+    <li>Çapa 101: \(x_1 = 330-50 = 280,\ y_1 = 205-40 = 165,\ x_2 = 380,\ y_2 = 245\). B = (280, 165, 380, 245), alan 8000.</li>
+    <li>Çapa 102: A ile aynı kutu, sınıf car.</li>
+  </ul>
+
+  <h3>Adım 4: NMS</h3>
+  <ul>
+    <li>A ve B kesişimi: genişlik \(370 - 280 = 90\), yükseklik \(240 - 165 = 75\); \(I = 6750\). Birleşim: \(8000 + 8000 - 6750 = 9250\). \(\mathrm{IoU} = 6750/9250 = 0{,}7297\).</li>
+    <li>\(0{,}7297 > 0{,}7\) ve sınıflar aynı: B (puan 0,60 < 0,80) elenir.</li>
+    <li>Çapa 102 sınıf car: sınıflar farklı, NMS aynı sınıfta çalıştığı için A ile karşılaştırılmaz; kalır.</li>
+  </ul>
+
+  <h3>Adım 5: kaynak koordinatı ve sayım</h3>
+  <ul>
+    <li>\(r = 1/3\), ofset yok: person kutusu \(x_1/r = 810,\ y_1/r = 480,\ w/r = 300,\ h/r = 240\). Çıktıda: <code>left 810 top 480 width 300 height 240</code> (car için aynı).</li>
+    <li>Meta ağacı: bir <code>KareMeta</code> altında iki <code>NesneMeta</code>. Sınıf başına sayım: <code>{person: 1, car: 1}</code>.</li>
+  </ul>
+
+  <h3>Adım 6: batch oluşumu, \(\tau=10\) ms</h3>
+  <ul>
+    <li>\(p = 10/33{,}33 = 0{,}3\). Beklenen boyut \(1 + 3\cdot0{,}3 = 1{,}9\).</li>
+    <li>Bekleme: \(10\,[\,1 + 0{,}9 - 0{,}027 - 0{,}45\,]/1{,}9 = 10\cdot1{,}423/1{,}9 = 7{,}49\) ms. Ölçüm D'de formül 7,49, Monte Carlo 7,49.</li>
+  </ul>
+
+  <h3>Adım 7: interval = 1</h3>
+  <ul>
+    <li>Satırın aşama toplamı \(9{,}9 + 6{,}8 + 8{,}1 = 24{,}8\) ms; \(24{,}8/2 = 12{,}4\); \(+1{,}5 = 13{,}9\) ms.</li>
+    <li>\(4/0{,}0139 \approx 288\) kare/s (çıktıda 286,8: ms değerleri yuvarlı); ölçülen 296,3.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: ölçümler</h2>
+  <p>Dosyalar: <code>asama-8/kod/0025_deepstream_hatti.py</code> ve CPU'da çalışan <code>asama-8/kod/0025_aralik_modeli.py</code>. Çalıştırma (cwd = <code>ml-yol-haritasi</code>), tek GPU süreci ve bellek kapısıyla:</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 -u asama-8\kod\0025_deepstream_hatti.py &gt; asama-8\kod\cikti\0025_cikti.txt
+asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0025_aralik_modeli.py &gt;&gt; asama-8\kod\cikti\0025_cikti.txt</code></pre>
+  <p>Ortam: PyAV 19.0.2 (<code>h264_cuvid</code>, yani NVDEC), PyTorch 2.15.0+cu132, TensorRT 11.5.0.63, Ultralytics 8.4, RTX 5070 Ti. Yok: DeepStream, GStreamer, Jetson. Veri: coco128'in ilk 100 görüntüsü (her biri 3 kare) 1080p H.264 videosu (300 kare); dört akış aynı dosyadan 2,5 s farklı başlangıçla okunur. Motor: <code>yolo11n.pt</code> → ONNX (FP16, dinamik batch) → TensorRT planı (profil 1-4). Toplam çalışma süresi 108 s (GPU kilidi bekleme süresi hariç); tepe torch GPU belleği 186 MB (TensorRT'nin kendi bellek havuzu bu sayıya dahil değildir, ölçülmedi). Tohum sabit. Betik <code>0023_rtsp_ffmpeg.py</code>'den <code>nv12_rgb_gpu</code> ve <code>cuda_sure</code>'yi içe aktarır.</p>
+
+  <h3>Ölçümler</h3>
+  <ul>
+    <li><strong>A:</strong> özel çözümleyicinin elle örneği (yukarıdaki dört çapa).</li>
+    <li><strong>B:</strong> aynı TensorRT çıktısı üzerinde çözümleyici ile Ultralytics NMS'i; ayrıca Ultralytics <code>predict</code> ile nesne sayısı.</li>
+    <li><strong>C:</strong> kopya bütçesi (NVMM'nin sildiği kopyalar).</li>
+    <li><strong>D:</strong> batch oluşumu formülü ve Monte Carlo.</li>
+    <li><strong>E:</strong> dört akış, batch 1 ve 4, interval 0, 1, 3.</li>
+    <li><strong>F:</strong> tek akışta sınıf sayımı, meta hiyerarşisi, ileti yükü.</li>
+    <li><strong>G:</strong> yapılandırma tutarlılık denetimi ve hat metinleri (çalıştırılmadı).</li>
+    <li><strong>H:</strong> aralık modelinin düzeltilmiş hâli (CPU, Ölçüm E tablosundan).</li>
+  </ul>
+
+  <h3>Betik: <code>0025_deepstream_hatti.py</code></h3>
+<pre><code>&quot;&quot;&quot;Ders 0025: DeepStream ile çok akışlı analitik.
+
+DeepStream, GStreamer, Jetson bu makinede YOK. Bu betik DeepStream&#x27;i çalıştırmaz. Yaptığı:
+  1. 4 test videosu (coco128 görüntülerinden, 1080p H.264), yolo11n ONNX (FP16, dinamik batch) ve TensorRT motoru.
+  2. Özel çözümleyici (custom parser) mantığı Python&#x27;da: YOLO11 çıktısı (84 x 8400) -&gt; kutu; elle örnek;
+     Ultralytics NMS&#x27;i ile aynı tensör üzerinde karşılaştırma.
+  3. NVMM&#x27;nin tasarruf ettiği kopyaların bayt ve süre bütçesi (ölçülen H2D hızı).
+  4. nvstreammux batch oluşumu: kapalı formül ile Monte Carlo karşılaştırması.
+  5. Gerçek ölçüm: 4 akış (NVDEC kod çözme, iş parçacıkları) -&gt; batch oluşturucu -&gt; GPU ön işlem -&gt;
+     TensorRT -&gt; çözümleyici -&gt; meta veri hiyerarşisi (batch/kare/nesne) -&gt; sınıf sayımı;
+     batch 1 ve 4, nvinfer aralığı 0/1/3.
+  6. Meta veriden ileti yükü (nvmsgconv benzeri JSON; şema DeepStream&#x27;inki DEĞİL).
+  7. Yapılandırma dosyaları (nvinfer, deepstream-app) üretilir ve tutarlılık denetimi yapılır;
+     gst-launch / pyservicemaker metinleri yazdırılır: BU MAKİNEDE ÇALIŞTIRILMADI.
+
+Çalıştırma (cwd = ml-yol-haritasi):
+  asama-8\\.venv-gpu\\Scripts\\python.exe araclar\\gpu_calistir.py asama-8\\.venv-gpu\\Scripts\\python.exe -X utf8 -u asama-8\\kod\\0025_deepstream_hatti.py &gt; asama-8\\kod\\cikti\\0025_cikti.txt
+Geçici dosyalar yalnız asama-8/kod/cikti/tmp0025/ altında.
+&quot;&quot;&quot;
+import collections
+import configparser
+import contextlib
+import importlib
+import io
+import json
+import math
+import os
+import queue
+import statistics as st
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from fractions import Fraction
+
+import numpy as np
+
+os.environ.setdefault(&quot;YOLO_VERBOSE&quot;, &quot;False&quot;)
+KOK = Path(__file__).resolve().parent
+sys.path.insert(0, str(KOK))
+CIKTI = KOK / &quot;cikti&quot;
+TMP = CIKTI / &quot;tmp0025&quot;
+TMP.mkdir(parents=True, exist_ok=True)
+COCO = KOK.parent.parent / &quot;asama-5&quot; / &quot;veri&quot; / &quot;coco128&quot; / &quot;images&quot;
+YOLO_PT = KOK.parent.parent / &quot;asama-5&quot; / &quot;agirlik&quot; / &quot;ultralytics&quot; / &quot;yolo11n.pt&quot;
+
+import av
+import cv2
+import psutil
+import torch
+import torch.nn.functional as F
+import torchvision
+
+torch.manual_seed(25)
+np.random.seed(25)
+m23 = importlib.import_module(&quot;0023_rtsp_ffmpeg&quot;)  # nv12_rgb_gpu, cuda_sure
+nv12_rgb_gpu, cuda_sure = m23.nv12_rgb_gpu, m23.cuda_sure
+
+H, W, FPS = 1080, 1920, 30
+NET = 640
+R = NET / W                      # ölçek 1/3
+NH = round(H * R)                # 360
+NS_KAYNAK = 4
+EN_YUKSEK_BATCH = 4
+EZ, ESIK_PUAN, ESIK_IOU = 0.0, 0.25, 0.7
+VIDEO = TMP / &quot;akis.mp4&quot;
+ONNX = TMP / &quot;yolo11n.onnx&quot;
+PLAN = TMP / &quot;yolo11n_fp16_b1-4.plan&quot;
+
+
+def sessiz(f, *a, **k):
+    t = io.StringIO()
+    with contextlib.redirect_stdout(t), contextlib.redirect_stderr(t):
+        return f(*a, **k)
+
+
+# ------------------------------------------------------------------ 1. hazırlık
+def video_yaz(n_goruntu=100, tut=3):
+    &quot;&quot;&quot;coco128&#x27;den ilk n_goruntu görüntü, yüksekliği 1080&#x27;e sığacak şekilde, ortalanır; her biri `tut` kare.&quot;&quot;&quot;
+    if VIDEO.exists():
+        return
+    yollar = sorted(COCO.rglob(&quot;*.jpg&quot;))[:n_goruntu]
+    k = av.open(str(VIDEO), &quot;w&quot;)
+    s = k.add_stream(&quot;libx264&quot;, rate=FPS)
+    s.width, s.height, s.pix_fmt = W, H, &quot;yuv420p&quot;
+    s.options = {&quot;crf&quot;: &quot;23&quot;, &quot;preset&quot;: &quot;veryfast&quot;, &quot;x264-params&quot;: &quot;keyint=30:min-keyint=30:scenecut=0:bframes=0&quot;}
+    i = 0
+    for y in yollar:
+        im = cv2.cvtColor(cv2.imread(str(y)), cv2.COLOR_BGR2RGB)
+        h, w = im.shape[:2]
+        r = min(W / w, H / h)
+        im = cv2.resize(im, (round(w * r), round(h * r)), interpolation=cv2.INTER_AREA)
+        tuval = np.zeros((H, W, 3), np.uint8)
+        y0, x0 = (H - im.shape[0]) // 2, (W - im.shape[1]) // 2
+        tuval[y0:y0 + im.shape[0], x0:x0 + im.shape[1]] = im
+        for _ in range(tut):
+            fr = av.VideoFrame.from_ndarray(tuval, format=&quot;rgb24&quot;)
+            fr.pts, fr.time_base = i, Fraction(1, FPS)
+            for pk in s.encode(fr):
+                k.mux(pk)
+            i += 1
+    for pk in s.encode():
+        k.mux(pk)
+    k.close()
+
+
+def onnx_uret():
+    if ONNX.exists():
+        return
+    import shutil
+    from ultralytics import YOLO
+    pt = TMP / &quot;yolo11n.pt&quot;
+    shutil.copy(YOLO_PT, pt)
+    sessiz(lambda: YOLO(str(pt)).export(format=&quot;onnx&quot;, half=True, dynamic=True, device=0, simplify=False,
+                                         imgsz=NET, opset=17))
+
+
+def motor_derle():
+    import tensorrt as trt
+    if PLAN.exists():
+        return trt, 0.0, None
+    L = trt.Logger(trt.Logger.WARNING)
+    b = trt.Builder(L)
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    if not pr.parse_from_file(str(ONNX)):
+        raise RuntimeError([pr.get_error(i).desc() for i in range(pr.num_errors)])
+    cfg = b.create_builder_config()
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 &lt;&lt; 30)
+    ad = net.get_input(0).name
+    p = b.create_optimization_profile()
+    p.set_shape(ad, (1, 3, NET, NET), (EN_YUKSEK_BATCH, 3, NET, NET), (EN_YUKSEK_BATCH, 3, NET, NET))
+    cfg.add_optimization_profile(p)
+    t = time.perf_counter()
+    plan = b.build_serialized_network(net, cfg)
+    sure = time.perf_counter() - t
+    PLAN.write_bytes(bytes(plan))
+    return trt, sure, net.num_layers
+
+
+class Motor:
+    def __init__(self, trt):
+        self.trt = trt
+        self.rt = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+        self.eng = self.rt.deserialize_cuda_engine(PLAN.read_bytes())
+        self.ctx = self.eng.create_execution_context()
+        self.girdi, self.cikti = self.eng.get_tensor_name(0), self.eng.get_tensor_name(1)
+        self.tip = {trt.float32: torch.float32, trt.float16: torch.float16}[self.eng.get_tensor_dtype(self.girdi)]
+        self.akis = torch.cuda.Stream()
+        self.tamp = {}
+
+    def hazirla(self, b):
+        if b not in self.tamp:
+            self.ctx.set_input_shape(self.girdi, (b, 3, NET, NET))
+            cs = tuple(self.ctx.get_tensor_shape(self.cikti))
+            x = torch.empty((b, 3, NET, NET), device=&quot;cuda&quot;, dtype=self.tip)
+            y = torch.empty(cs, device=&quot;cuda&quot;, dtype=self.tip)
+            self.tamp[b] = (x, y)
+        x, y = self.tamp[b]
+        self.ctx.set_input_shape(self.girdi, (b, 3, NET, NET))
+        self.ctx.set_tensor_address(self.girdi, x.data_ptr())
+        self.ctx.set_tensor_address(self.cikti, y.data_ptr())
+        return x, y
+
+    def cikarim(self, x_gpu):
+        b = x_gpu.shape[0]
+        x, y = self.hazirla(b)
+        x.copy_(x_gpu)
+        self.akis.wait_stream(torch.cuda.current_stream())
+        assert self.ctx.execute_async_v3(self.akis.cuda_stream)
+        self.akis.synchronize()
+        return y
+
+
+# ------------------------------------------------------------------ 2. meta veri ve özel çözümleyici
+@dataclass
+class NesneMeta:                 # NvDsObjectMeta&#x27;nın küçük karşılığı
+    class_id: int
+    label: str
+    conf: float
+    left: float
+    top: float
+    width: float
+    height: float
+
+
+@dataclass
+class KareMeta:                  # NvDsFrameMeta
+    source_id: int
+    frame_num: int
+    cikarim_yapildi: bool = True
+    nesneler: list = field(default_factory=list)
+
+
+@dataclass
+class BatchMeta:                 # NvDsBatchMeta
+    kareler: list = field(default_factory=list)
+
+
+def cozumle(cikti, puan_esigi=ESIK_PUAN, iou_esigi=ESIK_IOU):
+    &quot;&quot;&quot;Özel çözümleyici: (84, 8400) -&gt; ağ girdisi piksellerinde (x1,y1,x2,y2,conf,cls).
+    Gerçek DeepStream&#x27;de bu iş bir C++ `NvDsInferParseYolo11` fonksiyonudur; NMS&#x27;i (cluster-mode=2) nvinfer yapar.&quot;&quot;&quot;
+    o = cikti.float().cpu()                       # (84, 8400)
+    kutu, skor = o[:4], o[4:]
+    conf, cls = skor.max(0)
+    m = conf &gt; puan_esigi
+    cx, cy, w, h = kutu[:, m]
+    xyxy = torch.stack((cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), 1)
+    conf, cls = conf[m], cls[m]
+    keep = torchvision.ops.batched_nms(xyxy, conf, cls, iou_esigi)
+    return torch.cat((xyxy[keep], conf[keep, None], cls[keep, None].float()), 1)
+
+
+def meta_yap(src, no, ag_kutulari, etiket):
+    &quot;&quot;&quot;Ağ piksellerinden kaynak (1920x1080) piksellerine: asimetrik dolgu (sağ/alt), ölçek R; ofset yok.&quot;&quot;&quot;
+    km = KareMeta(src, no)
+    for x1, y1, x2, y2, c, k in ag_kutulari.tolist():
+        km.nesneler.append(NesneMeta(int(k), etiket[int(k)], c, x1 / R, y1 / R, (x2 - x1) / R, (y2 - y1) / R))
+    return km
+
+
+def sinif_sayim(batch_meta):
+    &quot;&quot;&quot;batch -&gt; kare -&gt; nesne gezintisi: (kaynak, sınıf adı) başına sayım.&quot;&quot;&quot;
+    s = collections.Counter()
+    for km in batch_meta.kareler:
+        for n in km.nesneler:
+            s[(km.source_id, n.label)] += 1
+    return s
+
+
+def iou(a, b):
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    i = iw * ih
+    return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i)
+
+
+# ------------------------------------------------------------------ GPU ön işlem (nvinfer: ölçek + asimetrik dolgu + 1/255)
+def onisle(nv12_batch):
+    &quot;&quot;&quot;nv12_batch: (B,1620,1920) uint8 cuda -&gt; (B,3,640,640) half; kaynak ölçeklenir (640x360), alt dolgu 114/255.&quot;&quot;&quot;
+    cikis = torch.full((nv12_batch.shape[0], 3, NET, NET), 114 / 255.0, device=&quot;cuda&quot;)
+    for k in range(nv12_batch.shape[0]):
+        rgb = nv12_rgb_gpu(nv12_batch[k], H, W) / 255.0
+        cikis[k, :, :NH, :] = F.interpolate(rgb[None], size=(NH, NET), mode=&quot;bilinear&quot;, align_corners=False)[0]
+    return cikis.half()
+
+
+# ------------------------------------------------------------------ bölüm A: elle örnek
+def bolumA(etiket):
+    print(&quot;=== A. Özel çözümleyici: elle örnek ve ölçek geri dönüşümü ===&quot;)
+    print(f&quot;Çapa sayısı: {80 * 80} + {40 * 40} + {20 * 20} = {80 * 80 + 40 * 40 + 20 * 20}; çıktı (4+80) x 8400&quot;)
+    print(f&quot;Ölçek r = min(640/1920, 640/1080) = {R:.6f}; ölçeklenmiş boyut {round(W * R)} x {NH}; alt dolgu {NET - NH} piksel (asimetrik)&quot;)
+    o = torch.zeros(84, 8400)
+    # çapa 100: sınıf 0 (person) 0,80; çapa 101: ona çok yakın kutu, sınıf 0, 0,60 (NMS elenir);
+    # çapa 102: aynı kutu, sınıf 2 (car) 0,55 (sınıf farklı: elenmez); çapa 103: puan 0,20 (eşik altı)
+    for i, (cx, cy, w, h, k, p) in enumerate([(320, 200, 100, 80, 0, 0.80), (330, 205, 100, 80, 0, 0.60),
+                                               (320, 200, 100, 80, 2, 0.55), (50, 50, 20, 20, 5, 0.20)]):
+        o[:4, 100 + i] = torch.tensor([cx, cy, w, h], dtype=torch.float32)
+        o[4 + k, 100 + i] = p
+    a, b = (270, 160, 370, 240), (280, 165, 380, 245)
+    print(f&quot;A kutusu {a}, B kutusu {b}: kesişim {(370 - 280) * (240 - 165)} alan toplamı 16000 birleşim {16000 - (370 - 280) * (240 - 165)}; IoU = {iou(a, b):.4f}&quot;)
+    s = cozumle(o)
+    print(f&quot;Çözümleyici çıktısı: {len(s)} kutu (4 çapadan: eşik altı 1, NMS ile elenen 1)&quot;)
+    km = meta_yap(0, 0, s, etiket)
+    for n in km.nesneler:
+        print(f&quot;  {n.label:7s} conf {n.conf:.2f}  ağ kutusu -&gt; kaynak: left {n.left:.0f} top {n.top:.0f} width {n.width:.0f} height {n.height:.0f}&quot;)
+    bm = BatchMeta([km])
+    print(&quot;sinif_sayim:&quot;, {f&quot;{k[1]}&quot;: v for k, v in sinif_sayim(bm).items()})
+
+
+# ------------------------------------------------------------------ bölüm B: çözümleyici doğrulama
+def kareler_oku(n, atla=0):
+    c = av.open(str(VIDEO))
+    out = []
+    for i, fr in enumerate(c.decode(video=0)):
+        if i &lt; atla:
+            continue
+        out.append(fr.to_ndarray(format=&quot;nv12&quot;))
+        if len(out) &gt;= n:
+            break
+    c.close()
+    return out
+
+
+def bolumB(motor, etiket, model_adlari):
+    print(&quot;=== B. Çözümleyici doğrulaması (aynı TensorRT çıktısı üzerinde) ===&quot;)
+    from ultralytics.utils.nms import non_max_suppression
+    kar = kareler_oku(8, atla=12)
+    topl, eslesen, maxfark = 0, 0, 0.0
+    for yarim in (kar[:4], kar[4:]):
+        y = motor.cikarim(onisle(torch.from_numpy(np.stack(yarim)).cuda()))
+        ref = non_max_suppression(y.float(), conf_thres=ESIK_PUAN, iou_thres=ESIK_IOU, max_det=300)
+        for i in range(y.shape[0]):
+            s_ = cozumle(y[i])
+            r = ref[i].float().cpu()
+            topl += len(r)
+            if len(s_) == len(r):
+                s_ = s_[s_[:, 4].argsort(descending=True)]
+                r = r[r[:, 4].argsort(descending=True)]
+                eslesen += len(r)
+                maxfark = max(maxfark, float((s_ - r).abs().max())) if len(r) else maxfark
+    print(f&quot;8 kare: Ultralytics NMS {topl} kutu; çözümleyici ile kare başına sayısı aynı olan karelerde eşleşen kutu {eslesen}; &quot;
+          f&quot;en büyük mutlak fark {maxfark:.4f} (piksel/puan)&quot;)
+    # ayrıca: tam Ultralytics tahmini (simetrik dolgu, kendi ön işlemi) ile nesne sayısı
+    from ultralytics import YOLO
+    mdl = YOLO(str(YOLO_PT))
+    sa, sb = 0, 0
+    for fr in kareler_oku(30, atla=0)[::3]:
+        rgb = cv2.cvtColor(fr, cv2.COLOR_YUV2BGR_NV12)
+        sa += len(sessiz(lambda: mdl.predict(rgb, imgsz=640, conf=ESIK_PUAN, iou=ESIK_IOU, verbose=False, device=0))[0].boxes)
+        nvx = torch.from_numpy(fr[None]).cuda()
+        sb += len(cozumle(motor.cikarim(onisle(nvx))[0]))
+    print(f&quot;10 kare: Ultralytics predict (kendi ön işlemi, simetrik dolgu, FP16 PyTorch) {sa} nesne; TensorRT + çözümleyici (asimetrik dolgu) {sb} nesne&quot;)
+
+
+# ------------------------------------------------------------------ bölüm C: kopya bütçesi (NVMM)
+def bolumC():
+    print(&quot;=== C. NVMM ve GPU&#x27;da kalan kare: kopya bütçesi ===&quot;)
+    b_nv12 = H * W * 3 // 2
+    b_rgb8 = H * W * 3
+    b_rgbf = H * W * 3 * 4
+    b_ag = NET * NET * 3 * 2
+    print(f&quot;1080p kare: NV12 {b_nv12:,} B; RGB uint8 {b_rgb8:,} B; RGB float32 {b_rgbf:,} B; ağ girdisi FP16 640x640x3 {b_ag:,} B&quot;.replace(&quot;,&quot;, &quot; &quot;))
+    x = torch.empty(b_nv12, dtype=torch.uint8)
+    xp = x.pin_memory()
+    g = torch.empty(b_nv12, dtype=torch.uint8, device=&quot;cuda&quot;)
+    ms_p = cuda_sure(lambda: g.copy_(x), n=200)
+    ms_pin = cuda_sure(lambda: g.copy_(xp, non_blocking=True), n=200)
+    ms_d = cuda_sure(lambda: xp.copy_(g, non_blocking=True), n=200)
+    print(f&quot;NV12 kare ana bellek -&gt; GPU: sayfalanabilir {ms_p:.3f} ms ({b_nv12 / ms_p / 1e6:.1f} GB/s); sabitlenmiş {ms_pin:.3f} ms ({b_nv12 / ms_pin / 1e6:.1f} GB/s); GPU -&gt; ana bellek {ms_d:.3f} ms&quot;)
+    for n in (4, 16):
+        top = n * FPS
+        print(f&quot;{n:2d} akış x {FPS} FPS = {top} kare/s: NV12 kopyası {top * b_nv12 / 1e9:.2f} GB/s (sabitlenmiş: yük %{100 * top * ms_pin / 1000:.1f} kopya süresi); &quot;
+              f&quot;ana bellekte RGB float32 yolu {top * b_rgbf / 1e9:.2f} GB/s&quot;)
+    print(&quot;NVMM&#x27;de (DeepStream) kod çözücü çıktısı zaten GPU/cihaz belleğindedir: yukarıdaki H2D kopyası yoktur. Bu makinede NVMM çalıştırılmadı; yalnız kopya maliyeti ölçüldü.&quot;)
+
+
+# ------------------------------------------------------------------ bölüm D: nvstreammux batch oluşumu
+def bolumD():
+    print(&quot;=== D. nvstreammux batch oluşumu: kapalı formül ve Monte Carlo ===&quot;)
+    N, T = NS_KAYNAK, 1000.0 / FPS
+    rng = np.random.default_rng(25)
+    M = 400000
+    print(f&quot;N = {N} akış, T = {T:.2f} ms; ilk buffer t=0, diğer N-1 akışın sonraki karesi U(0,T); batch dolunca ya da τ dolunca itilir&quot;)
+    print(f&quot;{&#x27;τ ms&#x27;:&gt;6s} {&#x27;beklenen boyut (formül/MC)&#x27;:&gt;28s} {&#x27;kare başı bekleme ms (formül/MC)&#x27;:&gt;34s}&quot;)
+    for tau in (5, 10, 20, T, 40):
+        u = rng.uniform(0, T, (M, N - 1))
+        dahil = u &lt;= tau
+        boyut = 1 + dahil.sum(1)
+        itme = np.where(dahil.all(1), u.max(1), tau)
+        bekle = (itme[:, None] - u) * dahil
+        bekle_top = itme + bekle.sum(1)
+        mc_bekle = bekle_top.sum() / boyut.sum()
+        p = min(tau / T, 1.0)
+        f_boyut = 1 + (N - 1) * p
+        te = min(tau, T)
+        f_bekle = te * (1 + (N - 1) * p - p ** (N - 1) - (N - 1) * p / 2) / f_boyut
+        print(f&quot;{tau:6.1f} {f_boyut:12.3f} / {boyut.mean():&lt;12.3f} {f_bekle:14.2f} / {mc_bekle:&lt;12.2f}&quot;)
+
+
+# ------------------------------------------------------------------ bölüm E: çok akışlı hat
+def akis_is(no, kuyruk, dur, sayac):
+    c = av.open(str(VIDEO))
+    s = c.streams.video[0]
+    cc = av.codec.CodecContext.create(&quot;h264_cuvid&quot;, &quot;r&quot;)
+    cc.extradata = s.codec_context.extradata
+    ofset = int(no * 2.5 / s.time_base)
+    c.seek(ofset, stream=s)
+    k = 0
+    while not dur.is_set():
+        for pk in c.demux(s):
+            if dur.is_set():
+                break
+            if pk.size == 0:
+                continue
+            for fr in cc.decode(pk):
+                a = fr.to_ndarray(format=&quot;nv12&quot;)
+                kuyruk.put((no, k, time.perf_counter(), a))
+                k += 1
+        c.seek(0, stream=s)
+    c.close()
+
+
+def kod_cozme_tavani(sure=4.0, n_akis=NS_KAYNAK):
+    kuyruk = queue.Queue(maxsize=64)
+    dur = threading.Event()
+    ths = [threading.Thread(target=akis_is, args=(i, kuyruk, dur, None), daemon=True) for i in range(n_akis)]
+    for t in ths:
+        t.start()
+    t0, n = time.perf_counter(), 0
+    while time.perf_counter() - t0 &lt; sure:
+        try:
+            kuyruk.get(timeout=1)
+            n += 1
+        except queue.Empty:
+            pass
+    gecen = time.perf_counter() - t0
+    dur.set()
+    for t in ths:
+        t.join(timeout=5)
+    return n / gecen
+
+
+def hat_kos(motor, etiket, batch, aralik, timeout_ms, sure=8.0, n_akis=NS_KAYNAK):
+    kuyruk = queue.Queue(maxsize=16)
+    dur = threading.Event()
+    ths = [threading.Thread(target=akis_is, args=(i, kuyruk, dur, None), daemon=True) for i in range(n_akis)]
+    # ısınma
+    xw = torch.zeros(batch, 3, NET, NET, device=&quot;cuda&quot;, dtype=motor.tip)
+    for _ in range(5):
+        motor.cikarim(xw)
+    torch.cuda.reset_peak_memory_stats()
+    for t in ths:
+        t.start()
+    t0 = time.perf_counter()
+    sayi = [0] * n_akis
+    gecik, boy, ms_on, ms_trt, ms_par = [], [], [], [], []
+    nbatch, ninf, nesne = 0, 0, collections.Counter()
+    ilk_meta = None
+    while time.perf_counter() - t0 &lt; sure:
+        try:
+            parti = [kuyruk.get(timeout=1)]
+        except queue.Empty:
+            continue
+        son = time.perf_counter() + timeout_ms / 1000
+        while len(parti) &lt; batch:
+            kalan = son - time.perf_counter()
+            if kalan &lt;= 0:
+                break
+            try:
+                parti.append(kuyruk.get(timeout=kalan))
+            except queue.Empty:
+                break
+        boy.append(len(parti))
+        cikarim_var = (nbatch % (aralik + 1)) == 0
+        nbatch += 1
+        bm = BatchMeta()
+        if cikarim_var:
+            ninf += 1
+            a = time.perf_counter()
+            nv = torch.from_numpy(np.stack([p[3] for p in parti])).cuda(non_blocking=True)
+            x = onisle(nv)
+            torch.cuda.synchronize()
+            b = time.perf_counter()
+            y = motor.cikarim(x)
+            c = time.perf_counter()
+            for j, p in enumerate(parti):
+                bm.kareler.append(meta_yap(p[0], p[1], cozumle(y[j]), etiket))
+            d = time.perf_counter()
+            ms_on.append((b - a) * 1000)
+            ms_trt.append((c - b) * 1000)
+            ms_par.append((d - c) * 1000)
+            nesne.update(sinif_sayim(bm))
+            if ilk_meta is None:
+                ilk_meta = bm
+        else:
+            for p in parti:
+                bm.kareler.append(KareMeta(p[0], p[1], cikarim_yapildi=False))
+        tt = time.perf_counter()
+        for p in parti:
+            sayi[p[0]] += 1
+            gecik.append((tt - p[2]) * 1000)
+    gecen = time.perf_counter() - t0
+    dur.set()
+    for t in ths:
+        t.join(timeout=5)
+    while not kuyruk.empty():
+        kuyruk.get_nowait()
+    top = sum(sayi)
+    return dict(toplam=top / gecen, akis=[s / gecen for s in sayi], p50=np.percentile(gecik, 50),
+                p95=np.percentile(gecik, 95), boy=float(np.mean(boy)), inf_orani=ninf / nbatch,
+                ms_on=st.mean(ms_on), ms_trt=st.mean(ms_trt), ms_par=st.mean(ms_par),
+                mb=torch.cuda.max_memory_allocated() / 2 ** 20, ilk_meta=ilk_meta,
+                nesne_kare=sum(nesne.values()) / max(1, (top * ninf / nbatch)))
+
+
+def bolumE(motor, etiket):
+    print(&quot;=== E. Dört akış -&gt; batch oluşturucu -&gt; ön işlem -&gt; TensorRT -&gt; çözümleyici -&gt; meta veri ===&quot;)
+    print(&quot;Kaynak: yerel dosya (canlı değil), 4 NVDEC (h264_cuvid) iş parçacığı, akış başına 2,5 s farklı başlangıç. DeepStream çalıştırılmadı.&quot;)
+    # TensorRT tek başına
+    for b in (1, 4):
+        x = torch.zeros(b, 3, NET, NET, device=&quot;cuda&quot;, dtype=motor.tip)
+        xx, yy = motor.hazirla(b)
+
+        def kos():
+            motor.ctx.execute_async_v3(motor.akis.cuda_stream)
+        for _ in range(20):
+            kos()
+        motor.akis.synchronize()
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record(motor.akis)
+        for _ in range(200):
+            kos()
+        e1.record(motor.akis)
+        motor.akis.synchronize()
+        ms = e0.elapsed_time(e1) / 200
+        print(f&quot;yalnız TensorRT FP16 motoru, batch {b}: {ms:.3f} ms/batch ({1000 * b / ms:.0f} kare/s)&quot;)
+    tavan = kod_cozme_tavani()
+    print(f&quot;yalnız kod çözme (4 NVDEC iş parçacığı, NV12 -&gt; ana bellek): {tavan:.1f} kare/s toplam&quot;)
+    print(f&quot;{&#x27;batch&#x27;:&gt;5s} {&#x27;aralık&#x27;:&gt;6s} {&#x27;toplam FPS&#x27;:&gt;10s} {&#x27;akış başına FPS&#x27;:&gt;24s} {&#x27;gecikme p50/p95&#x27;:&gt;16s} {&#x27;ort.batch&#x27;:&gt;9s} {&#x27;çıkarım oranı&#x27;:&gt;13s} {&#x27;ön/TRT/çözüm ms&#x27;:&gt;17s} {&#x27;tepe MB&#x27;:&gt;8s}&quot;)
+    sonuc = {}
+    for batch, aralik in [(1, 0), (4, 0), (4, 1), (4, 3)]:
+        r = hat_kos(motor, etiket, batch, aralik, timeout_ms=40)
+        sonuc[(batch, aralik)] = r
+        print(f&quot;{batch:5d} {aralik:6d} {r[&#x27;toplam&#x27;]:10.1f} {&#x27; &#x27;.join(f&#x27;{a:5.1f}&#x27; for a in r[&#x27;akis&#x27;]):&gt;24s} &quot;
+              f&quot;{r[&#x27;p50&#x27;]:7.0f}/{r[&#x27;p95&#x27;]:&lt;7.0f} {r[&#x27;boy&#x27;]:9.2f} {r[&#x27;inf_orani&#x27;]:13.2f} &quot;
+              f&quot;{r[&#x27;ms_on&#x27;]:5.1f}/{r[&#x27;ms_trt&#x27;]:4.1f}/{r[&#x27;ms_par&#x27;]:4.1f} {r[&#x27;mb&#x27;]:8.0f}&quot;)
+    print(&quot;Not: akış başına FPS dosya kaynağında kod çözme/ön işlem hızını gösterir, kamera hızını (30) değil.&quot;)
+    # aralık modeli
+    r0 = sonuc[(4, 0)]
+    print(&quot;Aralık modeli: t_batch = t_ön + (t_TRT + t_çözüm)/(k+1); tahmin FPS = ort.batch / t_batch (kod çözme tavanı ve kuyruk beklemesi yok sayılır)&quot;)
+    for k in (0, 1, 3):
+        tb = r0[&quot;ms_on&quot;] + (r0[&quot;ms_trt&quot;] + r0[&quot;ms_par&quot;]) / (k + 1)
+        tah = 1000 * r0[&quot;boy&quot;] / tb
+        o = sonuc[(4, k)][&quot;toplam&quot;]
+        print(f&quot;  k = {k}: t_batch {tb:5.1f} ms -&gt; tahmin {tah:6.1f} kare/s; ölçülen {o:6.1f} kare/s; kod çözme tavanı {tavan:.1f}&quot;)
+    return sonuc
+
+
+# ------------------------------------------------------------------ bölüm F: sınıf sayımı (tek akış)
+def bolumF(motor, etiket):
+    print(&quot;=== F. Tek akış: nesne meta verisinden sınıf başına sayım ===&quot;)
+    c = av.open(str(VIDEO))
+    sayim = collections.Counter()
+    kare_nesne, parti, no, nk = [], [], 0, 0
+    ilk = None
+    for fr in c.decode(video=0):
+        parti.append((no, fr.to_ndarray(format=&quot;nv12&quot;)))
+        no += 1
+        if len(parti) == 4:
+            nv = torch.from_numpy(np.stack([p[1] for p in parti])).cuda()
+            y = motor.cikarim(onisle(nv))
+            bm = BatchMeta([meta_yap(0, p[0], cozumle(y[j]), etiket) for j, p in enumerate(parti)])
+            sayim.update(sinif_sayim(bm))
+            kare_nesne += [len(k.nesneler) for k in bm.kareler]
+            if ilk is None:
+                ilk = bm
+            parti = []
+    c.close()
+    toplam = sum(sayim.values())
+    print(f&quot;{no} kare okundu, {len(kare_nesne)} kare işlendi (batch 4), toplam {toplam} nesne; kare başına ort. {np.mean(kare_nesne):.2f}, en çok {max(kare_nesne)}&quot;)
+    print(&quot;en sık 6 sınıf: &quot; + &quot;, &quot;.join(f&quot;{k[1]} {v}&quot; for k, v in sayim.most_common(6)))
+    km = ilk.kareler[0]
+    print(f&quot;Meta hiyerarşisi (batch 0, kare 0): BatchMeta -&gt; {len(ilk.kareler)} KareMeta -&gt; kare 0: {len(km.nesneler)} NesneMeta&quot;)
+    for n in km.nesneler[:3]:
+        print(f&quot;    {n.label} conf {n.conf:.2f} left {n.left:.0f} top {n.top:.0f} width {n.width:.0f} height {n.height:.0f}&quot;)
+    # ileti yükü (nvmsgconv benzeri, şema DeepStream&#x27;in değil)
+    yuk = json.dumps({&quot;sensorId&quot;: &quot;akis-0&quot;, &quot;frame&quot;: km.frame_num,
+                      &quot;objects&quot;: [{&quot;class&quot;: n.label, &quot;conf&quot;: round(n.conf, 2),
+                                   &quot;bbox&quot;: [round(n.left), round(n.top), round(n.width), round(n.height)]} for n in km.nesneler]},
+                     separators=(&quot;,&quot;, &quot;:&quot;))
+    ozet = json.dumps({&quot;sensorId&quot;: &quot;akis-0&quot;, &quot;frame&quot;: km.frame_num,
+                       &quot;counts&quot;: dict(collections.Counter(n.label for n in km.nesneler))}, separators=(&quot;,&quot;, &quot;:&quot;))
+    print(f&quot;İleti yükü, kare 0: tam nesne listesi {len(yuk.encode())} B; yalnız sınıf sayımı {len(ozet.encode())} B; örnek: {ozet[:110]}&quot;)
+    print(f&quot;4 akış x 30 FPS: tam liste {len(yuk.encode()) * 120 / 1e3:.1f} kB/s, yalnız sayım {len(ozet.encode()) * 120 / 1e3:.1f} kB/s (bu kareye göre)&quot;)
+    return sayim
+
+
+# ------------------------------------------------------------------ bölüm G: yapılandırma dosyaları
+NVINFER_CFG = &quot;&quot;&quot;[property]
+gpu-id=0
+net-scale-factor=0.0039215686274509803
+model-color-format=0
+onnx-file=yolo11n.onnx
+model-engine-file=yolo11n.onnx_b4_gpu0_fp16.engine
+labelfile-path=labels.txt
+batch-size=4
+network-mode=2
+num-detected-classes=80
+interval=0
+gie-unique-id=1
+process-mode=1
+network-type=0
+cluster-mode=2
+maintain-aspect-ratio=1
+symmetric-padding=0
+parse-bbox-func-name=NvDsInferParseYolo11
+custom-lib-path=./libnvdsinfer_yolo11.so
+
+[class-attrs-all]
+pre-cluster-threshold=0.25
+nms-iou-threshold=0.7
+topk=300
+&quot;&quot;&quot;
+
+APP_CFG = &quot;&quot;&quot;[application]
+enable-perf-measurement=1
+perf-measurement-interval-sec=5
+
+[source0]
+enable=1
+type=4
+uri=rtsp://KAMERA/akis
+num-sources=1
+latency=200
+
+[streammux]
+gpu-id=0
+batch-size=1
+batched-push-timeout=40000
+width=1920
+height=1080
+live-source=1
+
+[primary-gie]
+enable=1
+gie-unique-id=1
+config-file=config_infer_yolo11n.txt
+
+[tracker]
+enable=0
+
+[osd]
+enable=1
+border-width=2
+text-size=14
+
+[tiled-display]
+enable=0
+
+[sink0]
+enable=1
+type=1
+sync=0
+
+[message-converter]
+enable=1
+msg-conv-payload-type=1
+msg-conv-config=msgconv_config.txt
+
+[message-consumer0]
+enable=0
+&quot;&quot;&quot;
+
+GST_LAUNCH = (&#x27;gst-launch-1.0 nvstreammux name=mux batch-size=4 width=1920 height=1080 batched-push-timeout=40000 live-source=1 &#x27;
+              &#x27;! nvinfer config-file-path=config_infer_yolo11n.txt batch-size=4 interval=0 &#x27;
+              &#x27;! nvmultistreamtiler rows=2 columns=2 width=1280 height=720 ! nvvideoconvert ! nvdsosd ! nveglglessink sync=0 &#x27;
+              &#x27;nvurisrcbin uri=rtsp://K1/akis ! mux.sink_0 nvurisrcbin uri=rtsp://K2/akis ! mux.sink_1 &#x27;
+              &#x27;nvurisrcbin uri=rtsp://K3/akis ! mux.sink_2 nvurisrcbin uri=rtsp://K4/akis ! mux.sink_3&#x27;)
+
+PSM = &#x27;&#x27;&#x27;from pyservicemaker import Pipeline, Probe, BufferOperator
+import sys
+
+class KareSayaci(BufferOperator):
+    def __init__(self):
+        super().__init__()
+        self.kare = 0
+    def handle_buffer(self, buffer):
+        self.kare += 1
+        return True            # batch&#x27;i geçir (yalnız doğrulanmış çağrı kalıbı: handle_buffer)
+
+hat = Pipeline(&quot;dort-akis&quot;)
+for i, uri in enumerate(sys.argv[1:5]):
+    hat.add(&quot;nvurisrcbin&quot;, f&quot;src{i}&quot;, {&quot;uri&quot;: uri})
+hat.add(&quot;nvstreammux&quot;, &quot;mux&quot;, {&quot;batch-size&quot;: 4, &quot;width&quot;: 1920, &quot;height&quot;: 1080, &quot;batched-push-timeout&quot;: 40000})
+hat.add(&quot;nvinferbin&quot;, &quot;infer&quot;, {&quot;config-file-path&quot;: &quot;config_infer_yolo11n.txt&quot;})
+hat.add(&quot;nvosdbin&quot;, &quot;osd&quot;).add(&quot;fakesink&quot;, &quot;sink&quot;, {&quot;sync&quot;: 0})
+for i in range(4):
+    hat.link((f&quot;src{i}&quot;, &quot;mux&quot;), (&quot;&quot;, &quot;sink_%u&quot;))
+hat.link(&quot;mux&quot;, &quot;infer&quot;, &quot;osd&quot;, &quot;sink&quot;)
+hat.attach(&quot;infer&quot;, Probe(&quot;sayac&quot;, KareSayaci()))
+hat.start().wait()&#x27;&#x27;&#x27;
+
+CPP = &#x27;&#x27;&#x27;extern &quot;C&quot; bool NvDsInferParseYolo11(
+    std::vector&lt;NvDsInferLayerInfo&gt; const &amp;layers, NvDsInferNetworkInfo const &amp;net,
+    NvDsInferParseDetectionParams const &amp;params, std::vector&lt;NvDsInferParseObjectInfo&gt; &amp;objs)
+{
+    const float *o = (const float *)layers[0].buffer;      // (84, 8400), kanal öncelikli
+    const int N = 8400, NC = 80;
+    for (int i = 0; i &lt; N; ++i) {
+        int cls = 0; float p = o[4 * N + i];
+        for (int c = 1; c &lt; NC; ++c) { float q = o[(4 + c) * N + i]; if (q &gt; p) { p = q; cls = c; } }
+        if (p &lt; 0.25f) continue;
+        float cx = o[i], cy = o[N + i], w = o[2 * N + i], h = o[3 * N + i];
+        NvDsInferParseObjectInfo b;
+        b.classId = cls; b.detectionConfidence = p;
+        b.left = cx - w / 2; b.top = cy - h / 2; b.width = w; b.height = h;
+        objs.push_back(b);
+    }
+    return true;
+}
+CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE(NvDsInferParseYolo11);&#x27;&#x27;&#x27;
+
+
+def bolumG(motor, etiket):
+    print(&quot;=== G. Yapılandırma dosyaları: tutarlılık denetimi ve metinler (DeepStream bu makinede ÇALIŞTIRILMADI) ===&quot;)
+    (TMP / &quot;config_infer_yolo11n.txt&quot;).write_text(NVINFER_CFG)
+    (TMP / &quot;deepstream_app_config.txt&quot;).write_text(APP_CFG)
+    ci = configparser.ConfigParser(strict=False)
+    ci.read_string(NVINFER_CFG)
+    ca = configparser.ConfigParser(strict=False)
+    ca.read_string(APP_CFG)
+    p = ci[&quot;property&quot;]
+    eng = motor.eng
+    prof_max = tuple(eng.get_tensor_profile_shape(motor.girdi, 0)[2])
+    ok = []
+    ok.append((&quot;nvinfer batch-size &lt;= motor profil üst sınırı&quot;, int(p[&quot;batch-size&quot;]) &lt;= prof_max[0], f&quot;{p[&#x27;batch-size&#x27;]} &lt;= {prof_max[0]}&quot;))
+    ok.append((&quot;sınıf sayısı = çıktı kanalı - 4&quot;, int(p[&quot;num-detected-classes&quot;]) == len(etiket), f&quot;{p[&#x27;num-detected-classes&#x27;]} = {len(etiket)}&quot;))
+    ok.append((&quot;dolgu: maintain-aspect-ratio=1, symmetric-padding=0 (ön işlemle aynı)&quot;, p[&quot;maintain-aspect-ratio&quot;] == &quot;1&quot; and p[&quot;symmetric-padding&quot;] == &quot;0&quot;, &quot;asimetrik (sağ/alt)&quot;))
+    ok.append((&quot;network-mode=2 (FP16) ve motor girdisi FP16&quot;, p[&quot;network-mode&quot;] == &quot;2&quot; and motor.tip == torch.float16, str(motor.tip)))
+    ok.append((&quot;çözümleyici eşiği = pre-cluster-threshold&quot;, float(ci[&quot;class-attrs-all&quot;][&quot;pre-cluster-threshold&quot;]) == ESIK_PUAN, &quot;0,25&quot;))
+    ok.append((&quot;NMS IoU eşiği = çözümleyici denetimindeki&quot;, float(ci[&quot;class-attrs-all&quot;][&quot;nms-iou-threshold&quot;]) == ESIK_IOU, &quot;0,7&quot;))
+    ok.append((&quot;streammux timeout 40000 µs = 40 ms (ölçümdeki)&quot;, int(ca[&quot;streammux&quot;][&quot;batched-push-timeout&quot;]) == 40000, &quot;40000 µs&quot;))
+    for ad, d, ek in ok:
+        print(f&quot;  [{&#x27;TAMAM&#x27; if d else &#x27;HATA &#x27;}] {ad}: {ek}&quot;)
+    print(&quot;--- config_infer_yolo11n.txt (bu makinede çalıştırılmadı) ---&quot;)
+    print(NVINFER_CFG.rstrip())
+    print(&quot;--- deepstream_app_config.txt (bu makinede çalıştırılmadı; batch-size=1: tek akış. Dört akışta batch-size=4 ve [source0] num-sources) ---&quot;)
+    print(APP_CFG.rstrip())
+    print(&quot;--- gst-launch-1.0 (bu makinede çalıştırılmadı) ---&quot;)
+    print(GST_LAUNCH)
+    print(&quot;--- pyservicemaker (bu makinede çalıştırılmadı) ---&quot;)
+    print(PSM)
+    print(&quot;--- özel çözümleyici, C++ (derlenmedi, çalıştırılmadı) ---&quot;)
+    print(CPP)
+
+
+def main():
+    t0 = time.perf_counter()
+    print(f&quot;torch {torch.__version__}, PyAV {av.__version__}, GPU {torch.cuda.get_device_name(0)}&quot;)
+    video_yaz()
+    onnx_uret()
+    trt, derle_sn, kat = motor_derle()
+    print(f&quot;TensorRT {trt.__version__}; video {VIDEO.stat().st_size / 1e6:.1f} MB (300 kare, 1080p, H.264); ONNX {ONNX.stat().st_size / 1e6:.1f} MB; &quot;
+          f&quot;plan {PLAN.stat().st_size / 1e6:.1f} MB&quot; + (f&quot;; derleme {derle_sn:.0f} s, {kat} katman&quot; if kat else &quot;; plan önbellekten&quot;))
+    from ultralytics import YOLO
+    adlar = YOLO(str(YOLO_PT)).names
+    etiket = [adlar[i] for i in range(len(adlar))]
+    motor = Motor(trt)
+    eng = motor.eng
+    print(f&quot;Motor: girdi {motor.girdi} {tuple(eng.get_tensor_shape(motor.girdi))}, çıktı {motor.cikti} {tuple(eng.get_tensor_shape(motor.cikti))}, &quot;
+          f&quot;tür {motor.tip}, profil (min/opt/max) {[tuple(s) for s in eng.get_tensor_profile_shape(motor.girdi, 0)]}&quot;)
+    import traceback
+    for ad, f, a in [(&quot;A&quot;, bolumA, (etiket,)), (&quot;B&quot;, bolumB, (motor, etiket, adlar)), (&quot;C&quot;, bolumC, ()), (&quot;D&quot;, bolumD, ()),
+                     (&quot;E&quot;, bolumE, (motor, etiket)), (&quot;F&quot;, bolumF, (motor, etiket)), (&quot;G&quot;, bolumG, (motor, etiket))]:
+        try:
+            f(*a)
+        except Exception:
+            print(f&quot;!!! bölüm {ad} hata verdi:\n&quot; + traceback.format_exc())
+    print(f&quot;[toplam {time.perf_counter() - t0:.0f} sn; tepe GPU belleği (torch) {torch.cuda.max_memory_allocated() / 2 ** 20:.0f} MB]&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+
+  <h3>Betik: <code>0025_aralik_modeli.py</code></h3>
+<pre><code>&quot;&quot;&quot;Ders 0025 (ek, yalnız CPU): nvinfer aralığı modelinin düzeltilmiş hâli.
+0025_cikti.txt&#x27;teki Ölçüm E tablosunu okur; atlanan batch&#x27;te ön işlem de çalışmaz, bu yüzden
+t_batch = (t_ön + t_TRT + t_çözüm)/(k+1) + t_ek. t_ek, k=0 satırından bulunur (ölçülen batch süresi - aşama toplamı).
+Çalıştırma: python kod/0025_aralik_modeli.py &gt;&gt; kod/cikti/0025_cikti.txt
+&quot;&quot;&quot;
+import re
+from pathlib import Path
+
+metin = (Path(__file__).resolve().parent / &quot;cikti&quot; / &quot;0025_cikti.txt&quot;).read_text(encoding=&quot;utf8&quot;)
+satir = re.compile(r&quot;^\s+(\d+)\s+(\d+)\s+([\d.]+)\s+.*?\s([\d.]+)\s+[\d.]+\s+([\d.]+)/\s*([\d.]+)/\s*([\d.]+)\s+\d+\s*$&quot;, re.M)
+sat = {}
+for m in satir.finditer(metin):
+    b, k, fps, boy, on, trt, par = int(m[1]), int(m[2]), float(m[3]), float(m[4]), float(m[5]), float(m[6]), float(m[7])
+    sat[(b, k)] = (fps, boy, on, trt, par)
+fps0, boy, on, trt, par = sat[(4, 0)]
+t_olc = 1000 * boy / fps0
+t_ek = t_olc - (on + trt + par)
+print(&quot;=== H. Aralık modeli, düzeltilmiş (yalnız CPU; Ölçüm E tablosundan) ===&quot;)
+print(f&quot;k=0: ölçülen batch süresi {t_olc:.1f} ms; aşamalar {on:.1f} + {trt:.1f} + {par:.1f} = {on + trt + par:.1f} ms; t_ek = {t_ek:.1f} ms (kuyruk, yığınlama, meta)&quot;)
+print(&quot;Model: t_batch = (t_ön + t_TRT + t_çözüm)/(k+1) + t_ek; tahmin FPS = ort.batch / t_batch&quot;)
+for k in (0, 1, 3):
+    tb = (on + trt + par) / (k + 1) + t_ek
+    tah = 1000 * boy / tb
+    o = sat[(4, k)][0]
+    print(f&quot;  k = {k}: t_batch {tb:5.1f} ms -&gt; tahmin {tah:6.1f} kare/s; ölçülen {o:6.1f} kare/s; sapma %{100 * (tah - o) / o:+.0f}&quot;)
+print(&quot;Aynı model, her satırın kendi aşama ölçümleriyle (GPU başka süreçlerle paylaşıldığı için aşama süreleri satırlar arasında değişir):&quot;)
+for k in (0, 1, 3):
+    fps, boy_k, on_k, trt_k, par_k = sat[(4, k)]
+    tb = (on_k + trt_k + par_k) / (k + 1) + t_ek
+    tah = 1000 * boy_k / tb
+    print(f&quot;  k = {k}: aşama toplamı {on_k + trt_k + par_k:5.1f} ms -&gt; t_batch {tb:5.1f} ms -&gt; tahmin {tah:6.1f} kare/s; ölçülen {fps:6.1f} kare/s; sapma %{100 * (tah - fps) / fps:+.0f}&quot;)
+</code></pre>
+
+  <h3>Çıktı</h3>
+<pre class="cikti">torch 2.15.0+cu132, PyAV 19.0.2, GPU NVIDIA GeForce RTX 5070 Ti
+TensorRT 11.5.0.63; video 10.3 MB (300 kare, 1080p, H.264); ONNX 5.3 MB; plan 7.4 MB; plan önbellekten
+Motor: girdi images (-1, 3, 640, 640), çıktı output0 (-1, 84, 8400), tür torch.float16, profil (min/opt/max) [(1, 3, 640, 640), (4, 3, 640, 640), (4, 3, 640, 640)]
+=== A. Özel çözümleyici: elle örnek ve ölçek geri dönüşümü ===
+Çapa sayısı: 6400 + 1600 + 400 = 8400; çıktı (4+80) x 8400
+Ölçek r = min(640/1920, 640/1080) = 0.333333; ölçeklenmiş boyut 640 x 360; alt dolgu 280 piksel (asimetrik)
+A kutusu (270, 160, 370, 240), B kutusu (280, 165, 380, 245): kesişim 6750 alan toplamı 16000 birleşim 9250; IoU = 0.7297
+Çözümleyici çıktısı: 2 kutu (4 çapadan: eşik altı 1, NMS ile elenen 1)
+  person  conf 0.80  ağ kutusu -&gt; kaynak: left 810 top 480 width 300 height 240
+  car     conf 0.55  ağ kutusu -&gt; kaynak: left 810 top 480 width 300 height 240
+sinif_sayim: {&#x27;person&#x27;: 1, &#x27;car&#x27;: 1}
+=== B. Çözümleyici doğrulaması (aynı TensorRT çıktısı üzerinde) ===
+8 kare: Ultralytics NMS 25 kutu; çözümleyici ile kare başına sayısı aynı olan karelerde eşleşen kutu 25; en büyük mutlak fark 0.0000 (piksel/puan)
+10 kare: Ultralytics predict (kendi ön işlemi, simetrik dolgu, FP16 PyTorch) 27 nesne; TensorRT + çözümleyici (asimetrik dolgu) 30 nesne
+=== C. NVMM ve GPU&#x27;da kalan kare: kopya bütçesi ===
+1080p kare: NV12 3 110 400 B; RGB uint8 6 220 800 B; RGB float32 24 883 200 B; ağ girdisi FP16 640x640x3 2 457 600 B
+NV12 kare ana bellek -&gt; GPU: sayfalanabilir 0.290 ms (10.7 GB/s); sabitlenmiş 0.089 ms (35.1 GB/s); GPU -&gt; ana bellek 0.070 ms
+ 4 akış x 30 FPS = 120 kare/s: NV12 kopyası 0.37 GB/s (sabitlenmiş: yük %1.1 kopya süresi); ana bellekte RGB float32 yolu 2.99 GB/s
+16 akış x 30 FPS = 480 kare/s: NV12 kopyası 1.49 GB/s (sabitlenmiş: yük %4.2 kopya süresi); ana bellekte RGB float32 yolu 11.94 GB/s
+NVMM&#x27;de (DeepStream) kod çözücü çıktısı zaten GPU/cihaz belleğindedir: yukarıdaki H2D kopyası yoktur. Bu makinede NVMM çalıştırılmadı; yalnız kopya maliyeti ölçüldü.
+=== D. nvstreammux batch oluşumu: kapalı formül ve Monte Carlo ===
+N = 4 akış, T = 33.33 ms; ilk buffer t=0, diğer N-1 akışın sonraki karesi U(0,T); batch dolunca ya da τ dolunca itilir
+  τ ms   beklenen boyut (formül/MC)   kare başı bekleme ms (formül/MC)
+   5.0        1.450 / 1.451                  4.21 / 4.21        
+  10.0        1.900 / 1.900                  7.49 / 7.49        
+  20.0        2.800 / 2.801                 12.03 / 12.03       
+  33.3        4.000 / 4.000                 12.50 / 12.51       
+  40.0        4.000 / 4.000                 12.50 / 12.51       
+=== E. Dört akış -&gt; batch oluşturucu -&gt; ön işlem -&gt; TensorRT -&gt; çözümleyici -&gt; meta veri ===
+Kaynak: yerel dosya (canlı değil), 4 NVDEC (h264_cuvid) iş parçacığı, akış başına 2,5 s farklı başlangıç. DeepStream çalıştırılmadı.
+yalnız TensorRT FP16 motoru, batch 1: 5.814 ms/batch (172 kare/s)
+yalnız TensorRT FP16 motoru, batch 4: 5.742 ms/batch (697 kare/s)
+yalnız kod çözme (4 NVDEC iş parçacığı, NV12 -&gt; ana bellek): 1020.7 kare/s toplam
+batch aralık toplam FPS          akış başına FPS  gecikme p50/p95 ort.batch çıkarım oranı   ön/TRT/çözüm ms  tepe MB
+    1      0       84.7   21.4  20.6  21.4  21.4     233/285          1.00          1.00   2.6/ 6.3/ 2.2      135
+    4      0      164.3   41.3  40.4  41.3  41.2     131/171          4.00          1.00   8.4/ 6.7/ 7.7      186
+    4      1      296.3   74.3  73.4  74.2  74.3      69/96           4.00          0.50   9.9/ 6.8/ 8.1      186
+    4      3      499.0  125.4 125.0 124.6 124.0      36/58           4.00          0.25  11.8/ 7.9/ 8.8      186
+Not: akış başına FPS dosya kaynağında kod çözme/ön işlem hızını gösterir, kamera hızını (30) değil.
+Aralık modeli: t_batch = t_ön + (t_TRT + t_çözüm)/(k+1); tahmin FPS = ort.batch / t_batch (kod çözme tavanı ve kuyruk beklemesi yok sayılır)
+  k = 0: t_batch  22.7 ms -&gt; tahmin  176.3 kare/s; ölçülen  164.3 kare/s; kod çözme tavanı 1020.7
+  k = 1: t_batch  15.5 ms -&gt; tahmin  257.6 kare/s; ölçülen  296.3 kare/s; kod çözme tavanı 1020.7
+  k = 3: t_batch  11.9 ms -&gt; tahmin  335.0 kare/s; ölçülen  499.0 kare/s; kod çözme tavanı 1020.7
+=== F. Tek akış: nesne meta verisinden sınıf başına sayım ===
+300 kare okundu, 300 kare işlendi (batch 4), toplam 1430 nesne; kare başına ort. 4.77, en çok 23
+en sık 6 sınıf: person 482, bowl 75, donut 60, bird 56, knife 33, dining table 33
+Meta hiyerarşisi (batch 0, kare 0): BatchMeta -&gt; 4 KareMeta -&gt; kare 0: 6 NesneMeta
+    bowl conf 0.92 left 934 top 0 width 720 height 529
+    bowl conf 0.85 left 243 top 424 width 1404 height 646
+    broccoli conf 0.84 left 819 top 522 width 693 height 548
+İleti yükü, kare 0: tam nesne listesi 373 B; yalnız sınıf sayımı 64 B; örnek: {&quot;sensorId&quot;:&quot;akis-0&quot;,&quot;frame&quot;:0,&quot;counts&quot;:{&quot;bowl&quot;:4,&quot;broccoli&quot;:2}}
+4 akış x 30 FPS: tam liste 44.8 kB/s, yalnız sayım 7.7 kB/s (bu kareye göre)
+=== G. Yapılandırma dosyaları: tutarlılık denetimi ve metinler (DeepStream bu makinede ÇALIŞTIRILMADI) ===
+  [TAMAM] nvinfer batch-size &lt;= motor profil üst sınırı: 4 &lt;= 4
+  [TAMAM] sınıf sayısı = çıktı kanalı - 4: 80 = 80
+  [TAMAM] dolgu: maintain-aspect-ratio=1, symmetric-padding=0 (ön işlemle aynı): asimetrik (sağ/alt)
+  [TAMAM] network-mode=2 (FP16) ve motor girdisi FP16: torch.float16
+  [TAMAM] çözümleyici eşiği = pre-cluster-threshold: 0,25
+  [TAMAM] NMS IoU eşiği = çözümleyici denetimindeki: 0,7
+  [TAMAM] streammux timeout 40000 µs = 40 ms (ölçümdeki): 40000 µs
+--- config_infer_yolo11n.txt (bu makinede çalıştırılmadı) ---
+[property]
+gpu-id=0
+net-scale-factor=0.0039215686274509803
+model-color-format=0
+onnx-file=yolo11n.onnx
+model-engine-file=yolo11n.onnx_b4_gpu0_fp16.engine
+labelfile-path=labels.txt
+batch-size=4
+network-mode=2
+num-detected-classes=80
+interval=0
+gie-unique-id=1
+process-mode=1
+network-type=0
+cluster-mode=2
+maintain-aspect-ratio=1
+symmetric-padding=0
+parse-bbox-func-name=NvDsInferParseYolo11
+custom-lib-path=./libnvdsinfer_yolo11.so
+
+[class-attrs-all]
+pre-cluster-threshold=0.25
+nms-iou-threshold=0.7
+topk=300
+--- deepstream_app_config.txt (bu makinede çalıştırılmadı; batch-size=1: tek akış. Dört akışta batch-size=4 ve [source0] num-sources) ---
+[application]
+enable-perf-measurement=1
+perf-measurement-interval-sec=5
+
+[source0]
+enable=1
+type=4
+uri=rtsp://KAMERA/akis
+num-sources=1
+latency=200
+
+[streammux]
+gpu-id=0
+batch-size=1
+batched-push-timeout=40000
+width=1920
+height=1080
+live-source=1
+
+[primary-gie]
+enable=1
+gie-unique-id=1
+config-file=config_infer_yolo11n.txt
+
+[tracker]
+enable=0
+
+[osd]
+enable=1
+border-width=2
+text-size=14
+
+[tiled-display]
+enable=0
+
+[sink0]
+enable=1
+type=1
+sync=0
+
+[message-converter]
+enable=1
+msg-conv-payload-type=1
+msg-conv-config=msgconv_config.txt
+
+[message-consumer0]
+enable=0
+--- gst-launch-1.0 (bu makinede çalıştırılmadı) ---
+gst-launch-1.0 nvstreammux name=mux batch-size=4 width=1920 height=1080 batched-push-timeout=40000 live-source=1 ! nvinfer config-file-path=config_infer_yolo11n.txt batch-size=4 interval=0 ! nvmultistreamtiler rows=2 columns=2 width=1280 height=720 ! nvvideoconvert ! nvdsosd ! nveglglessink sync=0 nvurisrcbin uri=rtsp://K1/akis ! mux.sink_0 nvurisrcbin uri=rtsp://K2/akis ! mux.sink_1 nvurisrcbin uri=rtsp://K3/akis ! mux.sink_2 nvurisrcbin uri=rtsp://K4/akis ! mux.sink_3
+--- pyservicemaker (bu makinede çalıştırılmadı) ---
+from pyservicemaker import Pipeline, Probe, BufferOperator
+import sys
+
+class KareSayaci(BufferOperator):
+    def __init__(self):
+        super().__init__()
+        self.kare = 0
+    def handle_buffer(self, buffer):
+        self.kare += 1
+        return True            # batch&#x27;i geçir (yalnız doğrulanmış çağrı kalıbı: handle_buffer)
+
+hat = Pipeline(&quot;dort-akis&quot;)
+for i, uri in enumerate(sys.argv[1:5]):
+    hat.add(&quot;nvurisrcbin&quot;, f&quot;src{i}&quot;, {&quot;uri&quot;: uri})
+hat.add(&quot;nvstreammux&quot;, &quot;mux&quot;, {&quot;batch-size&quot;: 4, &quot;width&quot;: 1920, &quot;height&quot;: 1080, &quot;batched-push-timeout&quot;: 40000})
+hat.add(&quot;nvinferbin&quot;, &quot;infer&quot;, {&quot;config-file-path&quot;: &quot;config_infer_yolo11n.txt&quot;})
+hat.add(&quot;nvosdbin&quot;, &quot;osd&quot;).add(&quot;fakesink&quot;, &quot;sink&quot;, {&quot;sync&quot;: 0})
+for i in range(4):
+    hat.link((f&quot;src{i}&quot;, &quot;mux&quot;), (&quot;&quot;, &quot;sink_%u&quot;))
+hat.link(&quot;mux&quot;, &quot;infer&quot;, &quot;osd&quot;, &quot;sink&quot;)
+hat.attach(&quot;infer&quot;, Probe(&quot;sayac&quot;, KareSayaci()))
+hat.start().wait()
+--- özel çözümleyici, C++ (derlenmedi, çalıştırılmadı) ---
+extern &quot;C&quot; bool NvDsInferParseYolo11(
+    std::vector&lt;NvDsInferLayerInfo&gt; const &amp;layers, NvDsInferNetworkInfo const &amp;net,
+    NvDsInferParseDetectionParams const &amp;params, std::vector&lt;NvDsInferParseObjectInfo&gt; &amp;objs)
+{
+    const float *o = (const float *)layers[0].buffer;      // (84, 8400), kanal öncelikli
+    const int N = 8400, NC = 80;
+    for (int i = 0; i &lt; N; ++i) {
+        int cls = 0; float p = o[4 * N + i];
+        for (int c = 1; c &lt; NC; ++c) { float q = o[(4 + c) * N + i]; if (q &gt; p) { p = q; cls = c; } }
+        if (p &lt; 0.25f) continue;
+        float cx = o[i], cy = o[N + i], w = o[2 * N + i], h = o[3 * N + i];
+        NvDsInferParseObjectInfo b;
+        b.classId = cls; b.detectionConfidence = p;
+        b.left = cx - w / 2; b.top = cy - h / 2; b.width = w; b.height = h;
+        objs.push_back(b);
+    }
+    return true;
+}
+CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE(NvDsInferParseYolo11);
+[toplam 108 sn; tepe GPU belleği (torch) 186 MB]
+=== H. Aralık modeli, düzeltilmiş (yalnız CPU; Ölçüm E tablosundan) ===
+k=0: ölçülen batch süresi 24.3 ms; aşamalar 8.4 + 6.7 + 7.7 = 22.8 ms; t_ek = 1.5 ms (kuyruk, yığınlama, meta)
+Model: t_batch = (t_ön + t_TRT + t_çözüm)/(k+1) + t_ek; tahmin FPS = ort.batch / t_batch
+  k = 0: t_batch  24.3 ms -&gt; tahmin  164.3 kare/s; ölçülen  164.3 kare/s; sapma %+0
+  k = 1: t_batch  12.9 ms -&gt; tahmin  309.0 kare/s; ölçülen  296.3 kare/s; sapma %+4
+  k = 3: t_batch   7.2 ms -&gt; tahmin  552.1 kare/s; ölçülen  499.0 kare/s; sapma %+11
+Aynı model, her satırın kendi aşama ölçümleriyle (GPU başka süreçlerle paylaşıldığı için aşama süreleri satırlar arasında değişir):
+  k = 0: aşama toplamı  22.8 ms -&gt; t_batch  24.3 ms -&gt; tahmin  164.3 kare/s; ölçülen  164.3 kare/s; sapma %+0
+  k = 1: aşama toplamı  24.8 ms -&gt; t_batch  13.9 ms -&gt; tahmin  286.8 kare/s; ölçülen  296.3 kare/s; sapma %-3
+  k = 3: aşama toplamı  28.5 ms -&gt; t_batch   8.7 ms -&gt; tahmin  461.3 kare/s; ölçülen  499.0 kare/s; sapma %-8
+</pre>
+
+  <h3>Çıktıyı okumak</h3>
+  <ul>
+    <li><strong>B:</strong> Ultralytics NMS'i 25 kutu verdi; çözümleyici 8 karenin hepsinde aynı kutu sayısını verdi ve en büyük fark 0,0000. Yani çözümleyici mantığı (argmax, eşik, köşe, sınıf başına NMS) Ultralytics'inkiyle aynı. Tam <code>predict</code> ile 10 karede 27'ye 30: fark, farklı ön işlemden (Ultralytics simetrik dolgu ve PyTorch FP16; burada asimetrik dolgu ve TensorRT) gelir; hangisinin doğru olduğu bu ölçümle söylenemez, etiketsiz veridir.</li>
+    <li><strong>C:</strong> sabitlenmiş bellekle NV12 kopyası 0,089 ms. NVMM bu kopyayı siler, ama dGPU'da kazanç küçüktür (16 akışta %4,2).</li>
+    <li><strong>D:</strong> formül ile Monte Carlo ikinci ondalığa dek uyuşuyor.</li>
+    <li><strong>E:</strong> motor tek başına batch 4'te 697 kare/s; hat 164,3. Kod çözme tavanı 1020,7: kod çözme darboğaz değil. Interval 3 ile hat 499 kare/s (akış başına 125). Gecikme sütunu (p50 131 ms) kamera gecikmesi <em>değildir</em>: dosya kaynağı kuyruğu doldurur ve karenin kuyrukta beklediği süreyi ölçer. Canlı kaynakta (kamera 30 FPS) kuyruk boş kalır. Ders 0026 gerçek gecikmeyi ölçer.</li>
+    <li>Aynı tablodaki ilk "Aralık modeli" bloğu <strong>yanlıştır</strong>: k=3 için 335,0 tahmin, 499,0 ölçüldü. Neden: ilk model atlanan batch'te de ön işlem süresini saydı. Düzeltilmiş model H'dedir (Hata 4).</li>
+    <li><strong>F:</strong> 300 karede 1430 nesne, en sık sınıf person (482). Bunlar sayım örneğidir, doğruluk ölçümü değil (etiket karşılaştırması yapılmadı).</li>
+    <li><strong>G:</strong> yapılandırma değerleri birbirleriyle ve motorla tutarlı. Bu, DeepStream'in dosyayı kabul edeceği anlamına <em>gelmez</em>.</li>
+  </ul>
+
+  <h3>Hat metinleri: bu makinede çalıştırılmadı</h3>
+  <p>Aşağıdaki metinler betiğin ürettiği ve çıktıda da görünen metinlerdir. Şu parçalar belgeden doğrulandı (DeepStream 9.2 belgesi): <code>nvstreammux</code>'un <code>batch-size</code>, <code>batched-push-timeout</code> (mikrosaniye), <code>width</code>, <code>height</code>, <code>live-source</code> özellikleri; <code>nvinfer</code>'in <code>interval</code>, <code>maintain-aspect-ratio</code>, <code>symmetric-padding</code>, <code>parse-bbox-func-name</code>, <code>custom-lib-path</code>, <code>network-type</code>, <code>cluster-mode</code> (2 = NMS), <code>onnx-file</code>, <code>model-engine-file</code>, <code>network-mode</code> (2 = FP16); pyservicemaker'ın <code>Pipeline</code>, <code>add</code>, <code>link</code>, <code>start().wait()</code> örneği ve <code>BufferOperator</code>/<code>Probe</code> kalıbı. <strong>Doğrulanmayanlar</strong> (hatırlanarak yazıldı): <code>net-scale-factor</code>, <code>model-color-format</code>, <code>process-mode</code>, <code>gie-unique-id</code>, <code>labelfile-path</code>, <code>[class-attrs-all]</code> anahtarları, <code>deepstream-app</code> grup ve anahtar adları, <code>nvtracker</code>, <code>nvmultistreamtiler</code>, <code>nvmsgconv</code>, <code>nvmsgbroker</code> özellikleri, <code>NvDsInferParseObjectInfo</code> alan adları ve C++ imzası. Kendi kurulumunda <code>gst-inspect-1.0 &lt;öğe&gt;</code> ve örnek yapılandırma dosyalarıyla doğrula.</p>
+  <p>Kaynağın <code>interval</code> tanımı kısa ("atlanacak ardışık batch sayısı"); bu derste 0 = her batch, 1 = bir atla bir çıkar olarak okundu. Kendi sürümünde <code>gst-inspect-1.0 nvinfer</code> ile teyit et.</p>
+  <pre><code># 1) config_infer_yolo11n.txt (nvinfer)
+[property]
+gpu-id=0
+net-scale-factor=0.0039215686274509803
+model-color-format=0
+onnx-file=yolo11n.onnx
+model-engine-file=yolo11n.onnx_b4_gpu0_fp16.engine
+labelfile-path=labels.txt
+batch-size=4
+network-mode=2
+num-detected-classes=80
+interval=0
+gie-unique-id=1
+process-mode=1
+network-type=0
+cluster-mode=2
+maintain-aspect-ratio=1
+symmetric-padding=0
+parse-bbox-func-name=NvDsInferParseYolo11
+custom-lib-path=./libnvdsinfer_yolo11.so
+
+[class-attrs-all]
+pre-cluster-threshold=0.25
+nms-iou-threshold=0.7
+topk=300
+
+# 2) deepstream-app yapılandırması
+[application]
+enable-perf-measurement=1
+perf-measurement-interval-sec=5
+
+[source0]
+enable=1
+type=4
+uri=rtsp://KAMERA/akis
+num-sources=1
+latency=200
+
+[streammux]
+gpu-id=0
+batch-size=1
+batched-push-timeout=40000
+width=1920
+height=1080
+live-source=1
+
+[primary-gie]
+enable=1
+gie-unique-id=1
+config-file=config_infer_yolo11n.txt
+
+[tracker]
+enable=0
+
+[osd]
+enable=1
+border-width=2
+text-size=14
+
+[tiled-display]
+enable=0
+
+[sink0]
+enable=1
+type=1
+sync=0
+
+[message-converter]
+enable=1
+msg-conv-payload-type=1
+msg-conv-config=msgconv_config.txt
+
+[message-consumer0]
+enable=0
+
+# 3) gst-launch-1.0 (dört akış, mozaik)
+gst-launch-1.0 nvstreammux name=mux batch-size=4 width=1920 height=1080 batched-push-timeout=40000 live-source=1 ! nvinfer config-file-path=config_infer_yolo11n.txt batch-size=4 interval=0 ! nvmultistreamtiler rows=2 columns=2 width=1280 height=720 ! nvvideoconvert ! nvdsosd ! nveglglessink sync=0 nvurisrcbin uri=rtsp://K1/akis ! mux.sink_0 nvurisrcbin uri=rtsp://K2/akis ! mux.sink_1 nvurisrcbin uri=rtsp://K3/akis ! mux.sink_2 nvurisrcbin uri=rtsp://K4/akis ! mux.sink_3
+
+# 4) pyservicemaker (Python)
+from pyservicemaker import Pipeline, Probe, BufferOperator
+import sys
+
+class KareSayaci(BufferOperator):
+    def __init__(self):
+        super().__init__()
+        self.kare = 0
+    def handle_buffer(self, buffer):
+        self.kare += 1
+        return True            # batch&#x27;i geçir (yalnız doğrulanmış çağrı kalıbı: handle_buffer)
+
+hat = Pipeline(&quot;dort-akis&quot;)
+for i, uri in enumerate(sys.argv[1:5]):
+    hat.add(&quot;nvurisrcbin&quot;, f&quot;src{i}&quot;, {&quot;uri&quot;: uri})
+hat.add(&quot;nvstreammux&quot;, &quot;mux&quot;, {&quot;batch-size&quot;: 4, &quot;width&quot;: 1920, &quot;height&quot;: 1080, &quot;batched-push-timeout&quot;: 40000})
+hat.add(&quot;nvinferbin&quot;, &quot;infer&quot;, {&quot;config-file-path&quot;: &quot;config_infer_yolo11n.txt&quot;})
+hat.add(&quot;nvosdbin&quot;, &quot;osd&quot;).add(&quot;fakesink&quot;, &quot;sink&quot;, {&quot;sync&quot;: 0})
+for i in range(4):
+    hat.link((f&quot;src{i}&quot;, &quot;mux&quot;), (&quot;&quot;, &quot;sink_%u&quot;))
+hat.link(&quot;mux&quot;, &quot;infer&quot;, &quot;osd&quot;, &quot;sink&quot;)
+hat.attach(&quot;infer&quot;, Probe(&quot;sayac&quot;, KareSayaci()))
+hat.start().wait()
+
+# 5) özel çözümleyici (C++, derlenmedi)
+extern &quot;C&quot; bool NvDsInferParseYolo11(
+    std::vector&lt;NvDsInferLayerInfo&gt; const &amp;layers, NvDsInferNetworkInfo const &amp;net,
+    NvDsInferParseDetectionParams const &amp;params, std::vector&lt;NvDsInferParseObjectInfo&gt; &amp;objs)
+{
+    const float *o = (const float *)layers[0].buffer;      // (84, 8400), kanal öncelikli
+    const int N = 8400, NC = 80;
+    for (int i = 0; i &lt; N; ++i) {
+        int cls = 0; float p = o[4 * N + i];
+        for (int c = 1; c &lt; NC; ++c) { float q = o[(4 + c) * N + i]; if (q &gt; p) { p = q; cls = c; } }
+        if (p &lt; 0.25f) continue;
+        float cx = o[i], cy = o[N + i], w = o[2 * N + i], h = o[3 * N + i];
+        NvDsInferParseObjectInfo b;
+        b.classId = cls; b.detectionConfidence = p;
+        b.left = cx - w / 2; b.top = cy - h / 2; b.width = w; b.height = h;
+        objs.push_back(b);
+    }
+    return true;
+}
+CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE(NvDsInferParseYolo11);</code></pre>
+  <p>DeepStream 9.x desteği (DeepStream 9.2 Quickstart sayfası): x86 dGPU (Ubuntu 24.04), Jetson Orin (Orin Nano ve Orin NX dahil), Jetson Thor, ARM SBSA (GH200, GB200, DGX Spark). JetPack, CUDA ve TensorRT sürüm eşleşmesi o sayfada yok; kurulum belgesinden bakılır (Ders 0027). Müfredat notu: DeepStream 9'da <code>pyds</code> bağlamaları kullanımdan kalktı ve yerine pyservicemaker geldi; bu iddia gezdiğim sayfalarda doğrulanmadı.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: dolgu kuralı eğitimdekiyle aynı sanılır</span>Belirti: kutular nesnenin üstüne oturmaz, dikeyde kayar. Neden: Ultralytics görüntüyü simetrik doldurur (üstte ve altta 140 piksel); <code>nvinfer</code> varsayılanı asimetriktir (belge). Çözümleyici bir ofset çıkarırsa ya da çıkarmazsa kutular \(140/r = 420\) kaynak piksel kayar. Düzeltme: <code>symmetric-padding</code> ile modelin eğitim kuralını eşle; B'deki gibi aynı tensörde çözümleyici ile bir referansı karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: <code>batched-push-timeout</code> kare süresinden küçük bırakılır</span>Belirti: <code>batch-size=4</code> yazılı, ama motor 1-2 kare görür; FPS beklenenin altında. Neden: \(\tau=10\) ms iken \(\mathbb{E}[\text{boyut}] = 1{,}9\) (Ölçüm D). Düzeltme: ölçümle ortalama batch'i yaz (tablodaki "ort.batch"); \(\tau\)'yı \(T\) kadar yap, kamera başına gecikmeyi izle (\(\tau\) = 40 ms bu derste kullanıldı).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: <code>interval</code> kullanılır, takip eklenmez</span>Belirti: sınıf sayımı kareden kareye 0'a düşer ve geri çıkar. Neden: atlanan batch'te nesne meta verisi yoktur; bu derste modelde atlanan karelerin <code>cikarim_yapildi=False</code> ve nesne listesi boştur. Düzeltme: <code>interval</code>'i yalnız takipçiyle (Aşama 5) kullan ya da sayımı yalnız çıkarım yapılan karelerden al. Takipli sayım bu derste ölçülmedi.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: modelin kendi varsayımı unutulur (bu dersteki ilk model yanlıştı)</span>Belirti: tahmin 335,0, ölçüm 499,0 kare/s (k=3). Neden: ilk model atlanan batch'te de ön işlemi sayıyordu; kodda atlanan batch ön işlemi atlıyor. Düzeltme: modeli koda göre yaz: \((c_{on}+c_{TRT}+c_{coz})/(k+1) + t_{ek}\) (Ölçüm H, sapma %-8 ile %+0). Model, ölçümle çelişince modelin hangi adımı yanlış sayıyor diye bak.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>batch-size</code> motor profilinin üstüne çıkar</span>Belirti: bu derste ilk deneme 8 karelik batch'te TensorRT şu hatayı verdi: <code>Set dimension [8,3,640,640] for tensor images does not satisfy any optimization profiles. Valid range for profile 0: [1,3,640,640]..[4,3,640,640]</code> (o koşunun günlüğünden; son çıktıda yok, çünkü düzeltildi). Düzeltme: motoru en büyük batch için derle ve Ölçüm G'deki gibi <code>batch-size</code> \(\le\) profil üst sınırını denetle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: dosya kaynağındaki gecikme kamera gecikmesi sanılır</span>Belirti: p50 131 ms, "gecikme yüksek". Neden: dosya kaynağı kuyruğu doldurur; ölçülen karenin kuyrukta bekleme süresidir. Düzeltme: canlı kaynakla ya da kare üstüne basılı zamanla ölç (Ders 0026).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. 16 akış, 30 FPS, 1080p NV12 (3 110 400 bayt). Kareler ana bellekten GPU'ya kopyalanırsa kopya hızı nedir ve NVMM bu kopyayı ne yapar?</p>
+    <button>0,37 GB/s; NVMM hızını dörde böler</button>
+    <button>1,49 GB/s; NVMM kopyayı siler (kare cihaz belleğinde kalır)</button>
+    <button>11,9 GB/s; NVMM kopyayı siler</button>
+    <button>1,49 GB/s; NVMM kopyayı GPU'ya taşır ve süresini iki katına çıkarır</button>
+    <p class="aciklama">Doğru: \(480\cdot3\,110\,400 = 1{,}49\) GB/s. 0,37 GB/s 4 akışın değeridir; 11,9 GB/s kareyi RGB float32'ye çevirip ana bellekten kopyalamanın hızıdır. NVMM'de kod çözücü çıktısı zaten cihaz belleğindedir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">2. Dört akış, 30 FPS, <code>batch-size=4</code>, <code>batched-push-timeout=10000</code> (10 ms). Beklenen batch boyutu nedir?</p>
+    <button>4: batch-size dolana dek bekler</button>
+    <button>1: timeout çok kısadır</button>
+    <button>2,5</button>
+    <button>1,9</button>
+    <p class="aciklama">Doğru: \(p = 10/33{,}3 = 0{,}3\); \(1 + 3\cdot0{,}3 = 1{,}9\) (Ölçüm D: 1,900). Zaman aşımı ilk buffer'dan sonra başlar ve batch dolmadan itmeye izin verir; batch-size yalnız üst sınırdır.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. A kutusu (270, 160, 370, 240), B kutusu (280, 165, 380, 245), ikisi de person. NMS eşiği 0,7. Ne olur?</p>
+    <button>IoU 0,7297 > 0,7: düşük puanlı elenir</button>
+    <button>IoU 0,5: ikisi de kalır</button>
+    <button>IoU 0,7297, ama eşik "büyük eşit" gerektirir; ikisi de kalır</button>
+    <button>Kesişim 9000 olduğu için IoU 1'e yakındır; ikisi de elenir</button>
+    <p class="aciklama">Doğru: kesişim \(90\cdot75 = 6750\), birleşim \(16000 - 6750 = 9250\), IoU 0,7297. Eşiği aşınca puanı düşük olan (B) elenir; yüksek puanlı kalır. İkisi birden elenmez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">4. <code>interval=3</code>, kamera 30 FPS, dört akış tek batch'te. Bir akış için çıkarım hızı ve iki çıkarım arasındaki çıkarımsız kalan en uzun süre nedir?</p>
+    <button>30 çıkarım/s; boşluk 33 ms</button>
+    <button>10 çıkarım/s; boşluk 67 ms</button>
+    <button>7,5 çıkarım/s; boşluk 100 ms</button>
+    <button>3 çıkarım/s; boşluk 1 s</button>
+    <p class="aciklama">Doğru: \(f/(k+1) = 30/4 = 7{,}5\) çıkarım/s; üç kare atlanır: \(kT = 3\cdot33{,}3 = 100\) ms çıkarımsız kalır (iki çıkarım arası \((k+1)T = 133\) ms). Atlanan karelerde nesne meta verisi yoktur; takip öğesi aradaki konumu doldurur.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. YOLO11 çıktısı \((84, 8400)\) kanal öncelikli bir C++ tamponunda. 100. çapanın 2. sınıfının puanı hangi indekste?</p>
+    <button>\(100\cdot84 + 2\)</button>
+    <button>\((4+2)\cdot8400 + 100 = 50\,500\)</button>
+    <button>\(2\cdot8400 + 100 = 16\,900\)</button>
+    <button>\(100\cdot8400 + 4 + 2\)</button>
+    <p class="aciklama">Doğru: ilk dört satır kutudur, sınıf puanları 4. satırdan başlar; satır \(4+2 = 6\), sütun 100: \(6\cdot8400+100 = 50\,500\). \(100\cdot84+2\) çapa öncelikli (8400 × 84) düzene aittir; bu motorun çıktısı kanal önceliklidir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle hesapla.</strong> Sekiz akış, \(T = 33{,}3\) ms, \(\tau = 20\) ms. Beklenen batch boyutunu ve kare başına beklemeyi Matematik 2'nin formülleriyle bul.
+      <details><summary>Cevap</summary>
+      <p>\(p = 20/33{,}3 = 0{,}6\), \(N = 8\). Boyut \(1 + 7\cdot0{,}6 = 5{,}2\). Bekleme \(\bar w = 20\,[\,1 + 4{,}2 - 0{,}6^7 - 2{,}1\,]/5{,}2 = 20\,(5{,}2 - 0{,}028 - 2{,}1)/5{,}2 = 11{,}8\) ms (Python ile hesaplandı: 5,2 ve 11,815). Batch yine tam dolmaz (5,2 / 8).</p></details></li>
+    <li><strong>Çıktı boyutu.</strong> Aynı YOLO11n'i 1280 × 1280 girdiyle kullanırsan çapa sayısı, çıktı eleman sayısı ve FP16 bayt boyutu ne olur?
+      <details><summary>Cevap</summary>
+      <p>Çapa: \(160^2 + 80^2 + 40^2 = 25600 + 6400 + 1600 = 33\,600\). Çıktı \(84\cdot33\,600 = 2\,822\,400\) eleman; FP16'da \(5\,644\,800\) bayt (batch 1). Batch 4'te dört katı. Çözümleyicideki sabit 8400 bu motor için 33 600 olmalı ve ağ girdisi değişince \(r\) ve dolgu da değişir.</p></details></li>
+    <li><strong>Akış bütçesi.</strong> Ölçüm E'nin toplam kare/s değerleriyle (164,3; 296,3; 499,0) akış başına 30 FPS sürdürülebilecek en çok akış sayısı k = 0, 1, 3 için kaçtır? Hangi iki varsayım bu sayıyı kırabilir?
+      <details><summary>Cevap</summary>
+      <p>\(\lfloor164{,}3/30\rfloor = 5\); \(\lfloor296{,}3/30\rfloor = 9\); \(\lfloor499{,}0/30\rfloor = 16\). Kırabilecek varsayımlar: (1) tablo dosya kaynaklı ve GPU paylaşımlıydı (aşama süreleri satırlar arasında 22,8-28,5 ms oynadı); canlı kaynakta kod çözme ve ağ ayrı yük getirir. (2) k=3'te çıkarım yalnız her 4. batch'te yapıldığından takipsiz sayım ve iz kalitesi düşer (Hata 3); yalnız FPS'e bakmak yetmez. Bu derste 5, 9 ve 16 akışlı koşu yapılmadı; sayılar bir tahmindir. Ders 0026 gerçek akış sayısını ölçer.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://docs.nvidia.com/metropolis/deepstream/dev-guide/text/DS_plugin_gst-nvstreammux.html">DeepStream SDK belgesi — Gst-nvstreammux</a> — <code>batch-size</code>, <code>batched-push-timeout</code> (mikrosaniye), <code>width</code>, <code>height</code>, <code>live-source</code>.</li>
+    <li><a href="https://docs.nvidia.com/metropolis/deepstream/dev-guide/text/DS_plugin_gst-nvinfer.html">DeepStream SDK belgesi — Gst-nvinfer</a> — <code>interval</code>, <code>maintain-aspect-ratio</code>, <code>symmetric-padding</code>, <code>parse-bbox-func-name</code>, <code>custom-lib-path</code>, <code>network-type</code>, <code>cluster-mode</code>, <code>network-mode</code>, <code>onnx-file</code>, <code>model-engine-file</code>.</li>
+    <li><a href="https://docs.nvidia.com/deepstream/9.2/text/DS_service_maker_python_intro_to_pipeline_api.md">DeepStream 9.2 — Service Maker for Python: Pipeline API</a> ve <a href="https://docs.nvidia.com/deepstream/9.2/text/DS_service_maker_python_advanced_features.md">Advanced Features</a> — <code>Pipeline</code>, <code>add</code>, <code>link</code>, <code>start().wait()</code>, <code>BufferOperator</code>, <code>Probe</code>, <code>BatchMetadata</code>.</li>
+    <li><a href="https://docs.nvidia.com/metropolis/deepstream/dev-guide/text/DS_Quickstart.html">DeepStream SDK belgesi — Quickstart</a> — desteklenen platformlar (dGPU, Jetson Orin, Jetson Thor, ARM SBSA).</li>
+    <li>Sayfa dizini: <a href="https://docs.nvidia.com/deepstream/9.2/llms.txt">docs.nvidia.com/deepstream/9.2/llms.txt</a> — <code>nvdsosd</code>, <code>nvmsgconv</code>, <code>nvmsgbroker</code> ve <code>deepstream-app</code> sayfaları orada listelenir; bu ders onların içeriğini okumadı, o parçalar hatırlanarak yazıldı.</li>
+    <li>GStreamer belgesi ve Ders 0024'ün kaynakları (öğe, ped, yetenek, <code>queue</code>, <code>appsink</code>).</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri sor: "Ders 0025 (Aşama 8), şu adımı anlamadım". Öğretmenin burada; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0024-gstreamer-hatti.html">← GStreamer ile video hattı</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0026-proje-deepstream-dort-rtsp.html">Proje: dört RTSP akışını DeepStream ile işlemek →</a>
+</nav>
+
+</main>
+</body>
+</html>

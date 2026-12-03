@@ -1,0 +1,951 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 27 — Jetson: güç modu, bellek ve sıcaklık</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0026-proje-deepstream-dort-rtsp.html">← Proje: dört RTSP akışını DeepStream ile işlemek</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0028-dvc-veri-surumleme.html">DVC ile veri sürümleme ve yeniden üretilebilir hat →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 27 / 31</p>
+  <h1>Jetson: güç modu, bellek ve sıcaklık</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> bir Jetson'da güç modunu (<code>nvpmodel</code>) ve saatleri (<code>jetson_clocks</code>) seçer, <code>tegrastats</code> satırını alan alan okur ve CSV'ye çevirirsin; ısıl modelden (\(T_\infty = T_a + P R_{th}\), \(t^*=\tau\ln\frac{T_\infty-T_0}{T_\infty-T_{es}}\)) kısmanın ne zaman başlayacağını ve kararlı FPS'yi hesaplarsın; modeli FPS/W ve kararlı FPS ile seçersin; birleşik bellekte akış sayısı sınırını bütçelersin; DLA'ya atamanın neyi kazandırıp neyi kaybettirdiğini söylersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0026): "FPS yeterli" demek için hangi koşulda ölçüm yapılmalıdır?</summary>
+  <p>Canlı hızda (kamera 30 kare/s) ve yeterince uzun pencerede; ölçüt kare kaybı ve gecikmedir. Dosyadan hızlı okuma "kapasite" verir, "sahada çalışır" demez. Bu ders aynı ilkeyi ısıya uygular: kısa ölçüm ısınmadan önceki hızı verir.</p></details>
+  <details><summary>Soru 2 (Ders 0014): TensorRT motoru (<code>.plan</code>) bu makinede derlenip Jetson'a kopyalanabilir mi?</summary>
+  <p>Hayır. Plan, derlendiği GPU mimarisine ve TensorRT sürümüne bağlıdır; zamanlama seçimi hedef donanımda ölçülerek yapılır. Motor Jetson'da derlenir. Bu dersin sonunda bunun bir sonucu daha çıkacak: motoru hangi güç modunda derlediğin de önemlidir.</p></details>
+  <details><summary>Soru 3 (Ders 0001): bir işlem hesap sınırlı mı bellek sınırlı mı olduğunu hangi nicelik söyler?</summary>
+  <p>İşlem yoğunluğu \(I\) (FLOP/bayt) ve roofline: \(P=\min(P_{tepe}, I\cdot B)\). Saat düşürmek yalnız hesap sınırlı işi yavaşlatır; bellek sınırlı iş EMC saatine bağlıdır. Bu derste "FPS \(\propto\) saat" varsayımı hesap sınırlı model içindir.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Dersler 0023-0026 hattı kurdu ve masaüstü GPU'da ölçtü. Uç cihaz (Jetson) üç şeyde farklıdır. (1) Güç bütçesi vardır: aynı model 7 W'ta da 25 W'ta da çalışır, ama FPS ve sıcaklık değişir. (2) CPU ve GPU aynı DRAM'i paylaşır: kopya yoktur, ama bellek bütçesi sistemin tamamıdır. (3) Soğutma çoğu zaman zayıftır: ilk dakika hızlı, sonra kısma.</p>
+  <p class="kutu uyari"><span class="etiket">Bu makinede ne var</span>Jetson cihazı, <code>tegrastats</code>, <code>nvpmodel</code>, <code>jetson_clocks</code>, DLA, GStreamer ve DeepStream YOK. Bu derste çalıştırılan: (a) Jetson'a benzer <em>sentetik</em> bir günlük (varsayımlı ısıl ve güç modeli, Jetson'dan alınmadı) ve ona uygulanan gerçek ayrıştırıcı; (b) bu makinedeki RTX 5070 Ti üzerinde gerçek FPS, güç, sıcaklık ve bellek ölçümü; (c) bu makinede gerçek kopya süresi. Jetson komutları metin olarak verilir ve "bu makinede çalıştırılmadı" diye işaretlidir. Sentetik günlükten çıkan hiçbir sayı Jetson ölçümü değildir.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Jetson, güç ve ısı bütçesi olan tek bir kutudur; hız bütçeden artan kadardır.</strong> Güç modu bütçenin tavanını koyar (watt ve saat). Isı, tavanın altında bile bütçeyi aşağı çekebilir: soğutucu ısıyı yeterince hızlı atamazsa sıcaklık eşiğe dayanır ve saat düşer. Bu yüzden iki ayrı hız vardır: ilk saniyelerdeki hız ve <em>kararlı</em> hız. Saha kararı kararlı hızla verilir.</p>
+  <p><strong>Birleşik bellek.</strong> Masaüstünde CPU belleği (ana bellek) ile GPU belleği (VRAM) ayrıdır; veri PCIe'den kopyalanır. Jetson'da ikisi aynı DRAM'dir. "Sıfır kopya": kod çözücünün yazdığı yüzeyi GPU aynı adresten okur. Karşılığı: model, işletim sistemi, tampon ve DeepStream aynı havuzdan yer alır; "GPU belleği doldu" ile "sistem belleği doldu" aynı olaydır.</p>
+  <figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Solda masaüstü: CPU ve ana bellek ile GPU ve VRAM PCIe ile ayrı, kare kopyalanır. Sağda Jetson: CPU, GPU, DLA tek DRAM'i paylaşır, kopya yok.">
+<defs><marker id="ok27a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="currentColor"/></marker></defs>
+<style>
+ .k{fill:none;stroke:currentColor;stroke-width:1.5}
+ .d{fill:currentColor;opacity:.08;stroke:currentColor;stroke-width:1.5}
+ .t{font:13px sans-serif;fill:currentColor}
+ .s{font:11px sans-serif;fill:currentColor}
+ .a{stroke:currentColor;stroke-width:1.5;fill:none;marker-end:url(#ok27a)}
+ .z{stroke:currentColor;stroke-width:1;stroke-dasharray:4 3;fill:none}
+</style>
+<text class="t" x="20" y="22">Ayrık GPU (bu makine)</text>
+<rect class="d" x="20" y="40" width="110" height="46"/><text class="t" x="34" y="68">CPU</text>
+<rect class="d" x="20" y="120" width="110" height="46"/><text class="t" x="30" y="148">Ana bellek</text>
+<rect class="d" x="230" y="40" width="110" height="46"/><text class="t" x="262" y="68">GPU</text>
+<rect class="d" x="230" y="120" width="110" height="46"/><text class="t" x="262" y="148">VRAM</text>
+<line class="a" x1="75" y1="166" x2="75" y2="200"/><line class="z" x1="75" y1="200" x2="285" y2="200"/><line class="a" x1="285" y1="200" x2="285" y2="170"/>
+<text class="s" x="110" y="216">PCIe kopyası: 8 kare 23,7 MiB, 0,825 ms (pinned)</text>
+<line class="k" x1="130" y1="143" x2="230" y2="143" stroke-dasharray="2 4"/>
+<text class="t" x="410" y="22">Jetson (birleşik bellek)</text>
+<rect class="d" x="410" y="40" width="80" height="46"/><text class="t" x="430" y="68">CPU</text>
+<rect class="d" x="505" y="40" width="80" height="46"/><text class="t" x="525" y="68">GPU</text>
+<rect class="d" x="600" y="40" width="60" height="46"/><text class="t" x="613" y="68">DLA</text>
+<rect class="d" x="675" y="40" width="70" height="46"/><text class="t" x="690" y="68">NVDEC</text>
+<rect class="d" x="410" y="120" width="335" height="46"/><text class="t" x="480" y="148">Ortak DRAM (LPDDR, EMC)</text>
+<line class="a" x1="450" y1="86" x2="450" y2="118"/><line class="a" x1="545" y1="86" x2="545" y2="118"/><line class="a" x1="630" y1="86" x2="630" y2="118"/><line class="a" x1="710" y1="86" x2="710" y2="118"/>
+<text class="s" x="410" y="200">Kopya yok; ama model, işletim sistemi ve tamponlar aynı havuzdan yer alır</text>
+</svg>
+  <figcaption>Şekil 1. Ayrık GPU'da kare PCIe'den kopyalanır (süre bu makinede ölçüldü: 8 x 1080p NV12 batch'i, sabitlenmiş bellekle 0,825 ms). Jetson'da kod çözücü, GPU, DLA ve CPU aynı DRAM'e yazar ve okur; kopya yoktur, ama bütün bellek tek bütçedir.</figcaption>
+  </figure>
+  <p><strong>Güç modu ve saat.</strong> <code>nvpmodel</code> bir <em>profil</em> seçer: açık CPU çekirdek sayısı, CPU/GPU/EMC saat tavanı, bazı kartlarda DLA/PVA saatleri ve watt sınırı. <code>jetson_clocks</code> ise saatleri profilin tavanına <em>sabitler</em>; böylece DVFS (saatin yüke göre değişmesi) ölçümü bozmaz. Sabit saat hızlıdır, ama ısıyı artırır ve boştaki tasarrufu kaldırır.</p>
+  <figure>
+<svg viewBox="0 0 760 270" role="img" aria-label="Sıcaklığın zamanla üstel artışı, kısma eşiği, kısma anı t yıldız, kısmadan sonra saatin ve FPS'nin düşmesi">
+<defs><marker id="ok27b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="currentColor"/></marker></defs>
+<style>
+ .k{fill:none;stroke:currentColor;stroke-width:1.5}
+ .t{font:13px sans-serif;fill:currentColor}
+ .s{font:11px sans-serif;fill:currentColor}
+ .a{stroke:currentColor;stroke-width:1.5;fill:none;marker-end:url(#ok27b)}
+ .z{stroke:currentColor;stroke-width:1;stroke-dasharray:4 3;fill:none}
+ .c{stroke:currentColor;stroke-width:2.2;fill:none}
+</style>
+<line class="a" x1="60" y1="230" x2="730" y2="230"/><line class="a" x1="60" y1="230" x2="60" y2="20"/>
+<text class="s" x="690" y="248">zaman</text><text class="s" x="14" y="24">sıcaklık</text>
+<line class="z" x1="60" y1="110" x2="730" y2="110"/><text class="s" x="64" y="104">T_eşik (kısma)</text>
+<line class="z" x1="60" y1="46" x2="730" y2="46"/><text class="s" x="64" y="40">T_sonsuz (kısma olmasaydı)</text>
+<line class="z" x1="60" y1="196" x2="730" y2="196"/><text class="s" x="64" y="212">T_0 (boşta)</text>
+<path class="c" d="M60,196 C140,120 220,92 300,110"/>
+<path class="c" d="M300,110 C340,118 380,104 420,112 C460,118 500,106 540,112 C580,116 650,108 720,111"/>
+<line class="z" x1="300" y1="110" x2="300" y2="230"/><text class="t" x="290" y="250">t*</text>
+<text class="s" x="318" y="86">kısma: saat s_s'e iner, T eşikte kalır</text>
+<text class="s" x="316" y="64">kısma olmasaydı: T(t) = T_sonsuz + (T_0 - T_sonsuz) exp(-t/tau)</text>
+</svg>
+  <figcaption>Şekil 2. Isıl RC modeli: sıcaklık \(T_0\)'dan \(T_\infty\)'a üstel yaklaşır; eşiği \(t^*\) anında geçerse denetleyici saati \(s_s\) çarpanına indirir ve sıcaklık eşikte tutulur. Kararlı FPS \(t^*\)'dan sonraki hızdır.</figcaption>
+  </figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(s\in(0,1]\) saat çarpanı (geçerli GPU saati / en yüksek GPU saati). \(P\) kartın toplam gücü (W; <code>tegrastats</code> <code>VDD_IN</code>). \(a\in(0,1]\) etkinlik (modelin devreyi ne kadar çalıştırdığı). \(T\) kavşak sıcaklığı (°C; <code>tj@</code>). \(T_a\) ortam, \(R_{th}\) kartın çevreye ısıl direnci (°C/W), \(C_{th}\) ısıl sığa (J/°C), \(\tau=R_{th}C_{th}\). \(T_{es}\) kısma eşiği. \(f_0\) \(s=1\)'de FPS. Bu derste sayısal değerler <em>varsayımdır</em> (Jetson'dan alınmadı): \(P_{dur}=3\) W, \(P_{din}=22\) W, \(T_a=30\), \(R_{th}=3{,}0\), \(\tau=60\) s, \(C_{th}=20\) J/°C, \(T_{es}=85\) °C.</p>
+
+  <h3>Matematik 1: güç saatle nasıl değişir</h3>
+  <ol class="adim">
+    <li><strong>CMOS dinamik gücü.</strong> Anahtarlamalı devrede \(P_{din}=\alpha C_{ef} V^2 f\) (standart devre bilgisi; kaynak notundaki Jetson belgesi bu formülü vermez). \(\alpha\) anahtarlama etkinliği, \(C_{ef}\) etkin sığa, \(V\) besleme gerilimi, \(f\) saat.</li>
+    <li><strong>DVFS gerilimi saatle birlikte çeker.</strong> Saat düşünce gerilim de düşer; ilk yaklaşım \(V\propto f\). O zaman \(P_{din}\propto f^3\).</li>
+    <li><strong>Durağan güç.</strong> Sızıntı, DRAM ve çevre birimleri saate bağlı değildir: \(P_{dur}\). Toplam model: \(P(s)=P_{dur}+a\,P_{din}\,s^3\).</li>
+    <li><strong>Hız.</strong> Hesap sınırlı bir model için kare süresi \(\propto 1/f\): \(\mathrm{FPS}(s)=f_0 s\). Bellek sınırlı iş için EMC saatine bağlıdır; roofline (Ders 0001) hangisi olduğunu söyler.</li>
+    <li><strong>Verim.</strong> \(\mathrm{FPS}/P = f_0 s/(P_{dur}+aP_{din}s^3)\). \(P_{dur}\) küçükse \(\approx f_0/(aP_{din}s^2)\): saat yarıya inince verim yaklaşık dört kat artar; \(P_{dur}\) varsa daha az (Elle örnek Adım 4).</li>
+    <li><strong>Kare başına enerji.</strong> \(E=P/\mathrm{FPS}\) (J/kare); FPS/W'ın tersidir.</li>
+    <li><strong>Güç modu tavanı.</strong> W sınırlı bir mod en ağır modelde (\(a=1\)) \(P=P_{cap}\) olacak biçimde \(s_{maks}\) seçer: \(s_{maks}=\big((P_{cap}-P_{dur})/P_{din}\big)^{1/3}\). 15 W için \(((15-3)/22)^{1/3}=0{,}5455^{1/3}=0{,}8171\).</li>
+  </ol>
+  <p class="kutu"><span class="etiket">Sınır</span>\(s^3\) ve \(\mathrm{FPS}\propto s\) bu derste <em>modeldir</em>. Gerçek Jetson'da gerilim-saat eğrisi doğrusal değildir, düşük saatte gerilim tabana oturur ve model bellek sınırlıysa FPS saatle ölçeklenmez. Model, kendi kartında <code>tegrastats</code> ile doğrulanmalıdır.</p>
+
+  <h3>Matematik 2: ısıl RC modeli</h3>
+  <ol class="adim">
+    <li><strong>Enerji dengesi.</strong> \(C_{th}\,\dot T = P - (T-T_a)/R_{th}\): üretilen güç eksi çevreye giden güç.</li>
+    <li><strong>Kararlı durum.</strong> \(\dot T=0\) ise \(T_\infty=T_a+P R_{th}\).</li>
+    <li><strong>Çözüm.</strong> \(u=T-T_\infty\) alınırsa \(\dot u=-u/\tau\), \(\tau=R_{th}C_{th}\). Buradan \(T(t)=T_\infty+(T_0-T_\infty)e^{-t/\tau}\). \(T_0\) yük başlarken sıcaklıktır (boşta güçle \(T_0=T_a+P_{dur}R_{th}\)).</li>
+    <li><strong>Eşiğe varış.</strong> \(T(t^*)=T_{es}\) denklemini çöz: \(e^{-t^*/\tau}=\dfrac{T_{es}-T_\infty}{T_0-T_\infty}=\dfrac{T_\infty-T_{es}}{T_\infty-T_0}\), yani \(t^*=\tau\ln\dfrac{T_\infty-T_0}{T_\infty-T_{es}}\). Yalnız \(T_\infty>T_{es}\) ise vardır; değilse hiç kısma olmaz.</li>
+    <li><strong>Okuma.</strong> \(T_\infty\) eşiğe ne kadar yakınsa \(t^*\) o kadar uzar (\(\ln\) paydası sıfıra gider); \(R_{th}\) küçülürse (iyi soğutucu) \(T_\infty\) düşer.</li>
+  </ol>
+
+  <h3>Matematik 3: kısma ve kararlı FPS</h3>
+  <ol class="adim">
+    <li><strong>Kısma kuralı.</strong> Denetleyici \(T\ge T_{es}\) iken saati düşürür; \(T<T_{bir}\) (bırakma eşiği, burada 83 °C) iken serbest bırakır (histerezis; eşikte titremeyi önler).</li>
+    <li><strong>Sürdürülebilir güç.</strong> Sıcaklığın eşikte kalması \(T_\infty=T_{es}\) demektir: \(P_{izin}=(T_{es}-T_a)/R_{th}\).</li>
+    <li><strong>Sürdürülebilir saat.</strong> \(P_{dur}+aP_{din}s_s^3=P_{izin}\) ise \(s_s=\big((P_{izin}-P_{dur})/(aP_{din})\big)^{1/3}\). \(s_s\ge s_{maks}\) ise kısma yoktur.</li>
+    <li><strong>Kararlı FPS.</strong> \(\mathrm{FPS}_s=f_0 \min(s_{maks},s_s)\). Kararlı güç \(\min(P(s_{maks}),P_{izin})\).</li>
+  </ol>
+
+  <h3>Matematik 4: model seçimi</h3>
+  <ol class="adim">
+    <li><strong>Kısıtlar.</strong> Kararlı FPS \(\ge F_{min}\) ve doğruluk (mAP) \(\ge A_{min}\).</li>
+    <li><strong>Amaç.</strong> Kısıtı geçenler arasında \(\mathrm{FPS}_s/P_s\)'yi en büyüğü seç (aynı işi en az enerjiyle yapar).</li>
+    <li><strong>Tuzak.</strong> İlk saniyelerin FPS'si \(f_0 s_{maks}\), kararlı FPS'den büyüktür. Kısıt ilk FPS'ye uygulanırsa kısma sonrası yetmeyen konfigürasyon seçilir.</li>
+  </ol>
+
+  <h3>Matematik 5: bellek bütçesi (birleşik bellek)</h3>
+  <ol class="adim">
+    <li><strong>Havuz.</strong> Toplam \(M_{top}\) (örn. <code>RAM 4212/15656MB</code>) işletim sistemi \(M_{is}\), CUDA/TensorRT bağlamı \(M_{ctx}\), model \(M_{mod}\) ve akış başına \(m\) arasında bölünür: \(N_{maks}=\lfloor (M_{top}-M_{is}-M_{ctx}-M_{mod})/m\rfloor\).</li>
+    <li><strong>NV12 yüzeyi.</strong> \(W\times H\) için \(1{,}5WH\) bayt (Y düzlemi \(WH\), UV düzlemi \(WH/2\)). 1080p: \(1920\cdot1080\cdot1{,}5=3\,110\,400\) bayt \(=2{,}966\) MiB; 4K: \(11{,}865\) MiB.</li>
+    <li><strong>Akış başına.</strong> \(m=h\cdot S_{NV12}+2S_{tens}+m_{meta}\): \(h\) kod çözücü havuz yüzeyi sayısı, \(S_{tens}=3\cdot640\cdot640\cdot2\) bayt \(=2{,}344\) MiB (FP16 giriş tensörü, çift tampon), \(m_{meta}\) meta ve izleyici (varsayım 10 MiB).</li>
+    <li><strong>Model.</strong> \(M_{mod}\) ağırlık artı etkinleştirme belleğidir. Bu derste bu makinede PyTorch'un ölçtüğü tepe tahsis alınır (TensorRT motoru bu değeri farklı verir; Jetson'da <code>engine.device_memory_size_v2</code> ile ölçülür; eski TensorRT sürümlerinde adı <code>device_memory_size</code>).</li>
+    <li><strong>Motor çalışma alanı ve akış sayısı.</strong> İki ayrı bellek vardır. (1) Derleme alanı: derleyici taktik denerken geçici bellek ister; <code>config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, bayt)</code> ya da <code>trtexec --memPoolSize=workspace:1024</code> (MiB) üst sınır koyar. Sınır düşükse bazı taktikler elenir, motor yavaşlayabilir; derleme bittikten sonra bu bellek serbest kalır. (2) Çalışma belleği: her <code>IExecutionContext</code> ara tensörler için <code>engine.device_memory_size_v2</code> kadar bellek ister; ağırlıklar motorda bir kez durur. Her eşzamanlı akışa ayrı bağlam gerekir, bu yüzden \(m\)'nin içindeki model payı akış sayısıyla büyür: \(M_{mod}=M_{agirlik}+N\cdot M_{calisma}\). Bağlamlar aynı anda çalışmıyorsa <code>create_execution_context(trt.ExecutionContextAllocationStrategy.USER_MANAGED)</code> ile bellek paylaştırılır (<code>context.set_device_memory</code>); aynı anda çalışan bağlamlar paylaşamaz. Bu derste \(M_{mod}\) tek ölçümden alındığı için \(N_{maks}\) iyimserdir; Jetson'da <code>device_memory_size_v2</code> ile yeniden hesapla.</li>
+  </ol>
+
+  <h3>Matematik 6: DLA'ya atama ve geri düşme</h3>
+  <ol class="adim">
+    <li><strong>Bölme.</strong> Ağın DLA'nın desteklediği kesimi DLA'da, kalanı GPU'da (<code>GPU_FALLBACK</code>) çalışır. Her DLA-GPU sınırında veri bellek üzerinden geçer: geçiş başına \(t_x\).</li>
+    <li><strong>Gecikme.</strong> \(L=t_{DLA}+t_{GPU,k}+g\,t_x\) (\(g\) geçiş sayısı). DLA tek başına GPU'dan yavaş olabilir: gecikme artar.</li>
+    <li><strong>Verim (boru hattı).</strong> Kare \(i\) DLA'da iken kare \(i-1\)'in GPU kesimi çalışabilir: kare hızı \(\min(1/t_{DLA},\,1/(t_{GPU,k}+g t_x))\).</li>
+    <li><strong>Kazanç.</strong> GPU'nun kare başına yükü \(t_G\) (tam ağ) yerine \(t_{GPU,k}+g t_x\) olur; fark başka işe (izleme, ikinci model) kalır. DLA'nın değeri hız değil, GPU'yu boşaltması ve watt başına işlemidir.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: model m, MAXN, zayıf soğutucu</h2>
+  <p>Varsayımlar yukarıdaki gösterimdedir. Her ara sayı kodun A bölümünde de yazdırılır.</p>
+
+  <h3>Adım 1: güç ve kararlı sıcaklık</h3>
+  <p>\(a=1{,}0\), \(s=1\): \(P=3+1{,}0\cdot22\cdot1^3=25{,}00\) W. \(T_\infty=30+25{,}00\cdot3{,}0=105{,}00\) °C. Boşta \(T_0=30+3\cdot3=39{,}00\) °C. \(105>85\): kısma olacak.</p>
+
+  <h3>Adım 2: kısmaya kadar süre</h3>
+  <p>\(t^*=60\ln\frac{105-39}{105-85}=60\ln3{,}3000=60\cdot1{,}1939=71{,}64\) s. Sentetik günlükte GPU saati ilk kez 72. saniyede ilk örneğin %3 altına indi (çözümsel 71,6; fark 1 örnek aralığı).</p>
+
+  <h3>Adım 3: kararlı saat ve FPS</h3>
+  <p>\(P_{izin}=(85-30)/3{,}0=18{,}33\) W. \(s_s=\big((18{,}33-3)/22\big)^{1/3}=0{,}6970^{1/3}=0{,}8866\). \(\mathrm{FPS}_s=105\cdot0{,}8866=93{,}10\); düşüş %11,3. FPS/W \(=93{,}10/18{,}33=5{,}078\).</p>
+
+  <h3>Adım 4: saat düşürünce verim</h3>
+  <p>Aynı model: \(s=1\): \(P=25{,}00\), FPS \(105{,}0\), FPS/W \(4{,}200\). \(s=0{,}8171\) (15 W modu): \(P=3+22\cdot0{,}8171^3=3+22\cdot0{,}5455=15{,}00\) W, FPS \(=85{,}8\), FPS/W \(5{,}719\). \(s=0{,}6\): \(P=3+22\cdot0{,}216=7{,}75\) W, FPS \(63{,}0\), FPS/W \(8{,}127\). Saat \(\%100\to\%60\): hız \(0{,}6\) kat, enerji kare başına \(1/1{,}935\) kat.</p>
+
+  <h3>Adım 5: karar</h3>
+  <p>İki mod, üç model; \(F_{min}=100\), \(A_{min}=0{,}45\) (mAP değerleri <em>örnektir</em>, ölçülmedi). Sentetik günlükten (Kod, Ölçüm C): MAXN/s kararlı 219,5 FPS, 18,36 W, FPS/W 11,95; 15W/s 188,2 FPS, 12,59 W, FPS/W 14,95. n modelleri mAP'ta, m modelleri FPS'te elenir. Seçim: <strong>15W modu, model s</strong>: hız yeterli ve MAXN'den %25 daha verimli (\(14{,}95/11{,}95=1{,}25\)); sıcaklık en çok 68,0 °C ve kısma yok.</p>
+
+  <h3>Adım 6: DLA örneği (varsayımsal sayılar)</h3>
+  <p>Tüm ağ GPU'da 9,0 ms. DLA'da %80 katman 14,0 ms, kalan %20 GPU'da 1,8 ms, iki geçiş \(2\cdot0{,}4\) ms. \(L=14{,}0+1{,}8+0{,}8=16{,}6\) ms (GPU'nun \(1{,}84\) katı). Boru hattı hızı \(\min(1000/14{,}0,\,1000/2{,}6)=71{,}4\) kare/s (DLA sınırlı). GPU yükü 9,0 yerine 2,6 ms/kare: kare başına 6,4 ms başka işe kalır.</p>
+
+  <h3>Adım 7: bellek</h3>
+  <p>Orin Nano 8 GB örneği: \(M_{top}=7620\) MB (8 GB kart için varsayım; örnek satırdaki 15656 MB 16 GB kartındır), \(M_{is}=2500\), \(M_{ctx}=300\) (varsayım), model m batch 8 tepe 534 MB (bu makinede PyTorch ile ölçüldü). 1080p, \(h=16\): \(m=16\cdot2{,}966+2\cdot2{,}344+10=62{,}1\) MiB; \(N_{maks}=\lfloor(7620-2500-300-534)/62{,}1\rfloor=\lfloor69{,}0\rfloor\). Koddaki çıktı 68 verir: \(M_{mod}\)=533,5 ve \(m\)'nin tam değeri ile pay \(4286{,}5/62{,}15=68{,}96\) çıkar, taban 68. 4K: \(m=204{,}5\); \(4286{,}5/204{,}5=20{,}96\to20\) akış.</p>
+
+  <div class="kutu ozet"><span class="etiket">Sonuç</span>Kısma \(T_\infty>T_{es}\) ise vardır ve \(t^*\) formülüyle önceden hesaplanır. Kararlı FPS \(f_0\min(s_{maks},s_s)\)'dir. Model ve mod, kararlı FPS ve FPS/W ile seçilir; ilk 20 saniyelik ölçüm yanıltır.</div>
+</section>
+
+<section id="jetson">
+  <h2>Jetson bilgisi: aile, sürüm, güç modu, tegrastats, DLA</h2>
+  <p class="kutu uyari"><span class="etiket">Doğrulama durumu</span>Bu bölüm Jetson belgesine ve genel bilgiye dayanır; bu oturumda çevrimiçi kaynakla satır satır doğrulanmadı ve Jetson cihazında denenmedi. Kart ya da JetPack seçmeden önce kendi kartının veri sayfasına ve sürüm notuna bak. Ölçülmüş olan yalnız Kod bölümünün çıktısıdır.</p>
+  <h3>Aileler ve birimler</h3>
+  <table>
+    <tr><th>Aile</th><th>GPU</th><th>DLA</th><th>Not</th></tr>
+    <tr><td>Orin Nano</td><td>Ampere</td><td>yok (belgeden doğrula)</td><td>küçük bellek: 4 ya da 8 GB; bütçe sıkıdır</td></tr>
+    <tr><td>Orin NX</td><td>Ampere</td><td>var (kart sürümüne göre sayı değişir)</td><td>8 ya da 16 GB</td></tr>
+    <tr><td>AGX Orin</td><td>Ampere</td><td>var (iki çekirdek)</td><td>32 ya da 64 GB; PVA da var</td></tr>
+    <tr><td>AGX Thor</td><td>Blackwell</td><td>belgeden doğrula</td><td>JetPack 7 ailesi; saha ve robotik hedefli</td></tr>
+  </table>
+  <p>Birimler: <strong>GPU</strong> (genel hesap, TensorRT'nin ana hedefi), <strong>CPU</strong> (Arm), <strong>DLA</strong> (derin öğrenme hızlandırıcı; yalnız sınırlı katman ve duyarlık kümesi, güç verimli), <strong>PVA</strong> (görüntü işleme için vektör işlemci; TensorRT hedefi değildir), <strong>NVDEC/NVENC</strong> (Ders 0023). Hepsi aynı DRAM'e erişir.</p>
+  <h3>Sürüm eşlemesi</h3>
+  <p>JetPack bir paket takımıdır: Jetson Linux (çekirdek, sürücü, <code>nvpmodel</code>, <code>tegrastats</code>), CUDA, cuDNN, TensorRT ve DeepStream birlikte gelir ve sürümleri birbirine bağlıdır. Satırlar hafızadandır ve doğrulanmamıştır; kuruluyken kesin sürümü <code>apt show nvidia-jetpack</code> ve <code>dpkg -l | grep tensorrt</code> söyler.</p>
+  <table>
+    <tr><th>JetPack</th><th>Jetson Linux</th><th>CUDA</th><th>TensorRT</th><th>DeepStream</th></tr>
+    <tr><td>6.0</td><td>36.3</td><td>12.2</td><td>8.6</td><td>7.0</td></tr>
+    <tr><td>6.1</td><td>36.4</td><td>12.6</td><td>10.3</td><td>7.1</td></tr>
+    <tr><td>7.0</td><td>38.x</td><td>13.0</td><td>10.13</td><td>8.0</td></tr>
+  </table>
+  <p>Bu makinedeki TensorRT 11.5.0.63 bir masaüstü sürümüdür; Jetson'daki sürüm farklıdır. Ders 0014'ün kuralı geçerlidir: motor hedefte derlenir ve aynı sürümle çalıştırılır. Ayrıca TensorRT 11 Python API'sinde bu makinede <code>BuilderFlag.FP16</code> yoktur (ağ güçlü tiplidir, Ders 0015); eski JetPack'te TensorRT 8.x'te bayrak vardır. DLA için komutlar sürüme göre değişir.</p>
+  <h3>Güç modları</h3>
+  <ul>
+    <li><code>sudo nvpmodel -q</code>: geçerli mod adı ve numarası. <code>sudo nvpmodel -m N</code>: mod değiştirir. Modlar <code>/etc/nvpmodel.conf</code> içinde tanımlıdır (kart başına farklı: MAXN ve 7-50 W aralığında watt sınırlı modlar).</li>
+    <li>Bazı modlar açık CPU çekirdek sayısını değiştirir ve değişiklik için yeniden başlatma isteyebilir; komutun çıktısını oku.</li>
+    <li><code>sudo jetson_clocks</code>: saatleri geçerli modun tavanına sabitler. <code>--store</code> ve <code>--restore</code> önceki durumu saklar. Isıl kısma yine çalışır (belgeye göre); sabit saat yalnız DVFS'in saati düşürmesini engeller.</li>
+    <li>Ölçümü tekrarlanabilir yapmak için: önce mod, sonra <code>jetson_clocks</code>, sonra ısınma, sonra kararlı pencere.</li>
+  </ul>
+  <h3><code>tegrastats</code> satırı</h3>
+  <p>Örnek (sentetik, Orin tarzı; alan adları JetPack ve karta göre değişir):</p>
+<pre><code>12-03-2026 10:03:20 RAM 4211/15656MB (lfb 6x4MB) SWAP 0/7828MB (cached 0MB) CPU [39%@1344 ...] EMC_FREQ 31%@3199 GR3D_FREQ 95%@[814] ... gpu@83.3C tj@85.3C ... VDD_IN 18345mW/18345mW VDD_CPU_CV 1583mW/1583mW</code></pre>
+  <ul>
+    <li><code>RAM kullanılan/toplam MB</code>: birleşik bellek; <code>lfb</code> en büyük boş blok (parçalanma göstergesi).</li>
+    <li><code>CPU [yüzde@MHz ...]</code>: çekirdek başına yük ve saat.</li>
+    <li><code>EMC_FREQ yüzde@MHz</code>: bellek denetleyici kullanımı ve saati; bellek sınırlı işte yüzde yüksektir.</li>
+    <li><code>GR3D_FREQ yüzde@[MHz]</code>: GPU yükü ve saati. Yük yüksek iken saat tavanın altına inmişse kısma ya da mod tavanı vardır.</li>
+    <li><code>tj@</code> kavşak sıcaklığı, <code>gpu@</code>, <code>cpu@</code>, <code>soc@</code> bölge sıcaklıkları.</li>
+    <li><code>VDD_IN ani/ortalama mW</code>: kartın toplam girişi; diğer <code>VDD_*</code> alt raylardır. Güç karşılaştırması aynı rayla yapılır.</li>
+  </ul>
+  <h3>DLA</h3>
+  <p><code>trtexec --onnx=m.onnx --useDLACore=0 --fp16 --allowGPUFallback</code>: DLA çekirdek 0'a ata, desteklenmeyen katmanı GPU'ya bırak. DLA yalnız belirli katman türlerini (evrişim, havuzlama, birçok etkinleştirme, eleman bazlı işlemler) ve yalnız FP16/INT8'i destekler; dinamik şekil ve bazı işlemler desteklenmez. Desteklenmeyen her katman geri düşme ve geçiş maliyeti demektir (Matematik 6). Kod bölümünün E çıktısı: bu makinede <code>num_DLA_cores = 0</code> ve <code>can_run_on_DLA</code> 894 katmanın hepsi için False döndü; bu DLA desteği hakkında bilgi vermez, denetim Jetson'da yapılmalıdır. Bu ders DLA hızını <em>ölçmedi</em>.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: tegrastats ayrıştırıcı, tarama ve ölçümler</h2>
+  <p>Dosya: <code>asama-8/kod/0027_jetson_tegrastats_tarama.py</code>. Tek çalıştırma 85 saniye. Betik şunları yapar: elle örnek sayıları (A); sentetik tegrastats günlüğü, <code>tegrastats_ayristir</code> ve CSV (B); 2 mod x 3 model tarama tablosu ve karar (C); bu makinede gerçek ölçüm (D); bellek bütçesi; DLA denetimi (E); Jetson komutları ve gerçek tarama işlevi <code>jetson_tarama()</code> (F). <code>jetson_tarama()</code> <code>tegrastats</code> yoksa <code>None</code> döner; Jetson'da <code>olc_fps</code> içine kendi ölçümünü (<code>trtexec</code> ya da hat) koy.</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 -u asama-8\kod\0027_jetson_tegrastats_tarama.py &gt; asama-8\kod\cikti\0027_cikti.txt</code></pre>
+  <p><strong>Donanım ve sürüm satırı (rapor satırı):</strong> RTX 5070 Ti 16 GB (canlı bir uygulamayla paylaşımlı; koşu başında GPU %40, 84,8 W), Windows 11, Python 3.12.10, PyTorch 2.15.0+cu132, TensorRT 11.5.0.63, Ultralytics 8.4, NumPy 2.4.6. Jetson cihazı yok. Tohum 27.</p>
+
+  <h3>Kod</h3>
+<pre><code>"""Ders 0027: Jetson: güç modu, bellek ve sıcaklık (Jetson cihazı bu makinede YOK).
+
+Bu betik Jetson'da çalıştırılmadı. Yaptığı:
+  A  elle örnek sayıları (termal RC modeli, FPS/W, bellek, DLA'ya geri düşme)           [CPU]
+  B  tegrastats biçiminde SENTETİK örnek günlük üretir (termal RC + DVFS benzetimi; parametreler
+     varsayımdır, Jetson'dan alınmadı), tegrastats ayrıştırıcısıyla CSV'ye çevirir, kısma başlangıcını
+     günlükten bulur, çözümsel t* ile karşılaştırır                                       [CPU]
+  C  iki güç modu x üç model boyutu tarama tablosu (örnek günlükten) ve FPS/W kararı     [CPU]
+  D  BU makinedeki gerçek RTX 5070 Ti üzerinde ölçüm: YOLO11 n/s/m FP16 batch 8; FPS, nvidia-smi gücü,
+     sıcaklığı, saati, tepe bellek; 1080p NV12 batch'inin ana bellekten GPU'ya kopya maliyeti    [GPU]
+  E  TensorRT: num_DLA_cores ve can_run_on_DLA sonucu (bu makinede DLA yok)               [CPU]
+  F  Jetson'da çalıştırılacak komutlar ve gerçek tarama işlevi (çalıştırılmadı); PNG
+
+Çalıştırma (cwd = ml-yol-haritasi):
+  PY=asama-8/.venv-gpu/Scripts/python.exe
+  $PY araclar/gpu_calistir.py $PY -X utf8 -u asama-8/kod/0027_jetson_tegrastats_tarama.py &gt; asama-8/kod/cikti/0027_cikti.txt
+Geçici dosyalar yalnız asama-8/kod/cikti/tmp0027/ altında.
+"""
+import csv
+import math
+import os
+import re
+import shutil
+import statistics as st
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("YOLO_VERBOSE", "False")
+KOK = Path(__file__).resolve().parent
+CIKTI = KOK / "cikti"
+TMP = CIKTI / "tmp0027"
+TMP.mkdir(parents=True, exist_ok=True)
+SEED = 27
+rng = np.random.default_rng(SEED)
+
+# ---------------------------------------------------------------- varsayım parametreleri (Jetson'dan ALINMADI)
+PSTAT, PDYN = 3.0, 22.0        # W: durağan güç; tam saatte tam etkinlikte dinamik güç
+TA, RTH, TAU = 30.0, 3.0, 60.0  # C ortam; C/W ısıl direnç (zayıf pasif soğutma); s zaman sabiti
+CAP = TAU / RTH                 # J/C ısıl sığa
+TTHR, TREL = 85.0, 83.0         # C kısma eşiği ve bırakma eşiği (örnek)
+GPU_MHZ = 918                   # örnek en yüksek GPU saati
+MODLAR = {"MAXN": 1.0, "15W": ((15.0 - PSTAT) / PDYN) ** (1 / 3)}   # saat çarpanı s_max; 15 W: en ağır modelde 15 W
+MODELLER = {"n": dict(a=0.6, fps0=410.0, map=0.395),   # a: etkinlik; fps0: s=1'de FPS (varsayım);
+            "s": dict(a=0.8, fps0=230.0, map=0.470),   # map: ÖRNEK doğruluk, ölçülmedi
+            "m": dict(a=1.0, fps0=105.0, map=0.515)}
+SURE = 300
+
+
+def guc(s, a):
+    return PSTAT + a * PDYN * s ** 3
+
+
+def tsonsuz(P):
+    return TA + P * RTH
+
+
+def s_surdur(a):
+    """T_sonsuz = TTHR olan saat çarpanı."""
+    p_izin = (TTHR - TA) / RTH
+    return ((p_izin - PSTAT) / (a * PDYN)) ** (1 / 3)
+
+
+# ================================================================= A: elle örnek
+def bolum_a():
+    print("=== A: elle örnek (ara sayılar) ===")
+    print(f"varsayım: P_stat={PSTAT} W, P_dyn={PDYN} W, T_a={TA} C, R_th={RTH} C/W, tau={TAU} s -&gt; C={CAP:.1f} J/C, "
+          f"T_esik={TTHR} C")
+    a, f0 = MODELLER["m"]["a"], MODELLER["m"]["fps0"]
+    print("-- 1) güç ve kararlı sıcaklık: model m, MAXN (s=1)")
+    P = guc(1.0, a)
+    Tinf = tsonsuz(P)
+    T0 = tsonsuz(PSTAT)
+    print(f"P = {PSTAT} + {a}*{PDYN}*1^3 = {P:.2f} W;  T_inf = {TA} + {P:.2f}*{RTH} = {Tinf:.2f} C;  "
+          f"T_0 (boşta) = {TA} + {PSTAT}*{RTH} = {T0:.2f} C")
+    print("-- 2) kısmaya kadar süre")
+    tstar = TAU * math.log((Tinf - T0) / (Tinf - TTHR))
+    print(f"t* = tau*ln((T_inf-T_0)/(T_inf-T_esik)) = {TAU}*ln(({Tinf:.2f}-{T0:.2f})/({Tinf:.2f}-{TTHR})) = "
+          f"{TAU}*ln({(Tinf - T0) / (Tinf - TTHR):.4f}) = {tstar:.2f} s")
+    print("-- 3) sürdürülebilir saat ve FPS")
+    p_izin = (TTHR - TA) / RTH
+    ss = s_surdur(a)
+    print(f"P_izin = (T_esik-T_a)/R_th = ({TTHR}-{TA})/{RTH} = {p_izin:.2f} W;  "
+          f"s_s = ((P_izin-P_stat)/(a*P_dyn))^(1/3) = (({p_izin:.2f}-{PSTAT})/{a * PDYN:.1f})^(1/3) = {ss:.4f}")
+    print(f"FPS_s = {f0}*{ss:.4f} = {f0 * ss:.2f};  düşüş = {100 * (1 - ss):.1f}%;  FPS/W = {f0 * ss:.2f}/{p_izin:.2f} = "
+          f"{f0 * ss / p_izin:.3f}")
+    print("-- 4) FPS/W saatle: FPS ~ s, P - P_stat ~ s^3 (P_stat küçükse FPS/W ~ 1/s^2)")
+    for s in (1.0, MODLAR["15W"], 0.6):
+        P = guc(s, a)
+        print(f"s={s:.4f}: P={P:.2f} W, FPS={f0 * s:.1f}, FPS/W={f0 * s / P:.3f}")
+    print("-- 5) DLA geri düşme (varsayımsal sayılar): GPU'da tüm ağ 9,0 ms; DLA'da %80 katman 14,0 ms, kalan %20 GPU'da 1,8 ms, "
+          "2 geçişte 0,4 ms")
+    tg, td, tgk, tx = 9.0, 14.0, 1.8, 0.4
+    gec = td + tgk + 2 * tx
+    print(f"gecikme = {td}+{tgk}+2*{tx} = {gec:.1f} ms (GPU'ya göre {gec / tg:.2f} kat); işlem hızı (boru hattı) = "
+          f"min(1/{td}, 1/({tgk}+{2 * tx})) = {1000 / max(td, tgk + 2 * tx):.1f} kare/s DLA, GPU yükü {tgk + 2 * tx:.1f} ms/kare "
+          f"(tam ağ {tg} ms/kare)")
+    print("   GPU serbest kalan zaman: " f"{tg - (tgk + 2 * tx):.1f} ms/kare -&gt; başka işe verilir")
+    print("-- 6) kareyi kopyalamak: 1080p NV12 = 1920*1080*1.5 =", 1920 * 1080 * 3 // 2, "bayt =",
+          f"{1920 * 1080 * 1.5 / 2 ** 20:.3f} MiB; 4K NV12 = {3840 * 2160 * 1.5 / 2 ** 20:.3f} MiB")
+    print(f"   16 akış x 30 kare/s x {1920 * 1080 * 1.5 / 2 ** 20:.3f} MiB = "
+          f"{16 * 30 * 1920 * 1080 * 1.5 / 2 ** 30:.3f} GiB/s kopya (ayrık GPU'da PCIe'den geçer; Jetson'da sıfır kopya)")
+
+
+# ================================================================= B: örnek günlük + ayrıştırıcı
+def benzet(mod, model, sure=SURE):
+    """Termal RC + kısma benzetimi. Döner: satırlar, fps listesi, kısma başlangıcı (benzetimden)."""
+    smax, md = MODLAR[mod], MODELLER[model]
+    T = tsonsuz(PSTAT)
+    kisma, ilk = False, None
+    satirlar, fps = [], []
+    ram_taban = 3900 + {"n": 0, "s": 90, "m": 310}[model]
+    for t in range(sure):
+        if not kisma and T &gt;= TTHR:
+            kisma = True
+            ilk = t
+        elif kisma and T &lt; TREL:
+            kisma = False
+        s = min(smax, s_surdur(md["a"])) if kisma else smax
+        P = guc(s, md["a"])
+        T = T + (P - (T - TA) / RTH) / CAP
+        Pn = P * (1 + rng.normal(0, 0.01))
+        Tn = T + rng.normal(0, 0.15)
+        f = md["fps0"] * s * (1 + rng.normal(0, 0.01))
+        mhz = int(round(GPU_MHZ * s))
+        cpu = " ".join(f"{int(rng.integers(25, 45))}%@1344" for _ in range(8))
+        gpuu = min(99, int(rng.normal(97, 1.0)))
+        zaman = time.strftime("%m-%d-%Y %H:%M:%S", time.gmtime(1796292000 + t))
+        pcpu = 1.2 + 0.4 * rng.random()
+        satirlar.append(
+            f"{zaman} RAM {ram_taban + int(rng.integers(0, 6))}/15656MB (lfb 6x4MB) SWAP 0/7828MB (cached 0MB) "
+            f"CPU [{cpu}] EMC_FREQ 31%@3199 GR3D_FREQ {gpuu}%@[{mhz}] VIC_FREQ 115 APE 200 "
+            f"CPU@{Tn - 4:.1f}C SOC2@{Tn - 8:.0f}C SOC0@{Tn - 7:.1f}C gpu@{Tn - 2:.1f}C tj@{Tn:.1f}C SOC1@{Tn - 8:.0f}C "
+            f"VDD_IN {int(Pn * 1000)}mW/{int(Pn * 1000)}mW VDD_CPU_CV {int(pcpu * 1000)}mW/{int(pcpu * 1000)}mW "
+            f"VDD_SOC {int(1100 + 80 * rng.random())}mW/1150mW")
+        fps.append(f)
+    return satirlar, fps, ilk
+
+
+RE_ZAMAN = re.compile(r"^(\d\d-\d\d-\d{4} \d\d:\d\d:\d\d)")
+RE_RAM = re.compile(r"RAM (\d+)/(\d+)MB")
+RE_GR3D = re.compile(r"GR3D_FREQ (\d+)%(?:@\[?(\d+)\]?)?")
+RE_TJ = re.compile(r"\btj@(-?[\d.]+)C")
+RE_GPU = re.compile(r"\bgpu@(-?[\d.]+)C", re.I)
+RE_VDDIN = re.compile(r"\bVDD_IN (\d+)mW/(\d+)mW")
+
+
+def tegrastats_ayristir(satirlar):
+    """tegrastats satırlarını sözlüklere çevirir. Eksik alan -&gt; nan (JetPack sürümüne göre alanlar değişir)."""
+    nan = float("nan")
+    cikti = []
+    for i, s in enumerate(satirlar):
+        def al(rx, g=1, d=nan):
+            m = rx.search(s)
+            return float(m.group(g)) if m and m.group(g) is not None else d
+        cikti.append(dict(t=i, ram_kul=al(RE_RAM, 1), ram_top=al(RE_RAM, 2), gr3d_yuzde=al(RE_GR3D, 1),
+                          gr3d_mhz=al(RE_GR3D, 2), gpu_c=al(RE_GPU), tj_c=al(RE_TJ), vdd_in_w=al(RE_VDDIN, 1) / 1000))
+    return cikti
+
+
+def kisma_baslangici(satir_dict, esik=0.03):
+    """Günlükten: GPU saati ilk örneğin esik oranı kadar altına inen ilk saniye (kısma ya da mod değişimi)."""
+    f0 = st.median(r["gr3d_mhz"] for r in satir_dict[:5])
+    for r in satir_dict:
+        if r["gr3d_mhz"] &lt; f0 * (1 - esik):
+            return r["t"]
+    return None
+
+
+def bolum_b_c():
+    print("\n=== B: SENTETİK örnek günlük (Jetson'dan alınmadı) ve tegrastats ayrıştırıcı ===")
+    tum, sonuc = [], []
+    for mod in MODLAR:
+        for model in MODELLER:
+            sat, fps, ilk_sim = benzet(mod, model)
+            tum.append((mod, model, sat))
+            d = tegrastats_ayristir(sat)
+            ilk_gunluk = kisma_baslangici(d)
+            md = MODELLER[model]
+            Pk = guc(MODLAR[mod], md["a"])
+            Tinf = tsonsuz(Pk)
+            T0 = tsonsuz(PSTAT)
+            t_coz = TAU * math.log((Tinf - T0) / (Tinf - TTHR)) if Tinf &gt; TTHR else None
+            son = slice(-60, None)
+            sonuc.append(dict(mod=mod, model=model, fps_ilk=st.mean(fps[:20]), fps_son=st.mean(fps[son]),
+                              w_son=st.mean(r["vdd_in_w"] for r in d[son]), tj_maks=max(r["tj_c"] for r in d),
+                              mhz_son=st.mean(r["gr3d_mhz"] for r in d[son]), ilk_gunluk=ilk_gunluk,
+                              ilk_sim=ilk_sim, t_coz=t_coz, map=md["map"], fps_seri=fps, tj_seri=[r["tj_c"] for r in d]))
+    log = CIKTI / "0027_ornek_tegrastats.log"
+    log.write_text("\n".join(s for _, _, sat in tum for s in sat) + "\n", encoding="utf-8")
+    print(f"günlük: {log.name}, {sum(len(s) for _, _, s in tum)} satır (6 koşu x {SURE} s, 1 s aralık)")
+    print("örnek satır (MAXN, m, 1. saniye):")
+    print("  " + tum[2][2][0])
+    print("örnek satır (MAXN, m, 200. saniye):")
+    print("  " + tum[2][2][200])
+    # CSV
+    csvy = CIKTI / "0027_tegrastats.csv"
+    alan = ["mod", "model", "t", "ram_kul", "ram_top", "gr3d_yuzde", "gr3d_mhz", "gpu_c", "tj_c", "vdd_in_w"]
+    with open(csvy, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=alan)
+        w.writeheader()
+        n = 0
+        for mod, model, sat in tum:
+            for r in tegrastats_ayristir(sat):
+                w.writerow(dict(mod=mod, model=model, **r))
+                n += 1
+    print(f"CSV: {csvy.name}, {n} satır; ilk satır ayrıştırma sonucu:")
+    r0 = tegrastats_ayristir(tum[2][2][:1])[0]
+    print("  " + ", ".join(f"{k}={v}" for k, v in r0.items()))
+    # eksik alan sınaması
+    r1 = tegrastats_ayristir(["RAM 100/200MB GR3D_FREQ 0%"])[0]
+    print("eksik alanlı satır (GR3D_FREQ 0%, sıcaklık yok): gr3d_mhz=", r1["gr3d_mhz"], " tj_c=", r1["tj_c"], "(nan beklenir)")
+    print("\nKısma başlangıcı: günlükten (GPU saati %3 düştüğü ilk saniye), benzetimden ve çözümsel t*")
+    print("mod   model  T_inf(C)  t*_cozumsel(s)  ilk_gunluk(s)  ilk_benzetim(s)")
+    for r in sonuc:
+        Tinf = tsonsuz(guc(MODLAR[r["mod"]], MODELLER[r["model"]]["a"]))
+        tc = f"{r['t_coz']:.1f}" if r["t_coz"] else "-"
+        print(f"{r['mod']:&lt;5} {r['model']:&lt;5} {Tinf:8.1f}  {tc:&gt;14}  {str(r['ilk_gunluk']):&gt;13}  {str(r['ilk_sim']):&gt;14}")
+    print("\n=== C: tarama tablosu (sentetik günlükten; son 60 s ortalaması = kararlı durum) ===")
+    print("mod   model  s_max   FPS_ilk  FPS_kararli  dusus%  W_kararli  FPS/W   tj_maks(C)  GPU_MHz_son  mAP(ornek)")
+    for r in sonuc:
+        dus = 100 * (1 - r["fps_son"] / r["fps_ilk"])
+        print(f"{r['mod']:&lt;5} {r['model']:&lt;5}  {MODLAR[r['mod']]:.3f}  {r['fps_ilk']:7.1f}  {r['fps_son']:11.1f}  {dus:6.1f}  "
+              f"{r['w_son']:9.2f}  {r['fps_son'] / r['w_son']:6.2f}  {r['tj_maks']:10.1f}  {r['mhz_son']:11.0f}  {r['map']:.3f}")
+    # karar
+    hedef_fps, harita = 100.0, 0.45
+    print(f"\nKarar kuralı: kararlı FPS &gt;= {hedef_fps:.0f} ve mAP &gt;= {harita}; en büyük FPS/W kazanır")
+    aday = [r for r in sonuc if r["fps_son"] &gt;= hedef_fps and r["map"] &gt;= harita]
+    for r in sonuc:
+        durum = "geçer" if r in aday else "elenir (" + ("FPS" if r["fps_son"] &lt; hedef_fps else "mAP") + ")"
+        print(f"  {r['mod']:&lt;5} {r['model']:&lt;2} FPS/W={r['fps_son'] / r['w_son']:6.2f}  {durum}")
+    en = max(aday, key=lambda r: r["fps_son"] / r["w_son"])
+    print(f"seçim: model {en['model']}, mod {en['mod']} (FPS/W {en['fps_son'] / en['w_son']:.2f}, kararlı FPS {en['fps_son']:.1f})")
+    # ilk-FPS tuzağı: mAP tabanı 0,50 iken yalnız model m geçer
+    print("Tuzak sınaması: mAP &gt;= 0.50 ve FPS &gt;= 100")
+    for ad_, anahtar in (("ilk 20 s FPS", "fps_ilk"), ("kararlı FPS", "fps_son")):
+        gecen = [f"{r['mod']}/{r['model']} ({r[anahtar]:.1f})" for r in sonuc if r["map"] &gt;= 0.50 and r[anahtar] &gt;= hedef_fps]
+        print(f"  {ad_}: geçen = {gecen if gecen else 'hiçbiri'}")
+    return sonuc
+
+
+# ================================================================= D: bu makinedeki GPU ölçümü
+class Izle:
+    def __init__(self):
+        self.satir, self.dur = [], False
+        self.p = subprocess.Popen(
+            ["nvidia-smi", "--query-gpu=power.draw,temperature.gpu,clocks.sm,utilization.gpu,memory.used",
+             "--format=csv,noheader,nounits", "-lms", "500"], stdout=subprocess.PIPE, text=True)
+        self.th = threading.Thread(target=self._oku, daemon=True)
+        self.th.start()
+
+    def _oku(self):
+        for s in self.p.stdout:
+            try:
+                v = [float(x) for x in s.strip().split(",")]
+                self.satir.append((time.time(), *v))
+            except ValueError:
+                pass
+
+    def pencere(self, t0, t1):
+        return [r[1:] for r in self.satir if t0 &lt;= r[0] &lt;= t1]
+
+    def kapat(self):
+        self.p.terminate()
+
+
+def bolum_d():
+    import torch
+    from ultralytics import YOLO
+    torch.manual_seed(SEED)
+    print("\n=== D: bu makinede GERÇEK ölçüm (RTX 5070 Ti; GPU canlı uygulamayla paylaşımlı) ===")
+    print(f"torch {torch.__version__}, GPU {torch.cuda.get_device_name(0)}")
+    izle = Izle()
+    time.sleep(3)
+    bos = izle.pencere(time.time() - 3, time.time())
+    bos_w = st.mean(r[0] for r in bos)
+    print(f"boşta (ölçüm başı, 3 s): {bos_w:.1f} W, {st.mean(r[1] for r in bos):.0f} C, SM {st.mean(r[2] for r in bos):.0f} MHz, "
+          f"GPU %{st.mean(r[3] for r in bos):.0f}, bellek {st.mean(r[4] for r in bos):.0f} MiB (canlı uygulama dahil)")
+    B, SZ, SURE_OLC, TEKRAR = 8, 640, 12.0, 2
+    x = torch.randn(B, 3, SZ, SZ, device="cuda").half()
+    sonuc = []
+    for ad in ("n", "s", "m"):
+        net = YOLO(f"yolo11{ad}.yaml").model.eval().half().cuda()
+        npar = sum(p.numel() for p in net.parameters())
+        agir_mib = sum(p.numel() * p.element_size() for p in net.parameters()) / 2 ** 20
+        torch.cuda.reset_peak_memory_stats()
+        satir = dict(model=ad, parametre_m=npar / 1e6, agirlik_mib=agir_mib, tekrar=[])
+        with torch.inference_mode():
+            for _ in range(15):
+                net(x)
+            torch.cuda.synchronize()
+            satir["tepe_mib_b8"] = torch.cuda.max_memory_allocated() / 2 ** 20
+            torch.cuda.reset_peak_memory_stats()
+            net(x[:1])
+            torch.cuda.synchronize()
+            satir["tepe_mib_b1"] = torch.cuda.max_memory_allocated() / 2 ** 20
+            for _ in range(TEKRAR):
+                t0 = time.time()
+                n = 0
+                while time.time() - t0 &lt; SURE_OLC:
+                    for _ in range(10):
+                        net(x)
+                    torch.cuda.synchronize()
+                    n += 10
+                t1 = time.time()
+                pen = izle.pencere(t0 + 1, t1)
+                satir["tekrar"].append(dict(fps=n * B / (t1 - t0), w=st.mean(r[0] for r in pen), c=max(r[1] for r in pen),
+                                            mhz=st.mean(r[2] for r in pen), util=st.mean(r[3] for r in pen)))
+        del net
+        torch.cuda.empty_cache()
+        sonuc.append(satir)
+    print(f"YOLO11 (rastgele ağırlık, hız ağırlıktan bağımsız) FP16, batch {B}, {SZ}x{SZ}, her biri {TEKRAR} x {SURE_OLC:.0f} s")
+    print("model  param(M)  agirlik(MiB)  tepe_b1(MiB)  tepe_b8(MiB)  FPS(t1,t2)        W(t1,t2)      FPS/W (ham)  C_maks  SM(MHz)")
+    for r in sonuc:
+        a, b = r["tekrar"]
+        fps = st.mean((a["fps"], b["fps"]))
+        w = st.mean((a["w"], b["w"]))
+        r["fps"], r["w"], r["c"] = fps, w, max(a["c"], b["c"])
+        print(f"{r['model']:&lt;5} {r['parametre_m']:8.2f}  {r['agirlik_mib']:11.1f}  {r['tepe_mib_b1']:12.1f}  {r['tepe_mib_b8']:12.1f}  "
+              f"{a['fps']:7.1f},{b['fps']:7.1f}  {a['w']:6.1f},{b['w']:6.1f}  {fps / w:11.2f}  {r['c']:6.0f}  {a['mhz']:.0f}")
+    print(f"not: ham W boşta tabanı ({bos_w:.1f} W) ve canlı uygulamanın yükünü içerir; net W = ham - boşta:")
+    for r in sonuc:
+        net_w = r["w"] - bos_w
+        print(f"  model {r['model']}: net {net_w:.1f} W, net FPS/W {r['fps'] / net_w:.2f}" if net_w &gt; 5 else
+              f"  model {r['model']}: net {net_w:.1f} W (gürültü sınırında, FPS/W hesaplanmadı)")
+    # kopya maliyeti
+    print("\n-- Kopya maliyeti: 8 x 1080p NV12 kare (ana bellek -&gt; GPU), 50 tekrar")
+    nbayt = 8 * 1920 * 1080 * 3 // 2
+    host = torch.empty(nbayt, dtype=torch.uint8)
+    pin = torch.empty(nbayt, dtype=torch.uint8).pin_memory()
+    dev = torch.empty(nbayt, dtype=torch.uint8, device="cuda")
+    olc = {}
+    for ad, h in (("sayfalanabilir", host), ("sabitlenmis (pinned)", pin)):
+        for _ in range(5):
+            dev.copy_(h)
+        torch.cuda.synchronize()
+        sure = []
+        for _ in range(50):
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record()
+            dev.copy_(h)
+            e1.record()
+            torch.cuda.synchronize()
+            sure.append(e0.elapsed_time(e1))
+        med = st.median(sure)
+        olc[ad] = med
+        print(f"{ad}: medyan {med:.3f} ms ({nbayt / 2 ** 20:.1f} MiB), {nbayt / med / 1e6:.1f} GB/s")
+    kare_ms = olc["sabitlenmis (pinned)"] / 8
+    print(f"kare başına kopya (pinned) {kare_ms:.3f} ms; 16 akış x 30 kare/s = 480 kare/s -&gt; {480 * kare_ms / 10:.1f}% kopya zamanı "
+          f"(Jetson birleşik bellekte bu kopya yok)")
+    izle.kapat()
+    return sonuc, bos_w, olc
+
+
+# ================================================================= bellek bütçesi (elle formül, ölçülen model belleğiyle)
+def bolum_bellek(gpu):
+    print("\n=== Bellek bütçesi: N_max = floor((M_top - M_os - M_ctx - M_model) / m_akis) ===")
+    ref = {r["model"]: r for r in gpu}
+    nv12 = lambda w, h: w * h * 3 // 2 / 2 ** 20
+    tens = 3 * 640 * 640 * 2 / 2 ** 20
+    print(f"1080p NV12 yüzeyi {nv12(1920, 1080):.3f} MiB, 4K NV12 yüzeyi {nv12(3840, 2160):.3f} MiB, FP16 giriş tensörü {tens:.3f} MiB")
+    print("m_akis = havuz x NV12 + 2 x tensör + 10 (meta, izleyici; varsayım) MiB; havuz = 16 yüzey; M_ctx = 300 MiB (varsayım)")
+    print("kart            M_top   M_os   model  m_akis(MiB)  N_max")
+    for kart, top, os_ in (("Orin Nano 8 GB", 7620, 2500), ("Orin NX 16 GB", 15656, 1800)):
+        for ad, w, h in (("1080p", 1920, 1080), ("4K", 3840, 2160)):
+            m_akis = 16 * nv12(w, h) + 2 * tens + 10
+            mm = ref["m"]["tepe_mib_b8"]
+            nmax = math.floor((top - os_ - 300 - mm) / m_akis)
+            print(f"{kart:&lt;15} {top:5d}  {os_:5d}  m b8={mm:6.0f}  {m_akis:9.1f} ({ad})  {nmax}")
+
+
+# ================================================================= E: DLA denetimi
+def bolum_e():
+    import tensorrt as trt
+    print("\n=== E: TensorRT DLA denetimi (bu makinede) ===")
+    L = trt.Logger(trt.Logger.ERROR)
+    b = trt.Builder(L)
+    print(f"TensorRT {trt.__version__}; builder.num_DLA_cores = {b.num_DLA_cores}")
+    onnx = CIKTI / "tmp0026" / "yolo11n_f32.onnx"
+    if not onnx.exists():
+        print("yolo11n_f32.onnx yok: katman denetimi atlandı")
+        return
+    net = b.create_network(0)
+    pr = trt.OnnxParser(net, L)
+    ok = pr.parse_from_file(str(onnx))
+    c = b.create_builder_config()
+    kabul = sum(1 for i in range(net.num_layers) if c.can_run_on_DLA(net.get_layer(i)))
+    print(f"yolo11n ONNX ayrıştırıldı: {ok}, {net.num_layers} katman; can_run_on_DLA True: {kabul}")
+    print("yorum: DLA çekirdeği 0 olduğu için False sayısı DLA desteği hakkında bilgi VERMEZ; denetim Jetson'da yapılmalıdır")
+
+
+# ================================================================= F: Jetson komutları ve gerçek tarama işlevi
+JETSON_KOMUTLARI = """\
+sudo nvpmodel -q                       # geçerli güç modu adı ve numarası
+sudo nvpmodel -q --verbose             # tüm parametreler
+sudo nvpmodel -m 0                     # mod 0 (çoğu kartta MAXN); bazı modlar yeniden başlatma ister
+sudo jetson_clocks                     # saatleri azami değerde sabitler (DVFS kapanır; kısma yine çalışır)
+sudo jetson_clocks --show              # geçerli saat ve sıcaklık durumu
+sudo jetson_clocks --store ; sudo jetson_clocks --restore   # eski saatleri sakla / geri yükle
+sudo tegrastats --interval 1000 --logfile tegra.log         # 1 s aralıkla günlük
+trtexec --onnx=model.onnx --useDLACore=0 --fp16 --allowGPUFallback --saveEngine=model_dla.plan
+trtexec --loadEngine=model_dla.plan --useDLACore=0 --duration=60   # DLA'da hız
+# Python API: config.default_device_type = trt.DeviceType.DLA ; config.DLA_core = 0
+#             config.set_flag(trt.BuilderFlag.GPU_FALLBACK)"""
+
+
+def jetson_tarama(modlar=((0, "MAXN"), (1, "15W")), modeller=("n", "s", "m"), sure=300):
+    """Jetson'da çalışır (çalıştırılmadı): her (mod, model) için nvpmodel, jetson_clocks, tegrastats ve ölçüm betiği."""
+    if shutil.which("tegrastats") is None:
+        return None
+    sonuc = []
+    for no, ad in modlar:
+        subprocess.run(["sudo", "nvpmodel", "-m", str(no)], check=True)
+        subprocess.run(["sudo", "jetson_clocks"], check=True)
+        for m in modeller:
+            log = TMP / f"tegra_{ad}_{m}.log"
+            ts = subprocess.Popen(["tegrastats", "--interval", "1000", "--logfile", str(log)])
+            try:
+                fps = olc_fps(m, sure)          # kullanıcının ölçüm işlevi (örn. trtexec ya da hat)
+            finally:
+                ts.terminate()
+            d = tegrastats_ayristir(log.read_text().splitlines())
+            sonuc.append((ad, m, fps, st.mean(r["vdd_in_w"] for r in d[-60:]), max(r["tj_c"] for r in d)))
+    return sonuc
+
+
+def olc_fps(model, sure):
+    raise NotImplementedError("Jetson'da trtexec ya da DeepStream hattı çağrılır")
+
+
+# ================================================================= şekiller
+def sekiller(sonuc, gpu):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    t = np.arange(SURE)
+    for r in sonuc:
+        if r["model"] != "m" and not (r["model"] == "s" and r["mod"] == "MAXN"):
+            continue
+        ax[0].plot(t, r["tj_seri"], label=f"{r['mod']} / model {r['model']}")
+        ax[1].plot(t, r["fps_seri"], label=f"{r['mod']} / model {r['model']}")
+    ax[0].axhline(TTHR, color="k", ls="--", lw=1)
+    ax[0].text(5, TTHR + 1, "kısma eşiği (örnek)", fontsize=8)
+    for a, y in zip(ax, ("tj (C)", "FPS")):
+        a.set_xlabel("zaman (s)")
+        a.set_ylabel(y)
+        a.legend(fontsize=8)
+        a.grid(alpha=.3)
+    fig.suptitle("Sentetik günlük (benzetim, Jetson'dan alınmadı): sıcaklık ve FPS", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0027_termal_kisma.png", dpi=110)
+    plt.close(fig)
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+    ad = [r["model"] for r in gpu]
+    ax[0].bar(ad, [r["fps"] for r in gpu])
+    ax[0].set_ylabel("FPS (RTX 5070 Ti, FP16, batch 8)")
+    ax[1].bar(ad, [r["w"] for r in gpu], color="tab:orange")
+    ax[1].set_ylabel("ham güç (W, nvidia-smi)")
+    for a in ax:
+        a.set_xlabel("YOLO11 boyutu")
+        a.grid(alpha=.3, axis="y")
+    fig.suptitle("Gerçek ölçüm: model boyutu, hız ve güç", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(CIKTI / "0027_fps_guc.png", dpi=110)
+    plt.close(fig)
+    print("\nPNG: cikti/0027_termal_kisma.png, cikti/0027_fps_guc.png")
+
+
+def main():
+    t0 = time.time()
+    print(f"Python {sys.version.split()[0]}, numpy {np.__version__}, tohum {SEED}")
+    bolum_a()
+    sonuc = bolum_b_c()
+    gpu, bos_w, olc = bolum_d()
+    bolum_bellek(gpu)
+    bolum_e()
+    print("\n=== F: Jetson komutları (bu makinede ÇALIŞTIRILMADI) ===")
+    print(JETSON_KOMUTLARI)
+    print("\njetson_tarama():", "tegrastats yok -&gt; çalıştırılmadı; yukarıdaki örnek günlük kullanıldı"
+          if jetson_tarama() is None else "çalıştı")
+    sekiller(sonuc, gpu)
+    print(f"toplam süre {time.time() - t0:.0f} s")
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+
+  <h3>Çıktı</h3>
+<pre class="cikti">Python 3.12.10, numpy 2.4.6, tohum 27
+=== A: elle örnek (ara sayılar) ===
+varsayım: P_stat=3.0 W, P_dyn=22.0 W, T_a=30.0 C, R_th=3.0 C/W, tau=60.0 s -&gt; C=20.0 J/C, T_esik=85.0 C
+-- 1) güç ve kararlı sıcaklık: model m, MAXN (s=1)
+P = 3.0 + 1.0*22.0*1^3 = 25.00 W;  T_inf = 30.0 + 25.00*3.0 = 105.00 C;  T_0 (boşta) = 30.0 + 3.0*3.0 = 39.00 C
+-- 2) kısmaya kadar süre
+t* = tau*ln((T_inf-T_0)/(T_inf-T_esik)) = 60.0*ln((105.00-39.00)/(105.00-85.0)) = 60.0*ln(3.3000) = 71.64 s
+-- 3) sürdürülebilir saat ve FPS
+P_izin = (T_esik-T_a)/R_th = (85.0-30.0)/3.0 = 18.33 W;  s_s = ((P_izin-P_stat)/(a*P_dyn))^(1/3) = ((18.33-3.0)/22.0)^(1/3) = 0.8866
+FPS_s = 105.0*0.8866 = 93.10;  düşüş = 11.3%;  FPS/W = 93.10/18.33 = 5.078
+-- 4) FPS/W saatle: FPS ~ s, P - P_stat ~ s^3 (P_stat küçükse FPS/W ~ 1/s^2)
+s=1.0000: P=25.00 W, FPS=105.0, FPS/W=4.200
+s=0.8171: P=15.00 W, FPS=85.8, FPS/W=5.719
+s=0.6000: P=7.75 W, FPS=63.0, FPS/W=8.127
+-- 5) DLA geri düşme (varsayımsal sayılar): GPU'da tüm ağ 9,0 ms; DLA'da %80 katman 14,0 ms, kalan %20 GPU'da 1,8 ms, 2 geçişte 0,4 ms
+gecikme = 14.0+1.8+2*0.4 = 16.6 ms (GPU'ya göre 1.84 kat); işlem hızı (boru hattı) = min(1/14.0, 1/(1.8+0.8)) = 71.4 kare/s DLA, GPU yükü 2.6 ms/kare (tam ağ 9.0 ms/kare)
+   GPU serbest kalan zaman: 6.4 ms/kare -&gt; başka işe verilir
+-- 6) kareyi kopyalamak: 1080p NV12 = 1920*1080*1.5 = 3110400 bayt = 2.966 MiB; 4K NV12 = 11.865 MiB
+   16 akış x 30 kare/s x 2.966 MiB = 1.390 GiB/s kopya (ayrık GPU'da PCIe'den geçer; Jetson'da sıfır kopya)
+
+=== B: SENTETİK örnek günlük (Jetson'dan alınmadı) ve tegrastats ayrıştırıcı ===
+günlük: 0027_ornek_tegrastats.log, 1800 satır (6 koşu x 300 s, 1 s aralık)
+örnek satır (MAXN, m, 1. saniye):
+  12-03-2026 10:00:00 RAM 4212/15656MB (lfb 6x4MB) SWAP 0/7828MB (cached 0MB) CPU [36%@1344 33%@1344 36%@1344 38%@1344 31%@1344 27%@1344 34%@1344 43%@1344] EMC_FREQ 31%@3199 GR3D_FREQ 95%@[918] VIC_FREQ 115 APE 200 CPU@36.0C SOC2@32C SOC0@33.0C gpu@38.0C tj@40.0C SOC1@32C VDD_IN 24981mW/24981mW VDD_CPU_CV 1546mW/1546mW VDD_SOC 1170mW/1150mW
+örnek satır (MAXN, m, 200. saniye):
+  12-03-2026 10:03:20 RAM 4211/15656MB (lfb 6x4MB) SWAP 0/7828MB (cached 0MB) CPU [39%@1344 35%@1344 36%@1344 31%@1344 30%@1344 39%@1344 33%@1344 37%@1344] EMC_FREQ 31%@3199 GR3D_FREQ 95%@[814] VIC_FREQ 115 APE 200 CPU@81.3C SOC2@77C SOC0@78.3C gpu@83.3C tj@85.3C SOC1@77C VDD_IN 18345mW/18345mW VDD_CPU_CV 1583mW/1583mW VDD_SOC 1119mW/1150mW
+CSV: 0027_tegrastats.csv, 1800 satır; ilk satır ayrıştırma sonucu:
+  t=0, ram_kul=4212.0, ram_top=15656.0, gr3d_yuzde=95.0, gr3d_mhz=918.0, gpu_c=38.0, tj_c=40.0, vdd_in_w=24.981
+eksik alanlı satır (GR3D_FREQ 0%, sıcaklık yok): gr3d_mhz= nan  tj_c= nan (nan beklenir)
+
+Kısma başlangıcı: günlükten (GPU saati %3 düştüğü ilk saniye), benzetimden ve çözümsel t*
+mod   model  T_inf(C)  t*_cozumsel(s)  ilk_gunluk(s)  ilk_benzetim(s)
+MAXN  n         78.6               -           None            None
+MAXN  s         91.8           123.0            122             122
+MAXN  m        105.0            71.6             72              72
+15W   n         60.6               -           None            None
+15W   s         67.8               -           None            None
+15W   m         75.0               -           None            None
+
+=== C: tarama tablosu (sentetik günlükten; son 60 s ortalaması = kararlı durum) ===
+mod   model  s_max   FPS_ilk  FPS_kararli  dusus%  W_kararli  FPS/W   tj_maks(C)  GPU_MHz_son  mAP(ornek)
+MAXN  n      1.000    409.7        409.8    -0.0      16.17   25.34        78.6          918  0.395
+MAXN  s      1.000    229.6        219.5     4.4      18.36   11.95        85.5          877  0.470
+MAXN  m      1.000    105.0         93.2    11.3      18.35    5.08        85.6          814  0.515
+15W   n      0.817    334.7        334.9    -0.1      10.20   32.82        60.8          750  0.395
+15W   s      0.817    187.2        188.2    -0.5      12.59   14.95        68.0          750  0.470
+15W   m      0.817     85.8         85.7     0.2      15.01    5.71        75.0          750  0.515
+
+Karar kuralı: kararlı FPS &gt;= 100 ve mAP &gt;= 0.45; en büyük FPS/W kazanır
+  MAXN  n  FPS/W= 25.34  elenir (mAP)
+  MAXN  s  FPS/W= 11.95  geçer
+  MAXN  m  FPS/W=  5.08  elenir (FPS)
+  15W   n  FPS/W= 32.82  elenir (mAP)
+  15W   s  FPS/W= 14.95  geçer
+  15W   m  FPS/W=  5.71  elenir (FPS)
+seçim: model s, mod 15W (FPS/W 14.95, kararlı FPS 188.2)
+Tuzak sınaması: mAP &gt;= 0.50 ve FPS &gt;= 100
+  ilk 20 s FPS: geçen = ['MAXN/m (105.0)']
+  kararlı FPS: geçen = hiçbiri
+
+=== D: bu makinede GERÇEK ölçüm (RTX 5070 Ti; GPU canlı uygulamayla paylaşımlı) ===
+torch 2.15.0+cu132, GPU NVIDIA GeForce RTX 5070 Ti
+boşta (ölçüm başı, 3 s): 84.8 W, 48 C, SM 2895 MHz, GPU %40, bellek 5888 MiB (canlı uygulama dahil)
+YOLO11 (rastgele ağırlık, hız ağırlıktan bağımsız) FP16, batch 8, 640x640, her biri 2 x 12 s
+model  param(M)  agirlik(MiB)  tepe_b1(MiB)  tepe_b8(MiB)  FPS(t1,t2)        W(t1,t2)      FPS/W (ham)  C_maks  SM(MHz)
+n         2.62          5.0          59.2         126.4    416.9,  394.6   131.2, 131.5         3.09      54  2887
+s         9.46         18.0          75.6         237.1    358.2,  340.8   161.8, 160.7         2.17      56  2872
+m        20.11         38.4         116.9         533.5    219.9,  218.3   193.4, 194.5         1.13      62  2872
+not: ham W boşta tabanı (84.8 W) ve canlı uygulamanın yükünü içerir; net W = ham - boşta:
+  model n: net 46.6 W, net FPS/W 8.71
+  model s: net 76.4 W, net FPS/W 4.57
+  model m: net 109.2 W, net FPS/W 2.01
+
+-- Kopya maliyeti: 8 x 1080p NV12 kare (ana bellek -&gt; GPU), 50 tekrar
+sayfalanabilir: medyan 2.728 ms (23.7 MiB), 9.1 GB/s
+sabitlenmis (pinned): medyan 0.825 ms (23.7 MiB), 30.2 GB/s
+kare başına kopya (pinned) 0.103 ms; 16 akış x 30 kare/s = 480 kare/s -&gt; 4.9% kopya zamanı (Jetson birleşik bellekte bu kopya yok)
+
+=== Bellek bütçesi: N_max = floor((M_top - M_os - M_ctx - M_model) / m_akis) ===
+1080p NV12 yüzeyi 2.966 MiB, 4K NV12 yüzeyi 11.865 MiB, FP16 giriş tensörü 2.344 MiB
+m_akis = havuz x NV12 + 2 x tensör + 10 (meta, izleyici; varsayım) MiB; havuz = 16 yüzey; M_ctx = 300 MiB (varsayım)
+kart            M_top   M_os   model  m_akis(MiB)  N_max
+Orin Nano 8 GB   7620   2500  m b8=   534       62.1 (1080p)  68
+Orin Nano 8 GB   7620   2500  m b8=   534      204.5 (4K)  20
+Orin NX 16 GB   15656   1800  m b8=   534       62.1 (1080p)  209
+Orin NX 16 GB   15656   1800  m b8=   534      204.5 (4K)  63
+
+=== E: TensorRT DLA denetimi (bu makinede) ===
+TensorRT 11.5.0.63; builder.num_DLA_cores = 0
+yolo11n ONNX ayrıştırıldı: True, 894 katman; can_run_on_DLA True: 0
+yorum: DLA çekirdeği 0 olduğu için False sayısı DLA desteği hakkında bilgi VERMEZ; denetim Jetson'da yapılmalıdır
+
+=== F: Jetson komutları (bu makinede ÇALIŞTIRILMADI) ===
+sudo nvpmodel -q                       # geçerli güç modu adı ve numarası
+sudo nvpmodel -q --verbose             # tüm parametreler
+sudo nvpmodel -m 0                     # mod 0 (çoğu kartta MAXN); bazı modlar yeniden başlatma ister
+sudo jetson_clocks                     # saatleri azami değerde sabitler (DVFS kapanır; kısma yine çalışır)
+sudo jetson_clocks --show              # geçerli saat ve sıcaklık durumu
+sudo jetson_clocks --store ; sudo jetson_clocks --restore   # eski saatleri sakla / geri yükle
+sudo tegrastats --interval 1000 --logfile tegra.log         # 1 s aralıkla günlük
+trtexec --onnx=model.onnx --useDLACore=0 --fp16 --allowGPUFallback --saveEngine=model_dla.plan
+trtexec --loadEngine=model_dla.plan --useDLACore=0 --duration=60   # DLA'da hız
+# Python API: config.default_device_type = trt.DeviceType.DLA ; config.DLA_core = 0
+#             config.set_flag(trt.BuilderFlag.GPU_FALLBACK)
+
+jetson_tarama(): tegrastats yok -&gt; çalıştırılmadı; yukarıdaki örnek günlük kullanıldı
+
+PNG: cikti/0027_termal_kisma.png, cikti/0027_fps_guc.png
+toplam süre 84 s</pre>
+
+  <h3>Çıktıyı okumak</h3>
+  <ul>
+    <li><strong>A ve Elle örnek.</strong> Bütün ara sayılar elle hesapla aynıdır (\(t^*=71{,}64\), \(s_s=0{,}8866\), FPS 93,10).</li>
+    <li><strong>B.</strong> Ayrıştırıcı 1800 satırı CSV'ye çevirdi. Kısma anı günlükten bulundu (72. ve 122. saniye) ve çözümsel \(t^*\) ile (71,6 ve 123,0) bir örnek aralığı içinde uyuştu; bu, formülün <em>kendi benzetimiyle</em> tutarlı olduğunu gösterir, gerçek Jetson'u doğrulamaz. Eksik alanlı satırda ayrıştırıcı <code>nan</code> verdi, çökmedi.</li>
+    <li><strong>C.</strong> MAXN'de s ve m modelleri kısıldı (FPS %4,4 ve %11,3 düştü, tj 85,5 ve 85,6 °C); 15 W'ta hiçbir model kısılmadı (tj en çok 75,0 °C). 15W/m ilk FPS 85,8, MAXN/m ilk FPS 105,0 ama kararlı 93,2. Tuzak sınaması (mAP \(\ge0{,}50\), FPS \(\ge100\)): ilk 20 s FPS ile MAXN/m geçer; kararlı FPS ile hiçbiri geçmez. Bu sayılar benzetimden gelir.</li>
+    <li><strong>D (gerçek).</strong> YOLO11 n, s, m: FPS yaklaşık 406, 350, 219; ham güç 131,4, 161,3, 194,0 W. Ham FPS/W 3,09, 2,17, 1,13. Boşta taban 84,8 W canlı uygulamanın yüküdür; çıkarılınca net güç 46,6, 76,4, 109,2 W ve net FPS/W 8,71, 4,57, 2,01. Sıralama aynı: büyük model daha az verimli. Kopya: sabitlenmiş bellekle 0,825 ms, sayfalanabilirle 2,728 ms (8 kare); 480 kare/s için kopya zamanı %4,9 (pinned). Jetson'da bu kopya yoktur, ama bu makinedeki sayı Jetson'da kazanılacak şeyin ölçüsü değildir (Jetson bellek bant genişliği farklıdır).</li>
+    <li><strong>Bellek.</strong> Orin Nano 8 GB örneğinde 1080p 68 akış, 4K 20 akış; Orin NX 16 GB'ta 209 ve 63. Bu, bellekten gelen <em>üst</em> sınırdır; hesap sınırı (Ders 0026) çok daha önce gelir.</li>
+    <li><strong>E.</strong> DLA çekirdeği 0; denetim bilgi vermedi.</li>
+  </ul>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: ilk saniyelerin FPS'si rapora yazılır</span>Belirti: MAXN, model m, ilk 20 s FPS 105,0; kararlı 93,2 (sentetik günlük, 72. saniyede kısma). Kısıt "FPS \(\ge100\)" ilk değerle geçer, kararlı değerle geçmez. Çözüm: ölçüm penceresi \(t^*\)'dan sonra başlar ve en az birkaç \(\tau\) sürer; \(t^*\) önceden hesaplanır, günlükte saat düşüşü aranır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: güç modunu değiştirip saatleri sabitlemeden karşılaştırmak</span>Belirti: aynı modelin iki ölçümü farklı çıkar, çünkü DVFS saati yükle birlikte oynatır. Çözüm: önce <code>nvpmodel -m</code>, sonra <code>jetson_clocks</code>, sonra ısın; ölçümle birlikte <code>nvpmodel -q</code> ve <code>jetson_clocks --show</code> çıktısını kaydet. Unutma: sabit saat kısmayı kaldırmaz (belgeye göre), yalnız saati tavanda tutar; ısıyı artırır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: ham güç ve boşta tabanı karıştırmak</span>Belirti: bu makinede boşta 84,8 W (canlı uygulama); model n ham FPS/W 3,09, net 8,71. Jetson'da <code>VDD_IN</code> kartın toplamıdır ve işletim sistemi dahil; bir alt rayı (<code>VDD_CPU_CV</code>) toplamla karşılaştırmak yanlıştır. Çözüm: aynı ray, aynı pencere, tabanı ayrı yaz. Net/ham ayrımı bir kez yazılır, sonra sabit kalır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: tegrastats alan adlarını sabit sanmak</span>Belirti: JetPack ya da kart değişince <code>tj@</code> yok olur, <code>GR3D_FREQ</code> <code>@[...]</code> olmadan gelir ya da <code>VDD_IN</code> adı değişir; sert bir ayrıştırıcı çöker ya da kayar. Çözüm: alan başına ayrı düzenli ifade, eksik alanda <code>nan</code>; ders kodu bunu sınadı (<code>GR3D_FREQ 0%</code> satırı, sıcaklık yok, <code>nan</code> verdi). Gerçek günlükle sına; bu derste gerçek Jetson günlüğü yoktu.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: DLA denetimi donanımsız yapılır</span>Belirti: bu makinede <code>can_run_on_DLA</code> 894 katmanın 0'ı için True dedi. "YOLO11 DLA'da çalışmaz" sonucu çıkmaz: <code>num_DLA_cores=0</code> ve DLA'ya hedeflenmiş yapılandırma yok. Çözüm: denetim Jetson'da, doğru DLA çekirdeği ve duyarlıkla yapılır; geri düşen katman sayısı ve geçiş sayısı derleme günlüğünden okunur.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: model tablosundaki doğruluk başka veride alınır</span>Belirti: örnek mAP sütunu ölçülmedi. Güç modu değişirse sayısal doğruluk değişmez (aynı ağırlık, aynı duyarlık), ama FP16'dan INT8'e geçmek ve DLA FP16 yürütmesi sayıyı değiştirebilir. Çözüm: karar tablosundaki mAP'ı hedef duyarlıkta, kendi doğrulama kümende, nihai motorla ölç (Ders 0015).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: bellek bütçesi yalnız modele göre yapılır</span>Belirti: model 534 MB, kart 8 GB: "bol". Oysa işletim sistemi, bağlam ve kod çözücü yüzeyleri aynı havuzdan gider; 4K'da akış başına 204,5 MiB ve sınır 20 akıştır. Çözüm: \(N_{maks}\) formülü ve ölçülmüş <code>tegrastats</code> <code>RAM</code> değeri; <code>lfb</code> küçülüyorsa parçalanma vardır.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Ders varsayımlarıyla (\(T_a=30\), \(R_{th}=3{,}0\), \(\tau=60\) s, \(T_0=39\), \(T_{es}=85\)) bir model 22 W çekiyor. Kısma ne zaman başlar?</p>
+    <button>Hiç başlamaz: 22 W, 25 W'tan azdır</button>
+    <button>Yaklaşık 71,6 s</button>
+    <button>Yaklaşık 98,7 s</button>
+    <button>Yaklaşık 60 s: zaman sabitine eşit</button>
+    <p class="aciklama">Doğru: \(T_\infty=30+22\cdot3=96\); \(t^*=60\ln\frac{96-39}{96-85}=60\ln5{,}182=98{,}7\) s. 71,6 s 25 W (\(T_\infty=105\)) için çıkar. \(96>85\) olduğundan kısma vardır. \(\tau\) kısma süresi değildir; \(t^*=\tau\) yalnız \(\ln\)'in 1 olduğu özel durumda çıkar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. Model m (\(a=1\), \(f_0=105\)) saatini \(s=1\)'den \(s=0{,}5\)'e indiriyor (\(P_{dur}=3\), \(P_{din}=22\)). FPS/W kaç kat değişir?</p>
+    <button>4 kat: \(1/s^2\)</button>
+    <button>Yaklaşık 2,17 kat</button>
+    <button>2 kat: hız yarıya iner</button>
+    <button>Değişmez: FPS ve güç aynı oranda düşer</button>
+    <p class="aciklama">Doğru: \(P(0{,}5)=3+22/8=5{,}75\) W; FPS \(=52{,}5\); FPS/W \(=9{,}130\); \(s=1\) için \(4{,}200\); oran \(2{,}174\). \(1/s^2=4\) yalnız \(P_{dur}=0\) iken geçerlidir; durağan güç kazancı yarıdan fazla yer.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Aşağıdakilerden hangisi birleşik belleğin sonucudur?</p>
+    <button>GPU'nun belleği CPU'dan hızlıdır, çünkü ayrı yonga kullanır</button>
+    <button>TensorRT motoru bellek kullanmaz</button>
+    <button>Model belleği işletim sisteminden bağımsızdır</button>
+    <button>Kod çözücünün yazdığı yüzey GPU'ya kopyalanmaz, ama model, işletim sistemi ve yüzeyler aynı \(M_{top}\)'tan yer alır</button>
+    <p class="aciklama">Doğru: CPU ve GPU aynı DRAM'i paylaşır; sıfır kopya mümkündür ve bütçe tektir. Ayrı bellek ve PCIe kopyası masaüstü ayrık GPU'nun özelliğidir (bu makinede 8 kare için 0,825 ms ölçüldü).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. <code>tegrastats</code> satırında <code>GR3D_FREQ 95%@[814]</code> ve <code>tj@85,3C</code>; modun tavan GPU saati 918 MHz. Bu satır neyi gösterir?</p>
+    <button>GPU yüklü (%95) ama saat tavanın %11 altında ve sıcaklık eşikte: ısıl kısma işareti</button>
+    <button>GPU %95 boş: kısma yok</button>
+    <button>Güç modu 814 MHz'e ayarlı: kısma değil mod tavanı</button>
+    <button>Bellek sınırlı: EMC yüzdesi yüksek</button>
+    <p class="aciklama">Doğru: yük yüksek, saat \(814/918=0{,}887\) (kodun Adım 3'teki \(s_s=0{,}8866\)), sıcaklık eşikte. Yalnız mod tavanı olsaydı sıcaklık eşiğin çok altında olurdu (15W/m: 750 MHz, 75,0 °C). Bu satır sentetik günlüktendir; gerçek karta karar vermeden önce <code>nvpmodel -q</code> ile modu doğrula.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. mAP \(\ge0{,}50\) ve FPS \(\ge100\) isteniyor. MAXN/m ilk FPS 105,0, kararlı 93,2; 15W/m kararlı 85,7. Doğru karar?</p>
+    <button>MAXN/m: ilk FPS yeterli</button>
+    <button>Hiçbiri geçmez: ya hızı ya da doğruluğu değiştir (daha iyi soğutma, \(R_{th}\) küçült; model ya da duyarlık değiştir)</button>
+    <button>15W/m: FPS/W en yüksek olan</button>
+    <button>Ölçümü 20 saniye daha kısa tut</button>
+    <p class="aciklama">Doğru: kararlı FPS 93,2 ve 85,7 <100. \(R_{th}\) için \(T_\infty=30+25R_{th}\le85\) ise \(R_{th}\le2{,}2\) °C/W; o zaman MAXN/m kısmadan 105 FPS verir. 15W/m'nin FPS/W'ı (5,71) kısıt sağlanmadan anlamsızdır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle hesapla.</strong> MAXN, model m (25 W). Soğutucu iyileşti: \(R_{th}=2{,}0\) °C/W, ısıl sığa aynı (\(C_{th}=20\)). Kısma olur mu? Olursa \(t^*\) kaç s? Kısmanın hiç olmaması için \(R_{th}\) en çok kaç olmalı?
+      <details><summary>Cevap</summary>
+      <p>\(T_\infty=30+25\cdot2=80<85\): kısma olmaz; \(\tau=R_{th}C_{th}=40\) s, sıcaklık 80 °C'ye yaklaşır. Sınır: \(30+25R_{th}\le85\Rightarrow R_{th}\le2{,}2\) °C/W. \(R_{th}=2{,}2\) ise \(T_\infty=85\) eşiğe eşittir (kısma sınırda; pratikte bir miktar pay bırak). Not: \(R_{th}\) ve \(T_a\) bu derste varsayımdır; kendi kartında \(P\) ve \(T\) çiftinden kararlı durumda \(R_{th}=(T-T_a)/P\) ile tahmin edilir.</p></details></li>
+    <li><strong>Bellek bütçesi.</strong> Orin Nano 8 GB (\(M_{top}=7620\), \(M_{is}=2500\), \(M_{ctx}=300\), model 533,5 MB). 4K akışlar (\(m=204{,}5\) MiB). 16 akış sığar mı? 21 akış?
+      <details><summary>Cevap</summary>
+      <p>16 akış: \(2500+300+533{,}5+16\cdot204{,}5=6605{,}5\) MB \(\le7620\): sığar (1014,5 MB pay). 20 akış: \(7423{,}5\le7620\): sığar. 21 akış: \(7628>7620\): sığmaz. \(N_{maks}=20\) (koddaki 20). Pay 1 akıştan az olduğu için pratikte \(lfb\) ve çekirdek tamponları (varsayımda yok) 20'yi bile zorlar; sınırdan önce \(\ge10\)% pay bırak.</p></details></li>
+    <li><strong>Enerji kararı.</strong> Sentetik günlükten model s: MAXN'de kararlı 219,5 FPS ve 18,36 W; 15W'ta 188,2 FPS ve 12,59 W. Kare başına enerji ve oran kaç? Hangi durumda MAXN'i seçersin?
+      <details><summary>Cevap</summary>
+      <p>MAXN: \(18{,}36/219{,}5=0{,}08364\) J = 83,6 mJ/kare. 15W: \(12{,}59/188{,}2=0{,}06690\) J = 66,9 mJ/kare. Oran \(1{,}250\): MAXN %25 daha çok enerji harcar ve %16,6 daha hızlıdır (\(219{,}5/188{,}2=1{,}166\)). Kısıt FPS \(\ge200\) ise 15W elenir ve MAXN seçilir; kısıt 100 ise 15W kazanır. Bu sayılar benzetimdendir; kendi kartında <code>tegrastats</code> <code>VDD_IN</code> ve hat FPS'i ile yeniden ölç.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li>Jetson Linux / <code>tegrastats</code> belgesi ve güç yönetimi (<code>nvpmodel</code>, <code>jetson_clocks</code>) bölümü: NVIDIA Jetson Linux Developer Guide (resmî site, kaynak notundaki "Jetson Linux / tegrastats belgesi"). Komutlar ve alan adları bu belgeye göre yazıldı, ama bu oturumda çevrimiçi satır satır doğrulanmadı ve cihazda çalıştırılmadı.</li>
+    <li>TensorRT Developer Guide (<a href="https://docs.nvidia.com/deeplearning/tensorrt/">docs.nvidia.com/deeplearning/tensorrt</a>): DLA ile çalışma, <code>can_run_on_DLA</code>, <code>GPU_FALLBACK</code>, <code>trtexec</code> bayrakları. <code>num_DLA_cores</code> ve <code>can_run_on_DLA</code> bu makinede çalıştırıldı (sonuç: 0 çekirdek).</li>
+    <li>DeepStream SDK belgesi: JetPack ile gelen sürüm eşlemesi (tablo hafızadandır; sürüm notundan denetle).</li>
+    <li>Isıl RC modeli ve CMOS güç formülü temel devre bilgisidir; kaynak notunda ayrı bir kaynağı yoktur. Bu derste yalnız sentetik günlükle ve elle hesapla sınandı; gerçek Jetson'da ölçülmedi.</li>
+    <li>Gerçek ölçüm: <code>nvidia-smi --query-gpu=power.draw,temperature.gpu,clocks.sm,utilization.gpu,memory.used</code> (bu makinede çalıştırıldı); PyTorch <code>torch.cuda.max_memory_allocated</code>.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri sor: "Ders 0027 (Aşama 8), şu adımı anlamadım". Öğretmenin burada; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0026-proje-deepstream-dort-rtsp.html">← Proje: dört RTSP akışını DeepStream ile işlemek</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0028-dvc-veri-surumleme.html">DVC ile veri sürümleme ve yeniden üretilebilir hat →</a>
+</nav>
+
+</main>
+</body>
+</html>

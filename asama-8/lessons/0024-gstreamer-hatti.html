@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 24 — GStreamer ile video hattı</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0023-rtsp-ffmpeg-donanim-kod-cozme.html">← RTSP, FFmpeg ve donanım kod çözme</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0025-deepstream-hatti.html">DeepStream ile çok akışlı analitik →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 24 / 31</p>
+  <h1>GStreamer ile video hattı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> GStreamer'ın beş kavramını (öğe, ped, yetenek, kutu, hat) ve dört durumunu (NULL, READY, PAUSED, PLAYING) veri yolu iletileriyle birlikte anlatır, <code>gst-launch-1.0</code> dizgisini ve <code>gst-inspect-1.0</code> çıktısını okursun; <code>rtspsrc → rtph264depay → h264parse → kod çözücü → videoconvert → appsink</code> hattını ve NVIDIA kod çözücülerini (<code>nvh264dec</code>, Jetson'da <code>nvv4l2decoder</code>) yazarsın; <code>queue</code> öğesinin varsayılan sınırlarının 1080p karede kaç kareye denk geldiğini hesaplar, <code>leaky</code> ve <code>appsink drop</code> ayarlarının kayıp ile gecikmeyi nasıl belirlediğini türetir ve ölçersin; ped prob'uyla kare sayar, PTS boşluklarından kare kaybını bulur ve gönderen ile alan sayısını bir denklemle bağlarsın. <strong>GStreamer bu makinede yok:</strong> hat metinleri çalıştırılmadı; ölçümler aynı kuyruk anlamını Python'da kuran bir modelle, gerçek H.264 kod çözmesi ve gerçek YOLO11n çıkarımı üzerinde yapıldı.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Ders 0023): kaynak 30 FPS, tüketici 20 FPS ve kuyruk sınırsız FIFO ise 6 saniye sonra tüketilen karenin yaşı ne olur?</summary>
+  <p>Yaş doğrusal büyür: \(t\,(1-\mu/\lambda) = 6\,(1 - 20/30) = 2{,}0\) s. Bu derste aynı formülün her kuyruk ayarında nasıl değiştiğini türetecek ve ölçeceğiz.</p></details>
+  <details><summary>Soru 2 (Ders 0023): 1080p bir NV12 kare kaç bayttır?</summary>
+  <p>\(1{,}5\cdot1920\cdot1080 = 3\,110\,400\) bayt. <code>queue</code>'nun varsayılan bayt sınırı bu sayıya bölünecek (Matematik 1).</p></details>
+  <details><summary>Soru 3 (Ders 0023): <code>pts</code> ile <code>dts</code> ne zaman farklıdır ve kare kaybı PTS'ten nasıl sayılır?</summary>
+  <p>B karesi olunca kod çözme sırası (DTS) ile gösterim sırası (PTS) ayrılır. B'siz akışta PTS kare süresi kadar artar; iki ardışık PTS arası \(k\) kare süresi ise arada \(k-1\) kare kayıptır. Bu derste kaybı ped prob'uyla aynı yoldan sayacağız.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0023'te RTSP akışını FFmpeg ve PyAV ile aldık. Üretimde iki şey o yaklaşımı zorlar. Birincisi: kod çözme, renk dönüşümü, kuyruk ve çıkarım ayrı iş parçacıklarında akmalı ve birbirini beklememeli. İkincisi: NVIDIA platformunda (masaüstü dGPU, Jetson, DeepStream) kod çözücüler GStreamer öğesi olarak gelir; sonraki ders DeepStream'in GStreamer üstüne kurulu olduğunu gösterecek. GStreamer'ı bilmeden DeepStream yapılandırması okunmaz.</p>
+  <p>Bir de ölçü sorusu var: <em>kare kaybı ve gecikme tek bir ayara, <code>queue</code> sınırlarına ve <code>appsink</code> kipine, bağlıdır.</em> Yanlış ayar hatayı sessizce gizler: görüntü saniyelerce geriden gelir ya da bellek dolar. Bu ders o ayarları sayıya bağlar.</p>
+  <p class="kutu uyari"><span class="etiket">Bu makinede ne var</span>GStreamer, DeepStream ve Jetson cihazı yok. <code>gst-launch-1.0</code> komutları ve Python <code>Gst</code> kodu metin olarak verilir ve <strong>bu makinede çalıştırılmadı</strong>. Yetenek kesişimi, durum makinesi, veri yolu, <code>queue</code> ve <code>appsink</code> davranışı belgedeki tanıma göre Python'da modellendi; model GStreamer'ın kendisi değildir. Gerçek olan kısım: PyAV ile H.264 kod çözme, GPU'da NV12→RGB ve YOLO11n FP16 çıkarımı. Ayar adları ve varsayılan değerler belgeden hatırlanarak yazıldı; kendi kurulumunda <code>gst-inspect-1.0 queue</code> ile doğrula.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>GStreamer, boru hattı kuran bir kütüphanedir.</strong> Her iş bir <strong>öğedir</strong> (element): bir kaynak (<code>rtspsrc</code>), bir ayrıştırıcı (<code>h264parse</code>), bir kod çözücü, bir dönüştürücü, bir alıcı (<code>appsink</code>). Bir öğenin veri giriş ve çıkış noktalarına <strong>ped</strong> (pad) denir: girişe <em>sink</em>, çıkışa <em>src</em> ped'i. İki öğe, bir <em>src</em> ped'i ile bir <em>sink</em> ped'i bağlanarak birleşir. Pedden akan veriye <em>tampon</em> (buffer) denir; her tamponda zaman damgası (PTS, DTS), süre ve bayt dizisi vardır.</p>
+  <p>Bağlantı yalnız iki ped aynı şeyi konuşuyorsa kurulur. Pedin ne taşıdığını <strong>yetenek</strong> (caps) söyler: <code>video/x-raw,format=NV12,width=1920,height=1080</code> gibi bir ortam türü ve alanlar. Bağlantıda iki pedin yetenekleri kesişir; kesişim boşsa bağlantı kurulmaz: ped şablonları baştan uyuşmuyorsa <code>gst-launch</code> hattı kurarken "could not link" der, şablonlar örtüşüp çalışırken yetenek pazarlığı çökerse veri yoluna <em>not-negotiated</em> hatası düşer (modelimiz ikisini tek sözcükle, not-negotiated olarak basar). Bu, <code>h264parse ! videoconvert</code> yazınca alınan hatadır: biri sıkıştırılmış H.264 verir, öteki ham video ister; arada kod çözücü yok.</p>
+  <p>Öğeleri içine alan kaba <strong>kutu</strong> (bin) denir; en üstteki kutu <strong>hat</strong>tır (pipeline) ve saati, veri yolunu ve durumu yönetir. Şekil 1 tipik bir RTSP hattını gösterir.</p>
+  <figure>
+<svg viewBox="0 0 760 270" role="img" aria-label="rtspsrc, rtph264depay, h264parse, avdec_h264, videoconvert, queue, appsink öğeleri; aralarında yetenekler; queue iş parçacığı sınırı; hat ve veri yolu">
+<defs>
+<marker id="ok24a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="ince" x="6" y="30" width="748" height="170" rx="8"/>
+<text class="kucuk soluk" x="14" y="46">hat (pipeline) = en üst kutu (bin): saat, durum, veri yolu</text>
+<rect class="zemin1" x="14" y="70" width="86" height="46" rx="5"/><text x="57" y="90" text-anchor="middle">rtspsrc</text><text class="kucuk soluk" x="57" y="106" text-anchor="middle">kaynak</text>
+<rect class="zemin1" x="118" y="70" width="100" height="46" rx="5"/><text x="168" y="90" text-anchor="middle">rtph264depay</text><text class="kucuk soluk" x="168" y="106" text-anchor="middle">RTP → H.264</text>
+<rect class="zemin1" x="236" y="70" width="86" height="46" rx="5"/><text x="279" y="90" text-anchor="middle">h264parse</text><text class="kucuk soluk" x="279" y="106" text-anchor="middle">ayrıştır</text>
+<rect class="zemin3" x="340" y="70" width="96" height="46" rx="5"/><text x="388" y="90" text-anchor="middle">avdec_h264</text><text class="kucuk soluk" x="388" y="106" text-anchor="middle">kod çöz</text>
+<rect class="zemin1" x="454" y="70" width="96" height="46" rx="5"/><text x="502" y="90" text-anchor="middle">videoconvert</text><text class="kucuk soluk" x="502" y="106" text-anchor="middle">renk dönüşümü</text>
+<rect class="zemin2" x="568" y="70" width="70" height="46" rx="5"/><text x="603" y="90" text-anchor="middle">queue</text><text class="kucuk soluk" x="603" y="106" text-anchor="middle">tampon</text>
+<rect class="zemin1" x="656" y="70" width="90" height="46" rx="5"/><text x="701" y="90" text-anchor="middle">appsink</text><text class="kucuk soluk" x="701" y="106" text-anchor="middle">uygulamaya</text>
+<path class="cizgi" d="M100,93 L116,93" marker-end="url(#ok24a)"/>
+<path class="cizgi" d="M218,93 L234,93" marker-end="url(#ok24a)"/>
+<path class="cizgi" d="M322,93 L338,93" marker-end="url(#ok24a)"/>
+<path class="cizgi" d="M436,93 L452,93" marker-end="url(#ok24a)"/>
+<path class="cizgi" d="M550,93 L566,93" marker-end="url(#ok24a)"/>
+<path class="cizgi" d="M638,93 L654,93" marker-end="url(#ok24a)"/>
+<text class="kucuk soluk" x="109" y="140" text-anchor="middle">x-rtp</text>
+<text class="kucuk soluk" x="226" y="140" text-anchor="middle">x-h264</text>
+<text class="kucuk soluk" x="330" y="140" text-anchor="middle">x-h264</text>
+<text class="kucuk soluk" x="444" y="140" text-anchor="middle">x-raw NV12</text>
+<text class="kucuk soluk" x="558" y="140" text-anchor="middle">x-raw BGR</text>
+<text class="kucuk soluk" x="646" y="140" text-anchor="middle">x-raw BGR</text>
+<path class="ince" d="M109,126 L109,134 M226,126 L226,134 M330,126 L330,134 M444,126 L444,134 M558,126 L558,134 M646,126 L646,134"/>
+<path class="cizgi" d="M567,52 L567,196" stroke-dasharray="5 4"/>
+<text class="kucuk" x="560" y="188" text-anchor="end">iş parçacığı A: ağ, kod çözme, dönüşüm</text>
+<text class="kucuk" x="575" y="188">iş parçacığı B: uygulama</text>
+<rect class="zemin3" x="14" y="214" width="150" height="44" rx="5"/><text x="89" y="232" text-anchor="middle">veri yolu (bus)</text><text class="kucuk soluk" x="89" y="248" text-anchor="middle">ERROR, EOS, STATE_CHANGED</text>
+<path class="cizgi" d="M164,236 L260,236" marker-end="url(#ok24a)"/>
+<text x="266" y="240">uygulama ileti döngüsü</text>
+<rect class="kutu" x="560" y="214" width="14" height="14"/><text class="kucuk" x="580" y="226">ped: her öğenin giriş/çıkış kapısı</text>
+</svg>
+<figcaption>Şekil 1. RTSP'den uygulamaya hat. Oklar ped bağlantılarıdır; her okun altındaki etiket o bağlantının yeteneğidir (yetenek kesişimi boşsa bağlantı kurulmaz). <code>queue</code>, hatta bir iş parçacığı sınırı koyar: solundaki öğeler bir iş parçacığında, sağındakiler ötekinde koşar. Yeşil kutu NVIDIA makinesinde <code>nvh264dec</code>, Jetson'da <code>nvv4l2decoder</code> ile değişir. Bu bir şemadır; hat bu makinede çalıştırılmadı.</figcaption>
+  </figure>
+  <p><strong>Durum.</strong> Hat dört durumdan birindedir: NULL (kaynak ayrılmamış), READY (öğeler kaynak aldı), PAUSED (hat veriyi ön yükler, saat durmuş), PLAYING (saat işliyor, veri akıyor). Durum her seferinde <em>bir basamak</em> değişir: NULL'dan PLAYING'e istersen de önce READY ve PAUSED'dan geçilir. Her geçiş veri yoluna bir <code>STATE_CHANGED</code> iletisi bırakır. Uygulama hata ve akış sonunu (<code>ERROR</code>, <code>EOS</code>) veri yolundan okur. Canlı kaynak (kamera) PAUSED'da veri üretmez; bu yüzden <code>set_state(PLAYING)</code> <code>NO_PREROLL</code> döner ve bu hata değildir.</p>
+  <figure>
+<svg viewBox="0 0 720 150" role="img" aria-label="NULL, READY, PAUSED, PLAYING durumları ve her geçişte STATE_CHANGED iletisi">
+<defs>
+<marker id="ok24b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="zemin2" x="20" y="40" width="110" height="44" rx="6"/><text x="75" y="67" text-anchor="middle">NULL</text>
+<rect class="zemin1" x="205" y="40" width="110" height="44" rx="6"/><text x="260" y="67" text-anchor="middle">READY</text>
+<rect class="zemin1" x="390" y="40" width="110" height="44" rx="6"/><text x="445" y="67" text-anchor="middle">PAUSED</text>
+<rect class="zemin3" x="575" y="40" width="110" height="44" rx="6"/><text x="630" y="67" text-anchor="middle">PLAYING</text>
+<path class="cizgi" d="M130,56 L203,56" marker-end="url(#ok24b)"/>
+<path class="cizgi" d="M315,56 L388,56" marker-end="url(#ok24b)"/>
+<path class="cizgi" d="M500,56 L573,56" marker-end="url(#ok24b)"/>
+<path class="ince" d="M203,72 L130,72 M388,72 L315,72 M573,72 L500,72" marker-end="url(#ok24b)"/>
+<text class="kucuk soluk" x="167" y="30" text-anchor="middle">kaynak ayır</text>
+<text class="kucuk soluk" x="352" y="30" text-anchor="middle">iş parçacığı, ön yükleme</text>
+<text class="kucuk soluk" x="537" y="30" text-anchor="middle">saat işler</text>
+<text class="kucuk soluk" x="167" y="100" text-anchor="middle">STATE_CHANGED</text>
+<text class="kucuk soluk" x="352" y="100" text-anchor="middle">STATE_CHANGED</text>
+<text class="kucuk soluk" x="537" y="100" text-anchor="middle">STATE_CHANGED</text>
+<text class="kucuk soluk" x="352" y="128" text-anchor="middle">canlı kaynak: PAUSED'a geçiş NO_PREROLL döner</text>
+</svg>
+<figcaption>Şekil 2. Durum geçişleri. Kalın oklar yukarı, ince oklar aşağı yöndür; her ok bir basamaktır ve veri yoluna bir ileti bırakır. Bu ders Ölçüm 2'de aynı geçiş sırasını model üzerinde basar.</figcaption>
+  </figure>
+  <p><strong>Neden <code>queue</code>?</strong> GStreamer'da öğeler tampon iterek (push) çalışır: kaynak iş parçacığı tamponu bir sonraki öğenin fonksiyonuna sokar, o da sonrakine; zincir sonuna dek tek iş parçacığında akar. Zincirdeki bir öğe yavaşsa en başa dek herkes bekler. <code>queue</code> zinciri ikiye böler: soldaki iş parçacığı tamponu kuyruğa koyar ve geri döner; sağdaki ayrı bir iş parçacığı kuyruktan alır. Kuyruk sonlu olduğu için dolabilir; dolunca üç seçenek vardır: soldakini beklet (varsayılan), yeni tamponu at (<code>leaky=upstream</code>), en eski tamponu at (<code>leaky=downstream</code>). Canlı video için genelde sonuncusu seçilir: sonuç hep en yeni kare olur. Gerisi bu seçimin sayısal sonucudur.</p>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(f\) kare hızı (FPS), \(T = 1/f\) kare aralığı, \(\lambda = 1/T\) geliş hızı. Tüketici bir kareyi \(s\) saniyede işler; \(\mu = 1/s\) işleme hızı, \(\rho = s/T\) yük. \(K\) kuyruğun kare kapasitesi, \(D\) ölçüm süresi, \(N = \lambda D\) teklif edilen kare sayısı. \(b\) bir tamponun bayt boyutu; \(B_{max}\), \(N_{max}\), \(\tau_{max}\) <code>queue</code>'nun <code>max-size-bytes</code>, <code>max-size-buffers</code>, <code>max-size-time</code> değerleri. Yaş: yakalama anından işlemenin bittiği ana dek geçen süre. Kaynak: GStreamer belgesi (<code>queue</code>, <code>appsink</code>, <code>rtspsrc</code>, pad probe sayfaları; kaynak bölümünde adresleri). Bu bölümdeki türetmeler bu dersin kendi çıkarımıdır; belge yalnız ayarların tanımını verir.</p>
+
+  <h3>Matematik 1: <code>queue</code> dolu ne zaman sayılır ve varsayılan sınırlar kaç kare eder</h3>
+  <ol class="adim">
+    <li>Belgedeki varsayılanlar: <code>max-size-buffers</code> = 200, <code>max-size-bytes</code> = 10 485 760 (10 MiB), <code>max-size-time</code> = 1 000 000 000 ns (1 s). Sınırlardan biri aşılınca kuyruk dolu sayılır; en küçük olan bağlar.</li>
+    <li>Modelde kural: seviye \(\ge\) sınır ise dolu. Bu durumda bayt sınırı \(K_{bayt} = \lceil B_{max}/b \rceil\) kare eder (seviye 0, \(b\), \(2b\)… \(B_{max}\)'a ulaşana dek kare girer). Bu kuralın gerçek kaynak kodla örtüştüğü bu makinede doğrulanmadı.</li>
+    <li>Süre sınırı: \(K_{süre} = \tau_{max} f = 1\cdot30 = 30\) kare.</li>
+    <li>\(K_{etkin} = \min(K_{bayt}, N_{max}, K_{süre})\).</li>
+  </ol>
+  <p>1080p NV12 için \(b = 3\,110\,400\): \(10\,485\,760/3\,110\,400 = 3{,}371\) → \(K_{bayt} = 4\). BGR için \(b = 6\,220\,800\): \(1{,}686\) → 2. Sıkıştırılmış H.264 için \(b \approx 8704\) (8,5 KB): \(K_{bayt} = 1205\), \(K_{etkin} = \min(1205, 200, 30) = 30\). Sonuç: ham 1080p karede varsayılan <code>queue</code> 200 değil 4 kareye iner; sıkıştırılmış akışta 30 kareye (1 s). <em>"Varsayılan 200 kare"</em> varsayımı yalnız küçük tamponda doğrudur.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: kuyruk kapasitesi</span>\(K_{etkin} = \min(\lceil B_{max}/b\rceil,\ N_{max},\ \tau_{max} f)\). Ham 1080p NV12'de 4, BGR'de 2, sıkıştırılmış H.264'te 30 kare. Ölçüm 3 bu tabloyu basar.</div>
+
+  <h3>Matematik 2: aşırı yük, kayıp ve birikim</h3>
+  <ol class="adim">
+    <li>Tüketici hep doluysa işleme hızı \(\mu = 1/s\)'dir. \(D\) sürede işlenen kare \(N_{isl} \approx \mu D\).</li>
+    <li>Gelen \(N = \lambda D\). Fark \(N - N_{isl} = D(\lambda - \mu)\) karedir; bu fark ya atılır ya birikir.</li>
+    <li>Atılırsa (<code>leaky</code> ya da <code>appsink drop=true</code>): kayıp oranı \(1 - \mu/\lambda = 1 - T/s\).</li>
+    <li>Atılmazsa: birikim hızı \(\lambda - \mu\) kare/s; birikim bir yerde durur. Kuyruk \(K\) ile dolunca kaynak bloke olur (kaynak taraf biriktirir); sınırsızsa (<code>appsink max-buffers=0</code>) bellekte \(D(\lambda-\mu)\) kare yatar.</li>
+  </ol>
+  <p>Bu derste \(T = 33{,}3\) ms, \(s = 50\) ms, \(D = 6\) s: \(\mu = 20\), \(\lambda = 30\). İşlenen \(\approx 120\), kayıp oranı \(1 - 33{,}3/50 = 33{,}3\%\), birikim \(6\,(30-20) = 60\) kare.</p>
+
+  <h3>Matematik 3: üç kuyruk türünde yaş</h3>
+  <p>\(s > T\) ve kuyruk hep dolu olsun (kararlı durum). Tüketici bir kareyi bitirince kuyruğun başından yenisini alır. \(u\), o anda kuyruğun en yeni karesinin yaşıdır; faz rastgele ise \(u\sim U[0,T)\), \(\mathbb{E}[u] = T/2\).</p>
+  <ol class="adim">
+    <li><strong>leaky=downstream.</strong> Kuyruk en yeni \(K\) kareyi tutar (eski olan atılır). Başın yaşı \(u + (K-1)T\). İşleme \(s\) sürer. Ortalama yaş \((K - \tfrac12)T + s\).</li>
+    <li><strong>leaky=upstream.</strong> Kuyruk ilk giren \(K\) kareyi tutar, yeni kare atılır. Tüketici bir kareyi aldığı anda bir yer açılır; sonraki geliş (ortalama \(T/2\) sonra) kuyruğun sonuna girer ve \(K\) alım sonra, yani \(Ks\) sonra alınır. Alınırken yaşı \(Ks - T/2\); işleme dahil \((K+1)s - T/2\).</li>
+    <li><strong>leaky=no (bloke).</strong> Kaynak bloke olur ve kare \(n\) kamera zamanında \(nT\) doğduğu hâlde kuyruğa girmeyi bekler. Tüketici hep doludur: kare \(n\) \((n+1)s\) anında biter. Yaş \(a_n = (n+1)s - nT = s + n(s - T)\). Yaş doğrusal artar; kuyruk boyutu \(K\) bu çizgiyi <em>değiştirmez</em>, yalnız birikimin nerede durduğunu değiştirir.</li>
+    <li><code>appsink drop=true max-buffers=1</code> ve <code>queue</code> yok: appsink'te tek yer var ve yeni gelen eskiyi iter. Bu \(K = 1\), leaky=downstream ile aynıdır; üstüne kaynak hiç bloke olmaz. Yaş \(\tfrac12 T + s\).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: ayar → gecikme</span>Aşırı yükte kayıp \(1 - T/s\) her atan ayarda aynıdır; ayar yalnız <em>gecikmeyi</em> belirler. Downstream: \((K-\tfrac12)T + s\). Upstream: \((K+1)s - T/2\). Bloke ya da sınırsız: \(s + n(s-T)\) ve sürekli büyür. Canlı video için kayıp kaçınılmazsa taze kareyi seç: <code>leaky=downstream</code> ya da <code>appsink drop=true max-buffers=1</code>.</div>
+  <p><strong>Faz notu.</strong> Formüller faz rastgele varsayar. \(s = 1{,}5\,T\) iken geliş ve işleme fazı kilitlenir: kuyruk \(K=1\) için alınan karenin yaşı dönüşümlü 0 ve \(T/2 = 16{,}7\) ms olur, ortalama \(T/4 = 8{,}3\) ms. Ayrık-zaman modeli (aşağıda) bu kilitli durumu hesaplar; formülden \(T/4 \approx 8\) ms düşük çıkması bundandır. Gerçek hatta zamanlama titreşimi fazı karıştırır: ölçüm formüle daha yakın çıktı.</p>
+
+  <h3>Matematik 4: PTS boşluğundan kare kaybı ve sayım denklemi</h3>
+  <ol class="adim">
+    <li>Kaynak kareleri \(f\) FPS ile \(\mathrm{pts}_i = \lfloor i\cdot10^9/f\rfloor\) ns damgalar (GStreamer saati nanosaniye).</li>
+    <li>Alıcı ardışık iki tamponun PTS farkını \(\Delta\) ölçer. Atlanan kare sayısı \(g = \mathrm{round}(\Delta f/10^9) - 1\). Yuvarlama PTS tamsayı kesmesini (\(\pm1\) ns) yutar.</li>
+    <li>İlk alınan karenin öncesi ve son alınan karenin sonrası da kayıp olabilir: baştaki boşluk \(\mathrm{idx}_{ilk}\), sondaki \(g_{son} = N-1-\mathrm{idx}_{son}\).</li>
+    <li>Kareler 0'dan \(N-1\)'e numaralı olduğundan: \(N - N_{alınan} = \sum_j g_j + g_{son}\) (ilk kare alınıyorsa baştaki boşluk 0).</li>
+    <li>Her teklif edilen kare ya işlendi, ya bir öğede atıldı, ya kuyrukta kaldı, ya da kaynakta takıldı: \(N = N_{isl} + N_{atılan} + N_{kalan}\). Bu denklem sayacın doğruluk sınavıdır: tutmuyorsa bir yerde kare sayılmıyordur.</li>
+  </ol>
+  <p><strong>Prob'un görmediği kayıp.</strong> Ped prob'u pede giren tamponu görür. <code>appsink</code> kendi içinde kare atarsa (<code>drop=true</code>), sink ped'indeki prob atılanı <em>de</em> görmüştür: PTS boşluğu 0 çıkar. Atılan sayısı appsink'in kendi sayacından ya da uygulamanın çektiği karelerin PTS'inden okunur. Ölçüm 4 satır 7 bunu gösterir.</p>
+
+  <h3>Matematik 5: uçtan uca gecikme bütçesi</h3>
+  <p>Ders 0023'teki zincire GStreamer'ın payları eklenir:</p>
+  \[ L = L_{kamera} + L_{ağ} + L_{jitterbuffer} + L_{kod\ çözme} + L_{queue} + L_{dönüşüm} + L_{çıkarım} \]
+  <p>\(L_{jitterbuffer}\) <code>rtspsrc latency</code> ile belirlenir (belgede varsayılan 2000 ms). Titreşim tamponu paketleri sıraya sokmak için bekletir; sınırı küçültmek gecikmeyi düşürür, ama geç gelen paket atılır. Bu makinede RTSP kaynağı ve <code>rtspsrc</code> yok; bu terim ölçülmedi. \(L_{queue}\) Matematik 3'ten gelir. \(L_{kod\ çözme}\) bu derste ölçüldü: kare başına ortalama 2,8 ms (PyAV, 1080p H.264, yazılım, NV12 dizisine dahil). Bir <code>appsink</code> <code>sync=true</code> (varsayılan) ise kareyi saate göre tutabilir; en düşük gecikme için <code>sync=false</code> yazılır.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: 30 FPS kaynak, 20 FPS tüketici</h2>
+  <p>\(T = 33{,}33\) ms, \(s = 50\) ms, \(D = 6\) s, \(K = 4\). Her adım Ölçüm 4'ün satırlarıyla karşılaştırılır.</p>
+
+  <h3>Adım 1: hızlar ve yük</h3>
+  <ul>
+    <li>\(\lambda = 1/0{,}03333 = 30\) kare/s; \(\mu = 1/0{,}05 = 20\) kare/s; \(\rho = 50/33{,}33 = 1{,}5\) (aşırı yük).</li>
+    <li>Teklif: \(N = 30\cdot6 = 180\). Ölçülen: 180 (yalnız bloke olmayan ayarlarda; bloke satırlarda kaynak daha az teklif edebildi, aşağıda).</li>
+  </ul>
+
+  <h3>Adım 2: işlenen ve atılan</h3>
+  <ul>
+    <li>İşlenen \(\approx \mu D = 20\cdot6 = 120\). Ölçülen: 119 (7 ayarda) ve 118 (satır 1); model 119.</li>
+    <li>Atılan \(\approx 180 - 120 = 60\). Ölçülen: satır 4: 58 atılan + 3 kuyrukta; satır 5: 58 + 3; satır 6: 61 + 0; satır 7: 60 + 1.</li>
+    <li>Kayıp oranı \(1 - 33{,}3/50 = 33{,}3\%\). Ölçülen: \(61/180 = 33{,}9\%\) (satır 2 ve 4-8).</li>
+  </ul>
+
+  <h3>Adım 3: birikim</h3>
+  <ul>
+    <li>Atmayan ayarda birikim \(D(\lambda-\mu) = 6\cdot10 = 60\) kare. Ölçülen: satır 2'de kuyrukta 61, satır 8'de appsink'te 61. Aynı kare sayısı iki farklı yerde durdu.</li>
+    <li>Bayt: \(61\cdot3\,110\,400 = 189{,}7\) MB. Aynı yük 10 dakika sürerse \(600\cdot10 = 6000\) kare = \(6000\cdot3\,110\,400 = 18{,}66\) GB; sınırsız <code>appsink</code> belleği bu hızla yer.</li>
+  </ul>
+
+  <h3>Adım 4: yaş</h3>
+  <ul>
+    <li>Downstream, \(K=1\): \((1-0{,}5)\cdot33{,}33 + 50 = 66{,}7\) ms. Ölçülen p50: 67 (satır 6) ve 67 (satır 7, \(K=1\) eşdeğeri). Model (kilitli faz): 58.</li>
+    <li>Downstream, \(K=4\): \(3{,}5\cdot33{,}33 + 50 = 166{,}7\) ms. Ölçülen: 167; model: 157.</li>
+    <li>Upstream, \(K=4\): \(5\cdot50 - 16{,}7 = 233{,}3\) ms. Ölçülen: 235; model: 223.</li>
+    <li>Bloke/sınırsız: \(a_n = s + n(s-T) = 50 + 16{,}67\,n\); medyan kare \(n \approx 59{,}5\): \(50 + 991{,}7 = 1041{,}7\) ms. Ölçülen: 1074, 1073, 1076, 1080 (satır 1, 2, 3, 8); model 1037. p95: \(n\approx113\) için 1933 ms; ölçülen 1978-1989.</li>
+  </ul>
+
+  <h3>Adım 5: PTS ve sayım denklemi</h3>
+  <ul>
+    <li>Satır 5: teklif 180, alınan 119 → fark 61. PTS boşlukları: 58 boşluk, her biri 1 kare (\(\sum g_j = 58\)) ve sondaki boşluk 3: \(58 + 3 = 61\). Denklem tuttu.</li>
+    <li>Sayım denklemi: \(180 = 119 + 58 + 3\) (işlenen + atılan + kalan). Çıktıdaki "denk" sütunu 8 satırda da <em>evet</em>.</li>
+    <li>Satır 7'de PTS boşluğu 0 ve \(0+0\) çıktı, oysa 60 kare atıldı: prob appsink'in önünde duruyor (Matematik 4).</li>
+  </ul>
+
+  <h3>Adım 6: tüketici hızlıysa</h3>
+  <ul>
+    <li>Gerçek hat (Ölçüm 5): kare başına iş 15,9 ms ve 14,5 ms. \(\rho = 15{,}9/33{,}3 = 0{,}48 < 1\): kuyruk boş kalır, yaş \(\approx\) iş süresi. Ölçülen p50 16 ve 14 ms. Varsayılan kuyrukta 0 kare, <code>leaky=downstream</code> 2 kuyrukta 1 kare atıldı (180'den 179 işlendi). Kayıp yalnız anlık yavaşlamada olur; GPU canlı bir uygulamayla paylaşıldığından bu tek koşuda gürültü olabilir.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: ölçümler</h2>
+  <p>Dosya: <code>asama-8/kod/0024_gstreamer_hatti.py</code> (PNG: <code>asama-8/kod/cikti/0024_kuyruk_ayarlari.png</code>). Çalıştırma, tek GPU süreci ve bellek kapısıyla:</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 -u asama-8\kod\0024_gstreamer_hatti.py &gt; asama-8\kod\cikti\0024_cikti.txt</code></pre>
+  <p>Ortam: PyAV 19.0.2, PyTorch 2.15.0+cu132, RTX 5070 Ti; yok: GStreamer, DeepStream, Jetson. Tohum sabit. Betik 8 koşu × 6 s ve 2 gerçek hat koşusu × 6 s içerir; ölçüm süreleri toplamı yaklaşık 1 dakikadır, içe aktarma ve hazırlık ayrıdır (GPU kilidi bekleme süresi dışında toplam süre ayrıca ölçülmedi). Ders 0023'ün <code>nv12_rgb_gpu</code> ve <code>yolo_modeli</code> fonksiyonları ve kare üretici <code>0023_rtsp_ffmpeg.py</code>'den içe aktarılır; yeniden yazılmadı. Video: aynı üretici ile 1080p, 200 kare, H.264, GOP 30, B yok. Ölçümler tek koşudur ve GPU/CPU canlı bir uygulamayla paylaşıldığı için ms değerleri birkaç ms oynar; sıralama güvenilir.</p>
+
+  <h3>Ölçüm 1: yetenek kesişimi ve gst-launch bağlama modeli</h3>
+  <p>Öğe şablonları öğreticidir (gerçeği <code>gst-inspect-1.0</code> söyler). Bağlama, iki pedin yeteneklerini alan alan kesiştirir; <code>video/x-raw,format=BGR</code> gibi bir parça kesişime süzgeç ekler.</p>
+<pre><code>class Caps:
+    """Yetenek: ortam türü + alan -&gt; değer kümesi. Boş alan = o alanda kısıt yok."""
+
+    def __init__(self, tur, **alanlar):
+        self.media = tur
+        self.alan = {k: frozenset(v if isinstance(v, (set, frozenset, list, tuple)) else [v])
+                     for k, v in alanlar.items()}
+
+    def kesisim(self, o):
+        if "ANY" in (self.media, o.media):
+            return o if self.media == "ANY" else self
+        if self.media != o.media:
+            return None
+        alan = {}
+        for k in set(self.alan) | set(o.alan):
+            if k in self.alan and k in o.alan:
+                ortak = self.alan[k] &amp; o.alan[k]
+                if not ortak:
+                    return None
+                alan[k] = ortak
+            else:
+                alan[k] = self.alan.get(k) or o.alan[k]
+        return Caps(self.media, **alan)
+
+    def __str__(self):
+        if self.media == "ANY":
+            return "ANY"
+        a = ",".join(f"{k}={'{' + ','.join(sorted(v)) + '}' if len(v) &gt; 1 else next(iter(v))}"
+                     for k, v in sorted(self.alan.items()))
+        return self.media + ("," + a if a else "")</code></pre>
+<pre><code>def launch_baglama(aciklama):
+    """gst-launch tarzı dizgiyi böler, ardışık öğeleri yetenek kesişimiyle bağlar. (parse_launch modeli)"""
+    parcalar = [p.strip() for p in aciklama.split("!")]
+    onceki, onceki_ad, filtre, sonuc = None, None, None, []
+    for p in parcalar:
+        ilk = p.split()[0]
+        if "/" in ilk.split(",")[0]:
+            media, *alanlar = ilk.split(",")
+            d = {a.split("=")[0]: a.split("=")[1] for a in alanlar}
+            filtre = Caps(media, **d)
+            continue
+        if ilk not in KAYIT:
+            return sonuc + [f"HATA: no element \"{ilk}\""]
+        sink, src, _ = KAYIT[ilk]
+        if onceki is not None:
+            if sink is None:
+                return sonuc + [f"HATA: {ilk} kaynak öğedir, girişi yok"]
+            hat = onceki
+            if filtre is not None:
+                hat = hat.kesisim(filtre) if hat else None
+            k = hat.kesisim(sink) if hat else None
+            if k is None:
+                sol = f"[{onceki}] ∩ filtre [{filtre}]" if filtre is not None and onceki.kesisim(filtre) is None                     else f"[{hat}] ∩ [{sink}]"
+                return sonuc + [f"HATA: {onceki_ad} -&gt; {ilk}: not-negotiated: {sol} = boş"]
+            sonuc.append(f"{onceki_ad} -&gt; {ilk}: {k}")
+        onceki, onceki_ad, filtre = src, ilk, None
+    return sonuc</code></pre>
+
+  <h3>Ölçüm 2: durum geçişi ve veri yolu</h3>
+<pre><code>class Bus:
+    def __init__(self):
+        self.iletiler = collections.deque()
+
+    def post(self, tur, kaynak, **veri):
+        self.iletiler.append((tur, kaynak, veri))
+
+    def pop_filtered(self, turler):
+        while self.iletiler:
+            m = self.iletiler.popleft()
+            if m[0] in turler:
+                return m
+        return None
+
+class Hat:
+    """Pipeline: durum her seferinde BİR basamak ilerler; her basamakta STATE_CHANGED iletisi."""
+
+    def __init__(self, ad, ogeler, canli=True, hatali=False):
+        self.ad, self.ogeler, self.canli, self.hatali = ad, ogeler, canli, hatali
+        self.durum, self.bus = "NULL", Bus()
+
+    def set_state(self, hedef):
+        i, j = DURUMLAR.index(self.durum), DURUMLAR.index(hedef)
+        adim = 1 if j &gt; i else -1
+        sonuc = "SUCCESS"
+        while i != j:
+            yeni = DURUMLAR[i + adim]
+            if adim == 1 and yeni == "PAUSED" and self.hatali:
+                self.bus.post("ERROR", self.ogeler[-1], mesaj="not-negotiated (streaming stopped, reason not-negotiated)")
+                return "FAILURE"
+            if adim == 1 and yeni == "PAUSED" and self.canli:
+                sonuc = "NO_PREROLL"  # canlı kaynak PAUSED'da veri üretmez: ön yükleme olmaz
+            self.bus.post("STATE_CHANGED", self.ad, eski=self.durum, yeni=yeni,
+                          bekleyen=DURUMLAR[j] if yeni != hedef else "VOID_PENDING")
+            self.durum, i = yeni, i + adim
+        return sonuc</code></pre>
+
+  <h3>Ölçüm 3: <code>queue</code> varsayılan sınırları</h3>
+  <p>Matematik 1'in tablosu <code>bolum3</code> ile basılır. Hesap: <code>math.ceil(10485760 / bayt)</code>, adet sınırı ve 1 sn × FPS'in en küçüğü.</p>
+
+  <h3>Ölçüm 4: ped, <code>queue</code> ve <code>appsink</code> modeli; 8 ayar</h3>
+  <p>Ped, prob'u çağırır, sonra sahibine tamponu verir. <code>CanliKaynak</code> gerçek PyAV kod çözmesi yapar ve kareleri 30 FPS gerçek zaman hızıyla iter; yakalama anı zamanlama anıdır (kamera damgası modeli). <code>Queue</code> öğesi belgedeki üç sınır ve <code>leaky</code> kipleriyle yazılmıştır.</p>
+<pre><code>class Ped:
+    def __init__(self, ad, sahip):
+        self.ad, self.sahip, self.es, self.problar = ad, sahip, None, []
+
+    def add_probe(self, fn):
+        self.problar.append(fn)
+
+    def push(self, buf):
+        return self.es.alin(buf)
+
+    def alin(self, buf):
+        for p in self.problar:
+            p(buf)
+        return self.sahip.chain(buf)
+
+class Queue:
+    """queue öğesi: iş parçacığı sınırı. leaky: 0 yok, 1 upstream (yeni kare atılır), 2 downstream (en eski atılır)."""
+
+    def __init__(self, dur, buffers=200, bayt=10485760, sure_ns=NS, leaky=0):
+        self.sink, self.src = Ped("sink", self), Ped("src", self)
+        self.dur, self.mb, self.mbyte, self.msure, self.leaky = dur, buffers, bayt, sure_ns, leaky
+        self.dq, self.cv, self.bayt, self.atilan, self.en_cok = collections.deque(), threading.Condition(), 0, 0, 0
+        self.th = threading.Thread(target=self.calis, daemon=True)
+
+    def dolu(self):
+        sure = len(self.dq) * NS // FPS
+        return ((self.mb &gt; 0 and len(self.dq) &gt;= self.mb) or (self.mbyte &gt; 0 and self.bayt &gt;= self.mbyte)
+                or (self.msure &gt; 0 and sure &gt;= self.msure))
+
+    def chain(self, buf):
+        with self.cv:
+            while self.dolu():
+                if self.leaky == 1:
+                    self.atilan += 1
+                    return
+                if self.leaky == 2:
+                    eski = self.dq.popleft()
+                    self.bayt -= eski.nbayt
+                    self.atilan += 1
+                    continue
+                if self.dur.ev.is_set():
+                    self.dur.terket()
+                    return
+                self.cv.wait(0.05)
+            self.dq.append(buf)
+            self.bayt += buf.nbayt
+            self.en_cok = max(self.en_cok, len(self.dq))
+            self.cv.notify()
+
+    def calis(self):
+        while True:
+            with self.cv:
+                while not self.dq:
+                    if self.dur.ev.is_set():
+                        return
+                    self.cv.wait(0.05)
+                b = self.dq.popleft()
+                self.bayt -= b.nbayt
+                self.cv.notify_all()
+            if self.dur.ev.is_set():
+                self.dur.terket()
+                continue
+            self.src.push(b)
+
+    def seviye(self):
+        return len(self.dq)</code></pre>
+  <p><code>appsink</code> iki kipte modellendi: geri çağrı (<code>new-sample</code> sinyali, akış iş parçacığında koşar; satır 1-6) ve çekme (<code>pull-sample</code>, uygulama iş parçacığı; satır 7-8).</p>
+<pre><code>class AppSinkCek:
+    """appsink, pull-sample biçimi: uygulama iş parçacığı kareyi çeker. max-buffers=0: sınırsız."""
+
+    def __init__(self, dur, tuketici_s, yas, max_buffers=0, drop=False):
+        self.sink, self.dur, self.s, self.yas = Ped("sink", self), dur, tuketici_s, yas
+        self.mb, self.drop = max_buffers, drop
+        self.dq, self.cv, self.atilan, self.islenen = collections.deque(), threading.Condition(), 0, 0
+        self.th = threading.Thread(target=self.calis, daemon=True)
+
+    def chain(self, buf):
+        with self.cv:
+            while self.mb &gt; 0 and len(self.dq) &gt;= self.mb:
+                if self.drop:
+                    self.dq.popleft()
+                    self.atilan += 1
+                    break
+                if self.dur.ev.is_set():
+                    self.dur.terket()
+                    return
+                self.cv.wait(0.05)
+            self.dq.append(buf)
+            self.cv.notify()
+
+    def calis(self):
+        while True:
+            with self.cv:
+                while not self.dq:
+                    if self.dur.ev.is_set():
+                        return
+                    self.cv.wait(0.05)
+                if self.dur.ev.is_set():
+                    return
+                b = self.dq.popleft()
+                self.cv.notify_all()
+            self.s(b)
+            self.yas.append((b.cap, time.perf_counter() - b.cap, b.idx))
+            self.islenen += 1
+
+    def seviye(self):
+        return len(self.dq)</code></pre>
+  <p>PTS boşluğu ve ayrık-zaman modeli (Matematik 3'ün türetmesini kodla doğrular; zaman adımı 0,1 ms):</p>
+<pre><code>def pts_bosluk(idxler):
+    """PTS'ten kare kaybı: ardışık alınan karelerin PTS farkı / kare süresi - 1."""
+    bos, onceki = [], -1
+    for i in idxler:
+        g = i - onceki - 1
+        if g &gt; 0:
+            bos.append(g)
+        onceki = i
+    return bos
+
+def model(s, K, leaky, sure=6.0, dt=0.0001, cek=False):
+    """T aralıkla gelen kareler; tek tüketici s saniyede bir kare işler.
+    K: queue (cek=False) ya da appsink max-buffers (cek=True) kapasitesi. leaky 0/1/2.
+    Dönen: işlenen, atılan, p50 yaş (s), p95 yaş (s)."""
+    q = collections.deque()
+    t, n_gelen, mesgul, bitis, yaslar, atilan = 0.0, 0, False, 0.0, [], 0
+    sonraki = 0.0
+    bekleyen = None
+    while t &lt; sure:
+        if mesgul and t &gt;= bitis:
+            yaslar.append(t - cap)
+            mesgul = False
+        if not mesgul and q:
+            cap = q.popleft()
+            mesgul, bitis = True, t + s
+        if bekleyen is None and t &gt;= sonraki and n_gelen * T &lt; sure:
+            bekleyen = n_gelen * T
+            n_gelen += 1
+        if bekleyen is not None:
+            if len(q) &lt; K:
+                q.append(bekleyen)
+                bekleyen = None
+                sonraki = n_gelen * T
+            elif leaky == 1:
+                atilan += 1
+                bekleyen = None
+                sonraki = n_gelen * T
+            elif leaky == 2:
+                q.popleft()
+                atilan += 1
+                q.append(bekleyen)
+                bekleyen = None
+                sonraki = n_gelen * T
+        t += dt
+    if not yaslar:
+        return 0, atilan, float("nan"), float("nan")
+    return len(yaslar), atilan, float(np.percentile(yaslar, 50)), float(np.percentile(yaslar, 95))</code></pre>
+
+  <h3>Ölçüm 5: gerçek hat</h3>
+  <p>Aynı kaynak, <code>queue</code> ve geri çağrı; tüketici gerçek iştir: <code>nv12_rgb_gpu</code> (GPU'da NV12→RGB), 640×640 yeniden boyutlama, YOLO11n FP16 çıkarımı, GPU eşitleme. Ağırlık: <code>yolo11n.pt</code> (Ders 0023'teki gibi).</p>
+
+  <h3>Çıktı</h3>
+  <p>Aşağıdaki, <code>asama-8/kod/cikti/0024_cikti.txt</code> dosyasının birebir içeriğidir. Son bölüm (<code>--- Aşağıdakiler ... ---</code> sonrası) betiğin yalnız <em>yazdırdığı</em> komut ve kod metnidir; çalıştırılmadı.</p>
+<pre class="cikti">av 19.0.2, torch 2.15.0+cu132, GPU NVIDIA GeForce RTX 5070 Ti; GStreamer: yok
+=== 1. Yetenek (caps) kesişimi ve bağlama (model; gerçek GStreamer çalıştırılmadı) ===
+$ gst-launch-1.0 rtspsrc ! rtph264depay ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=BGR ! appsink
+   rtspsrc -&gt; rtph264depay: application/x-rtp,encoding-name=H264,media=video
+   rtph264depay -&gt; h264parse: video/x-h264,alignment=au,stream-format={avc,byte-stream}
+   h264parse -&gt; avdec_h264: video/x-h264,alignment=au,stream-format={avc,byte-stream}
+   avdec_h264 -&gt; videoconvert: video/x-raw,format={I420,NV12}
+   videoconvert -&gt; appsink: video/x-raw,format=BGR
+$ gst-launch-1.0 rtspsrc ! rtph264depay ! h264parse ! nvh264dec ! videoconvert ! appsink
+   rtspsrc -&gt; rtph264depay: application/x-rtp,encoding-name=H264,media=video
+   rtph264depay -&gt; h264parse: video/x-h264,alignment=au,stream-format={avc,byte-stream}
+   h264parse -&gt; nvh264dec: video/x-h264,alignment=au,stream-format={avc,byte-stream}
+   nvh264dec -&gt; videoconvert: video/x-raw,format=NV12
+   videoconvert -&gt; appsink: video/x-raw,format={BGR,BGRx,I420,NV12,RGB}
+$ gst-launch-1.0 rtspsrc ! rtph264depay ! videoconvert ! appsink
+   rtspsrc -&gt; rtph264depay: application/x-rtp,encoding-name=H264,media=video
+   HATA: rtph264depay -&gt; videoconvert: not-negotiated: [video/x-h264,alignment=au,stream-format={avc,byte-stream}] ∩ [video/x-raw,format={BGR,BGRx,I420,NV12,RGB}] = boş
+$ gst-launch-1.0 rtspsrc ! rtph264depay ! h264parse ! avdec_h264 ! video/x-raw,format=BGR ! appsink
+   rtspsrc -&gt; rtph264depay: application/x-rtp,encoding-name=H264,media=video
+   rtph264depay -&gt; h264parse: video/x-h264,alignment=au,stream-format={avc,byte-stream}
+   h264parse -&gt; avdec_h264: video/x-h264,alignment=au,stream-format={avc,byte-stream}
+   HATA: avdec_h264 -&gt; appsink: not-negotiated: [video/x-raw,format={I420,NV12}] ∩ filtre [video/x-raw,format=BGR] = boş
+Not: rtspsrc ped'leri 'sometimes' ped'dir (oturum kurulunca doğar); gst-launch ve parse_launch bunu kendisi bağlar, elle kurulan hatta 'pad-added' sinyali gerekir.
+=== 2. Durum geçişleri ve veri yolu iletileri (model) ===
+set_state(PLAYING) -&gt; NO_PREROLL
+  STATE_CHANGED  pipeline0  NULL -&gt; READY (bekleyen: PLAYING)
+  STATE_CHANGED  pipeline0  READY -&gt; PAUSED (bekleyen: PLAYING)
+  STATE_CHANGED  pipeline0  PAUSED -&gt; PLAYING (bekleyen: VOID_PENDING)
+  EOS            rtspsrc0   
+set_state(NULL) -&gt; SUCCESS | son durum: NULL
+hatalı hat: set_state(PLAYING) -&gt; FAILURE | durum: READY
+  veri yolu: ERROR videoconvert0 not-negotiated (streaming stopped, reason not-negotiated)
+=== 3. queue varsayılan sınırları: hangisi önce dolar ===
+akış                              kare bayt  bayt sınırı  adet  1 sn   önce dolan
+1080p NV12 (kod çözücü çıkışı)      3110400            4   200    30       4 (bayt)
+1080p BGR (videoconvert sonrası)    6220800            2   200    30       2 (bayt)
+H.264 sıkıştırılmış (≈8,5 KB)          8704         1205   200    30      30 (süre)
+Model kuralı: queue seviye &gt;= sınır olunca dolu sayılır; bu kuralın gerçek kaynak kodla tam örtüştüğü bu makinede doğrulanmadı.
+=== 4. Tüketici 50 ms/kare (20 FPS), kaynak 30 FPS, 6 sn; gerçek PyAV H.264 kod çözme (1080p, NV12) ===
+Kaynak: PyAV; kamera damgası = zamanlama anı. Tüketici: time.sleep ile benzetilmiş ağır model.
+Not: 1. ayarda queue'nun varsayılan bayt sınırı (10 MiB) 1080p NV12'de devreye girer (3. bölüm).
+ayar                                     teklif işlenen atılan kalan  denk  kayıp%   PTS boşluk adet/en uzun/Σ+son  yaş p50/p95 ms  sink girişi p50 ms
+1 queue varsayılan, geri çağrı              123     118      0     5  evet     4.1                         0/0/0+5    1074/1978                   1024
+2 queue 200 adet (bayt/süre sınırı yok)     180     119      0    61  evet    33.9                        0/0/0+61    1073/1985                   1023
+3 queue 4, leaky=no                         124     119      0     5  evet     4.0                         0/0/0+5    1076/1988                   1026
+4 queue 4, leaky=upstream                   180     119     58     3  evet    33.9                       55/1/55+6     235/251                     185
+5 queue 4, leaky=downstream                 180     119     58     3  evet    33.9                       58/1/58+3     167/182                     116
+6 queue 1, leaky=downstream                 180     119     61     0  evet    33.9                       61/1/61+0      67/82                       17
+7 queue yok, appsink max=1 drop=true        180     119     60     1  evet    33.9                         0/0/0+0      67/83                        0
+8 queue yok, appsink max=0 (sınırsız)       180     119      0    61  evet    33.9                         0/0/0+0    1080/1989                      0
+kod çözme (kare başına, kod çözme + NV12 dizi): ortalama 2.8 ms
+
+Ayrık-zaman modeli (aynı T=33,3 ms, s=50 ms; dt=0,1 ms) ile ölçüm karşılaştırması: yaş p50 ms
+ayar                                       ölçüm   model  fark ms   işlenen ölçüm/model
+1 queue varsayılan, geri çağrı              1074    1037       37        118/119      
+2 queue 200 adet (bayt/süre sınırı yok)     1073    1037       36        119/119      
+3 queue 4, leaky=no                         1076    1037       39        119/119      
+4 queue 4, leaky=upstream                    235     223       12        119/119      
+5 queue 4, leaky=downstream                  167     157       10        119/119      
+6 queue 1, leaky=downstream                   67      58       10        119/119      
+7 queue yok, appsink max=1 drop=true          67      58       10        119/119      
+8 queue yok, appsink max=0 (sınırsız)       1080    1037       43        119/119      
+Kapalı formüller (T = 33,3 ms, s = 50 ms): leaky=downstream  (K - 1/2)T + s; leaky=upstream  (K + 1)s - T/2 (ortalama).
+  K=1: downstream   66.7 ms; upstream   83.3 ms
+  K=4: downstream  166.7 ms; upstream  233.3 ms
+=== 5. Gerçek hat: PyAV kod çözme -&gt; queue -&gt; GPU'da NV12-&gt;RGB -&gt; YOLO11n FP16 (batch 1, 640x640) ===
+ayar                               teklif işlenen atılan PTS boşluk  yaş p50/p95 ms  iş ms/kare
+queue varsayılan (leaky=no)           180     180      0          0      16/25             15.9
+queue 2, leaky=downstream             180     179      1          1      14/21             14.5
+tepe GPU belleği (torch): 94 MB
+
+--- Aşağıdakiler bu makinede ÇALIŞTIRILMADI (GStreamer yok) ---
+# 1) Öğe özelliklerini oku
+gst-inspect-1.0 rtspsrc | findstr /i "latency drop-on-latency protocols"
+gst-inspect-1.0 queue
+gst-inspect-1.0 appsink
+# 2) RTSP -&gt; BGR kare, en yeni kareyi tut (masaüstü NVIDIA)
+gst-launch-1.0 -v rtspsrc location=rtsp://KAMERA/akis latency=200 protocols=tcp ! rtph264depay ! h264parse ! nvh264dec ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! video/x-raw,format=BGR ! appsink name=sink drop=true max-buffers=1 sync=false
+# 3) Jetson
+gst-launch-1.0 rtspsrc location=rtsp://KAMERA/akis latency=200 ! rtph264depay ! h264parse ! nvv4l2decoder ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false
+# 4) Hata ayıklama (PowerShell)
+$env:GST_DEBUG = "3,rtspsrc:5"; gst-launch-1.0 ...
+
+
+import gi
+gi.require_version("Gst", "1.0")
+from gi.repository import Gst
+import numpy as np
+Gst.init(None)
+hat = Gst.parse_launch("rtspsrc location=... latency=200 ! ... ! videoconvert ! video/x-raw,format=BGR ! appsink name=sink drop=true max-buffers=1 sync=false emit-signals=false")
+sink = hat.get_by_name("sink")
+sayac = {"gelen": 0, "son_pts": None, "bosluk": 0}
+def prob(ped, bilgi):
+    buf = bilgi.get_buffer()
+    if sayac["son_pts"] is not None and buf.pts - sayac["son_pts"] &gt; 1.5 * Gst.SECOND // 30:
+        sayac["bosluk"] += round((buf.pts - sayac["son_pts"]) / (Gst.SECOND / 30)) - 1
+    sayac["son_pts"] = buf.pts; sayac["gelen"] += 1
+    return Gst.PadProbeReturn.OK
+sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, prob)
+hat.set_state(Gst.State.PLAYING)
+while True:
+    ornek = sink.emit("try-pull-sample", 1 * Gst.SECOND)
+    if ornek is None: continue
+    buf, caps = ornek.get_buffer(), ornek.get_caps().get_structure(0)
+    ok, m = buf.map(Gst.MapFlags.READ)
+    kare = np.frombuffer(m.data, np.uint8).reshape(caps.get_value("height"), caps.get_value("width"), 3).copy()
+    buf.unmap(m)</pre>
+
+  <h3>Çıktıyı okumak</h3>
+  <ul>
+    <li><strong>Bölüm 1.</strong> İlk iki hat bağlanır (yetenek kesişimleri doludur). Üçüncüsü <code>rtph264depay ! videoconvert</code>: H.264 ile ham video kesişmez, <em>not-negotiated</em>. Dördüncüsü <code>avdec_h264 ! video/x-raw,format=BGR</code>: kod çözücü yalnız I420 ve NV12 verir (modelde); BGR için araya <code>videoconvert</code> girmeli. Gerçek GStreamer'da bu iki hat kurulurken "could not link" ya da çalışırken <em>not-negotiated</em> verir; mesaj sözcüklerinin eşleşmesi bu makinede doğrulanmadı.</li>
+    <li><strong>Bölüm 2.</strong> NULL → PLAYING üç ayrı iletiyle, birer basamak. Canlı kaynak olduğundan dönüş <code>NO_PREROLL</code>. Hatalı hatta <code>set_state</code> <code>FAILURE</code> döner, durum READY'de kalır ve veri yolunda <code>ERROR</code> bekler. Bu yüzden her <code>set_state</code> dönüşü okunmalı.</li>
+    <li><strong>Bölüm 3.</strong> 1080p NV12'de bayt sınırı 4 kare, BGR'de 2 kare; sıkıştırılmış akışta süre sınırı (30 kare) bağlar.</li>
+    <li><strong>Bölüm 4, satır 1 ve 3.</strong> Kuyruk 4 kare ve bloke: kaynak 123-124 kare teklif edebildi (180 değil), çünkü push bloke oldu; kuyrukta 4 ve kaynakta 1 kare takılı (kalan 5). Yaş 1,07 s. Satır 1 (varsayılan) ve 3 (<code>max-size-buffers=4</code>) aynı: varsayılan sınır zaten 4 kareye iniyor.</li>
+    <li><strong>Satır 2 ve 8.</strong> Geniş kuyruk (200) ve sınırsız appsink aynı yaşı (≈1,07 s) verir; birikim kuyrukta ya da appsink'te durur. Kaynak bloke olmadığından hata görünmez: kayıp yok, yalnız yaş büyüyor.</li>
+    <li><strong>Satır 4-7.</strong> Atan ayarlar yaşı 235, 167, 67, 67 ms'ye indirir; kayıp ≈ %33,9 hepsinde aynı (Matematik 2). Model ve ölçüm 10-12 ms içinde.</li>
+    <li><strong>Ölçüm 5.</strong> Tüketici hızlıysa ayar fark etmez: yaş 14-16 ms, kayıp 0-1 kare.</li>
+  </ul>
+  <figure>
+<svg viewBox="0 0 720 330" role="img" aria-label="Sekiz kuyruk ayarı için işlenen karenin medyan yaşı: 1074, 1073, 1076, 235, 167, 67, 67, 1080 ms">
+<text x="10" y="18">Ölçülen yaş p50 (ms), 30 FPS kaynak, 20 FPS tüketici</text>
+<path class="eksen" d="M270,30 L270,300"/>
+<text class="kucuk soluk" x="270" y="316" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="490" y="316" text-anchor="middle">500</text>
+<text class="kucuk soluk" x="710" y="316" text-anchor="middle">1000 ms</text>
+<path class="ince" d="M490,30 L490,300 M710,30 L710,300"/>
+<text class="kucuk" x="262" y="49" text-anchor="end">1 queue varsayılan</text><rect class="zemin2" x="270" y="36" width="236" height="18"/><text class="kucuk" x="512" y="49">1074</text>
+<text class="kucuk" x="262" y="83" text-anchor="end">2 queue 200</text><rect class="zemin2" x="270" y="70" width="236" height="18"/><text class="kucuk" x="512" y="83">1073</text>
+<text class="kucuk" x="262" y="117" text-anchor="end">3 queue 4, bloke</text><rect class="zemin2" x="270" y="104" width="237" height="18"/><text class="kucuk" x="513" y="117">1076</text>
+<text class="kucuk" x="262" y="151" text-anchor="end">4 queue 4, upstream</text><rect class="zemin1" x="270" y="138" width="52" height="18"/><text class="kucuk" x="328" y="151">235</text>
+<text class="kucuk" x="262" y="185" text-anchor="end">5 queue 4, downstream</text><rect class="zemin3" x="270" y="172" width="37" height="18"/><text class="kucuk" x="313" y="185">167</text>
+<text class="kucuk" x="262" y="219" text-anchor="end">6 queue 1, downstream</text><rect class="zemin3" x="270" y="206" width="15" height="18"/><text class="kucuk" x="291" y="219">67</text>
+<text class="kucuk" x="262" y="253" text-anchor="end">7 appsink max=1 drop</text><rect class="zemin3" x="270" y="240" width="15" height="18"/><text class="kucuk" x="291" y="253">67</text>
+<text class="kucuk" x="262" y="287" text-anchor="end">8 appsink sınırsız</text><rect class="zemin2" x="270" y="274" width="238" height="18"/><text class="kucuk" x="514" y="287">1080</text>
+</svg>
+<figcaption>Şekil 3. Ölçüm 4'ün yaş p50 değerleri (tek koşu). Turuncu: atmayan ayarlar, yaş büyür ve ölçüm süresiyle ölçeklenir. Mavi: upstream, yeşil: downstream ve <code>appsink drop</code>. Kayıp oranı yeşil ve mavi çubuklarda %33,9; turuncuda satır 2 ve 8'de %33,9 işlenmeyen (kuyrukta bekleyen), satır 1 ve 3'te %4 (kaynak daha az teklif etti).</figcaption>
+  </figure>
+
+  <h3>Hat metinleri: bu makinede çalıştırılmadı</h3>
+  <p>Aşağıdaki komutlar GStreamer kurulu bir makinede (Windows için GStreamer MSVC çalışma zamanı ve geliştirme paketi, ya da Jetson) denenmeli. Ayar adları belgeden yazıldı.</p>
+  <p><strong>1) Öğe özelliklerini oku</strong> (<code>gst-inspect-1.0</code>; bir öğenin ped şablonlarını, yeteneklerini ve özelliklerini varsayılanlarıyla yazar):</p>
+<pre><code>gst-inspect-1.0 queue
+gst-inspect-1.0 appsink
+gst-inspect-1.0 rtspsrc | findstr /i "latency drop-on-latency protocols"</code></pre>
+  <p><strong>Çıktıyı okuma.</strong> <code>gst-inspect-1.0 queue</code> çıktısında iki bölüm önemlidir: <em>Pad Templates</em> (SINK ve SRC ped'inin kabul ettiği yetenekler; <code>Availability: Always</code> sabit, <code>Sometimes</code> sonradan doğan ped), <em>Element Properties</em> (her özellik için tür ve <code>Default</code> değeri; <code>max-size-buffers</code>, <code>max-size-bytes</code>, <code>max-size-time</code>, <code>leaky</code> buradan okunur). Bu dersteki 200 / 10 485 760 / 1 000 000 000 ns varsayılanlarını kendi sürümünde buradan doğrula.</p>
+  <p><strong>2) Masaüstü NVIDIA, RTSP → BGR kare, en yeni kareyi tut.</strong> <code>!</code> iki öğeyi bağlar; <code>video/x-raw,format=BGR</code> bir yetenek süzgecidir; <code>name=</code> öğeye ad verir. <code>gst-launch-1.0</code> bir uygulama olmadığından <code>appsink</code>'ten kare okuyamaz; bu dizgi <code>Gst.parse_launch</code>'a verilir (madde 5).</p>
+<pre><code>gst-launch-1.0 -v rtspsrc location=rtsp://KAMERA/akis latency=200 protocols=tcp ! rtph264depay ! h264parse ! nvh264dec ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! video/x-raw,format=BGR ! appsink name=sink drop=true max-buffers=1 sync=false</code></pre>
+  <p><strong>3) Jetson.</strong> Kod çözücü <code>nvv4l2decoder</code> NVMM belleğinde (GPU/NVIDIA bellek) kare üretir; <code>nvvidconv</code> onu sistem belleğine ve CPU'nun anladığı biçime indirir:</p>
+<pre><code>gst-launch-1.0 rtspsrc location=rtsp://KAMERA/akis latency=200 ! rtph264depay ! h264parse ! nvv4l2decoder ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false</code></pre>
+  <p><strong>4) Hata ayıklama.</strong> <code>GST_DEBUG</code> ortam değişkeni günlük düzeyini verir: 1 ERROR, 2 WARNING, 3 FIXME, 4 INFO, 5 DEBUG, 6 LOG, 7 TRACE. Kategori ile birlikte yazılır: <code>GST_DEBUG=3,rtspsrc:5</code> (her şey düzey 3, <code>rtspsrc</code> düzey 5). PowerShell:</p>
+<pre><code>$env:GST_DEBUG = "3,rtspsrc:5"
+gst-launch-1.0 ...</code></pre>
+  <p><strong>5) Python <code>Gst</code>, <code>appsink</code> ve ped prob'u</strong> (bu da çalıştırılmadı; <code>PyGObject</code> ve GStreamer gerekir). <code>buf.map</code> ile bayt dizisi alınır, <code>.copy()</code> ile kopyalanır; <code>unmap</code> sonrası eski görünümü kullanmak geçersiz belleği okur.</p>
+<pre><code>import gi
+gi.require_version("Gst", "1.0")
+from gi.repository import Gst
+import numpy as np
+Gst.init(None)
+hat = Gst.parse_launch("rtspsrc location=... latency=200 ! ... ! videoconvert ! video/x-raw,format=BGR ! appsink name=sink drop=true max-buffers=1 sync=false emit-signals=false")
+sink = hat.get_by_name("sink")
+sayac = {"gelen": 0, "son_pts": None, "bosluk": 0}
+def prob(ped, bilgi):
+    buf = bilgi.get_buffer()
+    if sayac["son_pts"] is not None and buf.pts - sayac["son_pts"] &gt; 1.5 * Gst.SECOND // 30:
+        sayac["bosluk"] += round((buf.pts - sayac["son_pts"]) / (Gst.SECOND / 30)) - 1
+    sayac["son_pts"] = buf.pts; sayac["gelen"] += 1
+    return Gst.PadProbeReturn.OK
+sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, prob)
+hat.set_state(Gst.State.PLAYING)
+while True:
+    ornek = sink.emit("try-pull-sample", 1 * Gst.SECOND)
+    if ornek is None: continue
+    buf, caps = ornek.get_buffer(), ornek.get_caps().get_structure(0)
+    ok, m = buf.map(Gst.MapFlags.READ)
+    kare = np.frombuffer(m.data, np.uint8).reshape(caps.get_value("height"), caps.get_value("width"), 3).copy()
+    buf.unmap(m)</code></pre>
+  <p>Aynı hat öğe öğe de kurulabilir: <code>Gst.Pipeline.new</code>, her öğe için <code>Gst.ElementFactory.make</code>, <code>hat.add</code> ve <code>link</code>. <code>rtspsrc</code>'nin ped'i sonradan doğduğu için onu <code>rtph264depay</code>'a <code>pad-added</code> sinyalinde bağla. Durum için <code>hat.set_state(Gst.State.PLAYING)</code>, ileti için <code>hat.get_bus().timed_pop_filtered(...)</code> kullanılır. Bu yol çalıştırılmadı.</p>
+  <p>Not: <code>buf.pts</code> nanosaniyedir (<code>Gst.SECOND</code> = 10<sup>9</sup>). Prob appsink'in sink ped'ine konduğu için appsink'in kendi attığı kareyi göremez (Matematik 4). Atılan sayısı için <code>appsink</code> çekme tarafında PTS boşluğu sayılır.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: sınırsız tampon ya da büyük kuyruk, "kayıp yok" diye iyi sanılır</span>Belirti: kare kaybı sıfır, ama görüntü saniyeler geriden gelir ve bellek zamanla büyür. Neden: \(\lambda > \mu\) iken birikim \(D(\lambda-\mu)\) karedir. Ölçüm 4: satır 2 ve 8'de 61 kare birikti, yaş 1,07-1,08 s. 10 dakikada 6000 kare = 18,66 GB. Düzeltme: <code>leaky=downstream</code> ya da <code>appsink drop=true max-buffers=1</code>. <code>max-buffers=0</code> (sınırsız) <code>appsink</code>'te varsayılandır; yazmazsan sınırsızdır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: <code>leaky</code> kuyruğu kod çözücüden önce koymak</span>Belirti: kuyruk atmaya başlayınca görüntüde lekeler, bozuk kareler. Neden: kod çözücüden önceki tamponlar sıkıştırılmıştır; atılan bir P karesi sonrakilerin referansını yok eder, bozulma sonraki I karesine dek sürer (Ders 0023: bir P kaybı 19 bozuk kare). Düzeltme: atan kuyruk kod çözücüden <em>sonra</em>; kod çözücünün önündeki kuyruk atmasın.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: probu appsink'in önüne koyup kaybı sıfır sanmak</span>Belirti: PTS boşluğu 0, ama uygulama az kare alıyor. Neden: <code>appsink drop=true</code> kareyi sink ped'inden <em>sonra</em> atar; prob hepsini görür. Ölçüm 4 satır 7: PTS boşluğu 0+0, atılan 60. Düzeltme: sayacı uygulamanın çektiği karelerden kur ya da <code>appsink</code> sayacını kullan; sayım denklemini (\(N = N_{isl}+N_{atılan}+N_{kalan}\)) her koşuda doğrula.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: <code>rtspsrc</code>'yi doğrudan bağlamak ve <code>set_state</code> dönüşüne bakmamak</span>Belirti: elle kurulan hatta bağlantı sessizce düşer, görüntü gelmez. Neden: <code>rtspsrc</code>'nin ped'leri <em>sometimes</em> ped'dir; RTSP oturumu kurulunca doğar. <code>gst-launch</code> ve <code>parse_launch</code> bunu kendi bağlar; elle kuruyorsan <code>pad-added</code> sinyalinde bağla. Ayrıca <code>set_state(PLAYING)</code> <code>FAILURE</code> dönebilir (Ölçüm 2) ve neden yalnız veri yolunda <code>ERROR</code> iletisindedir. Düzeltme: dönüşü kontrol et, veri yolunu oku, <code>GST_DEBUG=3,rtspsrc:5</code> aç.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: <code>buf.map</code> sonrası belleği kopyalamadan tutmak</span>Belirti: kareler karışık, bazen çökme. Neden: <code>map</code> tamponun belleğini sana ödünç verir; <code>unmap</code> sonrası bellek yeniden kullanılır. <code>np.frombuffer</code> kopya değil görünümdür. Düzeltme: <code>.copy()</code> ya da işlemeyi <code>map</code>/<code>unmap</code> arasında bitir. Kopya ek bellek bandı demektir: 1080p BGR için kare başına 6 220 800 bayt, 30 FPS'te 186,6 MB/s.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: bloke ayarın düşük kayıp oranına bakıp iyi sanmak</span>Belirti: bloke satırlarda "kayıp %4" çıkar, iyi görünür. Neden: kaynak bloke olunca daha az kare teklif eder; payda küçülür, yaş büyür. Düzeltme: yalnız kayba değil yaşa ve sayım denklemine birlikte bak (Ölçüm 4 satır 1 ve 3: yaş 1,07 s).</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. <code>queue</code> öğesi varsayılan sınırlarla (200 tampon, 10 MiB, 1 s) 1080p NV12 kareleri (3 110 400 bayt) tutuyor. Modelde kuyruk en çok kaç kare tutar?</p>
+    <button>200 kare: adet sınırı</button>
+    <button>30 kare: 1 s süre sınırı</button>
+    <button>4 kare: bayt sınırı</button>
+    <button>1205 kare: sıkıştırılmış boyuta göre</button>
+    <p class="aciklama">Doğru: \(\lceil 10\,485\,760/3\,110\,400\rceil = \lceil 3{,}371\rceil = 4\). Üç sınırın en küçüğü bağlar: bayt 4, süre 30, adet 200. 1205 sıkıştırılmış H.264 tamponu içindir (8704 bayt); orada süre sınırı (30) bağlar. Ölçüm 3 tabloyu basar.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. Kaynak 30 FPS, tüketici kare başına 50 ms. <code>queue max-size-buffers=1 leaky=downstream</code> ile ortalama yaş ve işlenmeyen kare oranı kabaca nedir?</p>
+    <button>33 ms ve %0</button>
+    <button>67 ms ve %33</button>
+    <button>1000 ms ve %0</button>
+    <button>150 ms ve %50</button>
+    <p class="aciklama">Doğru: yaş \((K-\tfrac12)T + s = 0{,}5\cdot33{,}3 + 50 = 66{,}7\) ms; kayıp \(1 - T/s = 33{,}3\%\). Ölçüm: 67 ms ve %33,9 (satır 6). 1000 ms kayıpsız bloke kuyruğun yaşıdır (satır 1-3); kayıp sıfır, yaş büyüyor.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. <code>queue max-size-buffers=4</code> (leaky yok) kullanıldı ama <code>appsink</code> <code>max-buffers</code> yazılmadı. Tüketici yavaş. Birikim nerede olur ve yaş ne olur?</p>
+    <button>Kuyrukta 4 kare tutar, yaş ≈ 4 kare süresi</button>
+    <button>Kaynak durur, yaş sabit kalır</button>
+    <button>Kare atılır, yaş ≈ 67 ms</button>
+    <button>Birikim <code>appsink</code>'e kayar (sınırsız); yaş büyür, bellek şişer</button>
+    <p class="aciklama">Doğru: <code>appsink</code>'te <code>max-buffers=0</code> sınırsızdır; kuyruk boşalır ve fazla kareyi appsink tutar. Ölçüm 4 satır 8: kuyruk yok, appsink sınırsız, 61 kare birikti, yaş 1080 ms. Sınırı kuyruğa koymak, sınırsız bir başka yer varken işe yaramaz.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. <code>appsink drop=true max-buffers=1</code> ile 60 kare atıldı. Prob appsink'in sink ped'ine kondu. Prob'un hesapladığı PTS boşluğu toplamı nedir ve neden?</p>
+    <button>0: appsink kareyi sink ped'inden sonra atar, prob hepsini görür</button>
+    <button>60: prob atılan kareleri sayar</button>
+    <button>30: yarısını görür</button>
+    <button>Tanımsız: prob appsink'e konamaz</button>
+    <p class="aciklama">Doğru: prob pede giren her tamponu görür; appsink atma kararını içeride verir. Ölçüm 4 satır 7: boşluk 0+0, atılan 60. Atılanı appsink sayacından ya da çekilen karelerin PTS'inden oku.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">5. Kuyrukta kare atmak istiyorsun. <code>leaky=downstream</code> kuyruğunu hatta nereye koymalısın?</p>
+    <button><code>rtspsrc</code>'den hemen sonra, ağ tamponunu küçük tutmak için</button>
+    <button><code>h264parse</code>'tan sonra, kod çözmeden önce</button>
+    <button>Kod çözücüden sonra: atılan şey bağımsız ham karedir</button>
+    <button>Hiç fark etmez</button>
+    <p class="aciklama">Doğru: kod çözücüden önceki tamponlar sıkıştırılmıştır ve birbirine bağlıdır; atılan P karesi sonraki karelerin referansını bozar. Kod çözücüden sonra her kare bağımsızdır; atmak yalnız o kareyi kaybettirir.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle hesapla.</strong> \(T = 33{,}3\) ms, tüketici \(s = 65\) ms, \(K = 3\), \(D = 6\) s. İşlenen kare sayısını, kayıp oranını, <code>leaky=downstream</code> ve <code>leaky=upstream</code> için ortalama yaşı bul. Sonra <code>model(0.065, 3, 2)</code> ve <code>model(0.065, 3, 1)</code> ile doğrula.
+      <details><summary>Cevap</summary>
+      <p>\(\mu = 1/0{,}065 = 15{,}4\) kare/s; işlenen \(\approx 6/0{,}065 = 92\). Kayıp \(1 - 33{,}3/65 = 48{,}7\%\). Downstream: \((3 - 0{,}5)\cdot33{,}3 + 65 = 148{,}3\) ms. Upstream: \(4\cdot65 - 16{,}7 = 243{,}3\) ms. Model (bu betikle koşturuldu): işlenen 92, atılan 85, yaş p50 downstream 149 ms, upstream 243 ms. Kalan 3 kare kuyrukta: \(180 = 92 + 85 + 3\).</p></details></li>
+    <li><strong>PTS boşluğu.</strong> Bir probe şu PTS değerlerini (ns) gördü: 0; 33 333 333; 66 666 666; 166 666 666; 200 000 000; 300 000 000; 333 333 333; 366 666 666. Kaynak 30 FPS, toplam 14 kare teklif etti (0-13). Boşlukları ve sondaki boşluğu bul; sayım denklemini yaz.
+      <details><summary>Cevap</summary>
+      <p>Kare numaraları \(\mathrm{round}(\mathrm{pts}\cdot30/10^9)\): 0, 1, 2, 5, 6, 9, 10, 11. Boşluklar: 2→5 arası 2 kare (3, 4); 6→9 arası 2 kare (7, 8). Sonda 12 ve 13 yok: \(g_{son} = 14 - 1 - 11 = 2\). Toplam \(2 + 2 + 2 = 6 = 14 - 8\). Denklem: \(N - N_{alınan} = \sum g_j + g_{son}\).</p></details></li>
+    <li><strong>Hat tasarımı.</strong> Jetson Orin'de iki RTSP H.264 kamera var; model 40 ms/kare, kameralar 25 FPS. Her akış için hat metnini yaz (komutlar, <code>queue</code> ve <code>appsink</code> ayarlarıyla) ve neden bu ayarları seçtiğini bir cümleyle açıkla. Hangi sayıyı ölçersin?
+      <details><summary>Cevap</summary>
+      <p>Her akış için: <code>gst-launch-1.0 rtspsrc location=rtsp://K1/akis latency=200 ! rtph264depay ! h264parse ! nvv4l2decoder ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! queue max-size-buffers=1 leaky=downstream ! appsink drop=true max-buffers=1 sync=false</code> (ikinci kamera için K2; iki ayrı hat ya da iki dal). Seçim: \(T = 40\) ms, tek model iki akışı sırayla işlerse bir akış için \(s \approx 80\) ms ⇒ aşırı yük; kayıp \(1 - 40/80 = 50\%\) beklenir ve en taze kareyi tutmak gerekir. Atılan karenin sıkıştırılmış değil ham olduğu için kod çözücüden sonraya koyduk. Ölçülecek: gönderen/alınan sayısı ve sayım denklemi, PTS boşlukları, yaş p50/p95, atılan oranı. Bu cevap bir tasarım önerisidir; Jetson bu makinede yok ve komutlar çalıştırılmadı. Ders 0027'de Jetson ölçümü gelecek.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://gstreamer.freedesktop.org/documentation/coreelements/queue.html">GStreamer belgesi — <code>queue</code></a> — <code>max-size-buffers</code>, <code>max-size-bytes</code>, <code>max-size-time</code>, <code>leaky</code>. Sayfa bu makinede açılmadı; ayar adları ve varsayılanlar hatırlanarak yazıldı, <code>gst-inspect-1.0 queue</code> ile doğrulanmalı.</li>
+    <li><a href="https://gstreamer.freedesktop.org/documentation/app/appsink.html">GStreamer belgesi — <code>appsink</code></a> — <code>drop</code>, <code>max-buffers</code>, <code>sync</code>, <code>emit-signals</code>, <code>try-pull-sample</code>.</li>
+    <li><a href="https://gstreamer.freedesktop.org/documentation/rtsp/rtspsrc.html">GStreamer belgesi — <code>rtspsrc</code></a> — <code>latency</code>, <code>protocols</code>, <code>drop-on-latency</code>.</li>
+    <li><a href="https://gstreamer.freedesktop.org/documentation/tools/gst-launch.html">GStreamer belgesi — <code>gst-launch-1.0</code></a> ve <a href="https://gstreamer.freedesktop.org/documentation/tools/gst-inspect.html"><code>gst-inspect-1.0</code></a>.</li>
+    <li><a href="https://gstreamer.freedesktop.org/documentation/gstreamer/gstpad.html">GStreamer belgesi — GstPad (pad probe)</a> ve <a href="https://gstreamer.freedesktop.org/documentation/tutorials/basic/debugging-tools.html">hata ayıklama araçları (<code>GST_DEBUG</code>)</a>.</li>
+    <li>Jetson'da <code>nvv4l2decoder</code> ve <code>nvvidconv</code> NVIDIA belgesindedir (Jetson Linux ve DeepStream belgeleri, Ders 0025 ve 0027'nin kaynağı); bu makinede çalıştırılmadı.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri sor: "Ders 0024 (Aşama 8), şu adımı anlamadım". Öğretmenin burada; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0023-rtsp-ffmpeg-donanim-kod-cozme.html">← RTSP, FFmpeg ve donanım kod çözme</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0025-deepstream-hatti.html">DeepStream ile çok akışlı analitik →</a>
+</nav>
+
+</main>
+</body>
+</html>

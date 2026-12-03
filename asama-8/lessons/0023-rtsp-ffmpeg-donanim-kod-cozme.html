@@ -1,0 +1,1159 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 23 — RTSP, FFmpeg ve donanım kod çözme</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0022-proje-triton-dinamik-batch.html">← Proje: Triton'da dinamik batch ölçümü</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0024-gstreamer-hatti.html">GStreamer ile video hattı →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 5 · Ders 23 / 31</p>
+  <h1>RTSP, FFmpeg ve donanım kod çözme</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> H.264 ve H.265 akışında I, P, B karelerini, GOP'u ve anahtar kare aralığını bit hızı modeliyle bağlarsın; B karesinin kod çözme sırası ile gösterim sırasını ayırdığını ve gecikmeyi en az \(M\cdot T\) artırdığını türetirsin; RTSP, RTP ve SDP'nin görevlerini, UDP ile TCP (interleaved) farkını ve paket kaybının görüntüyü ne kadar süre bozduğunu hesaplarsın; IP kamera gecikmesini kodlayıcı, ağ, titreşim tamponu ve kod çözücü kalemlerine ayırırsın; PTS'ten kare kaybını sayarsın; NVDEC ile yazılım kod çözmeyi FPS ve CPU yüzdesiyle karşılaştırır, karenin GPU'da kalmasının (sıfır kopya) neden önemli olduğunu ölçersin; birikmeyen tampon (en yeni kare) ve yeniden bağlanma mantığını kurar, dört akışı kuyruk ve batch'li çıkarımla işlersin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Önceki derslerden üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1 (Aşama 4, Ders 0004): 1080p bir NV12 kare kaç bayttır? RGB24 ve float32 RGB için aynı sayıyı da yaz.</summary>
+  <p>NV12'de \(Y\) düzlemi her piksel için 1 bayttır: \(1920\cdot1080 = 2\,073\,600\). \(U\) ve \(V\) yarı çözünürlüktedir ve iç içe dizilir: \(2\,073\,600/2 = 1\,036\,800\) bayt. Toplam \(3\,110\,400\) bayt, yani piksel başına 1,5 bayt. RGB24 piksel başına 3 bayttır: \(6\,220\,800\). Float32 RGB piksel başına 12 bayttır: \(24\,883\,200\). Bu derste her bant genişliği hesabı bu üç sayıdan çıkar.</p></details>
+  <details><summary>Soru 2 (Ders 0003): sabitlenmiş (pinned) bellek, sayfalanabilir belleğe göre CPU'dan GPU'ya kopyayı neden hızlandırır?</summary>
+  <p>Sayfalanabilir bellekte sürücü veriyi önce kendi sabitlenmiş ara tamponuna kopyalar, sonra DMA ile GPU'ya yollar. Sabitlenmiş bellekte DMA doğrudan o sayfalardan okur; ara kopya yoktur ve kopya asenkron olabilir. Bu derste aynı 3,11 MB'lık NV12 karesi için ikisini ölçeceğiz (7. bölüm).</p></details>
+  <details><summary>Soru 3 (Ders 0022): dinamik batch çıkarımı hangi iki niceliği birbiriyle değiştirir?</summary>
+  <p>Toplam üretilen işi (FPS) artırır, ama batch dolana kadar bekleyen isteğin gecikmesini artırır. Triton'da bu bekleme üst sınırı <code>max_queue_delay_microseconds</code> ile verilir. Bu derste dört akıştan gelen kareleri kendimiz bir kuyrukta toplayıp batch'leyeceğiz (Ölçüm 9); takas aynıdır.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Bir güvenlik kamerası ya da fabrika kamerası modele görüntü olarak gelmez. Önce kodlanmış bir bayt akışı olarak gelir. Modelden önce şu zincir çalışır: kamera sensörü, kodlayıcı, ağ, kod çözücü, renk dönüşümü. Çıkarım sürenin ancak bir bölümüdür. Üretimde şu üç sorunla karşılaşırsın:</p>
+  <ul>
+    <li><strong>Gecikme bilinmez.</strong> Model 5 ms'de çalışır; ama ekrandaki kare sahnede 2 saniye önce olmuştur. Kaynağı yanlış yerde ararsın.</li>
+    <li><strong>Kod çözme darboğaz olur.</strong> 1080p H.264 yazılımla çözmek bu makinede bir çekirdeği doldurur (Ölçüm 6). 16 kameralı bir sistemde çekirdekler çıkarımdan önce biter. NVDEC, GPU'daki sabit işlevli kod çözücüdür; CPU'yu boşaltır.</li>
+    <li><strong>Kare gizlice kaybolur.</strong> UDP'de paket düşünce görüntü bozulur ya da donar. Kayıp kare sayısını saymazsan model eksik veriyle çalıştığını bilmez.</li>
+  </ul>
+  <p>Bu ders sonraki üç dersin zeminidir. Ders 0024'te GStreamer, Ders 0025'te DeepStream aynı zinciri hazır parçalarla kurar. Parçaların ne yaptığını burada FFmpeg ile açıp tek tek ölçüyoruz.</p>
+  <div class="kutu uyari"><span class="etiket">Bu makinede neyi çalıştırdık, neyi çalıştırmadık</span>Çalıştı: FFmpeg 9.0.2 ikilisi (imageio-ffmpeg), PyAV 19.0.2 (FFmpeg kütüphaneleri), NVDEC (<code>h264_cuvid</code> ve <code>-hwaccel cuda</code>), RTSP'nin döngü içi (127.0.0.1) iki ucu: ffmpeg RTSP iticisi ve PyAV dinleyicisi, TCP ve UDP. Çalışmadı: <code>mediamtx</code> sunucusu ve <code>ffprobe</code> (bu makinede kurulu değil), gerçek IP kamera, ağ üzerinden RTSP, GStreamer, DeepStream, Jetson. Bunların komutları Ölçüm 10'da "bu makinede çalıştırılmadı" diye işaretli verilir. Yerel döngü içi bağlantıda paket kaybı ve ağ gecikmesi yoktur; bu etkileri ya modelle hesaplar ya da paketi koddan atarak benzetiriz. Hangi sayının nereden geldiği her yerde yazılıdır.</div>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p><strong>Video, kare kare resim değil; farklar zinciridir.</strong> Ardışık iki kare birbirine çok benzer. Kodlayıcı bunu kullanır. Bir kareyi tek başına, resim gibi kodlar: bu <strong>I karesidir</strong> (intra). Sonraki kareleri öncekinden farkıyla kodlar: bu <strong>P karesidir</strong> (predicted). Hem önceki hem sonraki kareye bakan kareye <strong>B karesi</strong> denir (bi-directional). Bir I karesinden bir sonrakine kadar olan gruba <strong>GOP</strong> (group of pictures) denir; I karelerinin arası <strong>anahtar kare aralığıdır</strong>.</p>
+  <p>Bedeli iki yönlüdür. Fark kodlamak küçük dosya verir: aşağıdaki ölçümde bir I karesi 113,5 KB, bir P karesi 4,9 KB tutar. Ama P karesi öncekine bağlıdır. Zincirde bir halka kaybolursa sonraki karelerin hepsi yanlış referansa bakar. Zincir ancak sonraki I karesinde kopar.</p>
+  <p>B karesinde ikinci bir bedel vardır. B karesi sonraki bir kareye bakar. O kare henüz gösterilmeden önce kod çözülmüş olmalıdır. Bu yüzden akıştaki sıra ile ekrandaki sıra ayrılır. Şekil 1 bunu \(M = 2\) B karesi için gösterir.</p>
+<figure>
+<svg viewBox="0 0 720 250" role="img" aria-label="Gösterim sırası ve kod çözme sırası: I0 B1 B2 P3 B4 B5 P6 ile I0 P3 B1 B2 P6 B4 B5">
+<defs>
+<marker id="ok23a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="10" y="22">Gösterim sırası (ekranda görülen, PTS artar)</text>
+<rect class="zemin3" x="30" y="40" width="80" height="34" rx="5"/><text x="70" y="62" text-anchor="middle">I0</text>
+<rect class="zemin1" x="120" y="40" width="80" height="34" rx="5"/><text x="160" y="62" text-anchor="middle">B1</text>
+<rect class="zemin1" x="210" y="40" width="80" height="34" rx="5"/><text x="250" y="62" text-anchor="middle">B2</text>
+<rect class="zemin2" x="300" y="40" width="80" height="34" rx="5"/><text x="340" y="62" text-anchor="middle">P3</text>
+<rect class="zemin1" x="390" y="40" width="80" height="34" rx="5"/><text x="430" y="62" text-anchor="middle">B4</text>
+<rect class="zemin1" x="480" y="40" width="80" height="34" rx="5"/><text x="520" y="62" text-anchor="middle">B5</text>
+<rect class="zemin2" x="570" y="40" width="80" height="34" rx="5"/><text x="610" y="62" text-anchor="middle">P6</text>
+<path class="cizgi" d="M110,57 L298,57" marker-end="url(#ok23a)" transform="translate(0,-12)"/>
+<text class="kucuk soluk" x="205" y="30" text-anchor="middle">I0, P3'ü tahmin eder</text>
+<text x="10" y="170">Kod çözme sırası (akışta gelen, DTS artar)</text>
+<rect class="zemin3" x="30" y="185" width="80" height="34" rx="5"/><text x="70" y="207" text-anchor="middle">I0</text>
+<rect class="zemin2" x="120" y="185" width="80" height="34" rx="5"/><text x="160" y="207" text-anchor="middle">P3</text>
+<rect class="zemin1" x="210" y="185" width="80" height="34" rx="5"/><text x="250" y="207" text-anchor="middle">B1</text>
+<rect class="zemin1" x="300" y="185" width="80" height="34" rx="5"/><text x="340" y="207" text-anchor="middle">B2</text>
+<rect class="zemin2" x="390" y="185" width="80" height="34" rx="5"/><text x="430" y="207" text-anchor="middle">P6</text>
+<rect class="zemin1" x="480" y="185" width="80" height="34" rx="5"/><text x="520" y="207" text-anchor="middle">B4</text>
+<rect class="zemin1" x="570" y="185" width="80" height="34" rx="5"/><text x="610" y="207" text-anchor="middle">B5</text>
+<path class="ince" d="M70,74 L70,185"/>
+<path class="ince" d="M160,74 L250,185"/>
+<path class="ince" d="M250,74 L340,185"/>
+<path class="ince" d="M340,74 L160,185"/>
+<path class="ince" d="M430,74 L520,185"/>
+<path class="ince" d="M520,74 L610,185"/>
+<path class="ince" d="M610,74 L430,185"/>
+<text class="kucuk soluk" x="360" y="240" text-anchor="middle">B1 ve B2'nin çözülebilmesi için P3'ün önce gelmesi gerekir</text>
+</svg>
+<figcaption>Şekil 1. İki B karesi arası olan bir GOP'un iki sırası. İnce çizgiler aynı kareyi iki sırada birleştirir; çaprazlaşan çizgiler yeniden sıralamayı gösterir. B1 ve B2, P3 çözülmeden çözülemez; bu yüzden P3 akışta B'lerden önce gelir. Sıralama, Ölçüm 2'de \(dts = -2, -1, 0, 1, 2\) ve \(pts = 0, 3, 1, 2, 6\) olarak görülür.</figcaption>
+</figure>
+  <p><strong>Gecikme, birkaç yerde birikir.</strong> Kareyi çeken sensör ile modelin gördüğü kare arasında dört kalem vardır. Şekil 2 bunu gösterir.</p>
+<figure>
+<svg viewBox="0 0 720 235" role="img" aria-label="IP kameradan modele gecikme zinciri">
+<defs>
+<marker id="ok23b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<rect class="zemin3" x="8" y="40" width="100" height="56" rx="6"/><text x="58" y="64" text-anchor="middle">Sensör</text><text class="kucuk soluk" x="58" y="82" text-anchor="middle">poz süresi</text>
+<rect class="zemin1" x="130" y="40" width="110" height="56" rx="6"/><text x="185" y="62" text-anchor="middle">Kodlayıcı</text><text class="kucuk soluk" x="185" y="80" text-anchor="middle">M·T bekleme + işlem</text>
+<rect class="zemin2" x="262" y="40" width="100" height="56" rx="6"/><text x="312" y="62" text-anchor="middle">Ağ</text><text class="kucuk soluk" x="312" y="80" text-anchor="middle">S·8/bant + RTT</text>
+<rect class="zemin2" x="384" y="40" width="110" height="56" rx="6"/><text x="439" y="62" text-anchor="middle">Titreşim tamponu</text><text class="kucuk soluk" x="439" y="80" text-anchor="middle">jitter buffer</text>
+<rect class="zemin1" x="516" y="40" width="96" height="56" rx="6"/><text x="564" y="62" text-anchor="middle">Kod çözücü</text><text class="kucuk soluk" x="564" y="80" text-anchor="middle">yeniden sıralama</text>
+<rect class="zemin3" x="632" y="40" width="82" height="56" rx="6"/><text x="673" y="62" text-anchor="middle">Kuyruk +</text><text x="673" y="78" text-anchor="middle">model</text>
+<path class="cizgi" d="M108,68 L128,68" marker-end="url(#ok23b)"/>
+<path class="cizgi" d="M240,68 L260,68" marker-end="url(#ok23b)"/>
+<path class="cizgi" d="M362,68 L382,68" marker-end="url(#ok23b)"/>
+<path class="cizgi" d="M494,68 L514,68" marker-end="url(#ok23b)"/>
+<path class="cizgi" d="M612,68 L630,68" marker-end="url(#ok23b)"/>
+<text class="kucuk" x="185" y="125" text-anchor="middle">kamera tarafı</text>
+<text class="kucuk" x="372" y="125" text-anchor="middle">ağ ve alıcı tamponu</text>
+<text class="kucuk" x="560" y="125" text-anchor="middle">bu makine</text>
+<path class="ince" d="M130,112 L240,112 M262,112 L494,112 M516,112 L714,112"/>
+<text class="kucuk soluk" x="360" y="160" text-anchor="middle">Her kalem toplanır: gecikme = kodlayıcı + ağ + titreşim tamponu + kod çözücü + kuyruk + model</text>
+<text class="kucuk soluk" x="360" y="180" text-anchor="middle">Tamponlar akış bozulmasın diye vardır; tamponun her kare kadar büyümesi gecikmeyi o kadar artırır</text>
+<text class="kucuk soluk" x="360" y="200" text-anchor="middle">Ölçülen: kuyruk ve kod çözme (Ölçüm 8 ve 9); hesaplanan: kodlayıcı ve ağ (Matematik 3 ve 5)</text>
+</svg>
+<figcaption>Şekil 2. Sensörden modele gecikme zinciri. Kamera tarafı kameranın ayarına bağlıdır (B karesi kapalı, kısa GOP, düşük gecikme profili). Alıcı tarafında titreşim tamponu ve kuyruk senin elindedir.</figcaption>
+</figure>
+  <p><strong>Karenin yolu.</strong> NVDEC kareyi GPU belleğinde NV12 olarak üretir. Model de GPU'da çalışır. Kareyi CPU'ya indirip yeniden yüklemek iki PCIe geçişi ve iki eşitleme demektir. Şekil 3 iki yolu karşılaştırır.</p>
+<figure>
+<svg viewBox="0 0 720 200" role="img" aria-label="Sıfır kopya yolu ile CPU'ya inen yol">
+<defs>
+<marker id="ok23c" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker>
+</defs>
+<text x="10" y="22">Sıfır kopya: kare GPU'da kalır</text>
+<rect class="zemin1" x="10" y="32" width="110" height="40" rx="6"/><text x="65" y="57" text-anchor="middle">NVDEC</text>
+<rect class="zemin3" x="170" y="32" width="150" height="40" rx="6"/><text x="245" y="50" text-anchor="middle">NV12 (VRAM)</text><text class="kucuk soluk" x="245" y="64" text-anchor="middle">3,11 MB</text>
+<rect class="zemin1" x="370" y="32" width="150" height="40" rx="6"/><text x="445" y="50" text-anchor="middle">GPU: NV12→RGB</text><text class="kucuk soluk" x="445" y="64" text-anchor="middle">+ boyutlama</text>
+<rect class="zemin3" x="570" y="32" width="140" height="40" rx="6"/><text x="640" y="57" text-anchor="middle">Model (TensorRT)</text>
+<path class="cizgi" d="M120,52 L168,52" marker-end="url(#ok23c)"/><path class="cizgi" d="M320,52 L368,52" marker-end="url(#ok23c)"/><path class="cizgi" d="M520,52 L568,52" marker-end="url(#ok23c)"/>
+<text x="10" y="118">CPU'ya iner: iki PCIe geçişi</text>
+<rect class="zemin1" x="10" y="128" width="110" height="40" rx="6"/><text x="65" y="153" text-anchor="middle">NVDEC</text>
+<rect class="zemin2" x="150" y="128" width="130" height="40" rx="6"/><text x="215" y="146" text-anchor="middle">CPU belleği</text><text class="kucuk soluk" x="215" y="160" text-anchor="middle">NV12, indirme</text>
+<rect class="zemin2" x="310" y="128" width="130" height="40" rx="6"/><text x="375" y="146" text-anchor="middle">CPU: RGB</text><text class="kucuk soluk" x="375" y="160" text-anchor="middle">swscale / numpy</text>
+<rect class="zemin2" x="470" y="128" width="110" height="40" rx="6"/><text x="525" y="146" text-anchor="middle">yükleme</text><text class="kucuk soluk" x="525" y="160" text-anchor="middle">CPU→GPU</text>
+<rect class="zemin3" x="610" y="128" width="100" height="40" rx="6"/><text x="660" y="153" text-anchor="middle">Model</text>
+<path class="cizgi" d="M120,148 L148,148" marker-end="url(#ok23c)"/><path class="cizgi" d="M280,148 L308,148" marker-end="url(#ok23c)"/><path class="cizgi" d="M440,148 L468,148" marker-end="url(#ok23c)"/><path class="cizgi" d="M580,148 L608,148" marker-end="url(#ok23c)"/>
+</svg>
+<figcaption>Şekil 3. Kodlanmış akıştan modele iki yol. Üstteki yolda NV12 karesi VRAM'de kalır; <code>-hwaccel_output_format cuda</code> bunu sağlar. Alttaki yolda kare indirilir, CPU'da dönüştürülür ve yeniden yüklenir. Ölçüm 6 iki yolun FPS farkını ölçer.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(W\times H\) çözünürlük, \(f\) kare hızı (FPS), \(T = 1/f\) kare süresi. \(G\) GOP uzunluğudur (iki I karesi arası kare sayısı). \(M\) iki anahtar (I ya da P) kare arasındaki B karesi sayısıdır. \(S_I, S_P, S_B\) türe göre ortalama kare boyutu (bayt). \(\rho\) paket kayıp olasılığıdır. Kaynak: FFmpeg belgesi (ffmpeg-protocols, RTSP; ffmpeg, video seçenekleri). RTP, RTSP, SDP ve H.264 yük biçimi belgelerinin adı metinde anılır; bu aşamanın kaynak notunda metinleri yoktur, adıyla anılır.</p>
+
+  <h3>Matematik 1: Ham akış ve sıkıştırma oranı</h3>
+  <p>NV12 karesi \(1{,}5\,WH\) bayttır (Ders 0004). Ham bit hızı:</p>
+  \[ R_{ham} = 1{,}5\,W H\cdot 8\cdot f = 1{,}5\cdot1920\cdot1080\cdot 8\cdot 30 = 746{,}5\ \text{Mb/s} \]
+  <p>Kodlanmış bit hızı \(R\) ise sıkıştırma oranı \(R_{ham}/R\)'dir. Bu dersin sentetik 1080p videosunda H.264 için 357 ile 491 arasında, H.265 için 1204 çıkar (Ölçüm 1). Bu oran içeriğe çok bağlıdır: video sentetiktir (kayan doku ve küçük gürültü). Gerçek kamera akışının oranı başka olur; kendi kameranın akışını ölç.</p>
+
+  <h3>Matematik 2: I, P, B kareleri ve GOP: bit hızı modeli</h3>
+  <ol class="adim">
+    <li><strong>I karesi</strong> yalnız kendi içeriğini kodlar; boyutu \(S_I\) yüksektir.</li>
+    <li><strong>P karesi</strong> önceki kareden hareket telafisiyle tahmin eder ve yalnız artığı (gerçek eksi tahmin) kodlar: \(r = x - \hat x(\text{ref})\). Artık küçükse \(S_P\) küçüktür.</li>
+    <li><strong>B karesi</strong> iki referanstan tahmin eder; artığı genellikle daha da küçüktür: \(S_B < S_P\).</li>
+    <li>Bir GOP'ta bir I ve \(G-1\) P karesi varsa (B yok), GOP'un toplam boyutu \(S_I + (G-1)S_P\) ve süresi \(G/f\)'dir. Bit hızı:
+      \[ R = \frac{S_I + (G-1)\,S_P}{G}\cdot f\cdot 8 \quad\text{(bit/s, } S \text{ bayt)} \]
+    </li>
+    <li>\(G\) büyüdükçe I karesinin payı \(S_I/G\) küçülür; \(R \to S_P f\cdot 8\). Yani anahtar kare aralığını uzatmak bit hızını düşürür. Bedeli Matematik 4'te: kayıp sonrası toparlanma uzar.</li>
+  </ol>
+  <p>Model, \(G = 30\)'daki ölçülen \(S_I\) ve \(S_P\) ile kurulup \(G = 120\) için denendi (Ölçüm 2). Sonuç elle örnekte.</p>
+
+  <h3>Matematik 3: B karesi: kod çözme sırası, gösterim sırası ve gecikme</h3>
+  <p>Sensör kareleri \(t_n = nT\) anında çeker. \(M\) B karesi olan bir yapıda kare \(n = (M+1)g\) bir anahtar karedir (\(g\) = grup no). Aradaki \(B_m\) karelerinin gösterim sırası \(n = (M+1)(g-1) + m\), \(m = 1,\dots,M\).</p>
+  <ol class="adim">
+    <li>\(B_m\), \(n = (M+1)g\) anahtar karesine bakar. Kodlayıcı bu kareyi ancak sensör onu çektikten sonra, yani \(t = (M+1)gT\) anında elde eder.</li>
+    <li>Dolayısıyla \(B_m\)'nin bit akımına girebileceği en erken an \(t \ge (M+1)gT\)'dir (kodlama süresi sıfır varsayımıyla). Kendi çekim anı \(t_{B_m} = ((M+1)(g-1)+m)T\)'dir.</li>
+    <li>\(B_1\) için bekleme: \((M+1)gT - ((M+1)(g-1)+1)T = M\,T\). Bu en kötü karedir. \(B_m\) için bekleme \((M+1-m)T\)'dir.</li>
+    <li>Gösterimin sıralı kalması için alıcı da her kareyi aynı gecikmeyle göstermelidir. En az gecikme \(D = M\,T\)'dir.</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: B karesi gecikmesi</span>\(M\) B karesi, kodlama süresi sıfır olsa bile, uçtan uca gecikmeye en az \(M\,T\) ekler. \(f = 30\) ve \(M = 2\) için \(66{,}7\) ms. Ölçüm uyumlu: B'li akışta ilk paketin \(pts - dts\) farkı 2 kare; ilk kare 3. paketten sonra çıkar (\(M+1\)). B'siz akışta fark 0; ilk kare 1. paketten sonra çıkar. Canlı analitikte B karelerini kapatmak bu yüzden kameranın ilk ayarıdır; bedeli bit hızıdır (B'li 1,82 Mb/s, B'siz 2,09 Mb/s, aynı GOP'ta).</div>
+
+  <h3>Matematik 4: RTSP, RTP ve SDP; UDP ile TCP; paket kaybı</h3>
+  <ol class="adim">
+    <li><strong>RTSP</strong> (gerçek zamanlı akış protokolü) bir <em>kontrol</em> protokolüdür; video taşımaz. Komutlar: <code>DESCRIBE</code> (akışı sor), <code>SETUP</code> (taşıma kanalını kur), <code>PLAY</code> (başlat), <code>TEARDOWN</code> (kapat). Metin tabanlıdır, HTTP'ye benzer.</li>
+    <li><strong>SDP</strong> (oturum tanım protokolü) <code>DESCRIBE</code> cevabında gelen metindir. Akışta hangi kodek olduğunu, yük türü numarasını, RTP saat hızını (video için 90 000 Hz) ve H.264 için SPS/PPS parametre kümelerini taşır. Kod çözücü bu bilgi olmadan ilk kareyi çözemez.</li>
+    <li><strong>RTP</strong> (gerçek zamanlı taşıma protokolü) görüntüyü taşır. Her paketin 12 baytlık sabit başlığı vardır: sürüm, yük türü, 16 bitlik <em>dizi numarası</em>, 32 bitlik <em>zaman damgası</em> ve akış kimliği (SSRC). Büyük bir kare (NAL birimi) tek pakete sığmaz; parçalanır (H.264 yük biçimi FU-A). Bir karenin tüm paketleri aynı zaman damgasını taşır. <strong>RTCP</strong> eşlik eder ve RTP zaman damgasını gerçek saate (NTP) bağlar; kameradan alıcıya gerçek gecikmeyi ancak bu eşleme ve saatlerin eşit olması ölçtürür.</li>
+    <li><strong>Taşıma.</strong> UDP'de her RTP paketi ayrı datagramdır; kayıp ya da sıra bozukluğu uygulamaya yansır. TCP'de (interleaved) RTP paketleri RTSP'nin kendi bağlantısına gömülür: her paket <code>$</code>, 1 bayt kanal ve 2 bayt uzunlukla çerçevelenir. TCP kayıp vermez; kayıp paketi yeniden yollar. Bedeli: yeniden yollama sırasında arkadaki tüm paketler bekler (başta bekleme, head-of-line blocking) ve gecikme en az bir gidiş-dönüş süresi (RTT) kadar sıçrar.</li>
+    <li><strong>Kayıp, görüntüde nasıl görünür.</strong> Bir kare \(n = \lceil S/L\rceil\) pakete bölünür (\(L \approx 1400\) bayt yük). Kare ancak tüm paketleri geldiğinde sağlamdır:
+      \[ q(S) = 1 - (1-\rho)^{\lceil S/L\rceil} \]
+      I karesi büyük olduğu için en kolay bozulan karedir. Ölçülen \(S_I = 113{,}5\) KB için \(n_I = 84\) paket; \(S_P = 4{,}9\) KB için \(n_P = 4\) paket.</li>
+    <li><strong>Bozulmanın yayılması.</strong> P zincirinde \(j\). kare (\(j = 0\) I karesidir) ancak I'dan \(j\). P'ye kadar bütün paketler sağlamsa sağlamdır:
+      \[ P(\text{kare } j \text{ sağlam}) = (1-\rho)^{\,n_I + j\,n_P} \]
+      Bozuk kare oranı \(1 - \frac1G\sum_{j=0}^{G-1}(1-\rho)^{n_I + j n_P}\)'dir. Toplam geometrik seridir: \(\frac1G\sum_j q^j = \frac{1-q^G}{G(1-q)}\), \(q = (1-\rho)^{n_P}\). Sayılar elle örnekte.</li>
+    <li><strong>Toparlanma süresi.</strong> Bir P karesi kaybolursa, o kareden sonraki GOP sonuna kadar her kare bozuktur. Kayıp \(j\). konumdaysa bozuk kare sayısı \(G - j - 1\) (kaybolan kare ayrıca eksik). Kayıp konumu \(j = 1,\dots,G-1\) üzerinde düzgün dağılırsa ortalama \(G/2 - 1\) kare bozuktur; \(G = 30\) için 14, \(G = 120\) için 59. Ölçüm 4'te kayıp \(j = 10\) ve \(j = 40\)'taydı: \(30-10-1 = 19\) ve \(120-40-1 = 79\) bozuk kare ölçüldü. Formül tam tuttu.</li>
+    <li><strong>B karesinin kaybı.</strong> Başka karenin referansı olmayan bir B karesi kaybolursa yalnız o kare etkilenir (ölçüm: 1 eksik, 1 bozuk).</li>
+  </ol>
+  <div class="kutu ozet"><span class="etiket">Sonuç: GOP ve kayıp</span>Uzun GOP bit hızını düşürür (\(G = 30\): 2,09 Mb/s; \(G = 120\): 1,52 Mb/s) ve kayıp sonrası bozuk görüntü süresini uzatır (ortalama \(G/2 - 1\) kare). Yeni bağlanan alıcı da ilk I karesini bekler: ortalama \(G/(2f)\) saniye (\(G = 30\): 0,5 s; \(G = 120\): 2 s). Hat tasarımı bu iki sayıyı birlikte seçer.</div>
+
+  <h3>Matematik 5: Gecikme kaynakları</h3>
+  <p>Gecikme zinciri toplamdır: \(D_{top} = D_{kodlayıcı} + D_{ağ} + D_{jitter} + D_{çözücü} + D_{kuyruk} + D_{model}\).</p>
+  <ol class="adim">
+    <li><strong>Kodlayıcı:</strong> \(M\,T\) (Matematik 3) + kodlama süresi + hız denetimi tamponu. Kameranın ayarıdır.</li>
+    <li><strong>Ağ:</strong> bir karenin bant genişliğinde taşınma süresi \(S\cdot8/B\). I karesi için en kötü kalemdir: \(113{,}5\) KB 10 Mb/s bağlantıda \(93{,}0\) ms, 100 Mb/s'de \(9{,}3\) ms; P karesi için 4,0 ve 0,40 ms (Ölçüm 2). Ortalama bit hızı bağlantıya sığsa bile I karesi anlık yük bindirir. Buna RTT eklenir.</li>
+    <li><strong>Titreşim tamponu:</strong> paketler eşit aralıkla gelmez. Alıcı, geç gelen paketi beklemek için tampon tutar. Tampon boyutu \(J\), paketin varış jitter'ının yüksek bir yüzdeliğinden (ör. p99) küçük olursa kare geç gelmiş sayılıp atılır; büyük olursa gecikmeye \(J\) kadar eklenir. FFmpeg'in RTSP alıcısında paket yeniden sıralama kuyruğu <code>-reorder_queue_size</code> ile; giriş analizi tamponu <code>-fflags nobuffer</code>, <code>-probesize</code> ve <code>-analyzeduration</code> ile küçültülür. Ayar, ölçümle yapılır.</li>
+    <li><strong>Kod çözücü:</strong> yeniden sıralama (B kareleri; kod çözücünün tuttuğu kare sayısı) ve işlem süresi. Çok iş parçacıklı yazılım kod çözücü kare gecikmesini iş parçacığı sayısı kadar kare artırabilir.</li>
+    <li><strong>Kuyruk ve model:</strong> senin hattın. Matematik 7'de türetilir.</li>
+  </ol>
+
+  <h3>Matematik 6: Kare zaman damgası: PTS, DTS ve kare kaybı</h3>
+  <ol class="adim">
+    <li><strong>DTS</strong> (decoding time stamp) karenin ne zaman çözüleceğini, <strong>PTS</strong> (presentation time stamp) ne zaman gösterileceğini söyler. B karesi yoksa \(PTS = DTS\). B karesi varsa \(PTS - DTS = M\,T\) (Ölçüm 2: 2 kare).</li>
+    <li>RTP'de video saati 90 kHz'dir. \(f = 30\) için kare başına \(90\,000/30 = 3000\) tik. Ölçüm: RTSP'den gelen karelerin PTS adımı \(\{3000\}\), yani tek değer.</li>
+    <li>32 bitlik RTP zaman damgası \(2^{32}/90\,000 = 47\,721{,}9\) saniyede, yani 13,26 saatte sarar. Uzun süre çalışan okuyucu sarmayı işlemelidir (farkı 32 bit işaretli aritmetikle al).</li>
+    <li><strong>Kayıp sayma.</strong> Ardışık iki kare \(a, b\) (kare indeksi = PTS / 3000) arasında \(k = \mathrm{round}\big((b - a)/\Delta\big) - 1\) kare eksiktir (\(\Delta\) beklenen adım). Toplam kayıp bu \(k\)'ların toplamıdır. Değişken kare hızlı kameralarda \(\Delta\) sabit değildir; o zaman gerçek saatle birlikte kullanılır.</li>
+    <li>Bu yöntem <em>akıştan</em> kayıp sayar; yalnız çıktıya hiç ulaşmayan kareyi görür. Çözücünün bozuk ürettiği kare PTS'te boşluk bırakmaz (Ölçüm 4'te 19 bozuk kare vardı, 1 eksik).</li>
+    <li>RTSP'de ilk karenin PTS'si boş gelebilir: ölçümde her akışta ilk kare için PTS "yok" çıktı (Ölçüm 3). PTS'i okuyan kod bu durumu işlemelidir.</li>
+  </ol>
+
+  <h3>Matematik 7: Tampon birikmesi: FIFO ile en yeni kare</h3>
+  <p>Üretici \(\lambda\) kare/s üretir (kamera, \(\lambda = 30\)); tüketici \(\mu\) kare/s işler (\(\mu = 1/\)iş süresi, burada \(\mu = 20\)). \(\lambda > \mu\) olsun.</p>
+  <ol class="adim">
+    <li>Sınırsız FIFO kuyruğu hiç kare atmaz. Tüketici \(t\) anında \(\mu t\). kareyi işler (0'dan sayılır).</li>
+    <li>Bu kare \(n = \mu t\), \(n/\lambda\) anında üretildi.</li>
+    <li>Tüketilen karenin yaşı: \(a(t) = t - \frac{\mu t}{\lambda} = t\left(1 - \frac{\mu}{\lambda}\right)\).</li>
+    <li>\(\mu/\lambda = 20/30\) için \(a(t) = t/3\): yaş doğrusal artar ve sonu yoktur. Kuyruğun uzunluğu \((\lambda - \mu)t\) karedir, bellek de aynı hızla büyür.</li>
+    <li>Kuyruk \(K\) kareyle sınırlıysa ve en eski kare atılıyorsa yaş \(K/\mu\)'da doyar. \(K = 1\) için yaş en çok bir tüketici süresidir; "en yeni kare" okumak budur.</li>
+  </ol>
+  <p>OpenCV <code>VideoCapture.read()</code> da bu kalıbı izler: FFmpeg arka ucu çağıran iş parçacığında paket okur ve kodu çözer. Çağıran yavaşsa kareler ağ ve işletim sistemi tamponlarında birikir. Çözüm: ayrı bir iş parçacığında sürekli oku, yalnız en yeni kareyi sakla (Ölçüm 10'daki <code>SonKareOkuyucu</code>). Kopma ve zaman aşımı için: okuma başarısız olursa (<code>ok == False</code>) bağlantıyı bırak, üstel bekleyişle (0,25 s; 0,5 s; 1 s; en çok 5 s) yeniden aç. RTSP zaman aşımı FFmpeg tarafında <code>timeout</code> seçeneğidir (mikrosaniye); OpenCV'de <code>OPENCV_FFMPEG_CAPTURE_OPTIONS</code> ortam değişkeniyle açılıştan önce verilir.</p>
+
+  <h3>Matematik 8: NVDEC, sıfır kopya ve NV12'den RGB'ye</h3>
+  <ol class="adim">
+    <li>NVDEC, GPU'daki ayrı donanım bloğudur; CUDA çekirdeklerini kullanmaz. Kod çözme sırasında modelle çakışmaz; yalnız belleği ve kopya yolunu paylaşır.</li>
+    <li><code>-hwaccel cuda</code> kod çözmeyi NVDEC'e verir ama çıkan kareyi varsayılan olarak CPU belleğine indirir. <code>-hwaccel cuda -hwaccel_output_format cuda</code> kareyi VRAM'de bırakır. <code>-c:v h264_cuvid</code> NVDEC'in ayrı bir kod çözücü adıdır.</li>
+    <li>CPU yolunun maliyeti: bir kare için \(1{,}5\,WH\) bayt iner (3,11 MB), CPU'da dönüştürülür, sonra model için GPU'ya yeniden gider. Bant genişliği gereksinimi: 1080p, 30 FPS, 16 akış: \(3{,}11\cdot10^6\cdot30\cdot16 = 1{,}49\) GB/s. Bu PCIe'nin zirvesinin küçük bir kesridir; asıl bedel ek eşitleme, CPU süresi ve belleğe giriş çıkıştır (Ölçüm 6 ve 7 ölçer).</li>
+    <li>NV12 → RGB (BT.601, sınırlı aralık; Ders 0004):
+      \[ \begin{aligned} Y' &= 1{,}164384\,(Y-16),\\ R &= Y' + 1{,}596027\,(V-128),\\ G &= Y' - 0{,}391762\,(U-128) - 0{,}812968\,(V-128),\\ B &= Y' + 2{,}017232\,(U-128) \end{aligned} \]
+      \(U, V\) yarı çözünürlüktedir; her biri \(2\times2\) piksele yayılır.</li>
+  </ol>
+
+  <h3>Matematik 9: Kuyruk, batch ve Little yasası</h3>
+  <ol class="adim">
+    <li>Kararlı bir sistemde ortalama kare sayısı \(L\), varış hızı \(\lambda\) ve karenin sistemde geçirdiği ortalama süre \(W\) için \(L = \lambda W\) (Little yasası).</li>
+    <li>Kuyruk doluysa (üretici hızlıysa) \(L \approx\) kuyruk uzunluğu + işlenen batch + bekleyen üreticiler; gecikme \(W = L/\lambda\) olur. Hızlı üretici gecikmeyi kuyruğun uzunluğuna bağlar.</li>
+    <li>Batch \(B\) ile işlem süresi \(t(B) = a + bB\) (\(a\): kare sayısından bağımsız sabit maliyet, \(b\): kare başına maliyet) ise verim \(B/t(B)\)'dir. \(a \gg bB\) iken \(B\) katı kadar artar. Ders 0022'deki dinamik batch ile aynı yasa.</li>
+  </ol>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: bit hızı, kayıp, B karesi gecikmesi, PTS</h2>
+  <p>Sayılar Ölçüm 2'den gelir (\(S_I = 113{,}5\) KB, \(S_P = 4{,}9\) KB, \(f = 30\); 1 KB = 1024 bayt, 1 Mb = \(10^6\) bit).</p>
+
+  <h3>Adım 1: bit hızı modeli</h3>
+  <ul>
+    <li>\(G = 30\): \((113{,}5 + 29\cdot4{,}9)/30 = (113{,}5 + 142{,}1)/30 = 255{,}6/30 = 8{,}52\) KB/kare. \(8{,}52\cdot1024\cdot8\cdot30 = 2{,}094\) Mb/s. Ölçülen 2,09 Mb/s (8,5 KB/kare).</li>
+    <li>\(G = 120\): \((113{,}5 + 119\cdot4{,}9)/120 = (113{,}5 + 583{,}1)/120 = 5{,}805\) KB/kare. \(5{,}805\cdot1024\cdot8\cdot30 = 1{,}427\) Mb/s. Ölçülen 1,52 Mb/s (6,2 KB/kare): model yaklaşık %7 düşük kaldı (1,42 ve 1,52). Model \(S_P\)'yi \(G\)'den bağımsız alır; \(G = 120\) videosunda \(S_P\) kendisi ayrıca ölçülmedi. Farkın nedeni bu dersin ölçümünde incelenmedi.</li>
+    <li>Ham oran: \(746{,}5/2{,}09 = 357\).</li>
+  </ul>
+
+  <h3>Adım 2: I karesinin iletim süresi</h3>
+  <ul>
+    <li>\(113{,}5\cdot1024\cdot8 = 929\,792\) bit. 10 Mb/s: \(929\,792/10^7 = 93{,}0\) ms. 100 Mb/s: 9,3 ms. P karesi: \(4{,}9\cdot1024\cdot8 = 40\,141\) bit; 10 Mb/s'de 4,0 ms.</li>
+    <li>Ortalama bit hızı 2,09 Mb/s olan bu akış 10 Mb/s bağlantıya rahat sığar; yine de her 30. karede 93 ms'lik bir yığılma olur. Ağ gecikmesini \(R\) ile değil \(S_I\) ile hesapla.</li>
+  </ul>
+
+  <h3>Adım 3: paket sayısı ve kayıp</h3>
+  <ul>
+    <li>\(n_I = \lceil 113{,}5\cdot1024/1400\rceil = \lceil 83{,}0\rceil = 84\) (kodda tamsayı bayt: 84). \(n_P = \lceil 4{,}9\cdot1024/1400\rceil = 4\).</li>
+    <li>\(\rho = 0{,}001\). I karesinin tek başına bozulma olasılığı \(1 - 0{,}999^{84} = 1 - 0{,}9194 = 8{,}1\%\). P karesi için \(1 - 0{,}999^{4} = 0{,}4\%\).</li>
+    <li>\(G = 30\): \(j = 0\) için sağlam olasılığı \(0{,}9194\); \(j = 29\) için \(0{,}999^{84+116} = 0{,}999^{200} = 0{,}8186\). Seri: \(q = 0{,}999^4 = 0{,}996006\), \(q^{30} = 0{,}999^{120} = 0{,}88686\). Ortalama sağlam \(= 0{,}9194\cdot\frac{1 - 0{,}88686}{30\cdot0{,}003994} = 0{,}9194\cdot0{,}94425 = 0{,}8681\). Bozuk kare oranı \(13{,}2\%\). Kod 13,2 basar.</li>
+    <li>\(\rho = 0{,}01\) ve \(G = 30\): kod 74,5%; \(G = 120\): 91,0%. Yani %1 kayıpta neredeyse her kare bozuktur. Bu yüzden kayıplı ağda UDP yerine TCP ya da hata düzeltme gerekir.</li>
+  </ul>
+
+  <h3>Adım 4: B karesi gecikmesi</h3>
+  <ul>
+    <li>\(M = 2\), \(T = 1/30 = 33{,}3\) ms: \(D = 2\cdot33{,}3 = 66{,}7\) ms.</li>
+    <li>Ölçülen sıra (Ölçüm 2): dts \(= -2, -1, 0, 1, 2, 3, 4, 5\), pts \(= 0, 3, 1, 2, 6, 4, 5, 9\). İlk paketin \(pts - dts = 0 - (-2) = 2\) kare \(= M\). İlk kare 3. paketten sonra çıkar: I0, P3 ve B1 geldikten sonra. Gösterim sırası: 0I 1B 2B 3P 4B 5B 6P 7B (Şekil 1).</li>
+  </ul>
+
+  <h3>Adım 5: PTS ve kayıp</h3>
+  <ul>
+    <li>\(f = 30\): adım \(90\,000/30 = 3000\). Ardışık iki karenin PTS'i 237 000 ve 246 000 olsun: \((246\,000 - 237\,000)/3000 - 1 = 3 - 1 = 2\) kare kayıp.</li>
+    <li>Ölçüm: 12 P paketi atıldı, PTS boşluklarından 12 kayıp bulundu; 10 boşluk (ardışık atılanlar tek boşlukta birleşir). Ardışık 3 kare atılınca tek boşluk, \(k = 3\).</li>
+  </ul>
+
+  <h3>Adım 6: FIFO yaşı</h3>
+  <ul>
+    <li>\(a(t) = t/3\): \(t = 2\) s için 667 ms, \(t = 4\) s için 1333 ms, \(t = 5{,}5\) s için 1833 ms. Ölçülen: 680, 1343, 1854 ms (Ölçüm 8). Fark 10–21 ms: üreticinin zamanlayıcı kayması ve tüketicinin uyku süresi.</li>
+    <li>En yeni kare okuyunca yaş 4, 16, 16, 27 ms: en çok bir kare süresi (33 ms) düzeyinde kaldı.</li>
+  </ul>
+
+  <h3>Adım 7: gecikme bütçesi</h3>
+  <ul>
+    <li>Kalemler: kodlayıcı bekleme \(M\,T = 66{,}7\) ms (hesap); en kötü kare olan I karesinin 10 Mb/s'de iletimi 93,0 ms (hesap); RTT 20 ms (<em>varsayım</em>); titreşim tamponu 100 ms (<em>varsayım</em>); tek iş parçacıklı kod çözme \(1/305 = 3{,}3\) ms (ölçüm, Ölçüm 6).</li>
+    <li>Toplam \(66{,}7 + 93{,}0 + 20 + 100 + 3{,}3 = 283{,}0\) ms. Kuyruk ve model yok sayıldı. Varsayımları kendi ağında ölç; bütçenin en büyük iki kalemi (I karesinin iletimi ve titreşim tamponu) kamera ve ağ ayarıyla küçülür, kod çözme küçülmez çünkü zaten küçüktür.</li>
+  </ul>
+
+  <h3>Adım 8: NVDEC kapasitesi</h3>
+  <ul>
+    <li>Sıfır kopya yolunda ölçülen 2750 FPS (1080p H.264, 2 Mb/s sentetik akış): \(2750/30 \approx 91\) akış. Bu üst sınırdır; gerçek kamera akışları daha yüksek bit hızlıdır ve NVDEC'in iş süresi bit hızıyla artar; yük altında bu makinede başka süreçler de GPU'yu kullanır. Plan için kendi akışınla ölç.</li>
+  </ul>
+</section>
+
+<section id="kod">
+  <h2>Kod: ölçümler</h2>
+  <p>Dosya: <code>asama-8/kod/0023_rtsp_ffmpeg.py</code> (PNG: <code>asama-8/kod/cikti/0023_kayip_ve_tampon.png</code>). Çalıştırma, tek GPU süreci ve bellek kapısıyla:</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe araclar\gpu_calistir.py asama-8\.venv-gpu\Scripts\python.exe -X utf8 -u asama-8\kod\0023_rtsp_ffmpeg.py &gt; asama-8\kod\cikti\0023_cikti.txt
+asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0023_rtsp_ffmpeg.py --opencv &gt;&gt; asama-8\kod\cikti\0023_cikti.txt</code></pre>
+  <p>Ortam: PyAV 19.0.2 (libavcodec 63.1), FFmpeg 9.0.2 ikilisi (imageio-ffmpeg), OpenCV 5.1.0, PyTorch 2.15.0+cu132, GPU RTX 5070 Ti, 16 mantıksal çekirdek. Tohum sabit. Ana betik yaklaşık 210 saniye sürer; tepe torch GPU belleği 161 MB (NVDEC belleği bu sayıya girmez). GPU, canlı bir uygulamayla paylaşılır; bu yüzden saniye ve FPS ölçümleri gürültülüdür: aynı betiğin ikinci koşusunda Ölçüm 6'nın FPS değerleri %20–45 oynadı, sıralama değişmedi. Sayıyı tek koşu olarak oku, sıralamayı güvenilir say. Ölçüm 10 ayrı komutla çalıştırıldı ve çıktısı aynı dosyaya eklendi; Ölçüm 2'de yeni bir düzeltme (kod çözücünün son kareleri boşaltması) sonrası yalnız o bölüm yeniden üretildi (<code>--bolum2</code>).</p>
+
+  <h3>Ölçüm 1: Sentetik video ve kare üretimi</h3>
+  <p>Video bir test deseninden değil, kayan dokudan ve küçük gürültüden üretilir. Beyaz kare her karede hareket eder. Dört dosya aynı kareleri kodlar: H.264 B'siz GOP 30, H.264 B=2 GOP 30, H.264 B'siz GOP 120, H.265 B=2 GOP 30. Anahtar kare konumu sabittir (<code>scenecut=0</code>).</p>
+<pre><code>def taban_goruntu():
+    rng = np.random.default_rng(23)
+    dusuk = rng.integers(0, 256, (36, 64, 3), dtype=np.uint8)
+    return cv2.resize(dusuk, (W, H), interpolation=cv2.INTER_CUBIC)
+
+
+def kare_uret(taban, i):
+    """i. kare: taban görüntü kayar, parlaklık gürültüsü ve hareketli kare eklenir."""
+    img = np.roll(taban, (2 * i, 4 * i), axis=(0, 1)).astype(np.int16)
+    gur = np.random.default_rng(1000 + i).integers(-3, 4, (H, W, 1), dtype=np.int16)
+    img = np.clip(img + gur, 0, 255).astype(np.uint8)
+    y0, x0 = 100 + (3 * i) % 800, 200 + (5 * i) % 1500
+    img[y0:y0 + 120, x0:x0 + 160] = 255
+    return img
+
+
+def video_yaz():
+    taban = taban_goruntu()
+    kaplar, akimlar, sure = {}, {}, {}
+    for ad, (codec, gop, b, crf) in VIDEOLAR.items():
+        k = av.open(str(TMP / f"{ad}.mp4"), "w")
+        s = k.add_stream(codec, rate=FPS)
+        s.width, s.height, s.pix_fmt = W, H, "yuv420p"
+        if codec == "libx264":
+            p = f"keyint={gop}:min-keyint={gop}:scenecut=0:bframes={b}"
+            s.options = {"crf": str(crf), "preset": "veryfast", "x264-params": p}
+        else:
+            p = f"keyint={gop}:min-keyint={gop}:scenecut=0:bframes={b}:log-level=error"
+            s.options = {"crf": str(crf), "preset": "veryfast", "x265-params": p}
+        kaplar[ad], akimlar[ad], sure[ad] = k, s, 0.0
+    for i in range(N_KARE):
+        fr = av.VideoFrame.from_ndarray(kare_uret(taban, i), format="rgb24")
+        fr.pts, fr.time_base = i, Fraction(1, FPS)
+        for ad in VIDEOLAR:
+            t0 = time.perf_counter()
+            for pk in akimlar[ad].encode(fr):
+                kaplar[ad].mux(pk)
+            sure[ad] += time.perf_counter() - t0
+    for ad in VIDEOLAR:
+        t0 = time.perf_counter()
+        for pk in akimlar[ad].encode():
+            kaplar[ad].mux(pk)
+        sure[ad] += time.perf_counter() - t0
+        kaplar[ad].close()
+    return taban, sure
+
+
+def psnr(a, b):
+    mse = np.mean((a.astype(np.float32) - b.astype(np.float32)) ** 2)
+    return 99.0 if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)
+
+
+def luma_yari_tam(fr):
+    return fr.to_ndarray(format="gray")
+
+
+def bolum1(taban, sure):
+    print("=== 1. Sentetik 1080p video, 240 kare, 30 FPS ===")
+    print(f"{'video':14s} {'boyut_KB':&gt;9s} {'Mb/s':&gt;6s} {'KB/kare':&gt;8s} {'kodlama_ms/kare':&gt;16s} {'PSNR_dB':&gt;8s}")
+    ornek = list(range(5, N_KARE, 24))
+    orijinal = {i: cv2.cvtColor(kare_uret(taban, i), cv2.COLOR_RGB2GRAY) for i in ornek}
+    for ad in VIDEOLAR:
+        yol = TMP / f"{ad}.mp4"
+        kb = yol.stat().st_size / 1024
+        mbps = yol.stat().st_size * 8 / (N_KARE / FPS) / 1e6
+        c = av.open(str(yol))
+        ps = []
+        for fr in c.decode(video=0):
+            i = int(round(fr.pts * fr.time_base * FPS))
+            if i in orijinal:
+                ps.append(psnr(luma_yari_tam(fr), orijinal[i]))
+        c.close()
+        print(f"{ad:14s} {kb:9.0f} {mbps:6.2f} {kb / N_KARE:8.1f} {1000 * sure[ad] / N_KARE:16.1f} {st.mean(ps):8.2f}")
+    print("PSNR: 10 örnek karede, tam çözünürlükte parlaklık (Y) düzleminde, özgün kareye göre.")</code></pre>
+<pre class="cikti">av 19.0.2, OpenCV 5.1.0, torch 2.15.0+cu132, torchvision 0.29.2+cu132, GPU NVIDIA GeForce RTX 5070 Ti
+ffmpeg ikilisi: ffmpeg-win-x86_64-v9.0.2.exe; PyAV kütüphaneleri: libavcodec 63.1
+=== 1. Sentetik 1080p video, 240 kare, 30 FPS ===
+video           boyut_KB   Mb/s  KB/kare  kodlama_ms/kare  PSNR_dB
+h264_b0_g30         2041   2.09      8.5              6.2    39.90
+h264_b2_g30         1774   1.82      7.4              6.0    39.95
+h264_b0_g120        1480   1.52      6.2              5.7    39.75
+hevc_b2_g30          605   0.62      2.5              5.5    40.75
+PSNR: 10 örnek karede, tam çözünürlükte parlaklık (Y) düzleminde, özgün kareye göre.</pre>
+  <p>Okuma: aynı 240 kare için bit hızı H.264 B'siz GOP 30'da 2,09 Mb/s, B=2'de 1,82 Mb/s, GOP 120'de 1,52 Mb/s; H.265 (B=2, GOP 30, <code>crf 28</code>) 0,62 Mb/s ve PSNR 40,75 dB, H.264'ün 39,90–39,95 dB'sinden yüksek. İki kodlayıcının <code>crf</code> ölçekleri eşdeğer değildir ve video sentetiktir: H.265'in H.264'e göre yaklaşık üçte bir bit hızı bu içeriğe özgüdür, genelleme. Kodlama süresi sütunu gürültülüdür (paylaşılan makine); ilk koşuda H.265 kare başına 24 ms çıktı, ikincisinde 5,5 ms.</p>
+
+  <h3>Ölçüm 2: Kare türleri, DTS/PTS, bit hızı ve kayıp modeli</h3>
+  <p>Kod çözücü tek iş parçacığına alınır; yoksa gecikme iş parçacığı sayısı kadar kare artar. Bir paket verip kare çıkana kadar sayılır.</p>
+<pre><code>def bolum2():
+    print("=== 2. Kare türleri, DTS/PTS ve kod çözücü gecikmesi (tek iş parçacığı) ===")
+    for ad in ("h264_b0_g30", "h264_b2_g30"):
+        c = av.open(str(TMP / f"{ad}.mp4"))
+        s = c.streams.video[0]
+        s.codec_context.thread_count = 1
+        tb = float(s.time_base)
+        paketler, kareler, ilk_cikis = [], [], None
+        n_paket = 0
+        for pk in c.demux(s):
+            if pk.size:
+                n_paket += 1
+                paketler.append((pk.dts * tb * FPS, pk.pts * tb * FPS, pk.size, pk.is_keyframe))
+            for fr in pk.decode():
+                if ilk_cikis is None:
+                    ilk_cikis = n_paket
+                kareler.append((fr.pts * tb * FPS, TUR[int(fr.pict_type)], pk.pts))
+        c.close()
+        tur = {}
+        pts_boyut = {round(p[1]): p[2] for p in paketler}
+        for pi, t, _ in kareler:
+            tur.setdefault(t, []).append(pts_boyut[round(pi)])
+        print(f"-- {ad}: ilk kare {ilk_cikis}. paketten sonra çıktı; "
+              f"ilk paketin pts-dts farkı {paketler[0][1] - paketler[0][0]:.1f} kare")
+        print("   sıra  dts  pts  bayt  anahtar   (paket = kod çözme sırası)")
+        for k, (d, p, b, an) in enumerate(paketler[:8]):
+            print(f"   {k:4d} {d:4.0f} {p:4.0f} {b:6d}  {'I' if an else '-'}")
+        print("   gösterim sırası, ilk 8 kare: " +
+              " ".join(f"{round(pi)}{t}" for pi, t, _ in sorted(kareler[:8])))
+        for t in sorted(tur):
+            print(f"   {t}: {len(tur[t]):3d} kare, ortalama {st.mean(tur[t]) / 1024:7.1f} KB")
+
+
+def paket_boyutlari(yol):
+    c = av.open(str(yol))
+    s = c.streams.video[0]
+    I, P = [], []
+    for pk in c.demux(s):
+        if pk.size:
+            (I if pk.is_keyframe else P).append(pk.size)
+    c.close()
+    return I, P
+
+
+def bolum2b():
+    print("=== 2b. GOP uzunluğu: bit hızı modeli ve RTP paket kaybı modeli (B kare yok) ===")
+    I, P = paket_boyutlari(TMP / "h264_b0_g30.mp4")
+    si, sp = st.mean(I), st.mean(P)
+    print(f"g30: {len(I)} I kare ortalama {si / 1024:.1f} KB, {len(P)} P kare ortalama {sp / 1024:.1f} KB, oran {si / sp:.1f}")
+    for g, ad in ((30, "h264_b0_g30"), (120, "h264_b0_g120")):
+        tahmin = (si + (g - 1) * sp) / g * FPS * 8 / 1e6
+        olculen = (TMP / f"{ad}.mp4").stat().st_size * 8 / (N_KARE / FPS) / 1e6
+        print(f"G={g:3d}: model (S_I+(G-1)S_P)/G*fps = {tahmin:.2f} Mb/s, ölçülen {olculen:.2f} Mb/s")
+    for mbps in (10, 100):
+        print(f"I karenin iletim süresi {mbps} Mb/s bağlantıda: {si * 8 / (mbps * 1e6) * 1000:.1f} ms "
+              f"(P kare: {sp * 8 / (mbps * 1e6) * 1000:.2f} ms)")
+    ni, np_ = -(-int(si) // 1400), -(-int(sp) // 1400)
+    print(f"RTP paketi 1400 bayt: I kare {ni} paket, P kare {np_} paket")
+    print(f"{'G':&gt;4s} {'kayıp oranı':&gt;12s} {'bozuk kare %':&gt;13s}")
+    for g in (30, 120):
+        for rho in (0.001, 0.01):
+            temiz = [(1 - rho) ** (ni + j * np_) for j in range(g)]
+            print(f"{g:4d} {rho:12.3f} {100 * (1 - np.mean(temiz)):13.1f}")</code></pre>
+<pre class="cikti">=== 2. Kare türleri, DTS/PTS ve kod çözücü gecikmesi (tek iş parçacığı) ===
+-- h264_b0_g30: ilk kare 1. paketten sonra çıktı; ilk paketin pts-dts farkı 0.0 kare
+   sıra  dts  pts  bayt  anahtar   (paket = kod çözme sırası)
+      0    0    0  91657  I
+      1    1    1   8698  -
+      2    2    2   4572  -
+      3    3    3   3439  -
+      4    4    4   4200  -
+      5    5    5   3490  -
+      6    6    6   3886  -
+      7    7    7   4458  -
+   gösterim sırası, ilk 8 kare: 0I 1P 2P 3P 4P 5P 6P 7P
+   I:   8 kare, ortalama   113.5 KB
+   P: 232 kare, ortalama     4.9 KB
+-- h264_b2_g30: ilk kare 3. paketten sonra çıktı; ilk paketin pts-dts farkı 2.0 kare
+   sıra  dts  pts  bayt  anahtar   (paket = kod çözme sırası)
+      0   -2    0 102699  I
+      1   -1    3   9641  -
+      2    0    1   1067  -
+      3    1    2   1112  -
+      4    2    6   5825  -
+      5    3    4   1413  -
+      6    4    5    943  -
+      7    5    9   6631  -
+   gösterim sırası, ilk 8 kare: 0I 1B 2B 3P 4B 5B 6P 7B
+   B: 152 kare, ortalama     1.4 KB
+   I:   8 kare, ortalama   130.0 KB
+   P:  80 kare, ortalama     6.5 KB
+=== 2b. GOP uzunluğu: bit hızı modeli ve RTP paket kaybı modeli (B kare yok) ===
+g30: 8 I kare ortalama 113.5 KB, 232 P kare ortalama 4.9 KB, oran 23.3
+G= 30: model (S_I+(G-1)S_P)/G*fps = 2.09 Mb/s, ölçülen 2.09 Mb/s
+G=120: model (S_I+(G-1)S_P)/G*fps = 1.42 Mb/s, ölçülen 1.52 Mb/s
+I karenin iletim süresi 10 Mb/s bağlantıda: 93.0 ms (P kare: 3.99 ms)
+I karenin iletim süresi 100 Mb/s bağlantıda: 9.3 ms (P kare: 0.40 ms)
+RTP paketi 1400 bayt: I kare 84 paket, P kare 4 paket
+   G  kayıp oranı  bozuk kare %
+  30        0.001          13.2
+  30        0.010          74.5
+ 120        0.001          26.8
+ 120        0.010          91.0</pre>
+
+  <h3>Ölçüm 3: RTSP döngü içi</h3>
+  <p>İtici <code>ffmpeg -re ... -c copy -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8101/canli</code> komutudur; dinleyici PyAV'dir (<code>rtsp_flags=listen</code>). Port 8100 üstündedir ve açmadan önce boşluğu denenir (<code>bind</code>). Ağ yok: paket kaybı ve gerçek gecikme ölçülmez.</p>
+<pre><code>def port_bos(port):
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def rtsp_dene(video, aktarim, port, saniye=5):
+    """ffmpeg iticisi (-re) -&gt; loopback RTSP -&gt; PyAV dinleyicisi. Paket ve kare varış zamanlarını döndürür."""
+    assert port &gt;= 8100 and port_bos(port), f"port {port} uygun değil"
+    url = f"rtsp://127.0.0.1:{port}/canli"
+    it = {}
+
+    def iti():
+        time.sleep(1.0)
+        it["p"] = subprocess.Popen(
+            [FFMPEG, "-hide_banner", "-loglevel", "error", "-re", "-t", str(saniye), "-i", str(TMP / f"{video}.mp4"),
+             "-c", "copy", "-f", "rtsp", "-rtsp_transport", aktarim, url],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    th = threading.Thread(target=iti, daemon=True)
+    th.start()
+    c = av.open(url, options={"rtsp_flags": "listen", "rtsp_transport": aktarim, "listen_timeout": "15"}, timeout=20)
+    s = c.streams.video[0]
+    s.codec_context.thread_count = 1
+    kay = []
+    try:
+        for pk in c.demux(s):
+            t = time.perf_counter()
+            if pk.size == 0:
+                continue
+            for fr in pk.decode():
+                kay.append((time.perf_counter(), fr.pts))
+            _ = t
+    except Exception as e:  # akış kapanırken bağlantı kesilir
+        kay.append(("son", type(e).__name__))
+    info = (s.codec_context.name, float(s.average_rate), s.time_base)
+    try:
+        c.close()
+    except Exception:
+        pass
+    th.join()
+    if "p" in it:
+        try:
+            it["p"].wait(timeout=10)
+        except Exception:
+            it["p"].kill()
+    return kay, info</code></pre>
+<pre class="cikti">=== 3. RTSP döngü içi (127.0.0.1, port 8101+), ffmpeg -re itici, PyAV dinleyici ===
+tcp_b0: kodek h264, 150 kare alındı, PTS yok 1 kare, PTS adımı [3000] (90 kHz), varış aralığı ortalama 27.3 ms, std 13.8 ms, en büyük 52.3 ms; ideal 30 FPS çizelgesinden sapma ort -818.2 ms, en küçük -920.5 ms, en büyük 0.0 ms; akış sonu: ConnectionAbortedError
+tcp_b2: kodek h264, 150 kare alındı, PTS yok 1 kare, PTS adımı [3000] (90 kHz), varış aralığı ortalama 28.6 ms, std 13.4 ms, en büyük 52.5 ms; ideal 30 FPS çizelgesinden sapma ort -657.0 ms, en küçük -725.3 ms, en büyük 0.0 ms; akış sonu: ConnectionAbortedError
+udp_b2: kodek h264, 150 kare alındı, PTS yok 1 kare, PTS adımı [3000] (90 kHz), varış aralığı ortalama 28.6 ms, std 12.7 ms, en büyük 52.0 ms; ideal 30 FPS çizelgesinden sapma ort -656.5 ms, en küçük -724.9 ms, en büyük 0.0 ms
+Beklenen: 5 s x 30 FPS = 150 kare. ffmpeg -re ilk 0,5 s kadar veriyi hızlı yollar (başlangıç patlaması): ortalama aralık 33,3 ms altında kalır.</pre>
+  <p>Okuma: üç akışta da 150 kare alındı ve PTS adımı 3000 (90 kHz) olan tek bir değerdir. İlk kareye PTS atanmadı. TCP akışlarında oturum kapanırken <code>ConnectionAbortedError</code> geldi (akış sonu); UDP'de gelmedi. "İdeal çizelgeden sapma" negatiftir ve büyüktür: ffmpeg <code>-re</code> ilk saniyenin bir bölümünü hızlı yollar (başlangıç patlaması), bu yüzden kareler ideal 30 FPS çizelgesinin önünde gelir. Sapma bir gecikme ölçüsü değildir; gecikmeyi yalnız göndericinin ve alıcının saatleri ortaksa (RTCP ile) ölçebilirsin.</p>
+
+  <h3>Ölçüm 4: Paket kaybı ve anahtar kareyle toparlanma</h3>
+  <p>Kayıp, paketi koddan atarak benzetilir. Temiz kod çözmeyle karşılaştırma yarı çözünürlükte parlaklık düzleminde PSNR ile yapılır; 35 dB altı "bozuk" sayılır.</p>
+<pre><code>def coz_luma(yol, atla=()):
+    c = av.open(str(yol))
+    s = c.streams.video[0]
+    s.codec_context.thread_count = 1
+    tb = float(s.time_base)
+    cikti = {}
+    for k, pk in enumerate(c.demux(s)):
+        if k in atla:
+            continue
+        for fr in pk.decode():
+            cikti[int(round(fr.pts * tb * FPS))] = luma_yari(fr)
+    c.close()
+    return cikti
+
+
+def kayip_say(temiz, bozuk, esik=35.0):
+    """Kayıp paketten sonra gelen kareleri temiz kodla karşılaştırır: eksik kare, PSNR &lt; eşik kare."""
+    eksik = [i for i in temiz if i not in bozuk]
+    kotu = [i for i in sorted(bozuk) if psnr(temiz[i], bozuk[i]) &lt; esik]
+    return eksik, kotu
+
+
+def bolum4():
+    print("=== 4. Paket kaybı: kayıp paket ve anahtar kareyle toparlanma ===")
+    sonuclar = {}
+    yol0 = TMP / "h264_b0_g30.mp4"
+    temiz0 = coz_luma(yol0)
+    # 40. paket P karesi (GOP 30-59), 60. paket I karesi
+    for ad, yol, temiz, at in [("g30,  P kaybı (paket 40)", yol0, temiz0, 40),
+                               ("g30,  I kaybı (paket 60)", yol0, temiz0, 60),
+                               ("g120, P kaybı (paket 40)", TMP / "h264_b0_g120.mp4", None, 40)]:
+        if temiz is None:
+            temiz = coz_luma(yol)
+        bozuk = coz_luma(yol, atla={at})
+        eksik, kotu = kayip_say(temiz, bozuk)
+        sonuclar[ad] = (temiz, bozuk, at)
+        ilk, son = (kotu[0], kotu[-1]) if kotu else (-1, -1)
+        print(f"{ad}: eksik kare {len(eksik)}, PSNR&lt;35 dB kare {len(kotu)} (kare {ilk}..{son})")
+    temiz, bozuk, at = sonuclar["g30,  P kaybı (paket 40)"]
+    print("PSNR (dB), g30 P kaybı: " + " ".join(
+        f"{i}:{psnr(temiz[i], bozuk[i]):.1f}" for i in (38, 39, 41, 42, 45, 50, 58, 59, 60, 61)))
+    # B kaybı: B=2 videoda B türü bir paketi at
+    yol2 = TMP / "h264_b2_g30.mp4"
+    tur = tur_listesi(yol2)
+    temiz2 = coz_luma(yol2)
+    c = av.open(str(yol2))
+    s = c.streams.video[0]
+    tb = float(s.time_base)
+    pk_b = None
+    for k, pk in enumerate(c.demux(s)):
+        if pk.size and k &gt; 40 and tur.get(int(round(pk.pts * tb * FPS))) == "B":
+            pk_b = k
+            break
+    c.close()
+    bozuk2 = coz_luma(yol2, atla={pk_b})
+    eksik2, kotu2 = kayip_say(temiz2, bozuk2)
+    print(f"g30, B=2, B kaybı (paket {pk_b}): eksik kare {len(eksik2)}, PSNR&lt;35 dB kare {len(kotu2)}")
+    return sonuclar</code></pre>
+<pre class="cikti">=== 4. Paket kaybı: kayıp paket ve anahtar kareyle toparlanma ===
+g30,  P kaybı (paket 40): eksik kare 1, PSNR&lt;35 dB kare 19 (kare 41..59)
+g30,  I kaybı (paket 60): eksik kare 13, PSNR&lt;35 dB kare 17 (kare 73..89)
+g120, P kaybı (paket 40): eksik kare 1, PSNR&lt;35 dB kare 79 (kare 41..119)
+PSNR (dB), g30 P kaybı: 38:99.0 39:99.0 41:26.6 42:26.5 45:26.6 50:26.5 58:26.4 59:26.4 60:99.0 61:99.0
+g30, B=2, B kaybı (paket 41): eksik kare 1, PSNR&lt;35 dB kare 1</pre>
+  <p>Okuma: GOP 30'da 40. paketin (P) kaybı 41–59. kareleri 26,5 dB civarına düşürür (19 kare); 60. karedeki I karesi sağlam, PSNR 99 dB'e (özdeş) döner. GOP 120'de aynı kayıp 79 kareyi bozar. 60. paketteki I karesinin kaybında kod çözücü 13 kareyi hiç üretmedi ve 73–89. kareler bozuk çıktı: bu davranış kod çözücüye bağlıdır; ayrıntısı bu derste incelenmedi. B karesinin kaybı yalnız o kareyi etkiler.</p>
+  <figure>
+    <img src="../kod/cikti/0023_kayip_ve_tampon.png" alt="Sol: kayıp paketten sonra PSNR; sağ: FIFO ve en yeni kare okumada karenin yaşı" style="max-width:100%;height:auto">
+    <figcaption>Şekil 4. Solda kayıp paketten sonra PSNR (temiz kod çözmeye göre): GOP 30'da bozulma sonraki I karesinde biter, GOP 120'de 79 kare sürer. I kaybında eksik kareler eğride doğru parçasıyla birleşir. Sağda FIFO ile en yeni kare okumanın kare yaşı (Ölçüm 8).</figcaption>
+  </figure>
+
+  <h3>Ölçüm 5: PTS boşluğundan kare kaybı</h3>
+<pre><code>def pts_bosluk(pts_idx, adim=1):
+    """Kare indeks dizisinden (PTS / kare süresi) kayıp kare sayısı ve boşluk yerleri."""
+    kayip, yerler = 0, []
+    for a, b in zip(pts_idx[:-1], pts_idx[1:]):
+        k = int(round((b - a) / adim)) - 1
+        if k &gt; 0:
+            kayip += k
+            yerler.append((a, k))
+    return kayip, yerler</code></pre>
+<pre class="cikti">=== 5. PTS boşluğundan kare kaybı ===
+atılan paket 12, PTS boşluğundan bulunan kayıp 12, boşluk sayısı 10
+doğru: evet | atılanlar: [17, 34, 36, 37, 66, 99, 140, 145, 152, 154, 155, 197]
+ardışık 3 kare atılırsa: kayıp 3, tek boşluk [(79, 3)]</pre>
+
+  <h3>Ölçüm 6: Kod çözme hızı ve CPU: NVDEC ile yazılım</h3>
+  <p>Kod çözme <code>ffmpeg -benchmark -f null -</code> ile ölçülür (çıktı yazılmaz). Başlatma maliyetini (CUDA bağlamı) elemek için 1 tur ve 8 tur (<code>-stream_loop</code>) ölçülür, fark alınır. CPU% = (kullanıcı + sistem süresi) / gerçek süre; tek çekirdek %100'dür. Ham komutlar:</p>
+<pre><code>ffmpeg -benchmark -hwaccel cuda -hwaccel_output_format cuda -i video.mp4 -f null -
+ffmpeg -benchmark -hwaccel cuda -i video.mp4 -f null -
+ffmpeg -benchmark -c:v h264_cuvid -i video.mp4 -f null -
+ffmpeg -benchmark -threads 1 -i video.mp4 -f null -</code></pre>
+<pre><code>def ffmpeg_olc(girdi, onceki, tekrar):
+    """ffmpeg -benchmark: (kare, rtime, utime+stime)."""
+    kom = [FFMPEG, "-hide_banner", "-benchmark", "-stats", *onceki, "-stream_loop", str(tekrar - 1), "-i", str(girdi),
+           "-f", "null", "-"]
+    p = subprocess.run(kom, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = p.stderr
+    import re
+    kare = [int(m) for m in re.findall(r"frame=\s*(\d+)", t)]
+    m = re.search(r"bench: utime=([\d.]+)s stime=([\d.]+)s rtime=([\d.]+)s", t)
+    if not kare or not m:
+        return None
+    return kare[-1], float(m.group(3)), float(m.group(1)) + float(m.group(2))
+
+
+def bolum6():
+    print("=== 6. Kod çözme hızı ve CPU (ffmpeg -benchmark, 1080p, -f null) ===")
+    print("Hız: 1 ve 8 tur kod çözmenin farkından (başlatma maliyeti elenir). CPU% = (utime+stime)/rtime, tek çekirdek = %100.")
+    print(f"{'yöntem':44s} {'FPS':&gt;7s} {'CPU%':&gt;6s}")
+    yollar = {"h264": TMP / "h264_b2_g30.mp4", "hevc": TMP / "hevc_b2_g30.mp4"}
+    yontem = [
+        ("h264 yazılım, 1 iş parçacığı", "h264", ["-threads", "1"]),
+        ("h264 yazılım, otomatik iş parçacığı", "h264", []),
+        ("h264 -hwaccel cuda (CPU'ya iner)", "h264", ["-hwaccel", "cuda"]),
+        ("h264 -hwaccel cuda + çıktı cuda (sıfır kopya)", "h264", ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+        ("h264 -c:v h264_cuvid", "h264", ["-c:v", "h264_cuvid"]),
+        ("hevc yazılım, otomatik iş parçacığı", "hevc", []),
+        ("hevc -hwaccel cuda + çıktı cuda (sıfır kopya)", "hevc", ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+    ]
+    sonuc = {}
+    for ad, kodek, opt in yontem:
+        a = ffmpeg_olc(yollar[kodek], opt, 1)
+        b = ffmpeg_olc(yollar[kodek], opt, 8)
+        if not a or not b:
+            print(f"{ad:44s} çalışmadı")
+            continue
+        fps = (b[0] - a[0]) / (b[1] - a[1])
+        cpu = 100 * (b[2] - a[2]) / (b[1] - a[1])
+        sonuc[ad] = (fps, cpu)
+        print(f"{ad:44s} {fps:7.0f} {cpu:6.0f}")
+    print(f"Mantıksal çekirdek: {psutil.cpu_count()}; ffmpeg {Path(FFMPEG).name}")
+    return sonuc</code></pre>
+<pre class="cikti">=== 6. Kod çözme hızı ve CPU (ffmpeg -benchmark, 1080p, -f null) ===
+Hız: 1 ve 8 tur kod çözmenin farkından (başlatma maliyeti elenir). CPU% = (utime+stime)/rtime, tek çekirdek = %100.
+yöntem                                           FPS   CPU%
+h264 yazılım, 1 iş parçacığı                     305    103
+h264 yazılım, otomatik iş parçacığı             1412    471
+h264 -hwaccel cuda (CPU'ya iner)                 826     93
+h264 -hwaccel cuda + çıktı cuda (sıfır kopya)    2750     90
+h264 -c:v h264_cuvid                             894     70
+hevc yazılım, otomatik iş parçacığı             1300    509
+hevc -hwaccel cuda + çıktı cuda (sıfır kopya)    2431     56
+Mantıksal çekirdek: 16; ffmpeg ffmpeg-win-x86_64-v9.0.2.exe</pre>
+  <p>Okuma (tek koşu; gürültü %20–45):</p>
+  <ul>
+    <li>Yazılım kod çözme 1 iş parçacığında bir çekirdeği doldurur (%103) ve 305 FPS verir. Otomatik iş parçacığıyla 1412 FPS'e çıkar ama 4,7 çekirdek tutar.</li>
+    <li>Sıfır kopya NVDEC yolu 2750 FPS verir; ffmpeg süreci CPU'da hâlâ %90 tutar (demux, sürücü, eşitleme). Bu sayı "CPU'ya sıfır yük" değildir; yazılım yoluna göre yaklaşık beş kat azdır (471 → 90).</li>
+    <li>NVDEC, kareyi CPU'ya indirince (<code>-hwaccel cuda</code>) hız 826 FPS'e düşer: indirme ve eşitleme baskın olur. Bu ölçümde otomatik iş parçacıklı yazılım, indiren NVDEC yolundan hızlıdır. Sıfır kopya olmayan NVDEC her koşulda kazandırmaz.</li>
+    <li>H.265'te de sıralama aynıdır: yazılım 1300 FPS (%509), sıfır kopya NVDEC 2431 FPS (%56).</li>
+    <li>Bu video 2 Mb/s'lik düşük bit hızlı sentetik akıştır. NVDEC kapasitesi gerçek kamera akışlarında düşük çıkabilir; kapasiteyi kendi akışınla ölç. Birkaç dosyayı birlikte çözen bir ölçüm yapılmadı: NVDEC birim sayısı ve eşzamanlı oturum sınırı bu makinede sınanmadı.</li>
+  </ul>
+
+  <h3>Ölçüm 7: NV12 → RGB ve aktarım maliyeti</h3>
+<pre><code>def nv12_rgb_gpu(t, h, w):
+    """t: (h*3/2, w) uint8 NV12, cuda. BT.601 sınırlı aralık, kroma en yakın komşu. Döner: (3,h,w) float 0..255."""
+    y = t[:h].float()
+    uv = t[h:].reshape(h // 2, w // 2, 2).float()
+    u = uv[..., 0].repeat_interleave(2, 0).repeat_interleave(2, 1) - 128.0
+    v = uv[..., 1].repeat_interleave(2, 0).repeat_interleave(2, 1) - 128.0
+    yy = (y - 16.0) * 1.164384
+    r = yy + 1.596027 * v
+    g = yy - 0.391762 * u - 0.812968 * v
+    b = yy + 2.017232 * u
+    return torch.stack((r, g, b)).clamp_(0, 255)
+
+
+def cuda_sure(fn, n=100, isin=10):
+    for _ in range(isin):
+        fn()
+    torch.cuda.synchronize()
+    a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    a.record()
+    for _ in range(n):
+        fn()
+    b.record()
+    torch.cuda.synchronize()
+    return a.elapsed_time(b) / n
+
+
+def bolum7():
+    print("=== 7. NV12 -&gt; RGB: CPU swscale ile GPU, aktarım maliyeti ===")
+    yol = TMP / "h264_b0_g30.mp4"
+    c = av.open(str(yol))
+    kareler = []
+    for fr in c.decode(video=0):
+        kareler.append(fr)
+        if len(kareler) == 8:
+            break
+    fr = kareler[-1]
+    nv = fr.to_ndarray(format="nv12")
+    rgb_cpu = fr.to_ndarray(format="rgb24")
+    print(f"NV12 dizisi {nv.shape} {nv.nbytes / 1e6:.2f} MB; RGB24 {rgb_cpu.nbytes / 1e6:.2f} MB; "
+          f"float32 RGB {H * W * 12 / 1e6:.2f} MB")
+    tn = torch.from_numpy(nv).cuda()
+    rgb_gpu = nv12_rgb_gpu(tn, H, W).permute(1, 2, 0).round().byte().cpu().numpy()
+    fark = np.abs(rgb_gpu.astype(np.int16) - rgb_cpu.astype(np.int16))
+    print(f"GPU dönüşümü ile swscale farkı: ortalama {fark.mean():.3f}, en büyük {fark.max()}, "
+          f"farkı &gt;2 olan piksel oranı {100 * (fark &gt; 2).mean():.2f} %")
+    # süreler
+    t0 = time.perf_counter()
+    for k in range(64):
+        kareler[k % len(kareler)].to_ndarray(format="rgb24")
+    cpu_ms = (time.perf_counter() - t0) / 64 * 1000
+    bellek = torch.empty(nv.shape, dtype=torch.uint8).pin_memory()
+    bellek.copy_(torch.from_numpy(nv))
+    sayfa = torch.from_numpy(nv)
+    rgbp = torch.empty((H, W, 3), dtype=torch.uint8).pin_memory()
+    h2d_pinned = cuda_sure(lambda: tn.copy_(bellek, non_blocking=True))
+    h2d_page = cuda_sure(lambda: tn.copy_(sayfa))
+    gpu_donusum = cuda_sure(lambda: nv12_rgb_gpu(tn, H, W))
+    rgb_t = nv12_rgb_gpu(tn, H, W).permute(1, 2, 0).contiguous().byte()
+    d2h_rgb = cuda_sure(lambda: rgbp.copy_(rgb_t, non_blocking=True))
+    d2h_nv12 = cuda_sure(lambda: bellek.copy_(tn, non_blocking=True))
+    print(f"CPU swscale NV12-&gt;RGB24 (PyAV to_ndarray, 8 kare döngüsü): {cpu_ms:.2f} ms")
+    print(f"NV12 CPU-&gt;GPU, sabitlenmemiş bellek:  {h2d_page:.3f} ms ({nv.nbytes / h2d_page / 1e6:.1f} GB/s)")
+    print(f"NV12 CPU-&gt;GPU, sabitlenmiş bellek:    {h2d_pinned:.3f} ms ({nv.nbytes / h2d_pinned / 1e6:.1f} GB/s)")
+    print(f"NV12 GPU-&gt;CPU, sabitlenmiş bellek:    {d2h_nv12:.3f} ms")
+    print(f"RGB24 GPU-&gt;CPU, sabitlenmiş bellek:   {d2h_rgb:.3f} ms ({rgb_cpu.nbytes / d2h_rgb / 1e6:.1f} GB/s)")
+    print(f"GPU'da NV12-&gt;RGB (torch, float32):    {gpu_donusum:.3f} ms")
+    bayt = H * W * 1.5
+    print(f"Bant genişliği gereksinimi, 1080p NV12 x 30 FPS x 16 akış: {bayt * 30 * 16 / 1e9:.2f} GB/s")
+    return None</code></pre>
+<pre class="cikti">=== 7. NV12 -&gt; RGB: CPU swscale ile GPU, aktarım maliyeti ===
+NV12 dizisi (1620, 1920) 3.11 MB; RGB24 6.22 MB; float32 RGB 24.88 MB
+GPU dönüşümü ile swscale farkı: ortalama 1.131, en büyük 3, farkı &gt;2 olan piksel oranı 0.60 %
+CPU swscale NV12-&gt;RGB24 (PyAV to_ndarray, 8 kare döngüsü): 0.89 ms
+NV12 CPU-&gt;GPU, sabitlenmemiş bellek:  0.247 ms (12.6 GB/s)
+NV12 CPU-&gt;GPU, sabitlenmiş bellek:    0.079 ms (39.5 GB/s)
+NV12 GPU-&gt;CPU, sabitlenmiş bellek:    0.063 ms
+RGB24 GPU-&gt;CPU, sabitlenmiş bellek:   0.145 ms (43.0 GB/s)
+GPU'da NV12-&gt;RGB (torch, float32):    0.352 ms
+Bant genişliği gereksinimi, 1080p NV12 x 30 FPS x 16 akış: 1.49 GB/s</pre>
+  <p>Okuma: GPU dönüşümü swscale ile en çok 3 seviye (0–255) ayrılır; ortalama fark 1,13. Fark, swscale'in sabit noktalı aritmetiği ve kroma yayma yönteminden gelir (burada en yakın komşu). Sabitlenmiş bellekle NV12 aktarımı 39,5 GB/s verirken sabitlenmemiş bellekte 12,6 GB/s; aynı kare için 0,079 ms ve 0,247 ms. Bu ölçümler tek karenin süresidir ve zincirde çok küçüktür: 1080p'de her bir kopya 0,3 ms'nin altında. CPU'da NV12→RGB (0,89 ms) ve GPU'da dönüşüm (0,35 ms) de bu ölçekte küçüktür. Sıfır kopyanın kazancı bu tek kopya maliyetinden gelmez; Ölçüm 6'daki farkın nedeni indirme sırasındaki eşitlemedir (nedeni profilleyici ile ayrıca doğrulanmadı).</p>
+
+  <h3>Ölçüm 8: Tampon birikmesi</h3>
+<pre><code>def tampon_benzetimi(uretici_fps=30, tuketici_ms=50, sure=6.0, mod="fifo"):
+    """Üretici 30 FPS kare basar; tüketici her kareye tuketici_ms harcar. Tüketimdeki kare yaşı (ms) döner."""
+    q = queue.Queue() if mod == "fifo" else queue.Queue(maxsize=1)
+    dur = threading.Event()
+
+    def uret():
+        t0 = time.perf_counter()
+        i = 0
+        while not dur.is_set():
+            hedef = t0 + i / uretici_fps
+            time.sleep(max(0.0, hedef - time.perf_counter()))
+            kare = (i, time.perf_counter())
+            if mod == "fifo":
+                q.put(kare)
+            else:
+                try:
+                    q.put_nowait(kare)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    q.put_nowait(kare)
+            i += 1
+
+    th = threading.Thread(target=uret, daemon=True)
+    th.start()
+    t0 = time.perf_counter()
+    yas, atlanan_son, islenen = [], 0, 0
+    while time.perf_counter() - t0 &lt; sure:
+        try:
+            i, t = q.get(timeout=1)
+        except queue.Empty:
+            continue
+        yas.append((time.perf_counter() - t0, (time.perf_counter() - t) * 1000, i))
+        time.sleep(tuketici_ms / 1000)
+        islenen += 1
+    dur.set()
+    th.join()
+    return yas
+
+
+def bolum8():
+    print("=== 8. Tampon birikmesi: üretici 30 FPS, tüketici 50 ms/kare (20 FPS) ===")
+    sonuc = {}
+    for mod in ("fifo", "son"):
+        yas = tampon_benzetimi(mod=mod)
+        sonuc[mod] = yas
+        a = np.array([y[1] for y in yas])
+        t = np.array([y[0] for y in yas])
+        satir = " ".join(f"{t_:.1f}s:{a[np.argmin(np.abs(t - t_))]:.0f}" for t_ in (0.5, 2, 4, 5.5))
+        atlanan = yas[-1][2] + 1 - len(yas)
+        print(f"{'FIFO (sınırsız kuyruk)' if mod == 'fifo' else 'yalnız en yeni kare':24s} kare yaşı ms [{satir}] "
+              f"işlenen {len(yas)}, ilk-son kare no farkı {yas[-1][2] - yas[0][2] + 1}")
+    return sonuc</code></pre>
+<pre class="cikti">=== 8. Tampon birikmesi: üretici 30 FPS, tüketici 50 ms/kare (20 FPS) ===
+FIFO (sınırsız kuyruk)   kare yaşı ms [0.5s:168 2.0s:680 4.0s:1343 5.5s:1854] işlenen 120, ilk-son kare no farkı 120
+yalnız en yeni kare      kare yaşı ms [0.5s:4 2.0s:16 4.0s:16 5.5s:27] işlenen 120, ilk-son kare no farkı 180</pre>
+  <p>Okuma: FIFO'da yaş \(t/3\) çizgisini izler (Matematik 7); 5,5 saniyede 1,85 s'ye çıkar. En yeni kare okuyunca yaş 27 ms'nin altında kalır, ama 180 kareden 120'si işlenir; geri kalan 60 kare atılır. Hızlı üreticide kare atmak, gecikmeyi sınırlamanın bedelidir.</p>
+
+  <h3>Ölçüm 9: Dört akış, kuyruk ve batch'li çıkarım</h3>
+  <p>Dört iş parçacığı aynı dosyayı yazılımla ya da <code>h264_cuvid</code> ile çözer; kareler ortak bir kuyruğa girer (en çok 32). Ana iş parçacığı kuyruktan en çok \(B\) kare toplar (en çok 30 ms bekler), GPU'ya yükler, NV12'yi RGB'ye çevirip 640×640'a boyutlar ve YOLO11n'den geçirir (FP16, ağırlık <code>yolo11n.pt</code>, NMS yok). Kod çözme en hızlı hızda gider, yani akışlar gerçek zamanlı değil kapasite ölçüsüdür.</p>
+<pre><code>def yolo_modeli():
+    from ultralytics import YOLO
+    m = YOLO(str(YOLO_PT)).model.cuda().half().eval()
+    for p in m.parameters():
+        p.requires_grad_(False)
+    return m
+
+
+def akis_is(yol, kod, kuyruk, dur, no):
+    c = av.open(str(yol))
+    s = c.streams.video[0]
+    if kod == "cuvid":
+        cc = av.codec.CodecContext.create("h264_cuvid", "r")
+        cc.extradata = s.codec_context.extradata
+    else:
+        cc = s.codec_context
+        cc.thread_count = 2
+    while not dur.is_set():
+        c.seek(0)
+        for pk in c.demux(s):
+            if dur.is_set():
+                break
+            if pk.size == 0:
+                continue
+            for fr in cc.decode(pk):
+                kuyruk.put((no, time.perf_counter(), fr.to_ndarray(format="nv12")))
+    c.close()
+
+
+def coklu_akis(model, kod, batch, n_akis=4, sure=8.0):
+    yol = TMP / "h264_b0_g30.mp4"
+    kuyruk = queue.Queue(maxsize=32)
+    dur = threading.Event()
+    ths = [threading.Thread(target=akis_is, args=(yol, kod, kuyruk, dur, i), daemon=True) for i in range(n_akis)]
+    proc = psutil.Process()
+    torch.cuda.reset_peak_memory_stats()
+    # ısınma (kod çözme iş parçacıkları ısınmadan sonra başlar)
+    x = torch.zeros(batch, 3, 640, 640, device="cuda", dtype=torch.half)
+    with torch.no_grad():
+        for _ in range(5):
+            model(x)
+    torch.cuda.synchronize()
+    for t in ths:
+        t.start()
+    cpu0, t0 = sum(proc.cpu_times()[:2]), time.perf_counter()
+    sayi = [0] * n_akis
+    gecikme, kuyruk_en = [], 0
+    while time.perf_counter() - t0 &lt; sure:
+        parti = []
+        try:
+            parti.append(kuyruk.get(timeout=1))
+        except queue.Empty:
+            continue
+        while len(parti) &lt; batch:
+            try:
+                parti.append(kuyruk.get(timeout=0.03))
+            except queue.Empty:
+                break
+        kuyruk_en = max(kuyruk_en, kuyruk.qsize())
+        nv = torch.from_numpy(np.stack([p[2] for p in parti])).cuda(non_blocking=True)
+        imgs = []
+        for k in range(nv.shape[0]):
+            rgb = nv12_rgb_gpu(nv[k], H, W) / 255.0
+            imgs.append(F.interpolate(rgb[None], size=(640, 640), mode="bilinear", align_corners=False))
+        x = torch.cat(imgs).half()
+        with torch.no_grad():
+            model(x)
+        torch.cuda.synchronize()
+        tt = time.perf_counter()
+        for p in parti:
+            sayi[p[0]] += 1
+            gecikme.append((tt - p[1]) * 1000)
+    gecen = time.perf_counter() - t0
+    cpu = 100 * (sum(proc.cpu_times()[:2]) - cpu0) / gecen
+    dur.set()
+    for t in ths:
+        t.join(timeout=5)
+    while not kuyruk.empty():
+        kuyruk.get_nowait()
+    toplam = sum(sayi)
+    return toplam / gecen, [s / gecen for s in sayi], np.percentile(gecikme, 50), np.percentile(gecikme, 95), \
+        cpu, torch.cuda.max_memory_allocated() / 2 ** 20, kuyruk_en
+
+
+def bolum9():
+    print("=== 9. Dört akış -&gt; kuyruk -&gt; batch'li YOLO11n (FP16, 640x640, NMS yok) ===")
+    print("Akış kaynağı: yerel dosya, kod çözme en hızlı gidişle. Ağırlık: yolo11n.pt. Ön işlem: GPU'da NV12-&gt;RGB + yeniden boyutlama.")
+    m = yolo_modeli()
+    nv = torch.zeros(1620, 1920, dtype=torch.uint8, device="cuda")
+    on = cuda_sure(lambda: F.interpolate(nv12_rgb_gpu(nv, H, W)[None] / 255.0, size=(640, 640), mode="bilinear"), n=50)
+    for b in (1, 4):
+        xb = torch.zeros(b, 3, 640, 640, device="cuda", dtype=torch.half)
+        with torch.no_grad():
+            ms = cuda_sure(lambda: m(xb), n=50)
+        print(f"yalnız model, batch {b}: {ms:.2f} ms ({1000 * b / ms:.0f} kare/s); ön işlem (NV12-&gt;RGB + boyutlama) kare başına {on:.2f} ms")
+    print(f"{'kod çözme':10s} {'batch':&gt;5s} {'toplam FPS':&gt;11s} {'akış başına FPS':&gt;28s} {'gecikme p50/p95 ms':&gt;20s} "
+          f"{'CPU%':&gt;6s} {'tepe GPU MB':&gt;11s} {'kuyruk':&gt;6s}")
+    sonuc = {}
+    for kod, batch in [("yazılım", 1), ("yazılım", 4), ("cuvid", 1), ("cuvid", 4)]:
+        try:
+            top, ak, p50, p95, cpu, mb, kq = coklu_akis(m, "cuvid" if kod == "cuvid" else "sw", batch)
+        except Exception as e:
+            print(f"{kod:10s} {batch:5d} çalışmadı ({type(e).__name__}: {e})")
+            continue
+        sonuc[(kod, batch)] = top
+        print(f"{kod:10s} {batch:5d} {top:11.1f} {' '.join(f'{a:6.1f}' for a in ak):&gt;28s} "
+              f"{p50:9.0f}/{p95:&lt;9.0f} {cpu:6.0f} {mb:11.0f} {kq:6d}")
+    return sonuc</code></pre>
+<pre class="cikti">=== 9. Dört akış -&gt; kuyruk -&gt; batch'li YOLO11n (FP16, 640x640, NMS yok) ===
+Akış kaynağı: yerel dosya, kod çözme en hızlı gidişle. Ağırlık: yolo11n.pt. Ön işlem: GPU'da NV12-&gt;RGB + yeniden boyutlama.
+yalnız model, batch 1: 15.86 ms (63 kare/s); ön işlem (NV12-&gt;RGB + boyutlama) kare başına 0.40 ms
+yalnız model, batch 4: 15.65 ms (256 kare/s); ön işlem (NV12-&gt;RGB + boyutlama) kare başına 0.40 ms
+kod çözme  batch  toplam FPS              akış başına FPS   gecikme p50/p95 ms   CPU% tepe GPU MB kuyruk
+yazılım        1        51.7    13.2   13.2   12.5   12.7       703/740          137         131     31
+yazılım        4       144.8    36.7   36.1   35.6   36.4       269/291          200         161     28
+cuvid          1        48.1    12.4   12.4   12.4   11.0       724/767          112         131     31
+cuvid          4       148.7    38.1   37.2   37.2   36.3       257/289          132         161     28
+tepe GPU belleği (torch): 161 MB</pre>
+  <p>Okuma:</p>
+  <ul>
+    <li>Yalnız model: batch 1'de 15,86 ms, batch 4'te 15,65 ms. Dört kare, bir kare kadar sürer: süre kare sayısına değil sabit maliyete bağlı (\(a \gg bB\), Matematik 9). Neden: çekirdek başlatma ve Python yükü olduğu düşünülüyor; profil alınmadı.</li>
+    <li>Toplam FPS batch 1'de 51,7'den (yazılım) batch 4'te 144,8'e çıkar: 2,8 kat. Beklenen üst sınır 4 kat değildir; model dışı iş (kod çözme, kopya, dönüşüm, Python) payı da var. NVDEC ile 48,1'den 148,7'ye; yazılım ve NVDEC toplam FPS'inde fark küçük (144,8 ve 148,7), CPU yüzdesi 200'den 132'ye düştü.</li>
+    <li>Gecikme p50: batch 4'te yaklaşık 257–269 ms. Kuyruk dolu olduğu için gecikme kuyruğun uzunluğundan gelir: Little yasası \(L = \lambda W = 144{,}8\cdot0{,}269 = 39\) kare; kuyruk (32) + işlenen batch (4) + kuyruğa girmeyi bekleyen üreticilerin kareleri (4) = 40. Tutarlı.</li>
+    <li>Akış başına FPS dört akışta eşit (36,7; 36,1; 35,6; 36,4): kuyruk adil dağıtıyor.</li>
+    <li>Bu ölçümde gerçek zamanlı 4×30 = 120 FPS'i batch 4 karşılar (144,8); batch 1 karşılamaz (51,7). Bu yargı yalnız bu kurulum içindir: YOLO11n küçük bir modeldir ve dosya akışı kameradan hızlıdır.</li>
+  </ul>
+
+  <h3>Ölçüm 10: OpenCV VideoCapture ve yeniden bağlanma; bu makinede çalıştırılmayanlar</h3>
+  <p>OpenCV ile döngü içi RTSP bağlantısı bu makinede kurulamadı (dinleyici kipi 60 saniye yanıt vermedi); OpenCV'nin RTSP tamponunu ölçmedik. Aşağıdaki sınama aynı sınıfı yerel dosya kaynağıyla çalıştırır: arka plandaki okuyucu en hızlı çözer, tüketici 20 Hz yoklar, dosya sonu kopma sayılır ve yeniden bağlanır. RTSP için yolu ve seçenekleri sınıfın açıklaması verir; RTSP üstünde sınanmadı.</p>
+<pre><code>class SonKareOkuyucu:
+    """Arka planda sürekli okur, yalnız en yeni kareyi tutar; kopunca üstel bekleyişle yeniden bağlanır.
+
+    RTSP için yol örneği: rtsp://kamera/akis; seçenekler OPENCV_FFMPEG_CAPTURE_OPTIONS ortam değişkeniyle
+    açılıştan önce verilir (örn. "rtsp_transport;tcp|timeout;5000000", zaman aşımı mikrosaniye).
+    """
+
+    def __init__(self, yol, secenek="rtsp_transport;tcp|timeout;5000000"):
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = secenek
+        self.yol, self.son, self.dur = str(yol), None, threading.Event()
+        self.baglanti, self.kopma, self.okunan = 0, 0, 0
+        self.th = threading.Thread(target=self._calis, daemon=True)
+        self.th.start()
+
+    def _calis(self):
+        bekle = 0.25
+        while not self.dur.is_set():
+            cap = cv2.VideoCapture(self.yol, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                cap.release()
+                time.sleep(bekle)
+                bekle = min(bekle * 2, 5.0)
+                continue
+            self.baglanti += 1
+            bekle = 0.25
+            while not self.dur.is_set():
+                ok, kare = cap.read()
+                if not ok:
+                    self.kopma += 1
+                    break
+                self.okunan += 1
+                self.son = (self.okunan, time.perf_counter(), kare)
+            cap.release()
+
+    def kapat(self):
+        self.dur.set()
+        self.th.join(timeout=10)
+
+
+def bolum10():
+    print("=== 10. OpenCV VideoCapture ile en yeni kare okuyucusu ve yeniden bağlanma (yerel dosya) ===")
+    print("Not: döngü içi RTSP ile OpenCV bağlantısı bu makinede kurulamadı (dinleyici kipi yanıt vermedi); "
+          "OpenCV'nin RTSP tampon davranışı ölçülmedi. Aşağıdaki sınama dosya kaynağıyla yapılır.")
+    yol = TMP / "h264_b0_g30.mp4"
+    ok_ = SonKareOkuyucu(yol, "threads;1")
+    t0, gor, yas = time.perf_counter(), [], []
+    while time.perf_counter() - t0 &lt; 4.0:
+        time.sleep(0.05)
+        if ok_.son is not None:
+            no, t, _ = ok_.son
+            gor.append(no)
+            yas.append((time.perf_counter() - t) * 1000)
+    ok_.kapat()
+    gor = np.array(gor)
+    print(f"4 s'de okuyucu {ok_.okunan} kare çözdü ({ok_.okunan / 4:.0f} kare/s), dosya sonunda {ok_.kopma} kopma, "
+          f"{ok_.baglanti} bağlantı; tüketici 20 Hz yoklayınca {len(set(gor.tolist()))} ayrı kare gördü; "
+          f"görülen karenin yaşı ortalama {np.mean(yas):.0f} ms, en büyük {np.max(yas):.0f} ms")</code></pre>
+<pre class="cikti">=== 10. OpenCV VideoCapture ile en yeni kare okuyucusu ve yeniden bağlanma (yerel dosya) ===
+Not: döngü içi RTSP ile OpenCV bağlantısı bu makinede kurulamadı (dinleyici kipi yanıt vermedi); OpenCV'nin RTSP tampon davranışı ölçülmedi. Aşağıdaki sınama dosya kaynağıyla yapılır.
+4 s'de okuyucu 961 kare çözdü (240 kare/s), dosya sonunda 4 kopma, 5 bağlantı; tüketici 20 Hz yoklayınca 72 ayrı kare gördü; görülen karenin yaşı ortalama 11 ms, en büyük 188 ms</pre>
+  <p>Okuma: okuyucu saniyede yaklaşık 240 kare çözer; tüketici 20 Hz ile 72 ayrı kare görür; görülen karenin yaşı ortalama 11 ms. Kopma sayısı dosya sonudur (yeniden bağlanma mantığı çalışır: 5 bağlantı).</p>
+
+  <h3>Bu makinede çalıştırılmadı: mediamtx, ffprobe, GStreamer, DeepStream, Jetson</h3>
+  <p>Aşağıdaki komutlar ve ayar dosyası bu makinede çalıştırılmadı; <code>mediamtx</code> ve <code>ffprobe</code> kurulu değil. Kendi makinende denemek için hazır; sayı üretmez.</p>
+<pre><code># mediamtx.yml (8554 bu makinede yasak; 8100 üstü kullan)
+rtspAddress: :8100
+rtspTransports: [tcp, udp]
+paths:
+  all_others:
+
+# test akışını yayınla (video döngüde)
+ffmpeg -re -stream_loop -1 -i test.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8100/kamera1
+
+# akışı incele: kodek, GOP, kare türü ve zaman damgası
+ffprobe -rtsp_transport tcp -select_streams v -show_entries stream=codec_name,avg_frame_rate,width,height rtsp://127.0.0.1:8100/kamera1
+ffprobe -rtsp_transport tcp -select_streams v -show_entries packet=pts,dts,size,flags -read_intervals %+5 -of csv rtsp://127.0.0.1:8100/kamera1
+
+# NVDEC ile oku, kare GPU'da kalsın
+ffmpeg -rtsp_transport tcp -fflags nobuffer -hwaccel cuda -hwaccel_output_format cuda -i rtsp://127.0.0.1:8100/kamera1 -f null -</code></pre>
+  <p><code>flags</code> sütununda <code>K</code> anahtar kareyi gösterir; iki <code>K</code> arasındaki paket sayısı \(G\)'dir. GStreamer eşdeğeri Ders 0024'te, DeepStream hattı Ders 0025'te verilir.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: UDP'yi varsayılan bırakıp kayıpsız sanmak</span>Belirti: görüntüde ara sıra renk lekesi, kare donması, model çıktısında sıçrama. Neden: UDP'de kayıp paket yeniden yollanmaz. Matematik 4'teki model, %0,1 kayıpta bile GOP 30'da karelerin %13,2'sinin bozuk olacağını söyler; ölçüm bir P kaybında 19 bozuk kare verdi. Düzeltme: kayıplı ağda <code>-rtsp_transport tcp</code>; ağı ölç, ardından kararı ver. TCP'nin bedeli gecikme sıçramasıdır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Canlı akışta B karelerini açık bırakmak</span>Belirti: kamera ayarları ne olursa olsun gecikme en az iki kare. Neden: Matematik 3: \(D \ge M\,T\); \(M = 2\), 30 FPS'te 66,7 ms. Düzeltme: gecikme önemliyse kamerada B karelerini kapat; bedeli bit hızıdır (B'siz akış B'liden %15 fazla kullanır: 2,09 ve 1,82 Mb/s). Kamera arayüzü yoksa <code>ffprobe</code> ile <code>pts</code> ile <code>dts</code> farkına bak.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: <code>VideoCapture.read()</code> ile tüketicinin yavaşlığını gizlemek</span>Belirti: görüntü gerçeğin saniyeler gerisinde; zamanla artar. Neden: \(\lambda > \mu\) iken FIFO yaşı \(t(1-\mu/\lambda)\) doğrusal büyür; ölçüm 5,5 saniyede 1,85 s verdi. Düzeltme: ayrı iş parçacığında okuyup yalnız en yeni kareyi tut (<code>SonKareOkuyucu</code>), ya da kuyruğu sınırla ve en eski kareyi at. Bedel: işlenmeyen kareler atılır; bu bilinçli seçim olsun.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: <code>-hwaccel cuda</code> yazıp kareyi CPU'ya indirmek</span>Belirti: NVDEC açık ama FPS beklenenden düşük, CPU boşalmıyor. Neden: <code>-hwaccel_output_format cuda</code> verilmezse kare CPU belleğine iner. Bu derste indiren yol 826 FPS, sıfır kopya yol 2750 FPS verdi (tek koşu, gürültülü). Düzeltme: kareyi GPU'da tut; dönüşümü ve boyutlamayı GPU'da yap (<code>nv12_rgb_gpu</code> ya da <code>scale_cuda</code>).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: NV12'yi RGB sanıp ya da renk uzayını yanlış seçip dönüştürmek</span>Belirti: renkler soluk ya da kaymış; model doğruluğu bilinmeyen bir nedenle düşük. Neden: BT.601 ile BT.709 ve sınırlı ile tam aralık katsayıları farklıdır (Ders 0004). Bu dersin GPU dönüşümü swscale ile en çok 3 seviye ayrıldı; yanlış matris bundan çok daha büyük fark verir. Düzeltme: kamera akışının renk bilgisini (<code>ffprobe</code>) oku; dönüşümü swscale ile bir kare üzerinde sayısal karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Çok iş parçacıklı kod çözücüyü gecikme ölçümünde açık bırakmak</span>Belirti: gecikme "kod çözme" kaleminde beklenenden büyük. Neden: kare iş parçacıkları kare kare çalıştığından çıktı birkaç kare gecikir. Bu derste Ölçüm 2'yi tek iş parçacığıyla ölçtük. Düzeltme: gecikme ölçerken <code>-threads 1</code> ya da düşük gecikme bayrağı (<code>-flags low_delay</code>); verim ölçerken otomatik.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: PTS'i ilk karede de var sanmak ve 32 bit sarmayı unutmak</span>Belirti: ilk karede <code>None</code> ile çökme; 13 saatte bir PTS'in geriye gitmesiyle sahte kayıp ya da sonsuz bekleme. Neden: RTSP'de ilk karenin PTS'i boş gelebildi (Ölçüm 3'te her akışta 1 kare); RTP zaman damgası 32 bittir. Düzeltme: <code>None</code> kontrolü; farkı 32 bit işaretli aritmetikle al.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 8: Bağlantı kopunca yeniden bağlanmayı sınırsız ve beklemesiz yazmak</span>Belirti: kamera kapalıyken CPU %100, kamera açılırken bağlantı seli. Neden: boş döngü ve her denemede yeni oturum. Düzeltme: zaman aşımı (<code>timeout</code>), üstel bekleyiş (0,25 s'den 5 s'ye) ve kopma sayacı. <code>SonKareOkuyucu</code> bunu yapar.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. 30 FPS bir akışta iki anahtar kare arasında \(M = 2\) B karesi var. Kodlama süresi sıfır sayılırsa uçtan uca gecikmeye B yapısının eklediği en az süre nedir?</p>
+    <button>33,3 ms: bir kare süresi</button>
+    <button>66,7 ms: \(M\,T\)</button>
+    <button>100 ms: \((M+1)\,T\)</button>
+    <button>0 ms: B kareleri yalnız kod çözücüyü etkiler</button>
+    <p class="aciklama">Doğru: \(B_1\) kendi çekiminden \(M\,T\) sonra elde edilen anahtar kareye bağlıdır. Gösterim sırasını korumak için alıcı da en az bu kadar bekler. \(2\cdot33{,}3 = 66{,}7\) ms. Ölçüm: B'li akışta ilk paketin \(pts - dts\) farkı 2 kare ve ilk kare 3. paketten sonra çıktı.</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. Aynı akış GOP 30 yerine GOP 120 ile kodlanırsa ve paket kaybı bir P karesine düzgün dağılırsa, kayıp başına ortalama bozuk kare sayısı kabaca nasıl değişir?</p>
+    <button>Değişmez: kayıp paket sayısı aynıdır</button>
+    <button>2 kat artar: \(G\) iki kat ve I karesi daha seyrek</button>
+    <button>Yaklaşık 14'ten 59'a çıkar: ortalama \(G/2 - 1\)</button>
+    <button>Yaklaşık 1'de kalır: yalnız kayıp kare bozulur</button>
+    <p class="aciklama">Doğru: kayıp \(j\). konumdaysa bozuk kare \(G - j - 1\); \(j\) düzgün dağılırsa ortalama \(G/2 - 1\): \(G = 30\) için 14, \(G = 120\) için 59. Ölçüm: \(j = 10\) için 19, \(j = 40\) (G = 120) için 79 kare.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. Kamera 30 FPS verir; tüketici bir kareyi 50 ms'de işler ve kuyruk sınırsız FIFO'dur. 6 saniye sonra işlenen karenin yaşı yaklaşık nedir?</p>
+    <button>2 s: \(t(1-\mu/\lambda) = 6\cdot(1-20/30)\)</button>
+    <button>50 ms: tüketici süresi kadar</button>
+    <button>6 s: tüm süre boyunca birikir</button>
+    <button>33 ms: bir kare süresi</button>
+    <p class="aciklama">Doğru: tüketici \(\mu t\). kareyi işler, bu kare \(\mu t/\lambda\) anında üretildi; yaş \(t - \mu t/\lambda = 6\cdot\tfrac13 = 2\) s. Ölçüm: 5,5 s'de 1854 ms (formül 1833 ms).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. <code>ffmpeg -hwaccel cuda -i akis -f null -</code> komutu kod çözmeyi NVDEC'e verir. <code>-hwaccel_output_format cuda</code> eklenmezse çıkan kare ne olur?</p>
+    <button>VRAM'de kalır ama RGB'ye çevrilir</button>
+    <button>NVDEC devre dışı kalır, yazılım çözücüye düşer</button>
+    <button>Kare hiç üretilmez, yalnız PTS yazılır</button>
+    <button>CPU belleğine indirilir; sıfır kopya sağlanmaz</button>
+    <p class="aciklama">Doğru: <code>-hwaccel_output_format cuda</code> karenin VRAM'de kalmasını söyler; verilmezse kare CPU'ya indirilir. Bu derste indiren yol 826 FPS, sıfır kopya yol 2750 FPS verdi (tek koşu, gürültülü).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. 30 FPS, 90 kHz RTP saati. Alıcı ardışık iki karenin PTS'ini 237 000 ve 246 000 olarak okudu. Aradaki kayıp kare sayısı nedir?</p>
+    <button>0</button>
+    <button>2</button>
+    <button>3</button>
+    <button>1</button>
+    <p class="aciklama">Doğru: adım \(90\,000/30 = 3000\). \((246\,000 - 237\,000)/3000 - 1 = 3 - 1 = 2\) kare eksik. Kod: <code>k = round((b - a)/adim) - 1</code>.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle hesapla.</strong> 25 FPS, GOP 60, B yok, \(S_I = 100\) KB, \(S_P = 5\) KB. Bit hızını, I karesinin 20 Mb/s bağlantıda iletim süresini ve kayıp sonrası ortalama bozuk kare sayısını bul. Sonra <code>bolum2b</code>'nin modelini bu sayılarla çağırıp doğrula.
+      <details><summary>Cevap</summary>
+      <p>Kare başına \((100 + 59\cdot5)/60 = 395/60 = 6{,}583\) KB. \(6{,}583\cdot1024\cdot8\cdot25 = 1{,}348\) Mb/s. I karesi: \(100\cdot1024\cdot8/(20\cdot10^6) = 40{,}96\) ms. Ortalama bozuk kare \(G/2 - 1 = 29\) (25 FPS'te 1,16 s). Yeni bağlanan alıcının ilk I karesini bekleme süresi ortalama \(G/(2f) = 1{,}2\) s.</p></details></li>
+    <li><strong>Kuyruk uzunluğu.</strong> Ölçüm 9'daki hatta kuyruğun en büyük uzunluğunu 32'den 8'e ve 2'ye düşür (<code>queue.Queue(maxsize=...)</code>). Batch 4 için gecikmenin p50 değerini önce tahmin et, sonra ölç. Verim değişir mi?
+      <details><summary>Cevap</summary>
+      <p>Tahmin: gecikme \(\approx L/\lambda\); \(K = 8\) için \(L \approx 8 + 4 + 4 = 16\), \(\lambda \approx 145\): yaklaşık 110 ms; \(K = 2\) için \(L \approx 10\): yaklaşık 70 ms (batch toplama 30 ms zaman aşımı ve batch 4 işlem süresi 16 ms bunun içinde). Verim kuyruğa değil darboğaza bağlıdır: kuyruk darboğazı gizleyecek kadar kısalmazsa FPS aynı kalır; çok kısalırsa batch dolmaz ve FPS düşer. Sonucu ölç; bu cevap bir tahmindir, bu derste \(K\) taraması yapılmadı.</p></details></li>
+    <li><strong>Medium yazısı.</strong> Başlık: "IP kameradan modele: gecikme nereden geliyor?". İçerik: B karesinin \(M\,T\) gecikmesi, I karesinin iletim süresi (10 Mb/s'de 93 ms), FIFO yaşının \(t(1-\mu/\lambda)\) çizgisi, NVDEC'te <code>-hwaccel_output_format cuda</code> farkı.
+      <details><summary>Cevap (şekil önerisi)</summary>
+      <p>Üç şekil: (1) Şekil 1 gibi iki sıra; (2) <code>0023_kayip_ve_tampon.png</code>'nin sağ paneli: FIFO ve en yeni kare; (3) Ölçüm 6 FPS ve CPU yüzdesi çubukları. Her şeklin altına ölçüm koşulunu (GPU, FFmpeg sürümü, sentetik video) ve "tek koşu, gürültülü" notunu yaz.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://ffmpeg.org/ffmpeg-protocols.html#rtsp">FFmpeg belgesi — ffmpeg-protocols, RTSP bölümü</a> — <code>rtsp_transport</code> (udp, tcp, udp_multicast, http), <code>rtsp_flags</code> (<code>listen</code> dahil), <code>reorder_queue_size</code>, <code>timeout</code>, <code>listen_timeout</code>. Seçenek adları kurulu ikilinin <code>ffmpeg -h demuxer=rtsp</code> çıktısıyla da doğrulandı.</li>
+    <li><a href="https://ffmpeg.org/ffmpeg.html">FFmpeg belgesi — ffmpeg aracı</a> — <code>-hwaccel</code>, <code>-hwaccel_output_format</code>, <code>-benchmark</code>, <code>-stream_loop</code>, <code>-re</code>, <code>-threads</code>.</li>
+    <li><a href="https://ffmpeg.org/ffmpeg-formats.html">FFmpeg belgesi — ffmpeg-formats</a> — <code>nobuffer</code>, <code>probesize</code>, <code>analyzeduration</code>.</li>
+    <li>RTP, RTSP, SDP ve H.264 RTP yük biçimi, ilgili RFC'lerde tanımlıdır; bu aşamanın kaynak notunda metinleri yoktur, adıyla anıldı. NVDEC belge sayfası da bu aşamanın kaynak notunda yoktur; davranış kurulu ikiliyle ölçülerek gösterildi. GStreamer ve DeepStream belgeleri Ders 0024 ve 0025'in kaynağıdır.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri sor: "Ders 0023 (Aşama 8), şu adımı anlamadım". Öğretmenin burada; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0022-proje-triton-dinamik-batch.html">← Proje: Triton'da dinamik batch ölçümü</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0024-gstreamer-hatti.html">GStreamer ile video hattı →</a>
+</nav>
+
+</main>
+</body>
+</html>
