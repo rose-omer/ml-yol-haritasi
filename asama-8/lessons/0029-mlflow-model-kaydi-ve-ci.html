@@ -1,0 +1,951 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 29 — MLflow model kaydı ve CI kalite kapısı</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0028-dvc-veri-surumleme.html">← DVC ile veri sürümleme ve yeniden üretilebilir hat</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0030-izleme-veri-kaymasi.html">Üretimde izleme, veri kayması ve veri merkezli YZ →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 29 / 31</p>
+  <h1>MLflow model kaydı ve CI kalite kapısı</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> MLflow ile bir denemeyi (run) parametre, metrik ve yapıtla kaydeder, modeli imza ve girdi örneğiyle kayıt defterine (model registry) sürüm olarak yazar, <code>champion</code> ve <code>challenger</code> takma adlarının neden sürümden farklı olduğunu söylersin; AP ve mAP'i elle hesaplar; kalite kapısının eşiklerini gürültü ölçümünden seçer, yanlış engel ve yakalama olasılığını türetirsin; kapıyı CI'da çıkış koduyla çalıştıran bir GitHub Actions iş akışı yazar ve motor derlemenin neden CI'da değil hedef donanımda yapıldığını gerekçelendirirsin.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Ders 0028'den üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1: <code>dvc.lock</code> neyi kaydeder ve neden git'e girer?</summary>
+  <p>Her aşamanın komutunu, girdi ve parametre özetlerini ve çıktı özetlerini. Küçük bir metin dosyasıdır; git onu sürümler. Böylece "bu model hangi veri ve hangi kodla çıktı" sorusu bir git commit'ine bağlanır. Bu derste aynı bilgiyi MLflow run'ına etiket olarak da yazacağız.</p></details>
+  <details><summary>Soru 2: İki deney arasındaki 0,0231'lik farkı neden kanıt saymadık?</summary>
+  <p>Fark 0,82 standart hataydı ve kareler birbirine bağımlıydı. Bir ölçüm farkı, ölçümün gürültüsüne bölünmeden karar vermez. Bu derste kapının eşiklerini aynı mantıkla gürültüden seçeceğiz.</p></details>
+  <details><summary>Soru 3: Veri sürümünü model sürümüne bağlamak için hangi iki şeyi kaydedersin?</summary>
+  <p>Git commit'ini (kod, <code>params.yaml</code>, <code>.dvc</code> fişleri, <code>dvc.lock</code>) ve veri özetini. Commit'ten veri geri getirilir (<code>dvc checkout</code>). Model kaydındaki sürüm bu commit'e işaret etmezse, sürüm numarası yeniden üretime yetmez.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Ders 0028 veriyi ve hattı sürümledi. Ortada hâlâ üç boşluk var.</p>
+  <ul>
+    <li><strong>Denemeler dağınık.</strong> On deneme koştun; hangisinin hangi parametreyle hangi mAP'i verdiğini terminal geçmişinden çıkarırsın. Kayıt yoksa karşılaştırma yoktur.</li>
+    <li><strong>"Üretimdeki model hangisi?" sorusu dosya adına bağlı.</strong> <code>model_son_final2.pt</code> bir sürüm sistemi değildir. Hangi dosyanın hangi koşudan geldiği, hangi kapıdan geçtiği, kimin onayladığı kaydedilmelidir.</li>
+    <li><strong>Gerileme sessiz girer.</strong> Birisi veri hattını değiştirir, eğitim hâlâ çalışır, kayıp düşer, model bir sınıfta çöker. Ya da daha iyi mAP'li model üç kat yavaştır ve gecikme bütçesini aşar. İnsan gözüyle her değişiklikte bakılmaz; makine bakmalıdır.</li>
+  </ul>
+  <p>Sculley ve diğ. (2015) "Monitoring and Testing" başlığında birim ve uçtan uca testlerin değerli ama yetersiz olduğunu söyler; canlı izleme gerekir. Bu ders çevrimdışı kapıyı kurar; canlı izleme Ders 0030'dur. Aynı makale, elle ayarlanmış eşiklerin model yeni veriyle güncellenince geçersiz kalabileceğini söyler (karar eşikleri üzerine bir uyarı); bu yüzden eşikleri bu derste ölçümden seçeceğiz, tahminle değil. "Reproducibility Debt" başlığı ise rastgelelik ve paralel öğrenmedeki belirlenimsizliği yeniden üretimin önündeki engel olarak sayar; kapının neden tek bir mAP değerine değil gürültü payına bakması gerektiğini bu cümle destekler.</p>
+  <p>Üç parça, üç iş bölümü: <strong>MLflow</strong> denemeyi ve modeli kaydeder; <strong>DVC</strong> veriyi ve hattı sürümler; <strong>CI</strong> her değişiklikte testleri ve kapıyı koşturur. Üçünü bir commit bağlar.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir kütüphane düşün. Her kitabın bir <em>baskı numarası</em> vardır ve basılmış baskı değişmez. Rafın başındaki "güncel baskı" kartı ise bir işaretçidir; kütüphaneci kartı başka baskıya çevirir. MLflow'da sürüm baskıdır, takma ad karttır. Yeni baskı gelince kütüphaneci hemen kartı çevirmez: önce baskı kontrolünden (kapı) geçer. Kart yanlış çevrilirse geri çevirmek tek harekettir.</p>
+  <figure>
+<svg viewBox="0 0 640 300" role="img" aria-label="CI akışı: değişiklik, test işi, kapı işi, model kayıt defteri sürümleri ve takma adlar">
+<defs><marker id="ok29a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="14" y="20" width="110" height="46" rx="6"/>
+<text x="69" y="40" text-anchor="middle">git push / PR</text><text class="kucuk soluk" x="69" y="56" text-anchor="middle">tetikleyici</text>
+<rect class="zemin1" x="160" y="20" width="150" height="46" rx="6"/>
+<text x="235" y="40" text-anchor="middle">iş: test</text><text class="kucuk soluk" x="235" y="56" text-anchor="middle">birim, şema, duman</text>
+<rect class="zemin2" x="346" y="20" width="150" height="46" rx="6"/>
+<text x="421" y="40" text-anchor="middle">iş: kapı</text><text class="kucuk soluk" x="421" y="56" text-anchor="middle">mAP ve gecikme</text>
+<rect class="zemin3" x="532" y="20" width="96" height="46" rx="6"/>
+<text x="580" y="40" text-anchor="middle">çıkış kodu</text><text class="kucuk soluk" x="580" y="56" text-anchor="middle">0 yeşil, 1 kırmızı</text>
+<path class="cizgi" d="M124,43 L160,43" marker-end="url(#ok29a)"/>
+<path class="cizgi" d="M310,43 L346,43" marker-end="url(#ok29a)"/>
+<path class="cizgi" d="M496,43 L532,43" marker-end="url(#ok29a)"/>
+<text class="kucuk" x="328" y="88" text-anchor="middle">needs: test (kırmızıysa kapı koşmaz)</text>
+<rect class="zemin1" x="60" y="120" width="520" height="150" rx="8"/>
+<text x="320" y="142" text-anchor="middle">MLflow model kayıt defteri: "tesis-sinifla"</text>
+<rect class="kutu" x="84" y="168" width="86" height="40" rx="6"/><text x="127" y="193" text-anchor="middle">sürüm 1</text>
+<rect class="kutu" x="200" y="168" width="86" height="40" rx="6"/><text x="243" y="193" text-anchor="middle">sürüm 2</text>
+<rect class="kutu" x="316" y="168" width="86" height="40" rx="6"/><text x="359" y="193" text-anchor="middle">sürüm 3</text>
+<rect class="kutu" x="432" y="168" width="86" height="40" rx="6"/><text x="475" y="193" text-anchor="middle">sürüm 4</text>
+<rect class="zemin3" x="150" y="228" width="110" height="30" rx="14"/><text x="205" y="248" text-anchor="middle">@champion</text>
+<rect class="zemin2" x="440" y="228" width="110" height="30" rx="14"/><text x="495" y="248" text-anchor="middle">@challenger</text>
+<path class="cizgi" d="M205,228 L243,208" marker-end="url(#ok29a)"/>
+<path class="cizgi" d="M495,228 L475,208" marker-end="url(#ok29a)"/>
+<path class="cizgi" d="M421,66 L421,120" marker-end="url(#ok29a)"/>
+<text class="kucuk" x="430" y="104" text-anchor="start">geçerse takma ad yazılır</text>
+</svg>
+<figcaption>Şekil 1. Akış. Test işi kırmızıysa kapı hiç koşmaz. Kapı sürümü karşılaştırır; geçen sürüm <code>champion</code> işaretçisini alır. Sürümler değişmez; yalnız işaretçi oynar. Burada işaretçiler, dersin kodundaki son durumu gösterir: champion = sürüm 2 (kapıdan geçti), challenger = sürüm 4.</figcaption>
+</figure>
+  <p>İkinci fikir <em>kapı</em>dır: yeni sürüm, mevcut champion'dan hem kalitede hem hızda "kabul edilemez ölçüde" kötü olmamalıdır. "Kabul edilemez ölçü" bir sezgi değil, ölçülmüş gürültüden seçilmiş bir eşiktir. Eşik gürültüden küçükse iyi modeller de engellenir (yanlış alarm); büyükse gerçek gerileme geçer. Şekil 2 kararın şeklini gösterir.</p>
+  <figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="Kapı karar bölgesi: yatay eksen gecikme artışı oranı, dikey eksen mAP farkı">
+<defs><marker id="ok29b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="zemin2" x="70" y="40" width="309.2" height="131.4"/>
+<text class="kucuk" x="80" y="58">GEÇ bölgesi</text>
+<rect class="kutu" x="70" y="40" width="530" height="230" fill="none"/>
+<path class="cizgi" d="M158.3,40 L158.3,270"/><path class="cizgi" d="M70,138.6 L600,138.6"/>
+<path class="cizgi" d="M379.2,40 L379.2,270"/><path class="cizgi" d="M70,171.4 L600,171.4"/>
+<text class="kucuk soluk" x="158.3" y="286" text-anchor="middle">0</text>
+<text class="kucuk soluk" x="379.2" y="286" text-anchor="middle">+0,25 (tol_lat)</text>
+<text class="kucuk soluk" x="70" y="286" text-anchor="middle">-0,1</text>
+<text class="kucuk soluk" x="600" y="286" text-anchor="middle">+0,5</text>
+<text class="kucuk" x="335" y="310" text-anchor="middle">gecikme oranı: yeni/champion - 1</text>
+<text class="kucuk soluk" x="64" y="142" text-anchor="end">0</text>
+<text class="kucuk soluk" x="64" y="175" text-anchor="end">-0,01</text>
+<text class="kucuk soluk" x="64" y="44" text-anchor="end">+0,03</text>
+<text class="kucuk soluk" x="64" y="270" text-anchor="end">-0,04</text>
+<text class="kucuk" x="14" y="150" transform="rotate(-90 14,150)" text-anchor="middle">mAP farkı</text>
+<circle cx="209.3" cy="109" r="5" class="ok"/><text class="kucuk" x="218" y="106">aday-1 (varsayım): geç</text>
+<circle cx="158.3" cy="191.1" r="5" class="ok"/><text class="kucuk" x="168" y="195">aday-2: kaldı (mAP)</text>
+<circle cx="464.1" cy="76.1" r="5" class="ok"/><text class="kucuk" x="455" y="66" text-anchor="middle">aday-3: kaldı (gecikme)</text>
+<circle cx="190.1" cy="79.1" r="5" class="ok"/><text class="kucuk" x="200" y="76">v2 (ölçüm): geç</text>
+<path class="cizgi" d="M560,223 L598,223" marker-end="url(#ok29b)"/><text class="kucuk" x="556" y="216" text-anchor="end">v3: +2,75 (taştı)</text>
+<path class="cizgi" d="M184,250 L184,268" marker-end="url(#ok29b)"/><text class="kucuk" x="192" y="256">v4: -0,3523 (taştı)</text>
+</svg>
+<figcaption>Şekil 2. Kapının karar bölgesi (\(\tau_m = 0{,}01\), \(\tau_l = 0{,}25\)). Gölgeli dikdörtgen geçiş bölgesi; iki koşul birlikte sağlanmalıdır. aday-1…3 elle örneğin varsayım sayılarıdır; v2, v3, v4 dersin kodundaki ölçümlerdir (v2 ve v3, champion = v1 / v2 karşısında). Eksenin dışına taşan iki ölçüm okla gösterilir.</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(P\) bir sınıfın pozitif örnek sayısı, \(N\) toplam örnek, \(C\) sınıf sayısı. \(s_i\) örnek \(i\) için sınıfa ait skor (softmax olasılığı). \(\mathrm{rel}_k \in \{0,1\}\) skora göre azalan sıralamada \(k\). örneğin pozitif olup olmadığı. \(\mathrm{AP}\) ortalama kesinlik (average precision), \(\mathrm{mAP}\) sınıflar üzerinde ortalaması. Kapıda \(\Delta_m\) = yeni mAP − champion mAP, \(r\) = yeni gecikme / champion gecikme − 1. \(\tau_m, \tau_l\) iki eşik. \(\sigma\) aynı yapılandırmanın tohumdan gelen mAP standart sapması. \(\Phi\) standart normal dağılım fonksiyonu.</p>
+
+  <h3>1. İzleme verisinin yapısı</h3>
+  <p>Bir MLflow run'ı bir kayıttır: \((\text{kimlik}, \theta, \{m_j(t)\}, E, A)\). \(\theta\) parametreler (tek değer, değişmez), \(m_j(t)\) metrikler (adıma \(t\) göre bir dizi), \(E\) etiketler (serbest metin), \(A\) yapıtlar (dosyalar). Kod, Bölüm 3'te 10 epoch'luk bir eğitimi kaydeder: metrik geçmişi 10 nokta, adım 0…9 (çıktıya bak). Parametre ile metrik ayrımı pratik bir kuraldır: parametre "ne verdim", metrik "ne çıktı".</p>
+  <p><strong>İzleme sunucusu.</strong> MLflow izleme sunucusu iki depoya yazar: <em>arka uç deposu</em> (run, parametre, metrik, etiket, model kaydı; SQLite ya da PostgreSQL gibi bir veri tabanı) ve <em>yapıt deposu</em> (dosyalar; yerel klasör ya da nesne deposu). İstemci sunucunun adresini <code>MLFLOW_TRACKING_URI</code> ile alır; CI koşucusu da kayıt defterine aynı adresle bağlanır (YAML'da sırdan okunur). Bu derste sunucu süreci açılmadı: betik SQLite dosyasını doğrudan arka uç olarak kullanır, yapıtlar yanındaki klasöre gider. Kayıt ve takma ad API'si iki durumda aynıdır; ekip kullanımında paylaşılan sunucu gerekir.</p>
+  <p><strong>Bölüm iş bölümü.</strong> DVC içerik özetiyle veriyi ve hattı sürümler; MLflow denemenin <em>sonucunu</em> tutar. İkisini bağlayan şey run etiketine yazılan git commit'i ve veri özetidir. Bu bağ elle konmazsa, "v7 hangi veriyle eğitildi" sorusu sonradan cevaplanamaz (Ders 0028, Soru 3).</p>
+
+  <h3>2. AP ve mAP: tanım ve türetme</h3>
+  <ol class="adim">
+    <li><strong>Sıralama.</strong> Bir sınıf için bütün örnekleri skora göre azalan sırala. Eşit skorda kararlı sıra kullanılır (kodda <code>kind="stable"</code>).</li>
+    <li><strong>Kesinlik.</strong> İlk \(k\) örnekte kesinlik \(\mathrm{P@}k = \frac{1}{k}\sum_{i \le k} \mathrm{rel}_i\).</li>
+    <li><strong>Anma.</strong> İlk \(k\) örnekte anma \(R_k = \frac{1}{P}\sum_{i \le k} \mathrm{rel}_i\). Anma yalnız bir pozitif görülünce artar ve her seferinde \(1/P\) artar.</li>
+    <li><strong>Eğri altındaki alan.</strong> Kesinlik-anma eğrisi basamaklıdır. Enterpolasyonsuz alan, her anma basamağının (genişlik \(1/P\)) yüksekliği ile çarpımının toplamıdır:
+      \[ \mathrm{AP} = \sum_k \mathrm{P@}k\,(R_k - R_{k-1}) = \frac{1}{P}\sum_{k=1}^{N} \mathrm{P@}k \cdot \mathrm{rel}_k \]
+      Pozitif olmayan \(k\) için \(R_k - R_{k-1} = 0\); toplam yalnız pozitiflerin sırasındaki kesinliklerin ortalamasıdır.</li>
+    <li><strong>mAP.</strong> \(\mathrm{mAP} = \frac{1}{C}\sum_{c=1}^{C} \mathrm{AP}_c\).</li>
+    <li><strong>Uç değerler.</strong> Bütün pozitifler en üstteyse \(\mathrm{P@}k = 1\) ve AP = 1 (kodda birim testi). Skor rastgeleyse sıradaki her konum pozitiflik oranı \(\pi\) kadar kesinlik verir; beklenen AP \(\approx \pi\). Ölçüm: \(\pi = 0{,}25\) için 20 000 rastgele skorla AP = 0,2499.</li>
+  </ol>
+  <p><strong>Sınır.</strong> Bu derste ölçülen "mAP" bir <em>sınıflandırma</em> mAP'idir: sınıf başına AP, kare başına tek etiket. Nesne tespitindeki mAP kutuların IoU ile eşleştirilmesini de ister; bu derste hesaplanmadı. Kapı mantığı iki durumda aynıdır: tek sayı üretilir, kapı o sayıyı karşılaştırır.</p>
+
+  <h3>3. Kapı kuralı</h3>
+  <p>Yeni sürüm ancak ve ancak iki koşul birlikte sağlanırsa geçer:</p>
+  \[ G = \mathbf{1}\big[\ \Delta_m \ge -\tau_m\ \big]\ \cdot\ \mathbf{1}\big[\ r \le \tau_l\ \big] \]
+  <p>Bu bir <em>gerileme yok</em> kapısıdır, bir <em>iyileşme şart</em> kapısı değildir: \(\Delta_m \in [-\tau_m, 0)\) olan, biraz kötü ama gürültü payı içindeki model de geçer. İyileşme şart koşulursa (\(\Delta_m > 0\)) aynı kalitedeki bir modelin yaklaşık yarısı boşuna engellenir (Bölüm 4). İki koşulun mantıksal VE'si olması, birinde ödün verip öbüründe kazanmayı engeller: daha iyi ama üç kat yavaş model (Şekil 2'de sağ üst) geçmez.</p>
+
+  <h3>4. Tolerans seçimi: yanlış engel ve yakalama</h3>
+  <ol class="adim">
+    <li><strong>Model.</strong> Aynı yapılandırmayı farklı tohumlarla eğitince mAP, ortalaması \(\mu\) ve standart sapması \(\sigma\) olan bir rastgele sayıdır: \(m \sim \mathcal{N}(\mu, \sigma^2)\). Ölçüm (20 tohum): \(\mu = 0{,}8640\), \(\sigma = 0{,}0040\).</li>
+    <li><strong>Fark.</strong> Champion de bir tohum çekimidir. Yeni sürüm aynı kalitede (gerçek gerileme yok) ise \(\Delta_m = m_{yeni} - m_{champ}\). İki bağımsız çekimin farkı \(\mathcal{N}(0,\, 2\sigma^2)\): standart sapma \(\sqrt{2}\sigma = 0{,}00566\).</li>
+    <li><strong>Yanlış engel.</strong> Gerçekte kötüleşmemiş modelin engellenme olasılığı
+      \[ \alpha_m = \Pr[\Delta_m < -\tau_m] = \Phi\!\Big(\frac{-\tau_m}{\sqrt{2}\,\sigma}\Big) \]
+      \(\tau_m = 0\) için \(\alpha_m = 0{,}5\): her iki iyi modelden biri engellenir. \(\tau_m = 0{,}01\): \(0{,}01/0{,}00566 = 1{,}768\); \(\Phi(-1{,}768) = 0{,}040\) (çıktıda 0,040).</li>
+    <li><strong>Yakalama.</strong> Gerçek gerileme \(\delta\) (ortalamada \(\mu_{yeni} = \mu - \delta\)) ise \(\Delta_m \sim \mathcal{N}(-\delta, 2\sigma^2)\) ve
+      \[ 1-\beta = \Pr[\Delta_m < -\tau_m] = \Phi\!\Big(\frac{\delta - \tau_m}{\sqrt{2}\,\sigma}\Big) \]
+      \(\tau_m = 0{,}01\) için \(\delta = 0{,}02\): \(\Phi(0{,}01/0{,}00566) = \Phi(1{,}768) = 0{,}960\); \(\delta = 0{,}01\): \(\Phi(0) = 0{,}5\); \(\delta = 0{,}005\): \(0{,}191\).</li>
+    <li><strong>Bedel.</strong> Eşik büyüdükçe yanlış engel ve yakalama birlikte düşer. \(\tau_m = 0{,}01\) seçimi "yaklaşık 0,02 ve üstü gerilemeyi %96 yakalar, aynı kalitede modeli %4 engeller" demektir. 0,005 puanlık gerilemeyi kapı yakalayamaz (%19); bu, tek tohumlu bir kapının sınırıdır. Gerilemeyi küçültmek istiyorsan test kümesini büyütmek ya da kapıda çok tohum koşmak gerekir (\(\sigma\) düşer).</li>
+    <li><strong>Champion şanslıysa.</strong> Ölçümdeki champion (tohum 0) mAP 0,8681'dir; 20 tohumun ortalaması 0,8640. Champion ortalamanın \(0{,}0041/0{,}0040 \approx 1{,}0\sigma\) üstünde bir çekimdir. Koşullu dağılım \(\Delta_m \sim \mathcal{N}(-0{,}0041,\ \sigma^2)\) olur ve yanlış engel \(\Phi((0{,}0041 - \tau_m)/\sigma)\): \(\tau_m = 0\) için 0,847; 0,002 için 0,700; 0,005 için 0,411; 0,01 için 0,070 (elle hesap, \(\sigma = 0{,}0040\) yuvarlanmış). Çıktıdaki ölçüm 19/20, 14/20, 7/20, 1/20 = 0,95, 0,70, 0,35, 0,05'tir. Kuram \(\sqrt{2}\sigma\) ile hesaplanan 0,5, 0,36, 0,19, 0,04 değerinden yüksek çıktı: <em>seçilmiş</em> bir champion çoğu zaman şanslı çekimdir, bu yüzden gerçek yanlış engel oranı kuramdan yüksektir. Bu bir "birincinin laneti"dir ve eşiğin kuramın önerdiğinden biraz geniş seçilmesine gerekçedir. Örneklem 20 olduğundan oranlar kabadır (tek tohum 0,05 değiştirir).</li>
+  </ol>
+
+  <h3>5. Gecikme ölçümü ve eşik</h3>
+  <ol class="adim">
+    <li><strong>Tek çağrı p95 kararsızdır.</strong> Batch 1'de bir çağrı yaklaşık 25 µs sürer; zamanlayıcı çözünürlüğü ve işletim sistemi kesmeleri tek çağrıyı bozar. Ölçüm: aynı model 15 kez ölçüldü, tek çağrı p95'in maks/min − 1 değeri +1,601 (aralık 23,6 … 61,4 µs).</li>
+    <li><strong>Blok kestirici.</strong> 100 çağrının ortalaması 30 blokta alınır, blokların medyanı kullanılır. Ortalama titreşimi \(\sqrt{100}\) kat söndürür (bağımsız hata varsayımı), medyan ise tek bir kesintili bloğu atar. Aynı modelde maks/min − 1 = +0,543 (bu koşuda makine daha yüklüydü; geliştirme sırasındaki ayrı bir koşuda +0,068 ölçüldü, o koşunun çıktısı saklanmadı). Yani blok kestirici tek çağrıdan çok daha iyi, yine de tek başına yeterli değil.</li>
+    <li><strong>İkili dönüşümlü ölçüm.</strong> Champion ve aday sırayla A B B A düzeninde ölçülür; zamanla kayan makine yükü (ısınma, başka süreç) iki tarafa eşit düşer ve oranda sönümlenir. Aynı modeli kendisiyle 12 kez karşılaştırınca oran − 1 aralığı [−0,073, +0,043] çıktı. Bu, gürültü tabanıdır: eşik bunun altında kalırsa aynı model engellenir.</li>
+    <li><strong>Eşik.</strong> \(\tau_l = 0{,}25\): gürültü tabanının (\(\approx 0{,}07\)) yaklaşık 3,4 katı. Kesin bir yasa değil; gecikme bütçesinden (SLO) ve donanımdan gelen bir tercihtir (varsayım: %25 artış bütçeye sığar). Hedef donanım ve yük değişince taban yeniden ölçülmelidir.</li>
+    <li><strong>İki koşulun birleşik yanlış engeli.</strong> mAP ve gecikme ölçümleri bağımsız sayılırsa iyi bir modelin engellenme olasılığı \(1-(1-\alpha_m)(1-\alpha_l)\). \(\alpha_m = 0{,}04\) ve \(\alpha_l \approx 0\) ise 0,04; ikisi de 0,04 olsaydı 0,078. Koşul eklemek yanlış engeli artırır; her koşulun eşiği ayrı seçilmelidir.</li>
+  </ol>
+
+  <h3>6. Sürüm ve takma ad: değişmez ve değişken</h3>
+  <p>Sürüm numarası kayıt defterinde bir kez yazılır; içeriği (model dosyaları, imza, kaynak run) değişmez. Takma ad <em>sürüme işaret eden bir işaretçidir</em>; bir takma ad bir anda tek sürümü gösterir. Çıktıda: <code>challenger</code> sırayla 2, 3, 4'e atandı ve sonunda 4'ü gösterdi. Sonuçları:</p>
+  <ul>
+    <li><strong>Terfi tek yazma.</strong> <code>set_registered_model_alias(ad, "champion", "2")</code> tek bir işaretçiyi çevirir; yarım terfi yoktur. Geri alma da aynı çağrıdır (çıktıda "geri alma: champion → v1").</li>
+    <li><strong>Tüketici takma adı okur.</strong> Hizmet <code>models:/tesis-sinifla@champion</code> adresini yükler; sürüm numarasını bilmez. Sürüm sabitlemek istersen <code>models:/tesis-sinifla/2</code>. İkisi arasındaki seçim: tekrarlanabilirlik için sürüm, otomatik güncelleme için takma ad.</li>
+    <li><strong>Etiket</strong> sürüme bilgi iliştirir (<code>kapi=gecti</code>, <code>veri_surumu</code>); kimin neyi neden onayladığını denetim izi olarak tutar.</li>
+  </ul>
+
+  <h3>7. İmza ve girdi örneği</h3>
+  <p>İmza (signature), modelin girdi ve çıktı <em>şemasını</em> kaydeder: burada girdi <code>Tensor float32 (-1, 256)</code>, çıktı <code>Tensor float32 (-1, 4)</code> (-1: değişken batch). Girdi örneği gerçek bir örnek satırdır; dışa aktarma (iz sürme) ve sunum doğrulaması için kullanılır. İmzayı <em>modelin gerçek çıktısından</em> çıkarmak gerekir: bu derste model ham logit döndürür, bu yüzden imza logit'ten çıkarıldı (softmax'tan çıkarılsaydı biçim aynı, anlam yanlış olurdu; çıktıda pyfunc ham logit verir, satır toplamı 1 yalnız softmax sonrası). MLflow 3.18'de PyTorch modeli varsayılan olarak <code>pt2</code> biçiminde (<code>torch.export</code>, izlenmiş grafik) kaydedilir. Bu biçim pickle değildir, yüklerken keyfî kod çalıştırmaz; bedeli: girdi örneği zorunludur, yüklenen nesne <code>eval()</code> desteklemez ve ağırlıkların aygıtı ile yükleme aygıtı eşleşmelidir (üçüyle de geliştirme sırasında hata olarak karşılaşıldı).</p>
+
+  <h3>8. CI: iş akışının yapısı ve süre bütçesi</h3>
+  <p>GitHub Actions'ta <strong>iş akışı</strong> (workflow) bir YAML dosyasıdır; <strong>tetikleyici</strong> (<code>on:</code>) onu başlatır; <strong>iş</strong> (job) ayrı bir koşucuda çalışır; <strong>adım</strong> (step) işin içinde sıralı komuttur. <code>needs:</code> işleri bir yönlü çizgeye (DAG) dizer. <strong>Önbellek</strong> anahtarı bağımlılık dosyasının özetidir: içerik değişmezse indirme atlanır (Ders 0028'deki içerik adresleme ile aynı fikir). <code>concurrency</code> aynı dalda eski koşuyu iptal eder; <code>permissions</code> yetkiyi en aza indirir.</p>
+  <p><strong>Süre.</strong> Aşama süreleri \(t_1 \le t_2 \le t_3\) ve aşamaların hata olasılıkları \(p_1, p_2\) ise ilk hatada duran sıranın beklenen süresi
+    \[ E[T] = t_1 + (1-p_1)\,t_2 + (1-p_1)(1-p_2)\,t_3 \]
+    Varsayım sayıları: test 2 dk, duman 1 dk, kapı 20 dk; \(p_1 = 0{,}2\), \(p_2 = 0{,}1\). \(E[T] = 2 + 0{,}8 \cdot 1 + 0{,}8 \cdot 0{,}9 \cdot 20 = 2 + 0{,}8 + 14{,}4 = 17{,}2\) dk; hepsi koşarsa 23 dk; tasarruf 5,8 dk (%25). Kural: ucuz ve sık kırılan denetim önce.</p>
+
+  <h3>9. Motor derleme neden CI'da değil</h3>
+  <p>TensorRT motoru (<code>.engine</code>) derleme sırasında hedef GPU için çekirdek seçer ve zamanlama ölçer; dosya GPU mimarisine ve TensorRT sürümüne bağlıdır (Ders 0014–0016). Bulut koşucusunun GPU'su ya da GPU'suzluğu hedef cihazla aynı değildir. Bu yüzden CI <em>taşınabilir</em> yapıtı (ONNX ya da pt2) doğrular ve kayda yazar; motor, champion değişince hedef cihazda derlenir. Gecikme eşiği de bu yüzden hedef donanımdaki bir koşucuda (<code>self-hosted, gpu</code>) ölçülmelidir. Bu derste motor derlenmedi; YAML'daki yorum bu kararı yazar.</p>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: AP, mAP ve kapı kararı</h2>
+  <p>Altı örnek, iki sınıf (A, B). Etiketler: \(y = [A, B, A, A, B, B]\). A olasılığı \(p_A = [0{,}9;\ 0{,}8;\ 0{,}7;\ 0{,}6;\ 0{,}5;\ 0{,}4]\); B olasılığı \(1 - p_A = [0{,}1;\ 0{,}2;\ 0{,}3;\ 0{,}4;\ 0{,}5;\ 0{,}6]\). Sayılar kodun 1. bölümünün çıktısıyla aynıdır.</p>
+  <h3>Adım 1: sınıf A</h3>
+  <ul>
+    <li>Azalan skor sırası: örnek 0, 1, 2, 3, 4, 5 (0,9 … 0,4). \(\mathrm{rel} = [1, 0, 1, 1, 0, 0]\) (örnek 0, 2, 3 A'dır). \(P = 3\).</li>
+    <li>\(\mathrm{P@}1 = 1/1 = 1\); \(\mathrm{P@}3 = 2/3 = 0{,}6667\) (ilk üçte 2 pozitif); \(\mathrm{P@}4 = 3/4 = 0{,}75\).</li>
+    <li>\(\mathrm{AP}_A = (1 + 0{,}6667 + 0{,}75)/3 = 2{,}41667/3 = 0{,}80556\). Kod: 0,80556.</li>
+  </ul>
+  <h3>Adım 2: sınıf B</h3>
+  <ul>
+    <li>B skoru artan sırada: 0,1 (örnek 0) … 0,6 (örnek 5); azalan sıra: örnek 5, 4, 3, 2, 1, 0. \(\mathrm{rel} = [1, 1, 0, 0, 1, 0]\) (örnek 5, 4, 1 B'dir). \(P = 3\).</li>
+    <li>\(\mathrm{P@}1 = 1\); \(\mathrm{P@}2 = 2/2 = 1\); \(\mathrm{P@}5 = 3/5 = 0{,}6\).</li>
+    <li>\(\mathrm{AP}_B = (1 + 1 + 0{,}6)/3 = 0{,}86667\). Kod: 0,86667.</li>
+  </ul>
+  <h3>Adım 3: mAP</h3>
+  <p>\(\mathrm{mAP} = (0{,}80556 + 0{,}86667)/2 = 0{,}83611\). Kod: 0,83611.</p>
+  <h3>Adım 4: kapı (varsayım sayıları)</h3>
+  <p>Champion: mAP 0,9210, gecikme 52,0 µs. \(\tau_m = 0{,}01\), \(\tau_l = 0{,}25\).</p>
+  <table>
+    <tr><th>Aday</th><th>mAP</th><th>gecikme (µs)</th><th>\(\Delta_m\)</th><th>\(r\)</th><th>Karar</th></tr>
+    <tr><td>aday-1</td><td>0,9300</td><td>55,0</td><td>+0,0090 ≥ −0,0100</td><td>55/52 − 1 = +0,0577 ≤ 0,25</td><td>GEÇTİ</td></tr>
+    <tr><td>aday-2</td><td>0,9050</td><td>52,0</td><td>−0,0160 &lt; −0,0100</td><td>0,0000</td><td>KALDI (mAP)</td></tr>
+    <tr><td>aday-3</td><td>0,9400</td><td>70,0</td><td>+0,0190 ≥ −0,0100</td><td>70/52 − 1 = +0,3462 &gt; 0,25</td><td>KALDI (gecikme)</td></tr>
+  </table>
+  <p>aday-3 daha iyi mAP'e rağmen kalır; aday-2 hız açısından aynı olsa da kalır. Kod aynı işlevi (<code>kapi</code>) çağırır ve aynı kararları verir.</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: izleme, model kaydı, gürültü ölçümü, kapı, CI</h2>
+  <p>Dosyalar: <code>asama-8/kod/0029_mlflow_kapi.py</code> (betik) ve <code>asama-8/kod/0029_github_actions.yml</code> (iş akışı). Betik <code>asama-8/kod/0029_mlflow_demo/</code> altında kendi MLflow deposunu (SQLite + yapıt klasörü) kurar, bütün akışı koşar ve sonunda klasörü siler. MLflow arayüzü açılmaz; ağ portu kullanılmaz. GPU kullanılmaz (CPU, tek iş parçacığı): model küçüktür ve gecikme farkı mimariden gelir. <code>kapi</code> alt komutu CI'da çağrılan adımdır; çıkış kodu 0 ya da 1'dir.</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0029_mlflow_kapi.py &gt; asama-8\kod\cikti\0029_cikti.txt</code></pre>
+  <p>Ortam: Python 3.12.10, NumPy 2.4.6, torch 2.15.0+cu132, MLflow 3.18.0. Veri sentetiktir: 16×16 kare, 4 sınıf (leke konumu), eğitim 2000 (v2 için 6000), test 1000 örnek. Tek çalıştırma yaklaşık iki dakikadır.</p>
+  <p>Betiğin yapısı: veri üretici ve şema denetimi; küçük MLP ve eğitim; <code>ap</code>/<code>map_</code>; iki gecikme ölçer (<code>gecikme_us</code> tek çağrı, <code>gecikme_blok</code> blok kestirici) ve <code>gecikme_ikili</code>; saf <code>kapi</code> işlevi; <code>kapi_cli</code> (kayıt defterinden champion ve adayı yükler, aynı test kümesinde ve aynı makinede karşılaştırır); sekiz bölümlü <code>main</code>.</p>
+<pre><code>&quot;&quot;&quot;Ders 0029 — MLflow model kaydı ve CI kalite kapısı.
+
+Bu betik kendi alt klasöründe (asama-8/kod/0029_mlflow_demo/) bir MLflow deposu (SQLite + yapıt
+klasörü) kurur, dersin akışını sırayla koşar ve sonunda klasörü siler (--sakla ile kalır).
+MLflow arayüzü açılmaz, ağ portu kullanılmaz. GPU kullanılmaz (CPU, tek iş parçacığı).
+
+Bölümler (çıktıda numaralı):
+  1  elle örnek: AP/mAP ve kapı kararı (kodla aynı işlev)
+  2  veri şeması testi ve birim testleri, duman eğitimi (CI&#x27;ın ilk basamağı)
+  3  MLflow izleme: run, parametre, metrik (adım adım), yapıt, etiket
+  4  model kaydı: imza, girdi örneği, sürümler, takma adlar (champion/challenger), etiketler
+  5  gürültü ölçümü: tohum değişimi (mAP) ve ölçüm tekrarı (gecikme); eşik seçimi, yanlış engel oranı
+  6  kapı: 4 aday sürüm; geçenin champion olması; CLI ile çıkış kodu (CI kırmızı/yeşil)
+  7  takma adla yükleme ve imza zorlaması
+  8  GitHub Actions YAML&#x27;ının yapı denetimi (0029_github_actions.yml; GitHub&#x27;da çalıştırılmadı)
+
+Kapı modu (CI&#x27;da çağrılan):
+  python 0029_mlflow_kapi.py kapi --model ad --surum N [--promote]
+  MLFLOW_TRACKING_URI ortam değişkeni depoyu gösterir. Çıkış kodu 0 = geçti, 1 = kaldı.
+
+Çalıştırma:
+  asama-8\\.venv-gpu\\Scripts\\python.exe -X utf8 asama-8\\kod\\0029_mlflow_kapi.py &gt; asama-8\\kod\\cikti\\0029_cikti.txt
+&quot;&quot;&quot;
+import argparse
+import math
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import warnings
+from pathlib import Path
+
+os.environ.setdefault(&quot;MLFLOW_DISABLE_AGENT_HINT&quot;, &quot;1&quot;)
+os.environ.setdefault(&quot;MLFLOW_DEFAULT_PREDICTION_DEVICE&quot;, &quot;cpu&quot;)  # pt2 modeli ağırlıkların aygıtında yüklenir
+warnings.filterwarnings(&quot;ignore&quot;)
+
+import matplotlib
+matplotlib.use(&quot;Agg&quot;)
+import matplotlib.pyplot as plt
+import mlflow
+import numpy as np
+import torch
+import yaml
+from mlflow import MlflowClient
+from mlflow.models import infer_signature
+
+torch.set_num_threads(1)
+KOD = Path(__file__).resolve().parent
+DEMO = KOD / &quot;0029_mlflow_demo&quot;
+CIKTI = KOD / &quot;cikti&quot;
+MODEL_ADI = &quot;tesis-sinifla&quot;
+SINIF, H = 4, 16
+GIRDI = H * H
+
+# ------------------------------------------------------------------ veri
+def veri_uret(n, tohum):
+    &quot;&quot;&quot;Sentetik &#x27;kare&#x27;: sınıfa göre konumu değişen Gauss lekesi + gürültü. (n, 256) float32.&quot;&quot;&quot;
+    rng = np.random.default_rng(tohum)
+    y = rng.integers(0, SINIF, n)
+    cy, cx = np.mgrid[0:H, 0:H]
+    X = np.empty((n, H, H), np.float32)
+    merkez = [(4, 4), (4, 11), (11, 4), (11, 11)]
+    for i in range(n):
+        my, mx = merkez[y[i]]
+        my, mx = my + rng.normal(0, 2.0), mx + rng.normal(0, 2.0)
+        X[i] = np.exp(-((cy - my) ** 2 + (cx - mx) ** 2) / (2 * 2.0 ** 2)) + rng.normal(0, 0.9, (H, H))
+    return X.reshape(n, -1), y.astype(np.int64)
+
+
+def sema_denetle(X, y):
+    &quot;&quot;&quot;Veri şeması testi: biçim, tür, sonlu değer, etiket aralığı, her sınıf var.&quot;&quot;&quot;
+    hatalar = []
+    if X.ndim != 2 or X.shape[1] != GIRDI:
+        hatalar.append(f&quot;biçim {X.shape}, beklenen (n, {GIRDI})&quot;)
+    if X.dtype != np.float32:
+        hatalar.append(f&quot;tür {X.dtype}, beklenen float32&quot;)
+    if not np.isfinite(X).all():
+        hatalar.append(&quot;NaN ya da sonsuz değer var&quot;)
+    if y.min() &lt; 0 or y.max() &gt;= SINIF:
+        hatalar.append(f&quot;etiket aralığı [{y.min()}, {y.max()}] dışı&quot;)
+    if len(np.unique(y)) != SINIF:
+        hatalar.append(&quot;bazı sınıflar hiç yok&quot;)
+    return hatalar
+
+
+# ------------------------------------------------------------------ model, eğitim, ölçüt
+def model_kur(gizli, katman):
+    m, g = [], GIRDI
+    for _ in range(katman):
+        m += [torch.nn.Linear(g, gizli), torch.nn.ReLU()]
+        g = gizli
+    return torch.nn.Sequential(*m, torch.nn.Linear(g, SINIF))
+
+
+def egit(Xe, ye, gizli, katman, epoch, lr, tohum, gunluk=None):
+    torch.manual_seed(tohum)
+    model = model_kur(gizli, katman)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    X, y = torch.from_numpy(Xe), torch.from_numpy(ye)
+    g = torch.Generator().manual_seed(tohum)
+    for ep in range(epoch):
+        perm = torch.randperm(len(X), generator=g)
+        top = 0.0
+        for i in range(0, len(X), 128):
+            idx = perm[i:i + 128]
+            kayip = torch.nn.functional.cross_entropy(model(X[idx]), y[idx])
+            opt.zero_grad(); kayip.backward(); opt.step()
+            top += kayip.item() * len(idx)
+        if gunluk:
+            gunluk(ep, top / len(X))
+    return model.eval()
+
+
+def olasilik(model, X):
+    with torch.no_grad():
+        return torch.softmax(model(torch.from_numpy(X)), dim=1).numpy()
+
+
+def logit(model, X):
+    with torch.no_grad():
+        return model(torch.from_numpy(X)).numpy()
+
+
+def ap(skor, ilgili):
+    &quot;&quot;&quot;Enterpolasyonsuz AP = (1/P) sum_k P@k * rel_k; eşit skorda kararlı sıra.&quot;&quot;&quot;
+    sira = np.argsort(-skor, kind=&quot;stable&quot;)
+    r = ilgili[sira].astype(float)
+    p_k = np.cumsum(r) / np.arange(1, len(r) + 1)
+    return float((p_k * r).sum() / r.sum())
+
+
+def map_(P, y):
+    return float(np.mean([ap(P[:, c], y == c) for c in range(P.shape[1])]))
+
+
+def gecikme_us(model, tekrar=300, blok=1):
+    &quot;&quot;&quot;Batch=1 ileri geçiş süresi (mikrosaniye): ısınma, sonra medyan ve p95.&quot;&quot;&quot;
+    x = torch.randn(1, GIRDI)
+    with torch.no_grad():
+        for _ in range(50):
+            model(x)
+        t = []
+        for _ in range(tekrar):
+            a = time.perf_counter_ns()
+            model(x)
+            t.append((time.perf_counter_ns() - a) / 1e3)
+    t = np.array(t)
+    return float(np.median(t)), float(np.percentile(t, 95))
+
+
+def gecikme_blok(model, blok=30, adet=100):
+    &quot;&quot;&quot;Gürültüye dayanıklı kestirici: 100 çağrının ortalaması (zamanlayıcı titremesi sönümlenir),
+    30 blok, blok ortalamalarının medyanı (us/çağrı).&quot;&quot;&quot;
+    x = torch.randn(1, GIRDI)
+    with torch.no_grad():
+        for _ in range(50):
+            model(x)
+        o = []
+        for _ in range(blok):
+            a = time.perf_counter_ns()
+            for _ in range(adet):
+                model(x)
+            o.append((time.perf_counter_ns() - a) / 1e3 / adet)
+    return float(np.median(o))
+
+
+def gecikme_ikili(m_a, m_b, tur=5):
+    &quot;&quot;&quot;İki modeli A B B A düzeninde dönüşümlü ölç (sürüklenme ve ısınma iki tarafa eşit düşer);
+    her model için tur*2 blok kestiriminin medyanı.&quot;&quot;&quot;
+    a, b = [], []
+    for _ in range(tur):
+        a.append(gecikme_blok(m_a)); b.append(gecikme_blok(m_b))
+        b.append(gecikme_blok(m_b)); a.append(gecikme_blok(m_a))
+    return float(np.median(a)), float(np.median(b))
+
+
+# ------------------------------------------------------------------ kapı kuralı (saf işlev)
+def kapi(map_champ, lat_champ, map_yeni, lat_yeni, tol_map, tol_lat):
+    &quot;&quot;&quot;Geçer ancak ve ancak mAP düşüşü &lt;= tol_map VE gecikme artışı oranı &lt;= tol_lat.&quot;&quot;&quot;
+    d_map = map_yeni - map_champ
+    oran = lat_yeni / lat_champ - 1.0
+    gecti = (d_map &gt;= -tol_map) and (oran &lt;= tol_lat)
+    return gecti, d_map, oran
+
+
+TOL_MAP, TOL_LAT = 0.01, 0.25  # Bölüm 5&#x27;te seçilir ve doğrulanır; CLI aynı değerleri kullanır.
+TEST_TOHUM = 2024
+
+
+def kapi_cli(model_adi, surum, promote):
+    &quot;&quot;&quot;CI&#x27;daki adım: aday sürümü champion ile aynı makinede, aynı test kümesinde karşılaştır.&quot;&quot;&quot;
+    c = MlflowClient()
+    try:
+        champ = c.get_model_version_by_alias(model_adi, &quot;champion&quot;)
+    except mlflow.exceptions.MlflowException:
+        champ = None
+    Xt, yt = veri_uret(1000, TEST_TOHUM)
+    aday = mlflow.pytorch.load_model(f&quot;models:/{model_adi}/{surum}&quot;)
+    map_a = map_(olasilik(aday, Xt), yt)
+    if champ is None:
+        print(f&quot;kapi: champion yok; ilk sürüm {surum} (mAP {map_a:.4f}) kabul edilir&quot;)
+        gecti = True
+    else:
+        eski = mlflow.pytorch.load_model(f&quot;models:/{model_adi}@champion&quot;)
+        map_c = map_(olasilik(eski, Xt), yt)
+        lat_c, lat_a = gecikme_ikili(eski, aday)
+        gecti, d_map, oran = kapi(map_c, lat_c, map_a, lat_a, TOL_MAP, TOL_LAT)
+        print(f&quot;kapi: champion v{champ.version} mAP {map_c:.4f} gecikme {lat_c:.1f} us | aday v{surum} &quot;
+              f&quot;mAP {map_a:.4f} gecikme {lat_a:.1f} us | dmAP {d_map:+.4f} dlat {oran:+.3f} -&gt; &quot;
+              f&quot;{&#x27;GECTI&#x27; if gecti else &#x27;KALDI&#x27;}&quot;)
+    c.set_model_version_tag(model_adi, str(surum), &quot;kapi&quot;, &quot;gecti&quot; if gecti else &quot;kaldi&quot;)
+    if gecti and promote:
+        c.set_registered_model_alias(model_adi, &quot;champion&quot;, str(surum))
+        print(f&quot;kapi: champion -&gt; v{surum}&quot;)
+    return 0 if gecti else 1
+
+
+if len(sys.argv) &gt; 1 and sys.argv[1] == &quot;kapi&quot;:
+    ap_ = argparse.ArgumentParser()
+    ap_.add_argument(&quot;kapi&quot;)
+    ap_.add_argument(&quot;--model&quot;, required=True)
+    ap_.add_argument(&quot;--surum&quot;, required=True)
+    ap_.add_argument(&quot;--promote&quot;, action=&quot;store_true&quot;)
+    a = ap_.parse_args()
+    sys.exit(kapi_cli(a.model, a.surum, a.promote))
+
+
+def sil(yol):
+    def hata(f, p, e):
+        os.chmod(p, stat.S_IWRITE); f(p)
+    shutil.rmtree(yol, onerror=hata) if yol.exists() else None
+
+
+def baslik(s):
+    print(f&quot;\n=== {s} ===&quot;)
+
+
+def phi(z):
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
+def main(sakla):
+    sil(DEMO); DEMO.mkdir(parents=True)
+    CIKTI.mkdir(exist_ok=True)
+    uri = &quot;sqlite:///&quot; + (DEMO / &quot;mlflow.db&quot;).as_posix()
+    os.environ[&quot;MLFLOW_TRACKING_URI&quot;] = uri
+    mlflow.set_tracking_uri(uri)
+    print(f&quot;python {sys.version.split()[0]}, numpy {np.__version__}, torch {torch.__version__}, &quot;
+          f&quot;mlflow {mlflow.__version__}; GPU kullanılmaz, torch iş parçacığı = {torch.get_num_threads()}&quot;)
+
+    # ---- 1 elle örnek
+    baslik(&quot;1  elle örnek: AP, mAP ve kapı kararı&quot;)
+    pA = np.array([0.9, 0.8, 0.7, 0.6, 0.5, 0.4]); yE = np.array([0, 1, 0, 0, 1, 1])
+    P = np.stack([pA, 1 - pA], axis=1)
+    apA, apB = ap(P[:, 0], yE == 0), ap(P[:, 1], yE == 1)
+    print(f&quot;sınıf A: sıra [0 1 2 3 4 5], rel [1 0 1 1 0 0], P@k = 1, 1/2, 2/3, 3/4 -&gt; AP = (1 + 2/3 + 3/4)/3 = {(1+2/3+3/4)/3:.5f}; kod {apA:.5f}&quot;)
+    print(f&quot;sınıf B: sıra [5 4 3 2 1 0], rel [1 1 0 0 1 0], P@k = 1, 1, 2/3, 1/2, 3/5 -&gt; AP = (1 + 1 + 3/5)/3 = {(1+1+3/5)/3:.5f}; kod {apB:.5f}&quot;)
+    print(f&quot;mAP = ({apA:.5f} + {apB:.5f})/2 = {map_(P, yE):.5f}&quot;)
+    print(&quot;kapı (varsayım sayıları): champion mAP 0,9210, gecikme 52,0 us; tol_map 0,01; tol_lat 0,25&quot;)
+    for ad, mm, ll in [(&quot;aday-1&quot;, 0.9300, 55.0), (&quot;aday-2&quot;, 0.9050, 52.0), (&quot;aday-3&quot;, 0.9400, 70.0)]:
+        g, d, o = kapi(0.9210, 52.0, mm, ll, 0.01, 0.25)
+        print(f&quot;  {ad}: mAP {mm:.4f} gecikme {ll:.1f} -&gt; dmAP {d:+.4f} (eşik -0,0100), dlat {o:+.4f} (eşik +0,2500) -&gt; {&#x27;GEÇTİ&#x27; if g else &#x27;KALDI&#x27;}&quot;)
+
+    # CI süre bütçesi (varsayım süreleri): ucuz denetim önce, ilk hatada dur
+    t = [2.0, 1.0, 20.0]; pf_ = [0.2, 0.1]
+    e = t[0] + (1 - pf_[0]) * t[1] + (1 - pf_[0]) * (1 - pf_[1]) * t[2]
+    print(f&quot;CI süresi (varsayım): test 2 dk, duman 1 dk, kapı 20 dk; test/duman hata olasılığı 0,2/0,1&quot;)
+    print(f&quot;  hepsi koşarsa {sum(t):.1f} dk; ilk hatada duran sıra: 2 + 0,8x1 + 0,8x0,9x20 = {e:.1f} dk; tasarruf {sum(t)-e:.1f} dk (%{100*(sum(t)-e)/sum(t):.0f})&quot;)
+
+    # ---- 2 testler
+    baslik(&quot;2  veri şeması testi, birim testi, duman eğitimi&quot;)
+    Xe, ye = veri_uret(2000, 1)
+    Xt, yt = veri_uret(1000, TEST_TOHUM)
+    print(&quot;şema (iyi veri)  :&quot;, sema_denetle(Xe, ye) or &quot;temiz&quot;)
+    bozuk = Xe.copy(); bozuk[3, 5] = np.nan
+    print(&quot;şema (NaN)       :&quot;, sema_denetle(bozuk, ye))
+    print(&quot;şema (float64)   :&quot;, sema_denetle(Xe.astype(np.float64), ye))
+    print(&quot;şema (etiket 7)  :&quot;, sema_denetle(Xe, np.where(np.arange(len(ye)) == 0, 7, ye)))
+    assert abs(map_(P, yE) - (apA + apB) / 2) &lt; 1e-12
+    assert abs(ap(np.array([3., 2., 1.]), np.array([1, 1, 0])) - 1.0) &lt; 1e-12      # mükemmel sıra
+    rs = np.random.default_rng(0); sk = rs.random(20000)
+    rl = rs.random(20000) &lt; 0.25
+    print(f&quot;birim testleri: AP(mükemmel) = 1 geçti; rastgele skor AP = {ap(sk, rl):.4f} (beklenen ~ yaygınlık 0,25)&quot;)
+    t0 = time.time()
+    Xs, ys = veri_uret(256, 5)
+    kay = []
+    ms = egit(Xs, ys, 16, 2, 2, 1e-3, 0, lambda e, k: kay.append(k))
+    print(f&quot;duman eğitimi (256 örnek, 2 epoch): kayıp {kay[0]:.4f} -&gt; {kay[1]:.4f}, sonlu: {all(map(math.isfinite, kay))}, &quot;
+          f&quot;azaldı: {kay[1] &lt; kay[0]}, çıktı biçimi {tuple(ms(torch.from_numpy(Xs[:3])).shape)}, {time.time()-t0:.2f} s&quot;)
+
+    # ---- 3 izleme
+    baslik(&quot;3  MLflow izleme: run, parametre, metrik, yapıt, etiket&quot;)
+    mlflow.set_experiment(&quot;tesis-sinifla&quot;)
+    cfg = dict(gizli=32, katman=2, epoch=10, lr=1e-3, tohum=0)
+    with mlflow.start_run(run_name=&quot;izleme-ornegi&quot;) as run:
+        mlflow.log_params(cfg)
+        mlflow.set_tags({&quot;veri&quot;: &quot;sentetik-v1 (dvc md5 yerine tohum 1)&quot;, &quot;aşama&quot;: &quot;8&quot;})
+        model = egit(Xe, ye, cfg[&quot;gizli&quot;], cfg[&quot;katman&quot;], cfg[&quot;epoch&quot;], cfg[&quot;lr&quot;], cfg[&quot;tohum&quot;],
+                     lambda e, k: mlflow.log_metric(&quot;egitim_kaybi&quot;, k, step=e))
+        mlflow.log_metric(&quot;test_mAP&quot;, map_(olasilik(model, Xt), yt))
+        (DEMO / &quot;cfg.yaml&quot;).write_text(yaml.safe_dump(cfg), encoding=&quot;utf-8&quot;)
+        mlflow.log_artifact(str(DEMO / &quot;cfg.yaml&quot;))
+        rid = run.info.run_id
+    c = MlflowClient()
+    r = c.get_run(rid)
+    gec = c.get_metric_history(rid, &quot;egitim_kaybi&quot;)
+    print(f&quot;run durumu: {r.info.status}; parametre sayısı {len(r.data.params)}; etiket (kullanıcı) {sorted(k for k in r.data.tags if not k.startswith(&#x27;mlflow.&#x27;))}&quot;)
+    print(f&quot;metrik geçmişi: {len(gec)} nokta, adım {gec[0].step}..{gec[-1].step}, kayıp {gec[0].value:.4f} -&gt; {gec[-1].value:.4f}; son metrik test_mAP = {r.data.metrics[&#x27;test_mAP&#x27;]:.4f}&quot;)
+    print(f&quot;yapıtlar: {[f.path for f in c.list_artifacts(rid)]}&quot;)
+    bul = mlflow.search_runs(filter_string=&quot;params.gizli = &#x27;32&#x27; and metrics.test_mAP &gt; 0.5&quot;, output_format=&quot;list&quot;)
+    print(f&quot;search_runs(gizli=32, mAP&gt;0.5): {len(bul)} run&quot;)
+
+    # ---- 4 kayıt
+    baslik(&quot;4  model kaydı: sürümler, imza, takma ad, etiket&quot;)
+    Xb, yb = veri_uret(6000, 11)     # &quot;veri v2&quot;: daha çok örnek
+    print(&quot;şema (veri v2)   :&quot;, sema_denetle(Xb, yb) or &quot;temiz&quot;)
+    adaylar = {  # ad: (gizli, katman, epoch, lr, tohum, büyük veri mi)
+        &quot;v1 temel&quot;: (32, 2, 10, 1e-3, 0, False),
+        &quot;v2 daha çok veri&quot;: (32, 2, 10, 1e-3, 0, True),
+        &quot;v3 büyük ve yavaş&quot;: (512, 6, 12, 1e-3, 0, True),
+        &quot;v4 eksik eğitim&quot;: (32, 2, 1, 1e-3, 0, False),
+    }
+    egitilen = {}
+    for ad, (g, k, e, lr, ts, buyuk) in adaylar.items():
+        Xa, ya = (Xb, yb) if buyuk else (Xe, ye)
+        with mlflow.start_run(run_name=ad):
+            mlflow.log_params(dict(gizli=g, katman=k, epoch=e, lr=lr, tohum=ts, n_egitim=len(Xa)))
+            m = egit(Xa, ya, g, k, e, lr, ts, lambda ep, kk: mlflow.log_metric(&quot;egitim_kaybi&quot;, kk, step=ep))
+            mA = map_(olasilik(m, Xt), yt); lm, lp = gecikme_us(m)
+            mlflow.log_metrics({&quot;test_mAP&quot;: mA, &quot;gecikme_p50_us&quot;: lm, &quot;gecikme_p95_us&quot;: lp})
+            imza = infer_signature(Xt[:5], logit(m, Xt[:5]))
+            bilgi = mlflow.pytorch.log_model(m, name=&quot;model&quot;, signature=imza, input_example=Xt[:2],
+                                             registered_model_name=MODEL_ADI)
+            egitilen[ad] = (m, mA, lm, lp)
+        print(f&quot;{ad:18s} mAP {mA:.4f}  gecikme p50 {lm:6.1f} us  p95 {lp:6.1f} us  -&gt; kayıt sürümü {bilgi.registered_model_version}&quot;)
+    vs = c.search_model_versions(f&quot;name=&#x27;{MODEL_ADI}&#x27;&quot;)
+    print(f&quot;kayıtlı model &#x27;{MODEL_ADI}&#x27;: sürümler {sorted(int(v.version) for v in vs)}&quot;)
+    mv = c.get_model_version(MODEL_ADI, &quot;1&quot;)
+    print(f&quot;v1: kaynak run {mv.run_id[:8]}…, durum {mv.status}, takma adlar {mv.aliases}&quot;)
+    md = mlflow.models.get_model_info(f&quot;models:/{MODEL_ADI}/1&quot;)
+    print(f&quot;imza girdi : {md.signature.inputs}&quot;)
+    print(f&quot;imza çıktı : {md.signature.outputs}&quot;)
+    c.set_registered_model_alias(MODEL_ADI, &quot;champion&quot;, &quot;1&quot;)
+    for v in (2, 3, 4):
+        c.set_registered_model_alias(MODEL_ADI, &quot;challenger&quot;, str(v))
+    c.set_model_version_tag(MODEL_ADI, &quot;1&quot;, &quot;veri_surumu&quot;, &quot;sentetik-v1&quot;)
+    print(&quot;takma adlar (champion=1; challenger sırayla 2,3,4 → son atama kalır):&quot;)
+    print(&quot;  champion   -&gt;&quot;, c.get_model_version_by_alias(MODEL_ADI, &quot;champion&quot;).version)
+    print(&quot;  challenger -&gt;&quot;, c.get_model_version_by_alias(MODEL_ADI, &quot;challenger&quot;).version,
+          &quot;(bir takma ad tek sürümü gösterir; sürüm başına birden çok takma ad olabilir)&quot;)
+    # kapı CLI için challenger&#x27;ı sürümlerden çıkaralım: v2,v3,v4 değerlendirmesi 6&#x27;da
+
+    # ---- 5 gürültü
+    baslik(&quot;5  gürültü: tohum ve ölçüm tekrarı; eşik seçimi&quot;)
+    TOH = 20
+    maps = np.array([map_(olasilik(egit(Xe, ye, 32, 2, 10, 1e-3, s), Xt), yt) for s in range(100, 100 + TOH)])
+    sd = maps.std(ddof=1)
+    print(f&quot;v1 yapılandırması, {TOH} tohum: mAP ortalama {maps.mean():.4f}, sd {sd:.4f}, min {maps.min():.4f}, maks {maps.max():.4f}&quot;)
+    ref = egit(Xe, ye, 32, 2, 10, 1e-3, 0)
+    ref_map = map_(olasilik(ref, Xt), yt)
+    print(f&quot;referans (tohum 0) mAP {ref_map:.4f}; kapının karşılaştırdığı fark Δ = mAP(tohum s) - mAP(tohum 0)&quot;)
+    delta = maps - ref_map
+    sd_delta = math.sqrt(2) * sd
+    print(&quot;tol_map | ölçülen yanlış engel (Δ &lt; -tol) | kuram Φ(-tol/(√2 sd))&quot;)
+    for tol in (0.0, 0.002, 0.005, 0.01, 0.02):
+        olc = float((delta &lt; -tol).mean())
+        print(f&quot;{tol:7.3f} | {olc:6.2f} ({int((delta &lt; -tol).sum())}/{TOH})              | {phi(-tol / sd_delta):.3f}&quot;)
+    print(f&quot;gerçek gerileme δ için yakalama olasılığı Φ((δ - tol)/(√2 sd)), tol = {TOL_MAP}:&quot;)
+    for d_ in (0.005, 0.01, 0.02, 0.04):
+        print(f&quot;  δ = {d_:.3f}: {phi((d_ - TOL_MAP) / sd_delta):.3f}&quot;)
+    # gecikme tekrarı: tek çağrı p95 ile blok kestirici karşılaştırması
+    p95 = np.array([gecikme_us(ref, 200)[1] for _ in range(15)])
+    blk = np.array([gecikme_blok(ref) for _ in range(15)])
+    print(f&quot;aynı model, 15 tekrar, tek çağrı p95: medyan {np.median(p95):.1f} us, aralık [{p95.min():.1f}, {p95.max():.1f}], maks/min - 1 = {p95.max()/p95.min()-1:+.3f}&quot;)
+    print(f&quot;aynı model, 15 tekrar, blok kestirici: medyan {np.median(blk):.1f} us, aralık [{blk.min():.1f}, {blk.max():.1f}], maks/min - 1 = {blk.max()/blk.min()-1:+.3f}&quot;)
+    ikili = []
+    for _ in range(12):
+        a_, b_ = gecikme_ikili(ref, ref)
+        ikili.append(b_ / a_ - 1)
+    ikili = np.array(ikili)
+    print(f&quot;aynı model, ikili dönüşümlü ölçüm, 12 deneme: oran-1 aralığı [{ikili.min():+.3f}, {ikili.max():+.3f}]; tol_lat = {TOL_LAT} bunun üstünde mi: {TOL_LAT &gt; np.abs(ikili).max()}&quot;)
+
+    # ---- 6 kapı
+    baslik(&quot;6  kapı: dört aday, champion güncelleme, CLI çıkış kodu&quot;)
+    sonuc = []
+    ortam = dict(os.environ, MLFLOW_TRACKING_URI=uri, MLFLOW_DISABLE_AGENT_HINT=&quot;1&quot;, PYTHONUTF8=&quot;1&quot;)
+    for v in (2, 3, 4):
+        p = subprocess.run([sys.executable, &quot;-X&quot;, &quot;utf8&quot;, str(Path(__file__).resolve()), &quot;kapi&quot;,
+                            &quot;--model&quot;, MODEL_ADI, &quot;--surum&quot;, str(v), &quot;--promote&quot;],
+                           capture_output=True, text=True, env=ortam, encoding=&quot;utf-8&quot;)
+        print(p.stdout.strip()); print(f&quot;  çıkış kodu {p.returncode}&quot;)
+        sonuc.append((v, p.returncode))
+    champ = c.get_model_version_by_alias(MODEL_ADI, &quot;champion&quot;).version
+    print(f&quot;son durum: champion = v{champ}; etiketler: &quot; +
+          &quot;, &quot;.join(f&quot;v{v}: {c.get_model_version(MODEL_ADI, str(v)).tags.get(&#x27;kapi&#x27;, &#x27;-&#x27;)}&quot; for v in (1, 2, 3, 4)))
+    # tek tuşla geri alma: takma adı eski sürüme
+    c.set_registered_model_alias(MODEL_ADI, &quot;champion&quot;, &quot;1&quot;)
+    print(&quot;geri alma: champion -&gt; v1 (tek çağrı); şimdi&quot;, c.get_model_version_by_alias(MODEL_ADI, &quot;champion&quot;).version)
+    c.set_registered_model_alias(MODEL_ADI, &quot;champion&quot;, str(champ))
+
+    # ---- 7 yükleme
+    baslik(&quot;7  takma adla yükleme ve imza zorlaması&quot;)
+    yuk = mlflow.pytorch.load_model(f&quot;models:/{MODEL_ADI}@champion&quot;)
+    ozdes = np.allclose(olasilik(yuk, Xt[:50]), olasilik(egitilen[[k for k in adaylar if k.startswith(f&#x27;v{champ}&#x27;)][0]][0], Xt[:50]), atol=1e-6)
+    print(f&quot;models:/{MODEL_ADI}@champion yüklendi; bellekteki v{champ} ile çıktı aynı: {ozdes}&quot;)
+    pf = mlflow.pyfunc.load_model(f&quot;models:/{MODEL_ADI}@champion&quot;)
+    out = pf.predict(Xt[:3])
+    sm = torch.softmax(torch.from_numpy(np.asarray(out)), 1).numpy()
+    print(f&quot;pyfunc.predict(3x256 float32) -&gt; {np.asarray(out).shape} (ham logit; imza da logit); softmax satır toplamı {sm.sum(axis=1).round(4)}&quot;)
+    for ad, girdi in [(&quot;yanlış sütun sayısı (3x100)&quot;, Xt[:3, :100]), (&quot;float64 girdi (3x256)&quot;, Xt[:3].astype(np.float64))]:
+        try:
+            r_ = np.asarray(pf.predict(girdi)); print(f&quot;{ad}: kabul edildi -&gt; {r_.shape}&quot;)
+        except Exception as e:
+            print(f&quot;{ad}: reddedildi -&gt; {type(e).__name__}: {str(e).splitlines()[0][:110]}&quot;)
+
+    # ---- 8 YAML
+    baslik(&quot;8  GitHub Actions YAML yapı denetimi (GitHub&#x27;da çalıştırılmadı)&quot;)
+    yml = yaml.safe_load((KOD / &quot;0029_github_actions.yml&quot;).read_text(encoding=&quot;utf-8&quot;))
+    on = yml.get(&quot;on&quot;, yml.get(True))
+    print(f&quot;tetikleyiciler: {sorted(on)}; pull_request yolları: {on[&#x27;pull_request&#x27;].get(&#x27;paths&#x27;)}&quot;)
+    for ad, j in yml[&quot;jobs&quot;].items():
+        print(f&quot;iş &#x27;{ad}&#x27;: needs={j.get(&#x27;needs&#x27;)}, if={j.get(&#x27;if&#x27;)}, adım sayısı {len(j[&#x27;steps&#x27;])}&quot;)
+        for s in j[&quot;steps&quot;]:
+            print(&quot;   -&quot;, s.get(&quot;name&quot;) or s.get(&quot;uses&quot;), &quot;|&quot;, (s.get(&quot;uses&quot;) or s.get(&quot;run&quot;, &quot;&quot;).splitlines()[0])[:70])
+    print(&quot;izinler:&quot;, yml.get(&quot;permissions&quot;), &quot;| eşzamanlılık:&quot;, yml.get(&quot;concurrency&quot;))
+
+    # ---- şekiller
+    sekil(ref_map, delta, sd_delta, adaylar, egitilen)
+    # ---- temizlik
+    if not sakla:
+        from mlflow.tracking._model_registry.utils import _get_store as kayit_deposu
+        from mlflow.tracking._tracking_service.utils import _get_store as izleme_deposu
+        for dep in (izleme_deposu(), kayit_deposu()):
+            if hasattr(dep, &quot;engine&quot;):
+                dep.engine.dispose()
+        sil(DEMO)
+        print(f&quot;\ntemizlik: {DEMO.name} silindi: {not DEMO.exists()}&quot;)
+
+
+def sekil(ref_map, delta, sd_delta, adaylar, egitilen):
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+    tl = np.linspace(0, 0.03, 200)
+    ax[0].plot(tl, [phi(-t / sd_delta) for t in tl], label=&quot;kuram&quot;)
+    ax[0].plot(tl, [(delta &lt; -t).mean() for t in tl], drawstyle=&quot;steps-post&quot;, label=&quot;ölçülen (20 tohum)&quot;)
+    ax[0].set_xlabel(&quot;tol_map&quot;); ax[0].set_ylabel(&quot;yanlış engel oranı&quot;); ax[0].legend(); ax[0].grid(alpha=.3)
+    for ad, (m, mA, lm, lp) in egitilen.items():
+        ax[1].scatter(lp, mA); ax[1].annotate(ad.split()[0], (lp, mA), textcoords=&quot;offset points&quot;, xytext=(5, 4))
+    ax[1].set_xscale(&quot;log&quot;); ax[1].set_xlabel(&quot;p95 gecikme (us, log)&quot;); ax[1].set_ylabel(&quot;test mAP&quot;); ax[1].grid(alpha=.3)
+    fig.tight_layout(); fig.savefig(CIKTI / &quot;0029_kapi.png&quot;, dpi=110); plt.close(fig)
+
+
+if __name__ == &quot;__main__&quot;:
+    main(&quot;--sakla&quot; in sys.argv)</code></pre>
+  <p>İş akışı dosyası (depoda <code>.github/workflows/model-kapisi.yml</code> olarak durur):</p>
+<pre><code># Ders 0029 — model kalite kapısı iş akışı. Dosya yolu depoda: .github/workflows/model-kapisi.yml
+# GitHub&#x27;da çalıştırılmadı; yapı denetimi 0029_mlflow_kapi.py Bölüm 8&#x27;de (yaml.safe_load).
+name: model-kapisi
+
+on:
+  pull_request:
+    paths: [&quot;egitim/**&quot;, &quot;veri_sema/**&quot;, &quot;params.yaml&quot;, &quot;requirements.txt&quot;]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read        # en az yetki; kayıt sunucusuna erişim sırdan gelir
+
+concurrency:            # aynı dalda eski koşu iptal: kuyruk birikmez
+  group: model-kapisi-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+  MODEL_ADI: tesis-sinifla
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.12&quot;
+          cache: pip                       # anahtar: requirements dosyalarının özeti
+          cache-dependency-path: requirements.txt
+      - name: Bağımlılıkları kur
+        run: pip install -r requirements.txt
+      - name: Birim testi ve veri şeması testi
+        run: pytest -q tests/
+      - name: Duman eğitimi (256 örnek, 2 epoch, CPU)
+        run: python egitim/egit.py --duman
+
+  kapi:
+    needs: test                            # test kırmızıysa kapı hiç koşmaz
+    runs-on: [self-hosted, gpu]            # gecikme hedef donanımda ölçülür; bulut koşucusunda değil
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Aday modeli eğit ve kayda yaz
+        run: python egitim/egit.py --kaydet &quot;$MODEL_ADI&quot;
+      - name: Kalite kapısı (mAP ve gecikme gerilemesi)
+        run: |
+          python egitim/kapi.py kapi --model &quot;$MODEL_ADI&quot; --surum &quot;$(cat son_surum.txt)&quot; ${{ github.ref == &#x27;refs/heads/main&#x27; &amp;&amp; &#x27;--promote&#x27; || &#x27;&#x27; }}
+      # Motor derleme (TensorRT) burada yok: .engine dosyası GPU mimarisine ve sürümüne bağlıdır;
+      # hedef cihazda, champion değişince derlenir.
+
+  yayin-bildirimi:
+    needs: kapi
+    if: github.ref == &#x27;refs/heads/main&#x27;
+    runs-on: ubuntu-latest
+    steps:
+      - name: Champion değişti
+        run: echo &quot;champion güncellendi; hedef cihazlar motoru yeniden derlesin&quot;</code></pre>
+  <p>Gerçek çıktı (<code>asama-8/kod/cikti/0029_cikti.txt</code>, birebir):</p>
+<pre class="cikti">python 3.12.10, numpy 2.4.6, torch 2.15.0+cu132, mlflow 3.18.0; GPU kullanılmaz, torch iş parçacığı = 1
+
+=== 1  elle örnek: AP, mAP ve kapı kararı ===
+sınıf A: sıra [0 1 2 3 4 5], rel [1 0 1 1 0 0], P@k = 1, 1/2, 2/3, 3/4 -&gt; AP = (1 + 2/3 + 3/4)/3 = 0.80556; kod 0.80556
+sınıf B: sıra [5 4 3 2 1 0], rel [1 1 0 0 1 0], P@k = 1, 1, 2/3, 1/2, 3/5 -&gt; AP = (1 + 1 + 3/5)/3 = 0.86667; kod 0.86667
+mAP = (0.80556 + 0.86667)/2 = 0.83611
+kapı (varsayım sayıları): champion mAP 0,9210, gecikme 52,0 us; tol_map 0,01; tol_lat 0,25
+  aday-1: mAP 0.9300 gecikme 55.0 -&gt; dmAP +0.0090 (eşik -0,0100), dlat +0.0577 (eşik +0,2500) -&gt; GEÇTİ
+  aday-2: mAP 0.9050 gecikme 52.0 -&gt; dmAP -0.0160 (eşik -0,0100), dlat +0.0000 (eşik +0,2500) -&gt; KALDI
+  aday-3: mAP 0.9400 gecikme 70.0 -&gt; dmAP +0.0190 (eşik -0,0100), dlat +0.3462 (eşik +0,2500) -&gt; KALDI
+CI süresi (varsayım): test 2 dk, duman 1 dk, kapı 20 dk; test/duman hata olasılığı 0,2/0,1
+  hepsi koşarsa 23.0 dk; ilk hatada duran sıra: 2 + 0,8x1 + 0,8x0,9x20 = 17.2 dk; tasarruf 5.8 dk (%25)
+
+=== 2  veri şeması testi, birim testi, duman eğitimi ===
+şema (iyi veri)  : temiz
+şema (NaN)       : [&#x27;NaN ya da sonsuz değer var&#x27;]
+şema (float64)   : [&#x27;tür float64, beklenen float32&#x27;]
+şema (etiket 7)  : [&#x27;etiket aralığı [0, 7] dışı&#x27;, &#x27;bazı sınıflar hiç yok&#x27;]
+birim testleri: AP(mükemmel) = 1 geçti; rastgele skor AP = 0.2499 (beklenen ~ yaygınlık 0,25)
+duman eğitimi (256 örnek, 2 epoch): kayıp 1.3799 -&gt; 1.3637, sonlu: True, azaldı: True, çıktı biçimi (3, 4), 2.23 s
+
+=== 3  MLflow izleme: run, parametre, metrik, yapıt, etiket ===
+run durumu: FINISHED; parametre sayısı 5; etiket (kullanıcı) [&#x27;aşama&#x27;, &#x27;veri&#x27;]
+metrik geçmişi: 10 nokta, adım 0..9, kayıp 1.3648 -&gt; 0.2237; son metrik test_mAP = 0.8681
+yapıtlar: [&#x27;cfg.yaml&#x27;]
+search_runs(gizli=32, mAP&gt;0.5): 1 run
+
+=== 4  model kaydı: sürümler, imza, takma ad, etiket ===
+şema (veri v2)   : temiz
+v1 temel           mAP 0.8681  gecikme p50   24.2 us  p95   27.5 us  -&gt; kayıt sürümü 1
+v2 daha çok veri   mAP 0.8862  gecikme p50   15.2 us  p95   15.6 us  -&gt; kayıt sürümü 2
+v3 büyük ve yavaş  mAP 0.8606  gecikme p50  134.9 us  p95  229.6 us  -&gt; kayıt sürümü 3
+v4 eksik eğitim    mAP 0.5339  gecikme p50   22.8 us  p95   28.0 us  -&gt; kayıt sürümü 4
+kayıtlı model &#x27;tesis-sinifla&#x27;: sürümler [1, 2, 3, 4]
+v1: kaynak run 481f8324…, durum READY, takma adlar []
+imza girdi : [Tensor(&#x27;float32&#x27;, (-1, 256))]
+imza çıktı : [Tensor(&#x27;float32&#x27;, (-1, 4))]
+takma adlar (champion=1; challenger sırayla 2,3,4 → son atama kalır):
+  champion   -&gt; 1
+  challenger -&gt; 4 (bir takma ad tek sürümü gösterir; sürüm başına birden çok takma ad olabilir)
+
+=== 5  gürültü: tohum ve ölçüm tekrarı; eşik seçimi ===
+v1 yapılandırması, 20 tohum: mAP ortalama 0.8640, sd 0.0040, min 0.8562, maks 0.8739
+referans (tohum 0) mAP 0.8681; kapının karşılaştırdığı fark Δ = mAP(tohum s) - mAP(tohum 0)
+tol_map | ölçülen yanlış engel (Δ &lt; -tol) | kuram Φ(-tol/(√2 sd))
+  0.000 |   0.95 (19/20)              | 0.500
+  0.002 |   0.70 (14/20)              | 0.363
+  0.005 |   0.35 (7/20)              | 0.191
+  0.010 |   0.05 (1/20)              | 0.040
+  0.020 |   0.00 (0/20)              | 0.000
+gerçek gerileme δ için yakalama olasılığı Φ((δ - tol)/(√2 sd)), tol = 0.01:
+  δ = 0.005: 0.191
+  δ = 0.010: 0.500
+  δ = 0.020: 0.960
+  δ = 0.040: 1.000
+aynı model, 15 tekrar, tek çağrı p95: medyan 25.1 us, aralık [23.6, 61.4], maks/min - 1 = +1.601
+aynı model, 15 tekrar, blok kestirici: medyan 18.0 us, aralık [15.5, 23.9], maks/min - 1 = +0.543
+aynı model, ikili dönüşümlü ölçüm, 12 deneme: oran-1 aralığı [-0.073, +0.043]; tol_lat = 0.25 bunun üstünde mi: True
+
+=== 6  kapı: dört aday, champion güncelleme, CLI çıkış kodu ===
+kapi: champion v1 mAP 0.8681 gecikme 57.5 us | aday v2 mAP 0.8862 gecikme 59.6 us | dmAP +0.0181 dlat +0.036 -&gt; GECTI
+kapi: champion -&gt; v2
+  çıkış kodu 0
+kapi: champion v2 mAP 0.8862 gecikme 45.9 us | aday v3 mAP 0.8606 gecikme 172.1 us | dmAP -0.0257 dlat +2.751 -&gt; KALDI
+  çıkış kodu 1
+kapi: champion v2 mAP 0.8862 gecikme 64.9 us | aday v4 mAP 0.5339 gecikme 66.8 us | dmAP -0.3523 dlat +0.029 -&gt; KALDI
+  çıkış kodu 1
+son durum: champion = v2; etiketler: v1: -, v2: gecti, v3: kaldi, v4: kaldi
+geri alma: champion -&gt; v1 (tek çağrı); şimdi 1
+
+=== 7  takma adla yükleme ve imza zorlaması ===
+models:/tesis-sinifla@champion yüklendi; bellekteki v2 ile çıktı aynı: True
+pyfunc.predict(3x256 float32) -&gt; (3, 4) (ham logit; imza da logit); softmax satır toplamı [1. 1. 1.]
+yanlış sütun sayısı (3x100): reddedildi -&gt; MlflowException: Failed to enforce schema of data &#x27;[[ 7.57304728e-01  2.51814628e+00  1.37344730e+00 -5.65414310e-01
+float64 girdi (3x256): reddedildi -&gt; MlflowException: Failed to enforce schema of data &#x27;[[ 7.57304728e-01  2.51814628e+00  1.37344730e+00 -5.65414310e-01
+
+=== 8  GitHub Actions YAML yapı denetimi (GitHub&#x27;da çalıştırılmadı) ===
+tetikleyiciler: [&#x27;pull_request&#x27;, &#x27;push&#x27;]; pull_request yolları: [&#x27;egitim/**&#x27;, &#x27;veri_sema/**&#x27;, &#x27;params.yaml&#x27;, &#x27;requirements.txt&#x27;]
+iş &#x27;test&#x27;: needs=None, if=None, adım sayısı 5
+   - actions/checkout@v4 | actions/checkout@v4
+   - actions/setup-python@v5 | actions/setup-python@v5
+   - Bağımlılıkları kur | pip install -r requirements.txt
+   - Birim testi ve veri şeması testi | pytest -q tests/
+   - Duman eğitimi (256 örnek, 2 epoch, CPU) | python egitim/egit.py --duman
+iş &#x27;kapi&#x27;: needs=test, if=None, adım sayısı 3
+   - actions/checkout@v4 | actions/checkout@v4
+   - Aday modeli eğit ve kayda yaz | python egitim/egit.py --kaydet &quot;$MODEL_ADI&quot;
+   - Kalite kapısı (mAP ve gecikme gerilemesi) | python egitim/kapi.py kapi --model &quot;$MODEL_ADI&quot; --surum &quot;$(cat son_sur
+iş &#x27;yayin-bildirimi&#x27;: needs=kapi, if=github.ref == &#x27;refs/heads/main&#x27;, adım sayısı 1
+   - Champion değişti | echo &quot;champion güncellendi; hedef cihazlar motoru yeniden derlesin&quot;
+izinler: {&#x27;contents&#x27;: &#x27;read&#x27;} | eşzamanlılık: {&#x27;group&#x27;: &#x27;model-kapisi-${{ github.ref }}&#x27;, &#x27;cancel-in-progress&#x27;: True}
+
+temizlik: 0029_mlflow_demo silindi: True</pre>
+  <p>Şekil (kuram ve ölçülen yanlış engel; sürüm başına mAP-gecikme): <code>asama-8/kod/cikti/0029_kapi.png</code>.</p>
+
+  <h3>Çıktıyı oku</h3>
+  <table>
+    <tr><th>Gözlem</th><th>Sayı</th><th>Anlamı</th></tr>
+    <tr><td>Elle ve kodla AP, mAP</td><td>0,80556; 0,86667; 0,83611</td><td>Matematik 2 ve Elle örnek doğrulandı</td></tr>
+    <tr><td>Rastgele skorla AP</td><td>0,2499 (yaygınlık 0,25)</td><td>Uç değer: AP ≈ π</td></tr>
+    <tr><td>Şema denetimi</td><td>NaN, float64, etiket 7 yakalandı</td><td>Veri şeması testi çalışıyor</td></tr>
+    <tr><td>Duman eğitimi</td><td>kayıp 1,3799 → 1,3637; 2,2 s</td><td>256 örnek, 2 epoch: boru hattı uçtan uca çalışıyor</td></tr>
+    <tr><td>Run kaydı</td><td>10 metrik noktası, 5 parametre, 1 yapıt</td><td>Matematik 1</td></tr>
+    <tr><td>Sürümler</td><td>mAP 0,8681 / 0,8862 / 0,8606 / 0,5339</td><td>v2 = aynı yapı + 6000 örnek; v3 = büyük ağ; v4 = 1 epoch</td></tr>
+    <tr><td>Aynı yapının iki sürümü, süreç içi p50</td><td>v1 24,2 µs; v2 15,2 µs</td><td>Aynı mimari, farklı süre: tek süreçte sıralı ölçüm güvenilmez; kapı ikili ölçer</td></tr>
+    <tr><td>20 tohum</td><td>\(\sigma = 0{,}0040\)</td><td>Matematik 4</td></tr>
+    <tr><td>Yanlış engel, \(\tau_m = 0{,}01\)</td><td>ölçülen 0,05; kuram 0,040</td><td>Champion şanslı çekim: ölçüm kuramın üstünde</td></tr>
+    <tr><td>Yakalama, \(\delta = 0{,}02\)</td><td>0,960 (kuram)</td><td>Ölçülmedi; kuramdır</td></tr>
+    <tr><td>Gecikme: tek çağrı p95, aynı model</td><td>maks/min − 1 = +1,601</td><td>Matematik 5: tek çağrı karar vermez</td></tr>
+    <tr><td>Gecikme: blok kestirici</td><td>+0,543 (bu koşu)</td><td>Daha iyi ama makine yüküne duyarlı</td></tr>
+    <tr><td>Gecikme: ikili dönüşümlü, aynı model</td><td>[−0,073, +0,043]</td><td>Gürültü tabanı; \(\tau_l = 0{,}25\) bunun üstünde</td></tr>
+    <tr><td>Kapı: v2</td><td>\(\Delta_m = +0{,}0181\), \(r = +0{,}036\) → GEÇTİ, çıkış 0</td><td>champion v2 oldu</td></tr>
+    <tr><td>Kapı: v3</td><td>\(\Delta_m = -0{,}0257\), \(r = +2{,}751\) → KALDI, çıkış 1</td><td>İki koşul da bozuk</td></tr>
+    <tr><td>Kapı: v4</td><td>\(\Delta_m = -0{,}3523\), \(r = +0{,}029\) → KALDI, çıkış 1</td><td>Yalnız mAP koşulu bozuk</td></tr>
+    <tr><td>Geri alma</td><td>champion v2 → v1, tek çağrı</td><td>Matematik 6</td></tr>
+    <tr><td>İmza</td><td>girdi (-1, 256) float32; çıktı (-1, 4) float32</td><td>float64 ve 100 sütunlu girdi reddedildi</td></tr>
+    <tr><td>CI süresi (varsayım süreleri)</td><td>23,0 → 17,2 dk (%25)</td><td>Matematik 8</td></tr>
+    <tr><td>YAML</td><td>3 iş, <code>needs</code> zinciri, <code>permissions: contents: read</code></td><td>Yalnız yapı denetlendi</td></tr>
+  </table>
+  <p>Sınırlar. (1) Model ve veri oyuncaktır; mAP değerleri gerçek bir tespit modelinin mAP'i değildir. (2) \(\sigma\) 20 tohumdan kestirildi; kestirimin kendisi de belirsizdir (20 örnekle \(\sigma\) için yaklaşık %16 bağıl hata). (3) Gecikme CPU'da, tek iş parçacığında ölçüldü; GPU ve hedef cihaz için eşik yeniden ölçülmelidir. Kapı betiği yüklenen pt2 grafiğini ölçer; bu grafik bellekteki eager modelden daha yavaş çıktı (kapı çıktısında yaklaşık 60 µs, süreç içi ölçümde yaklaşık 25 µs): iki sayı karşılaştırılmaz, yalnız aynı yöntemle ölçülen çiftler karşılaştırılır. (4) GitHub Actions dosyası GitHub'da çalıştırılmadı; eylem sürümleri (<code>checkout@v4</code>, <code>setup-python@v5</code>) belgeden doğrulanmadı. (5) <code>pytest</code> dosyaları yazılmadı; testler betikte işlev olarak koşturuldu. (6) Yakalama olasılığı yalnız kuramla hesaplandı. (7) Aday v2'nin geçmesi 20 tohumla değil tek tohumla ölçüldü; bu, kapının kendi sınırıdır.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: Gecikmeyi tek süreçte, sırayla ve tek çağrıyla ölçmek</span>Belirti: aynı mimarideki iki model arasında yüzde otuzlarda "hız farkı" çıkar. Ölçüm: v1 ve v2 aynı yapıdır; süreç içi p50 24,2 µs ve 15,2 µs bulundu. Aynı modelde tek çağrı p95 maks/min − 1 = +1,601. Düzeltme: iki modeli aynı süreçte, aynı makinede, A B B A düzeninde ve blok ortalamasıyla ölç; oranı gürültü tabanıyla karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: mAP eşiğini 0 seçmek</span>Belirti: hiçbir değişiklik geçmez, ya da şansa bağlı geçer. Ölçüm: aynı yapılandırmanın 20 tohumu champion karşısında \(\tau_m = 0\) ile 19/20 engellendi. Neden: \(\Delta_m\) sıfır merkezli gürültüdür. Düzeltme: \(\tau_m\) için \(\sigma\)'yı ölç, yanlış engel hedefinden (örn. %5) \(\tau_m \approx 1{,}645\sqrt{2}\sigma\) seç. Bu derste 0,01 ve ölçülen yanlış engel 0,05.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: İmzayı modelin gerçek çıktısından çıkarmamak</span>Belirti: sunucu logit bekleyen istemciye olasılık gibi davranır ya da tersi. Neden: bu derste model ham logit döndürür; imza softmax çıktısından çıkarılsaydı biçim (-1, 4) aynı, anlam farklı olurdu. Şema yalnız biçimi ve türü denetler, anlamı denetlemez. Düzeltme: imzayı <code>model(girdi)</code>'nın kendisinden çıkar; modele softmax'ı dahil et ya da adını sözleşmeye yaz. Ölçüm: pyfunc çıktısında softmax sonrası satır toplamı 1.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Takma adı sürüm ya da kuyruk sanmak</span>Belirti: "challenger 2, 3, 4'ü gösteriyor" beklenir. Ölçüm: aynı takma ad sırayla 2, 3, 4'e atandı ve sonunda yalnız 4'ü gösterdi. Neden: takma ad tek bir işaretçidir. Düzeltme: aynı anda birden çok adayı izleyeceksen sürüm etiketi kullan (<code>durum=aday</code>) ya da adayı ayrı takma adla (<code>challenger-yolo</code>) yaz; bu derste denenmedi, MLflow'un tek-değer-bir-takma-ad davranışından çıkarım.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: pt2 modelini aygıtı denetlemeden yüklemek</span>Belirti: GPU'lu makinede yükleme "weights on 'cpu' device, it can't be loaded on 'cuda'" hatasıyla düşer; CI koşucusu GPU'suz olunca çalışan kod GPU'lu makinede bozulur. Ölçüm: bu makinede (RTX 5070 Ti) geliştirme sırasında görüldü; <code>MLFLOW_DEFAULT_PREDICTION_DEVICE=cpu</code> ile çözüldü. Aynı sırada girdi örneksiz <code>log_model</code> ve yüklenen nesnede <code>eval()</code> çağrısı da hata verdi. Düzeltme: modeli hedef aygıtta kaydet ya da yükleme aygıtını açıkça ver.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: Motoru CI'da derleyip hedefe taşımak</span>Belirti: hedef cihazda motor yüklenmez ya da sessizce yavaştır. Neden: <code>.engine</code> GPU mimarisine ve TensorRT sürümüne bağlıdır (Matematik 9). Bu derste motor derlenmedi; gerekçe yapıdan gelir. Düzeltme: CI taşınabilir yapıtı kaydeder; hedef cihaz champion değişince kendi motorunu derler ve gecikmeyi orada ölçer.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: Aynı sabit test kümesine her kapıda bakmak</span>Belirti: kapı zamanla test kümesine aşırı uyar; üretimde mAP kapının gösterdiğinden düşüktür. Neden: seçimi her seferinde aynı 1000 örnekte yapmak, \(\sigma\) kestirimini ve "birincinin laneti"ni (Matematik 4, madde 6) büyütür. Bu derste ölçülmedi. Düzeltme: kapı test kümesini DVC ile sürümle, belli aralıkla yenile; son karar için hiç dokunulmamış bir küme tut.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">1. Bir sınıf için skora göre sıralı etiketler \(\mathrm{rel} = [1, 0, 1, 0]\) (\(P = 2\)). AP kaçtır?</p>
+    <button>0,5000</button>
+    <button>0,7500</button>
+    <button>0,8333</button>
+    <button>1,0000</button>
+    <p class="aciklama">Doğru: \(\mathrm{P@}1 = 1\), \(\mathrm{P@}3 = 2/3\); \(\mathrm{AP} = (1 + 0{,}6667)/2 = 0{,}8333\). 0,75 ikinci pozitifin kesinliğini \(\mathrm{P@}2\) sanmaktır. Toplam pozitiflerin sırasındaki kesinliktir; pozitif olmayan konumlar kendi başına terim eklemez.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">2. \(\sigma = 0{,}004\) (tohumdan gelen mAP sapması) ve \(\tau_m = 0{,}01\). Gerçekte kötüleşmemiş bir modelin kapıda engellenme olasılığı yaklaşık kaçtır?</p>
+    <button>0,006 (\(\Phi(-0{,}01/0{,}004)\))</button>
+    <button>0,04 (\(\Phi(-0{,}01/(\sqrt{2}\cdot 0{,}004))\))</button>
+    <button>0,16</button>
+    <button>0,50</button>
+    <p class="aciklama">Doğru: iki bağımsız çekimin farkının sapması \(\sqrt{2}\sigma = 0{,}00566\); \(\Phi(-1{,}768) \approx 0{,}04\). 0,006 \(\sqrt{2}\) çarpanını unutmaktır (champion da gürültülü bir çekimdir). 0,50 \(\tau_m = 0\) içindir.</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">3. Model kayıt defterinde sürüm ve takma ad hakkında hangisi doğrudur?</p>
+    <button>Takma ad sürümün kopyasıdır; terfi dosyaları yeniden yazar</button>
+    <button>Bir takma ad aynı anda birden çok sürümü gösterebilir</button>
+    <button>Sürüm içeriği terfiyle değişir; takma ad sabittir</button>
+    <button>Sürüm değişmez; takma ad tek sürüme işaret eden değişken işaretçidir, geri alma da işaretçiyi çevirmektir</button>
+    <p class="aciklama">Doğru: terfi ve geri alma tek bir işaretçi yazmasıdır. Ölçüm: <code>challenger</code> 2, 3, 4'e atandı ve yalnız 4'ü gösterdi; champion v2 → v1 geri alma tek çağrıydı.</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">4. Champion: mAP 0,900, gecikme 40 µs. Aday: mAP 0,915, gecikme 52 µs. \(\tau_m = 0{,}01\), \(\tau_l = 0{,}25\). Karar?</p>
+    <button>KALDI: \(r = 52/40 - 1 = 0{,}30 > 0{,}25\)</button>
+    <button>GEÇTİ: mAP arttı, bu yeter</button>
+    <button>KALDI: mAP farkı 0,015, eşik 0,01'i aşıyor</button>
+    <button>GEÇTİ: \(r = 0{,}23 \le 0{,}25\)</button>
+    <p class="aciklama">Doğru: \(\Delta_m = +0{,}015 \ge -0{,}01\) tamam, ama \(r = 0{,}30 > 0{,}25\). Kapı iki koşulun VE'sidir; daha iyi mAP yavaşlığı affetmez. mAP eşiği gerileme içindir; iyileşmeyi sınırlamaz. 0,23 yanlış bir oran hesabıdır (doğrusu \(52/40 - 1 = 0{,}30\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. CI'da üç aşama: test (1 dk, hata olasılığı 0,5), duman (5 dk, 0,2), kapı (30 dk). İlk hatada duran sıranın beklenen süresi?</p>
+    <button>14,5 dk</button>
+    <button>15,5 dk</button>
+    <button>36 dk</button>
+    <button>6,5 dk</button>
+    <p class="aciklama">Doğru: \(1 + 0{,}5\cdot 5 + 0{,}5\cdot 0{,}8\cdot 30 = 1 + 2{,}5 + 12 = 15{,}5\). 36 hepsi koşarsa. 14,5 ilk aşamanın süresini unutmaktır. 6,5 geçme olasılığı yerine hata olasılığını çarpmaktır.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle türet ve doğrula.</strong> Tek sınıf, skorlar \([0{,}8;\ 0{,}6;\ 0{,}4;\ 0{,}2]\), \(\mathrm{rel} = [0, 1, 1, 0]\). AP'yi elle hesapla; sonra betikteki <code>ap</code> işleviyle denetle. Mükemmel sıra için AP kaç olurdu?
+      <details><summary>Cevap</summary>
+      <p>\(P = 2\). Pozitifler 2. ve 3. sırada: \(\mathrm{P@}2 = 1/2\), \(\mathrm{P@}3 = 2/3\). \(\mathrm{AP} = (0{,}5 + 0{,}6667)/2 = 0{,}5833\). Mükemmel sırada pozitifler 1. ve 2.: \(\mathrm{P@}1 = \mathrm{P@}2 = 1\), AP = 1. Kod: <code>ap(np.array([.8,.6,.4,.2]), np.array([0,1,1,0]))</code> → 0,58333 (elle hesapla aynı; bu alıştırma için ayrıca çalıştırıldı).</p></details></li>
+    <li><strong>Eşik seç.</strong> Başka bir model için \(\sigma = 0{,}003\) ölçtün. Yanlış engeli en çok %5 yapan \(\tau_m\) kaçtır? Gerçek gerileme \(\delta = 0{,}015\) için yakalama olasılığı?
+      <details><summary>Cevap</summary>
+      <p>\(\Phi(-z) = 0{,}05 \Rightarrow z = 1{,}645\). \(\tau_m = 1{,}645\sqrt{2}\cdot 0{,}003 = 1{,}645 \cdot 0{,}004243 = 0{,}00698 \approx 0{,}007\). Yakalama: \(\Phi((0{,}015 - 0{,}00698)/0{,}004243) = \Phi(1{,}890) = 0{,}971\). Yani \(\sigma\) küçülünce hem eşik küçülür hem yakalama artar. (Hesap elle; değerler ayrıca \(\Phi\) ile denetlendi.)</p></details></li>
+    <li><strong>Gerçek kamera hattı için kapı tasarla.</strong> 200 kameralı tesiste YOLO modeli haftalık yeniden eğitiliyor; hedef cihaz Jetson, bulut koşucusu GPU'suz. İş akışının işlerini, kapıdaki ölçütleri ve motor derlemenin nerede yapılacağını yaz.
+      <details><summary>Cevap (öneri)</summary>
+      <p>Öneri; bu makinede denenmedi. <code>test</code> işi (bulutta): birim, şema, 256 örnekle duman eğitimi. <code>egit</code> işi (GPU'lu koşucuda): DVC'den veri çek, eğit, MLflow'a kaydet. <code>kapi</code> işi: tespit mAP'i (IoU eşleştirmesiyle) champion ile aynı sabit, sürümlü doğrulama kümesinde; ek olarak sınıf başına AP en kötü sınıfta gerileme sınırı (ortalama bir sınıfın çöküşünü saklar). Gecikme: Jetson'daki kendi koşucuda (<code>self-hosted</code>), motor orada derlenir ve p95 orada ölçülür; eşik, önce aynı modelin 12 tekrarıyla gürültü tabanından ve kare bütçesinden (SLO) seçilir. Terfi yalnız <code>main</code> dalında; PR'da kapı kuru koşu. Geri alma: takma adı eski sürüme çevir; cihazlar bir sonraki yoklamada motoru yeniden derler. Bu derste ölçülmeyen: gerçek mAP gürültüsü, Jetson gecikme tabanı.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://mlflow.org/docs">MLflow belgesi</a> — izleme (run, parametre, metrik, yapıt), model kaydı (sürüm, takma ad, etiket), model imzası ve girdi örneği, <code>pytorch</code> türü. Bu derste belgeden iddia alınmadı: davranışlar kurulu MLflow 3.18.0 ile ölçüldü (pt2 biçimi, takma ad, imza zorlaması çıktıdadır).</li>
+    <li><a href="https://dvc.org/doc">DVC belgesi</a> — veri ve hat sürümleme; bu dersin MLflow ile iş bölümünün DVC tarafı (Ders 0028).</li>
+    <li><a href="https://papers.nips.cc/paper/2015/hash/86df7dcfd896fcaf2674f757a2463eba-Abstract.html">Sculley ve diğ. — Hidden Technical Debt in Machine Learning Systems (NeurIPS 2015)</a> — "Monitoring and Testing" (birim ve uçtan uca testler değerli ama yetersiz; canlı izleme gerekir), karar eşiklerinin model güncellenince geçersiz kalması, "Reproducibility Debt". Yerel kopya <code>asama-8/kaynaklar/metin/techdebt2015.txt</code>.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri sor: "Ders 0029 (Aşama 8), şu adımı anlamadım". Öğretmenin burada; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0028-dvc-veri-surumleme.html">← DVC ile veri sürümleme ve yeniden üretilebilir hat</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0030-izleme-veri-kaymasi.html">Üretimde izleme, veri kayması ve veri merkezli YZ →</a>
+</nav>
+
+</main>
+</body>
+</html>

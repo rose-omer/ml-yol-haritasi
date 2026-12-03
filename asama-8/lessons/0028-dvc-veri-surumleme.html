@@ -1,0 +1,925 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ders 28 — DVC ile veri sürümleme ve yeniden üretilebilir hat</title>
+<link rel="stylesheet" href="../../asama-3/assets/ders.css">
+<script src="../../asama-3/assets/ders.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>
+</head>
+<body>
+<main>
+
+<nav class="ust">
+  <a href="0027-jetson-guc-bellek-sicaklik.html">← Jetson: güç modu, bellek ve sıcaklık</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0029-mlflow-model-kaydi-ve-ci.html">MLflow model kaydı ve CI kalite kapısı →</a>
+</nav>
+
+<header>
+  <p class="modul">Modül 6 · Ders 28 / 31</p>
+  <h1>DVC ile veri sürümleme ve yeniden üretilebilir hat</h1>
+  <p class="kazanim"><strong>Bu dersin sonunda:</strong> verinin neden git'e konmadığını söylersin; içerik adresli önbelleği (özet, <code>.dvc</code> dosyası, dizin manifesti) kurar, yeni nesne sayısını elle hesaplar ve ölçümle doğrularsın; çarpışma olasılığının üst sınırını türetirsin; <code>dvc.yaml</code> ile üç aşamalı bir hat yazar, <code>dvc.lock</code>'u okur, hangi aşamanın neden yeniden koştuğunu "kirli küme" kuralıyla öngörür, erken kesmeyi ve run-cache'i açıklarsın; <code>params.yaml</code> ile parametre izler, <code>dvc exp run</code> ve <code>dvc exp show</code> ile deneyleri karşılaştırır, <code>dvc metrics diff</code> okursun; video veri kümesinde kare çıkarmayı ayrı aşama yapar, eğitim/doğrulama bölmesini video düzeyinde dondurur ve kare düzeyi sızıntıyı ölçersin; veri sürümünü model sürümüne git etiketiyle bağlar, uzak depodan (<code>push</code>/<code>pull</code>) eski sürümü geri getirir, önbellek bağlantı türlerinin (kopya, sabit bağ, sembolik bağ, reflink) bu makinedeki davranışını okursun.</p>
+</header>
+
+<section id="hatirla">
+  <h2>Önce hatırla</h2>
+  <p>Aşama 3, Ders 0030'dan üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+  <details><summary>Soru 1: Tohumu sabitlemek bir deneyi yeniden üretmek için neden yetmez?</summary>
+  <p>Tohum yalnız rastgelelik kaynağını sabitler. Aynı sonuç için aynı kod, aynı yapılandırma, aynı kütüphane sürümü ve <em>aynı veri</em> de gerekir. Bu dersin konusu son maddedir: verinin hangi sürümüyle eğitildiğini kayda geçirmek ve o sürümü geri getirebilmek.</p></details>
+  <details><summary>Soru 2: Bir deneyi sonradan tekrarlamak için günlükte hangi bilgiler bulunmalı?</summary>
+  <p>En az: kod sürümü (git commit), yapılandırma (parametreler), veri sürümü, tohum ve ortam sürümü. Kod ve yapılandırma metin olduğu için git'te durur. Veri büyük ve ikilidir; onun için bir "sürüm numarası" gerekir. Bu ders o numarayı içerikten üretir.</p></details>
+  <details><summary>Soru 3: İki yapılandırma arasındaki 0,5 puanlık farkı tek tohumla ölçtün. Neden kanıt değil?</summary>
+  <p>Tohumdan gelen oynama aynı büyüklükte olabilir. En az üç tohum, ortalama ve standart sapma gerekir. Bu dersin demosunda eğitim belirlenimcidir (sıfır ilklendirme, tam batch gradyan inişi), yani tohum gürültüsü yoktur; ama doğrulama kümesi küçüktür ve kareler birbirine bağımlıdır. Farkın büyüklüğünü Matematik 8'de standart hata ile tartacağız.</p></details>
+</section>
+
+<section id="neden">
+  <h2>Neden gerekli</h2>
+  <p>Kod her gün değişir ve git onu iyi saklar. Veri de değişir: yeni videolar gelir, etiketler düzeltilir, bir kamera çıkarılır. Eğitimden üç hafta sonra "bu model hangi veriyle eğitildi?" sorusuna cevap veremiyorsan model yeniden üretilemez. Sculley ve diğ. (2015) bunu iki başlıkta anlatır: veri bağımlılıkları kod bağımlılıklarından pahalıdır, çünkü zamanla değişen girdi sinyali ("unstable data dependency") tüketen modeli sessizce bozar; çare olarak sinyalin <em>sürümlü, dondurulmuş bir kopyası</em> önerilir, ama sürümlemenin kendi bedeli de vardır: eskime ve çok sürümü saklama maliyeti. Aynı makale "yeniden üretilebilirlik borcu" (reproducibility debt) der: rastgele algoritmalar, paralel öğrenmedeki belirlenimsizlik ve dış dünya ile etkileşim katı yeniden üretilebilirliği zorlaştırır.</p>
+  <p>Veriyi git'e koymanın dört sorunu vardır:</p>
+  <ul>
+    <li><strong>Boyut.</strong> Klonlama bütün geçmişi indirir. Her eski veri sürümü her geliştiricinin diskine girer.</li>
+    <li><strong>İkili dosya.</strong> Git satır satır karşılaştırır. Video, <code>.npy</code> ya da <code>.pt</code> dosyasında "fark" ve "birleştirme" anlamlı değildir.</li>
+    <li><strong>Seçicilik yok.</strong> Git "yalnız v1 verisini getir" diyemez; commit geçmişi hepsini taşır.</li>
+    <li><strong>Depolama yeri.</strong> Büyük nesneler için ucuz nesne deposu (S3, ağ diski) vardır; git sunucusu bunun için tasarlanmamıştır.</li>
+  </ul>
+  <p>Not: git de içerik adreslidir; değişmeyen dosya tek blob olarak durur. Fark, DVC'nin büyük nesneleri git geçmişinin <em>dışında</em> tutması ve hangi sürümün çekileceğini seçtirmesidir.</p>
+  <p>DVC (Data Version Control) şunu yapar: veriyi içeriğinin özetiyle adlandırıp bir önbelleğe koyar; git'e yalnız küçük bir "fiş" (<code>.dvc</code> dosyası) girer. Hattın aşamalarını (<code>dvc.yaml</code>) ve son koşunun özetlerini (<code>dvc.lock</code>) de aynı mantıkla izler. Bu derste DVC 3.67.1'i bu makinede çalıştırdık; her sayı gerçek çıktıdandır.</p>
+</section>
+
+<section id="sezgi">
+  <h2>Sezgi</h2>
+  <p>Bir arşiv düşün. Her kutunun etiketi, kutunun içindekinin parmak izidir. İçerik değişirse etiket değişir; iki kutuda aynı şey varsa tek kutu yeter. Git'te duran şey kutuların kendisi değil, <em>"şu etiketli kutular"</em> listesidir. Bu liste küçüktür, sürümlenir, diff'lenir.</p>
+<figure>
+<svg viewBox="0 0 640 330" role="img" aria-label="Git ve DVC iş bölümü: git küçük fişleri, DVC önbelleği büyük içeriği tutar">
+<defs><marker id="ok28a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="zemin1" x="20" y="95" width="200" height="170" rx="6"/>
+<text x="120" y="118" text-anchor="middle">git deposu (küçük)</text>
+<text class="kucuk" x="34" y="144">src/*.py</text>
+<text class="kucuk" x="34" y="164">params.yaml, dvc.yaml</text>
+<text class="kucuk" x="34" y="184">dvc.lock (aşama özetleri)</text>
+<text class="kucuk" x="34" y="204">data/ham.dvc (dizin özeti)</text>
+<text class="kucuk soluk" x="34" y="232">etiket v1, v2 = sürüm adı</text>
+<text class="kucuk soluk" x="34" y="250">metin; diff ve birleştirme çalışır</text>
+<rect class="kutu" x="250" y="20" width="140" height="48" rx="6"/>
+<text x="320" y="42" text-anchor="middle">çalışma alanı</text><text class="kucuk soluk" x="320" y="58" text-anchor="middle">data/ham/video_*.npy</text>
+<rect class="zemin3" x="430" y="95" width="190" height="90" rx="6"/>
+<text x="525" y="118" text-anchor="middle">.dvc/cache (içerik adresli)</text>
+<text class="kucuk" x="525" y="142" text-anchor="middle">files/md5/ab/cdef…</text>
+<text class="kucuk soluk" x="525" y="160" text-anchor="middle">ad = içeriğin md5 özeti</text>
+<text class="kucuk soluk" x="525" y="176" text-anchor="middle">aynı içerik tek nesne</text>
+<rect class="zemin2" x="430" y="240" width="190" height="60" rx="6"/>
+<text x="525" y="264" text-anchor="middle">uzak depo (remote)</text><text class="kucuk soluk" x="525" y="282" text-anchor="middle">ağ diski, S3 … aynı düzen</text>
+<path class="cizgi" d="M220,140 L430,140" marker-end="url(#ok28a)"/>
+<text class="kucuk" x="325" y="132" text-anchor="middle">fiş: özet adresi</text>
+<path class="cizgi" d="M350,68 L460,95" marker-end="url(#ok28a)"/>
+<text class="kucuk" x="440" y="74" text-anchor="start">dvc add</text>
+<path class="cizgi" d="M500,95 L380,68" marker-end="url(#ok28a)"/>
+<text class="kucuk" x="270" y="92" text-anchor="start">dvc checkout (kopya/bağ)</text>
+<path class="cizgi" d="M505,185 L505,240" marker-end="url(#ok28a)"/>
+<text class="kucuk" x="470" y="215" text-anchor="end">dvc push</text>
+<path class="cizgi" d="M545,240 L545,185" marker-end="url(#ok28a)"/>
+<text class="kucuk" x="560" y="215" text-anchor="start">dvc pull</text>
+</svg>
+<figcaption>Şekil 1. İş bölümü. Git yalnız küçük metin dosyalarını (kod, parametre, fiş, kilit) sürümler. Veri nesneleri içeriklerinin özetiyle adlandırılmış önbellekte durur; uzak depo aynı düzenin bir kopyasıdır. Sürüm adı (v1, v2) git etiketidir.</figcaption>
+</figure>
+  <p>İkinci fikir hattır. Veri hazırlama, eğitim ve değerlendirme üç aşamadır. Her aşamanın girdisi, parametresi ve çıktısı bellidir. DVC her aşamanın girdi özetlerini kilit dosyasına yazar. Sonra bir şey değiştiğinde yalnız <em>etkilenen</em> aşamayı koşar. Çıktısı aynı çıkarsa arkasındakileri de koşmaz.</p>
+<figure>
+<svg viewBox="0 0 640 270" role="img" aria-label="Üç aşamalı DVC hattı ve egit.lr değişince hangi aşamaların koştuğu">
+<defs><marker id="ok28b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="ok" d="M0,0 L8,4 L0,8 z"/></marker></defs>
+<rect class="kutu" x="15" y="105" width="95" height="50" rx="6"/><text x="62" y="127" text-anchor="middle">data/ham</text><text class="kucuk soluk" x="62" y="144" text-anchor="middle">.dvc fişi</text>
+<rect class="zemin3" x="150" y="105" width="105" height="50" rx="6"/><text x="202" y="127" text-anchor="middle">hazirla</text><text class="kucuk soluk" x="202" y="144" text-anchor="middle">atlanır</text>
+<rect class="zemin2" x="295" y="105" width="105" height="50" rx="6"/><text x="347" y="127" text-anchor="middle">egit</text><text class="kucuk soluk" x="347" y="144" text-anchor="middle">koşar (lr değişti)</text>
+<rect class="zemin2" x="440" y="105" width="125" height="50" rx="6"/><text x="502" y="127" text-anchor="middle">degerlendir</text><text class="kucuk soluk" x="502" y="144" text-anchor="middle">koşar (girdisi değişti)</text>
+<path class="cizgi" d="M110,130 L150,130" marker-end="url(#ok28b)"/>
+<path class="cizgi" d="M255,130 L295,130" marker-end="url(#ok28b)"/>
+<path class="cizgi" d="M400,130 L440,130" marker-end="url(#ok28b)"/>
+<rect class="kutu" x="140" y="30" width="125" height="40" rx="6"/><text class="kucuk" x="202" y="47" text-anchor="middle">kare_adim,</text><text class="kucuk" x="202" y="62" text-anchor="middle">dogrulama_pay</text>
+<rect class="zemin2" x="285" y="30" width="125" height="40" rx="6"/><text class="kucuk" x="347" y="47" text-anchor="middle">lr (0,5 → 0,2),</text><text class="kucuk" x="347" y="62" text-anchor="middle">epoch, l2</text>
+<path class="ince" d="M202,70 L202,105"/><path class="ince" d="M347,70 L347,105"/>
+<text class="kucuk soluk" x="202" y="182" text-anchor="middle">data/hazir</text>
+<text class="kucuk soluk" x="347" y="182" text-anchor="middle">model/agirlik.npy</text>
+<text class="kucuk soluk" x="502" y="182" text-anchor="middle">metrics.json</text>
+<text class="kucuk soluk" x="202" y="200" text-anchor="middle">40 dk (varsayım)</text>
+<text class="kucuk soluk" x="347" y="200" text-anchor="middle">12 dk</text>
+<text class="kucuk soluk" x="502" y="200" text-anchor="middle">2 dk</text>
+<rect class="zemin2" x="150" y="228" width="14" height="12"/><text class="kucuk" x="170" y="238" text-anchor="start">koşar</text>
+<rect class="zemin3" x="230" y="228" width="14" height="12"/><text class="kucuk" x="250" y="238" text-anchor="start">atlanır</text>
+<text class="kucuk soluk" x="330" y="238" text-anchor="start">toplam 14 dk; hep baştan 54 dk</text>
+</svg>
+<figcaption>Şekil 2. Hat: <code>egit.lr</code> değişince. Parametre kutusu yalnız kendi aşamasına bağlıdır; <code>hazirla</code> etkilenmez. <code>egit</code> yeni çıktı üretir, bu yüzden <code>degerlendir</code> de koşar. Süreler varsayımdır (ölçülmedi); aşama koşma sırası ve atlama kararı gerçek çıktıdandır (Kod, Bölüm 2).</figcaption>
+</figure>
+</section>
+
+<section id="matematik">
+  <h2>Matematik: adım adım</h2>
+  <p><strong>Gösterim.</strong> \(h\) özet fonksiyonu, \(b\) özet uzunluğu (bit), \(n\) nesne sayısı. Hatta \(s\) bir aşamadır: \(c_s\) komutu, \(D_s\) bağımlılık dosyaları, \(P_s\) izlenen parametre değerleri, \(O_s\) çıktı dosyaları. \(\lambda_s\) kilit kaydıdır. \(a\) kare adımı, \(T_v\) video \(v\)'nin kare sayısıdır. Aşama 3 gösterimine uygun olarak sınıf sayısı \(C\), kayıp \(L\)'dir.</p>
+
+  <h3>1. İçerik adresleme ve çarpışma sınırı</h3>
+  <p>DVC bir dosyanın baytlarına \(h\) uygular ve sonucu ad olarak kullanır: nesne \(x\) için adres \(h(x)\). Ölçümde <code>hash: md5</code>, yani \(b = 128\). Önbellek yolu özetin ilk iki onaltılık hanesini klasör yapar: <code>files/md5/ab/cdef…</code> (Kod, Bölüm 1; yol aşağıda elle örnekte). Bu 256 alt klasör tek klasörün şişmesini önler.</p>
+  <ol class="adim">
+    <li><strong>Belirlenimlilik.</strong> Aynı bayt dizisi aynı özeti verir; bu yüzden aynı içerik tek nesnedir (tekilleştirme).</li>
+    <li><strong>Çarpışma.</strong> İki farklı nesnenin aynı özeti vermesi nesneleri karıştırır. \(n\) farklı nesne var. Çift sayısı \(\binom{n}{2} \le n^2/2\). Özetleri bağımsız, \(2^b\) değer üzerinde düzgün sayarsak (rastgele kehanet modeli) bir çiftin çarpışma olasılığı \(2^{-b}\) olur. Birleşim sınırı (union bound):
+      \[ \Pr[\text{herhangi bir çarpışma}] \ \le\ \binom{n}{2}\,2^{-b} \ \le\ \frac{n^2}{2^{\,b+1}} \]</li>
+    <li><strong>Sayı.</strong> \(b = 128\): \(n = 10^6\) için \(10^{12}/2^{129} = 1{,}469\times 10^{-27}\); \(n = 10^9\) için \(1{,}469\times 10^{-21}\) (Kod, Bölüm 8).</li>
+    <li><strong>Sınır.</strong> Bu sınır <em>kazara</em> çarpışmayı kapsar. md5 kasıtlı çarpışmaya karşı güvenli kabul edilmez; hasım modeli bu derste yoktur. Güvenilmeyen kaynaktan gelen veri için ayrı denetim gerekir.</li>
+  </ol>
+
+  <h3>2. Dizin özeti: tek katmanlı Merkle yapısı</h3>
+  <p>Bir dizin için DVC her dosyanın özetini ve göreli yolunu bir <em>manifest</em> listesine yazar. Liste yola göre sıralıdır. Manifestin kendisi de bir nesnedir: özeti \(h(M)\), dizinin özetidir; sonuna <code>.dir</code> eklenir.</p>
+  \[ M = \big[(h(f_1), p_1), \dots, (h(f_k), p_k)\big],\qquad H_{\text{dizin}} = h\big(\text{bayt}(M)\big)\ \text{(+ ".dir")} \]
+  <ol class="adim">
+    <li><strong>Doğrulama.</strong> Ölçüm: 24 dosyalı <code>data/ham</code> için <code>md5(manifest baytları)</code> <code>.dvc</code> dosyasındaki özetle aynı; 24 dosyanın 24'ünde dosya md5'i manifestteki md5'e eşit ve nesne önbellekte var; yollar sıralı.</li>
+    <li><strong>Bir dosya değişirse.</strong> O dosyanın özeti değişir, manifest değişir, dizin özeti değişir. Öteki \(k-1\) dosya nesnesi aynı kalır.</li>
+    <li><strong>Yeni nesne sayısı.</strong> \(k'\) dosya eklenir ya da değişirse önbelleğe \(k' + 1\) nesne girer (\(k'\) dosya + yeni manifest). Ölçüm: 4 video eklendi, önbellek 48 → 53 nesne, yani 5 = 4 + 1.</li>
+  </ol>
+
+  <h3>3. Depolama: içerik adresli ve klasör kopyası</h3>
+  <p>\(m\) sürümün dosya özet kümeleri \(S_1, \dots, S_m\) olsun. Her sürümü ayrı klasöre kopyalarsak \(\sum_i |S_i|\) dosya saklarız. İçerik adresli depolama \(\left|\bigcup_i S_i\right|\) nesne saklar (artı \(m\) küçük manifest). Sürümler çok örtüşüyorsa oran \(m\)'ye yaklaşır. Ölçüm: \(S_1 = 24\), \(S_2 = 28\), birleşim 28; \(24 + 28 = 52\) kayıt. Bayt olarak 5.331.456 karşı 2.870.784, oran 1,857.</p>
+<figure>
+<svg viewBox="0 0 640 210" role="img" aria-label="İki veri sürümünün klasör kopyası ve içerik adresli saklama karşılaştırması">
+<text class="kucuk soluk" x="20" y="22">dosya sayısı (1 kutu = 1 dosya, 8 px)</text>
+<text x="20" y="62">klasör kopyası</text>
+<rect class="zemin1" x="130" y="42" width="192" height="30"/><text class="kucuk" x="226" y="62" text-anchor="middle">v1: 24</text>
+<rect class="zemin2" x="322" y="42" width="224" height="30"/><text class="kucuk" x="434" y="62" text-anchor="middle">v2: 28</text>
+<text class="kucuk" x="556" y="62" text-anchor="start">52</text>
+<text x="20" y="122">içerik adresli</text>
+<rect class="zemin1" x="130" y="102" width="192" height="30"/><text class="kucuk" x="226" y="122" text-anchor="middle">v1 ve v2 ortak: 24</text>
+<rect class="zemin3" x="322" y="102" width="32" height="30"/><text class="kucuk" x="338" y="150" text-anchor="middle">+4 yeni</text>
+<text class="kucuk" x="366" y="122" text-anchor="start">28 (+ 2 manifest)</text>
+<text class="kucuk soluk" x="20" y="186">bayt: 5.331.456 karşı 2.870.784 (oran 1,857); önbellekte bu dizin için ayrıca iki küçük manifest vardır.</text>
+</svg>
+<figcaption>Şekil 3. İki sürümde dizin saklama. Ortak 24 video bir kez saklanır; v2 yalnız 4 yeni dosya ve yeni bir manifest ekler (ölçülen: önbellekte +5 nesne). Sayılar Kod, Bölüm 3'ten.</figcaption>
+</figure>
+
+  <h3>4. Hat: kilit kaydı ve kirlilik koşulu</h3>
+  <p>Hat bir yönlü döngüsüz graftır. Aşama \(s\)'nin son başarılı koşusunda <code>dvc.lock</code>'a şunlar yazılır:</p>
+  \[ \lambda_s = \big(\,c_s,\ \{(d, h(d), \text{boyut})\}_{d \in D_s},\ P_s,\ \{(o, h(o))\}_{o \in O_s}\,\big) \]
+  <p>Ölçülen <code>egit</code> kaydı (Kod, Bölüm 2): iki girdi dosyası ve iki kod dosyası md5 ile, <code>egit.lr: 0.5</code>, <code>egit.epoch: 200</code>, <code>egit.l2: 0.001</code> ve çıktı <code>model/agirlik.npy</code> md5 ile. <code>dvc repro</code> bugünkü durumu hesaplar ve karşılaştırır:</p>
+  \[ s\ \text{kirli} \iff \big(c_s,\ \{h(d)\}_{d\in D_s},\ P_s\big) \ne \lambda_s\text{'nin girdi kısmı} \ \ \lor\ \ \text{bir } o\in O_s \text{ eksik ya da özeti farklı} \]
+  <p>Kirli değilse "didn't change, skipping" yazar; ölçüm: hiçbir şey değişmeden ikinci <code>dvc repro</code> üç aşamayı da atladı ve <code>dvc status</code> "Data and pipelines are up to date" dedi.</p>
+
+  <h3>5. Kirlilik yayılımı ve erken kesme</h3>
+  <p>\(s\) koşunca yeni çıktı özeti \(h'(o)\) çıkar. \(o \in D_t\) olan alt aşama \(t\), girdi özetlerini karşılaştırır.</p>
+  <ol class="adim">
+    <li><strong>Yayılma.</strong> \(h'(o) \ne h(o)\) ise \(t\)'nin girdi kısmı değişmiştir; \(t\) kirlidir ve koşar. Onun çıktısı değişirse onun alt aşamaları da kirlenir.</li>
+    <li><strong>Erken kesme (early cutoff).</strong> \(h'(o) = h(o)\) ise \(t\)'nin girdi parmak izi değişmemiştir; kirlilik koşulunun ilk kolu yanlıştır. \(t\) atlanır ve yayılma orada durur. Ölçüm: <code>hazirla.py</code>'ye yalnız bir yorum eklendi; <code>hazirla</code> koştu (kod dosyasının özeti değişti), çıktısı aynı çıktı, <code>egit</code> ve <code>degerlendir</code> atlandı.</li>
+    <li><strong>Koşan küme.</strong> \(R\), şu iki kuralla kapanan en küçük kümedir: doğrudan kirli aşamalar \(R\)'dedir; \(s \in R\) ve \(s\)'nin çıktısı değiştiyse \(s\)'nin alt aşamaları \(R\)'dedir. Toplam süre \(T = \sum_{s \in R} t_s\).</li>
+    <li><strong>Önkoşul.</strong> Erken kesme yalnız aşama aynı girdiyle <em>aynı baytları</em> üretirse çalışır. Zaman damgası, rastgele ad ya da işlem sırası çıktıya girerse her koşuda özet değişir ve alt aşamalar boşuna koşar (Hata 2).</li>
+  </ol>
+
+  <h3>6. Run-cache</h3>
+  <p>DVC her koşunun "girdi parmak izi → çıktı özetleri" eşlemesini de saklar. Aynı girdi parmak izi yeniden görülürse aşamayı koşmaz, çıktıları önbellekten çıkarır. Ölçüm: <code>egit.lr</code> 0,5 → 0,2 yapıldı, <code>repro</code> koştu; sonra 0,5'e dönüldü: iki aşama da "is cached - skipping run, checking out outputs" dedi. Yani parametreyi eski değerine döndürmek eğitimi yeniden koşturmaz.</p>
+
+  <h3>7. Parametre izleme</h3>
+  <p><code>params.yaml</code>'dan yalnız aşamada <code>params:</code> altında <em>adı yazılan</em> anahtarlar \(P_s\)'ye girer. Ölçüm: <code>egit.lr</code> değişince "Stage 'hazirla' didn't change, skipping"; <code>hazirla.kare_adim</code> 5 → 4 olunca üç aşama da koştu. Kilit dosyasında değerlerin kendisi görünür (özet değil), bu yüzden <code>git diff dvc.lock</code> parametre farkını doğrudan gösterir.</p>
+
+  <h3>8. Deney karşılaştırma: <code>dvc exp</code>, <code>dvc metrics diff</code></h3>
+  <p>Bir deney, bir taban commit'in üzerinde parametre değişikliği ve onun çıktılarıdır. <code>dvc exp run -S egit.lr=0.05</code> parametreyi geçici değiştirir, hattı koşar, sonucu git içinde ayrı bir referansa commit eder (<code>dvc exp show</code> tablosundaki kısa kodlar bu referanslardır) ve çalışma alanına uygular. <code>dvc exp show</code> tabanı ve deneyleri bir tabloda gösterir; <code>--only-changed</code> yalnız değişen sütunları bırakır. <code>dvc metrics diff v1 v2</code> iki etiket arasındaki metrik farkını verir. Grafik dosyası da aynı mantıktadır: <code>egit</code> aşaması <code>plots/kayip.csv</code>'yi <code>plots:</code> altında bildirir (<code>cache: false</code>, yani git izler); <code>dvc plots show</code> ya da <code>dvc plots diff v1 v2</code> bu CSV'den kayıp eğrisini çizer. Bu derste plots komutları koşturulmadı; yalnız CSV'nin hat çıktısı olarak izlendiği (dvc.lock'ta özeti) gözlendi.</p>
+  <p><strong>Farkı tart.</strong> Ölçülen doğrulama doğruluğu: taban (\(\eta = 0{,}5\)) 0,7115; \(\eta = 0{,}05\): 0,7346; \(\eta = 2\): 0,6808. Doğrulama kümesi 260 kare. Kareler bağımsız olsaydı standart hata \(\sqrt{p(1-p)/n} = \sqrt{0{,}7115\cdot 0{,}2885/260} = 0{,}0281\) olurdu. En iyi deneyin farkı \(0{,}0231 = 0{,}82\) standart hata; üstelik 260 kare yalnız 13 videodan gelir, kareler bağımlıdır, gerçek belirsizlik bundan büyüktür. Sonuç: tablo "hangi çalıştırma hangi sayıyı verdi"yi kaydeder; "hangisi daha iyi"yi kanıtlamaz (Hata 6).</p>
+
+  <h3>9. Video veri kümesinde sürümleme</h3>
+  <ol class="adim">
+    <li><strong>Kare çıkarma ayrı aşamadır.</strong> Her \(a\) karede bir kare alınırsa video \(v\)'den \(\lceil T_v / a \rceil\) kare çıkar. Ölçüm: \(T = 100\), \(a = 5\): 20 kare/video, 24 video için \(24\cdot 20 = 480\) (eğitim 240 + doğrulama 240); \(a = 4\): 25 kare, 600 (300 + 300). \(a\) bir parametredir; değişince <code>hazirla</code> ve arkasındaki her şey yeniden koşar. Gerçek videoda kod çözme pahalıdır; ayrı aşama ve ayrı çıktı olması, eğitim parametresi değişince bu maliyetin ödenmemesini sağlar.</li>
+    <li><strong>Etiket sürümü.</strong> Etiketler veriyle birlikte değişir. Gerçek projede etiketler de ham videoyla aynı mantıkla bir dosya ya da dizindir, <code>dvc add</code> ile izlenir ve hattın bağımlılığıdır; etiket düzeltmesi yeni veri sürümüdür. Bu demoda etiket sentetik olarak video numarasından (\(\bmod 3\)) türetilir; gerçek bir etiket dosyası denenmedi.</li>
+    <li><strong>Bölmeyi video düzeyinde dondur.</strong> Aynı videonun kareleri hem eğitimde hem doğrulamada olursa doğrulama şişer (sızıntı). Kural yalnız videonun adına bağlı olmalı: video \(v\) doğrulamadadır \(\iff h(\text{ad}_v) \bmod 10 < \text{pay}\). Kural veriden ve veri sırasından bağımsız olduğundan yeni video eklenince eski videoların tarafı değişmez. Ölçüm: 24 → 28 video; permütasyon bölmesinde 24 eski videonun 5'i taraf değiştirdi, ad özetiyle 0.</li>
+    <li><strong>Bedeli de ölç.</strong> Özet bölmesi küçük \(n\)'de hedef orandan sapar. 24 videoda hedef \(0{,}3\) idi; beklenen \(24\cdot 0{,}3 = 7{,}2\) doğrulama videosu, standart sapma \(\sqrt{24\cdot0{,}3\cdot0{,}7} = 2{,}245\). Gözlenen 12 video, beklenenin \((12 - 7{,}2)/2{,}245 = 2{,}14\) standart sapma üstündedir. Doğrulama videolarının sınıf dağılımı 5/4/3 çıktı (dengeli sayılır), ama doğrulama kümesi beklenenden çok büyük oldu. Çare: kuralı bir kez koş, çıkan listeyi (<code>bolme.json</code>) <em>kaynak</em> yap ve sürümle; sonraki veri sürümlerinde yalnız yeni videoları kuralla ata.</li>
+    <li><strong>Sızıntıyı ölç.</strong> Aynı model, aynı veri, iki bölme: video düzeyinde doğrulama doğruluğu 0,7085; kare düzeyinde (kareleri rastgele %30) 0,7866. Fark \(0{,}0781\); eğitim kümeleri eşit büyüklükte değil (1500 karşı 1952 kare), tek bölme, tek koşu. Olası neden: komşu kareler neredeyse aynıdır; eğitimde görülen videonun kareleri doğrulamada da görülür (neden ayrıca ölçülmedi).</li>
+  </ol>
+
+  <h3>10. Veri sürümünü model sürümüne bağlamak</h3>
+  <p>Bir git commit'i şunları tek anahtarda toplar: kod, <code>params.yaml</code>, <code>.dvc</code> fişleri ve <code>dvc.lock</code> (ara çıktı ve model özetleri). Eğitim belirlenimciyse model özeti bunların fonksiyonudur:</p>
+  \[ h(\text{model}) = F\big(\text{kod},\ \text{params},\ H_{\text{veri}}\big) \]
+  <p>Ölçüm: v1 etiketinde veri <code>8667e2facbcf.dir</code>, model <code>a6fd7e860901</code>; v2'de veri <code>165394d66719.dir</code>, model <code>c18d682010f0</code>. Demo iki ayrı tam koşuda aynı özetleri verdi (belirlenimci). <code>git checkout v1</code> + <code>dvc checkout</code> çalışma alanını v1'e döndürdü: 24 video ve <code>metrics.json</code> v1'in ilk koşusundaki değerlerle aynı (0,7167).</p>
+
+  <h3>11. Uzak depo, push ve pull</h3>
+  <p><code>dvc push</code> yalnız uzakta olmayan nesneleri gönderir. Ölçüm: v1'den sonra 32 nesne (25 ham + 6 ara çıktı + 1 model), v2'den sonra 12 nesne (4 yeni video + 1 dizin manifesti + 6 ara çıktı + 1 model); uzakta 44. Yerel önbellekte 68 nesne vardı: aradaki fark commit'lerin hiçbirinin göstermediği nesnelerdir (denenip bırakılan \(\eta\) ve \(a\) değerlerinin çıktıları). <code>dvc gc</code> bunları temizlemek içindir; bu derste çalıştırılmadı.</p>
+  <p>Önbellek ve çalışma alanı silindikten sonra <code>dvc pull</code> 36 nesne çekti (v2 için gereken). v1'e dönünce ilk <code>dvc checkout</code> hata verdi: v1'in ara çıktıları ve modeli yerel önbellekte yoktu. <code>dvc pull</code> v1'e özgü 8 nesneyi çekti: \(1 + 6 + 1 = 8\) (ham dizin manifesti, ara çıktılar, model). Toplam \(36 + 8 = 44\), uzaktaki sayıyla eşit.</p>
+
+  <h3>12. Önbellek bağlantı türleri</h3>
+  <p>Çalışma alanındaki dosya önbellekten dört yolla gelebilir. Terimler: <em>kopya</em> (copy), <em>sabit bağ</em> (hardlink), <em>sembolik bağ</em> (symlink), <em>reflink</em> (yazarken kopyalayan dosya sistemi bağı). <code>dvc config cache.type</code> sıralı bir liste alır; DVC ilk çalışanı seçer.</p>
+  <table>
+    <tr><th>Tür</th><th>Ek disk</th><th>Çalışma alanı dosyasını yerinde düzenleyince</th><th>Bu makinede (Windows, NTFS)</th></tr>
+    <tr><td>copy</td><td>dosya kadar</td><td>önbellek korunur</td><td>çalıştı; bağ sayısı 1</td></tr>
+    <tr><td>hardlink</td><td>yok (aynı veri)</td><td>önbellek nesnesi de değişir</td><td>çalıştı; bağ sayısı 2; yerinde yazma önbelleği bozdu (Kod, Bölüm 7)</td></tr>
+    <tr><td>symlink</td><td>yok</td><td>önbellek nesnesi de değişir</td><td>çalışmadı: <code>WinError 1314</code> (ayrıcalık yok)</td></tr>
+    <tr><td>reflink</td><td>yok, yazana dek</td><td>önbellek korunur</td><td>çalışmadı: "reflink is not supported"</td></tr>
+  </table>
+  <p>Tablonun "ek disk" ve "yerinde düzenleme" sütunları türlerin tanımından gelir; bu makinede yalnız copy ve hardlink ölçüldü. Süreler her koşuda yaklaşık 2–3 s idi (128 MiB); koşular arasında sıra değişti. Tek koşuyla hız farkı iddia edilmez.</p>
+  <div class="kutu ozet"><span class="etiket">Sonuç: DVC</span>Veri nesneleri içerik özetiyle adlanır; git yalnız özetleri sürümler. Hat, girdi özetleri ve parametre değerleri değişen aşamayı koşar; çıktı baytları aynıysa yayılma durur. Bir git etiketi veri, kod, parametre ve model sürümünü birlikte adlandırır.</div>
+</section>
+
+<section id="ornek">
+  <h2>Elle örnek: küçük dizin, nesne sayısı ve kirli küme</h2>
+  <p>İki küçük dosya: <code>a.txt</code> içeriği <code>merhaba</code> + satır sonu (8 bayt), <code>b.txt</code> içeriği <code>dunya</code> + satır sonu (6 bayt). Sayılar kodun 1. bölümünden.</p>
+
+  <h3>Adım 1: dosya özetleri</h3>
+  <ul>
+    <li>\(h(\text{a.txt}) = \) <code>ee71517ae5ffad6dfd4ddcc19af016a8</code>. Önbellek yolu: <code>files/md5/ee/71517ae5ffad6dfd4ddcc19af016a8</code>.</li>
+    <li>\(h(\text{b.txt}) = \) <code>e422b5a97e010350bc6c4332b6dbb174</code>.</li>
+  </ul>
+
+  <h3>Adım 2: manifest ve dizin özeti</h3>
+  <ul>
+    <li>Manifest baytları (yola göre sıralı, tek satır): <code>[{"md5": "ee71…16a8", "relpath": "a.txt"}, {"md5": "e422…b174", "relpath": "b.txt"}]</code>.</li>
+    <li>\(h(M) = \) <code>5d6adecb0c3d4210c5bc102fa7a9e282</code>; <code>.dvc</code> dosyasındaki dizin özeti <code>5d6adecb…e282.dir</code>. Aynı: elle hesap ölçümle eşleşti.</li>
+    <li>Önbellekte 3 nesne vardır: iki dosya + manifest. Yol: <code>files/md5/5d/6adecb0c3d4210c5bc102fa7a9e282.dir</code>.</li>
+  </ul>
+
+  <h3>Adım 3: sürüm 2 (bir dosya eklenir, biri değişir)</h3>
+  <ul>
+    <li><code>c.txt</code> eklenir ve <code>b.txt</code> değişirse yeni nesneler: yeni \(c\) içeriği, yeni \(b'\) içeriği, yeni manifest. Bu \(k' + 1 = 2 + 1 = 3\) nesnedir. <code>a.txt</code> nesnesi aynı kalır.</li>
+    <li>Sürüm 1'in nesneleri: a, b, manifest₁ (3). Sürüm 2'nin yeni nesneleri: \(b'\), c, manifest₂ (3). Önbellekte toplam \(3 + 3 = 6\) nesne durur. Her sürümü ayrı klasöre kopyalasaydık dosya sayısı \(2 + 3 = 5\) olurdu; içerik adresli saklamada tekil dosya \(4\)'tür (a, b, \(b'\), c).</li>
+  </ul>
+
+  <h3>Adım 4: kirli küme ve süre (süreler varsayım)</h3>
+  <p>\(t_{hazirla} = 40\), \(t_{egit} = 12\), \(t_{degerlendir} = 2\) dakika. Hep baştan: \(54\) dakika.</p>
+  <table>
+    <tr><th>Değişiklik</th><th>Doğrudan kirli</th><th>Çıktısı değişen</th><th>Koşan küme \(R\)</th><th>Süre</th></tr>
+    <tr><td>hiçbiri</td><td>—</td><td>—</td><td>boş</td><td>0 dk</td></tr>
+    <tr><td><code>egit.lr</code></td><td>egit</td><td>egit</td><td>egit, degerlendir</td><td>\(12 + 2 = 14\) dk</td></tr>
+    <tr><td><code>hazirla.kare_adim</code></td><td>hazirla</td><td>hazirla, egit</td><td>hepsi</td><td>\(40 + 12 + 2 = 54\) dk</td></tr>
+    <tr><td><code>hazirla.py</code>'ye yorum</td><td>hazirla</td><td>hiçbiri (çıktı aynı)</td><td>hazirla</td><td>40 dk</td></tr>
+  </table>
+  <p>Hızlanma (<code>egit.lr</code> için): \(54/14 = 3{,}86\). Kodun 9. bölümü bu tabloyu aynı kuralla üretir ve eşleşir. Süreler ölçülmedi; hangi aşamanın koştuğu ise gerçek demoda gözlendi (Bölüm 2).</p>
+</section>
+
+<section id="kod">
+  <h2>Kod: veri sürümü, hat, deneyler, uzak depo, bağlantı türleri</h2>
+  <p>Dosya: <code>asama-8/kod/0028_dvc_hat.py</code>. Betik <code>asama-8/kod/0028_dvc_demo/</code> altında kendi git + DVC deposunu kurar, bütün akışı koşar ve sonunda klasörü siler (<code>--sakla</code> ile kalır). GPU kullanmaz; bu yüzden GPU sarmalayıcısı gerekmedi. Bellek kapısı betiğin başında denenir (boş commit ≥ 8 GB). Tek çalıştırma yaklaşık iki dakikadır.</p>
+<pre><code>asama-8\.venv-gpu\Scripts\python.exe -X utf8 asama-8\kod\0028_dvc_hat.py &gt; asama-8\kod\cikti\0028_cikti.txt</code></pre>
+  <p>Ortam: Python 3.12.10, NumPy 2.4.6, DVC 3.67.1, git 2.56.0. Ana depoya <code>git init</code> ya da <code>dvc init</code> yapılmadı; demo kendi alt klasöründedir.</p>
+
+  <p><strong>Veri.</strong> Sentetik "video": her video 100 kare, 16×16 gri. Sınıf (video numarası \(\bmod 3\)) lekenin yatay konumunu belirler; her videoya özgü kayma, arka plan eğimi ve kare gürültüsü eklenir. Video başına sabit tohum.</p>
+<pre><code>def ham_video(rng, no, T=100, H=16):
+    """Sentetik 'video': sınıfa (no mod 3) göre yatay konumu değişen Gauss lekesi,
+    videoya özgü kayma ve arka plan eğimi, kare gürültüsü."""
+    sinif = no % 3
+    cy, cx = np.mgrid[0:H, 0:H]
+    ofs = rng.normal(0, 1.2, 2)
+    egim = rng.normal(0, 0.25)
+    bias = rng.normal(0, 0.3)
+    kareler = np.empty((T, H, H), dtype=np.float32)
+    for t in range(T):
+        x0 = [4, 8, 12][sinif] + ofs[0] + 1.5 * np.sin(2 * np.pi * t / 50)
+        y0 = 8 + ofs[1] + np.cos(2 * np.pi * t / 50)
+        leke = np.exp(-((cx - x0) ** 2 + (cy - y0) ** 2) / (2 * 1.5 ** 2))
+        kareler[t] = leke + bias + egim * (cx / H) + rng.normal(0, 0.5, (H, H))
+    return kareler</code></pre>
+
+  <p><strong>Hat tanımı.</strong> Üç aşama; parametreler yalnız adı yazılan anahtarlarla izlenir. Önce <code>params.yaml</code>, sonra <code>dvc.yaml</code>.</p>
+<pre><code>hazirla:
+  kare_adim: 5
+  dogrulama_pay: 3
+egit:
+  lr: 0.5
+  epoch: 200
+  l2: 0.001</code></pre>
+<pre><code>stages:
+  hazirla:
+    cmd: python src/hazirla.py
+    deps:
+      - src/hazirla.py
+      - src/ortak.py
+      - data/ham
+    params:
+      - hazirla.kare_adim
+      - hazirla.dogrulama_pay
+    outs:
+      - data/hazir
+  egit:
+    cmd: python src/egit.py
+    deps:
+      - src/egit.py
+      - src/ortak.py
+      - data/hazir/egit_X.npy
+      - data/hazir/egit_y.npy
+    params:
+      - egit.lr
+      - egit.epoch
+      - egit.l2
+    outs:
+      - model/agirlik.npy
+    plots:
+      - plots/kayip.csv:
+          cache: false
+  degerlendir:
+    cmd: python src/degerlendir.py
+    deps:
+      - src/degerlendir.py
+      - src/ortak.py
+      - model/agirlik.npy
+      - data/hazir/dogrulama_X.npy
+      - data/hazir/dogrulama_y.npy
+    metrics:
+      - metrics.json:
+          cache: false</code></pre>
+
+  <p><strong>Aşama kodları</strong> (betik bunları demo klasörüne <code>src/</code> altına yazar). Ortak yardımcılar: bölme kuralı ve softmax regresyonu (sıfır ilklendirme, tam batch gradyan inişi; tohum gerekmez, belirlenimci).</p>
+<p><code>src/ortak.py</code></p>
+<pre><code>"""Üç aşamanın ortak yardımcıları (softmax regresyonu, bölme kuralı)."""
+import hashlib
+import numpy as np
+import yaml
+
+
+def param(bolum):
+    with open("params.yaml", encoding="utf-8") as f:
+        return yaml.safe_load(f)[bolum]
+
+
+def doğrulamada_mi(video_adi, pay):
+    """Bölme kuralı: adın md5'i mod 10 &lt; pay ise doğrulama. Video eklenince eski atamalar değişmez."""
+    return int(hashlib.md5(video_adi.encode()).hexdigest(), 16) % 10 &lt; pay
+
+
+def softmax(z):
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def egit_softmax(X, y, sinif, lr, epoch, l2):
+    n, d = X.shape
+    W, b = np.zeros((d, sinif)), np.zeros(sinif)
+    kayip = []
+    for _ in range(epoch):
+        P = softmax(X @ W + b)
+        kayip.append(-np.log(P[np.arange(n), y]).mean() + 0.5 * l2 * (W * W).sum())
+        G = P.copy()
+        G[np.arange(n), y] -= 1.0
+        G /= n
+        W -= lr * (X.T @ G + l2 * W)
+        b -= lr * G.sum(axis=0)
+    return W, b, kayip
+
+
+def degerlendir(W, b, X, y):
+    P = softmax(X @ W + b)
+    kayip = float(-np.log(P[np.arange(len(y)), y]).mean())
+    dogruluk = float((P.argmax(axis=1) == y).mean())
+    return kayip, dogruluk</code></pre>
+<p><code>src/hazirla.py</code>: kare çıkarma ve bölme.</p>
+<pre><code>"""Aşama 1: ham videolardan kare çıkar, videoya göre eğitim/doğrulama böl."""
+import json
+from pathlib import Path
+import numpy as np
+from ortak import param, doğrulamada_mi
+
+p = param("hazirla")
+cikti = Path("data/hazir")
+cikti.mkdir(parents=True, exist_ok=True)
+parcalar = {"egit": ([], []), "dogrulama": ([], [])}
+videolar = {"egit": [], "dogrulama": []}
+for yol in sorted(Path("data/ham").glob("video_*.npy")):
+    kareler = np.load(yol)[:: p["kare_adim"]]            # her kare_adim karede bir kare
+    sinif = int(yol.stem.split("_")[1]) % 3               # etiket: video numarası mod 3
+    taraf = "dogrulama" if doğrulamada_mi(yol.stem, p["dogrulama_pay"]) else "egit"
+    parcalar[taraf][0].append(kareler.reshape(len(kareler), -1))
+    parcalar[taraf][1].append(np.full(len(kareler), sinif))
+    videolar[taraf].append(yol.stem)
+for taraf, (xs, ys) in parcalar.items():
+    np.save(cikti / f"{taraf}_X.npy", np.concatenate(xs).astype(np.float32))
+    np.save(cikti / f"{taraf}_y.npy", np.concatenate(ys).astype(np.int64))
+(cikti / "bolme.json").write_text(json.dumps(videolar, indent=1, sort_keys=True), encoding="utf-8")
+print(f"hazirla: egit {sum(map(len, parcalar['egit'][1]))} kare, dogrulama {sum(map(len, parcalar['dogrulama'][1]))} kare")</code></pre>
+<p><code>src/egit.py</code>: eğitim.</p>
+<pre><code>"""Aşama 2: softmax regresyonunu eğit; ağırlık ve kayıp eğrisini yaz."""
+from pathlib import Path
+import numpy as np
+from ortak import param, egit_softmax
+
+p = param("egit")
+X = np.load("data/hazir/egit_X.npy")
+y = np.load("data/hazir/egit_y.npy")
+W, b, kayip = egit_softmax(X, y, 3, p["lr"], p["epoch"], p["l2"])
+Path("model").mkdir(exist_ok=True)
+Path("plots").mkdir(exist_ok=True)
+np.save("model/agirlik.npy", np.vstack([W, b[None, :]]).astype(np.float32))
+with open("plots/kayip.csv", "w", encoding="utf-8", newline="\n") as f:
+    f.write("epoch,kayip\n")
+    f.writelines(f"{i},{k:.6f}\n" for i, k in enumerate(kayip))
+print(f"egit: lr={p['lr']} epoch={p['epoch']} son kayip {kayip[-1]:.4f}")</code></pre>
+<p><code>src/degerlendir.py</code>: değerlendirme.</p>
+<pre><code>"""Aşama 3: doğrulama kümesinde kayıp ve doğruluk; metrics.json."""
+import json
+import numpy as np
+from ortak import degerlendir
+
+A = np.load("model/agirlik.npy")
+W, b = A[:-1], A[-1]
+kayip, dogruluk = degerlendir(W, b, np.load("data/hazir/dogrulama_X.npy"), np.load("data/hazir/dogrulama_y.npy"))
+tkayip, tdog = degerlendir(W, b, np.load("data/hazir/egit_X.npy"), np.load("data/hazir/egit_y.npy"))
+with open("metrics.json", "w", encoding="utf-8", newline="\n") as f:
+    json.dump({"dogrulama_dogruluk": round(dogruluk, 4), "dogrulama_kayip": round(kayip, 4),
+               "egit_dogruluk": round(tdog, 4)}, f, indent=2)
+print(f"degerlendir: dogrulama dogruluk {dogruluk:.4f}")</code></pre>
+
+  <p><strong>Elle örneğin kirli küme doğrulaması</strong> (Bölüm 9):</p>
+<pre><code>    sure = {"hazirla": 40, "egit": 12, "degerlendir": 2}                     # dakika, varsayım
+    alt = {"hazirla": ["egit", "degerlendir"], "egit": ["degerlendir"], "degerlendir": []}
+    # senaryo: (doğrudan kirlenen aşamalar, çıktısı değişen aşamalar)
+    senaryolar = {
+        "değişiklik yok": (set(), set()),
+        "egit.lr değişti": ({"egit"}, {"egit", "degerlendir"}),
+        "hazirla.kare_adim değişti": ({"hazirla"}, {"hazirla", "egit", "degerlendir"}),
+        "hazirla.py'ye yorum (çıktı aynı)": ({"hazirla"}, set()),
+    }
+    for ad, (dogrudan, cikti_degisen) in senaryolar.items():
+        kirli, kuyruk = set(), list(dogrudan)
+        while kuyruk:
+            a = kuyruk.pop()
+            if a in kirli:
+                continue
+            kirli.add(a)
+            if a in cikti_degisen:                                           # çıktı değiştiyse alt aşamalar kirlenir
+                kuyruk.extend(alt[a])
+        t = sum(sure[a] for a in kirli)
+        yaz(f"{ad:34s}: koşan {sorted(kirli)!s:42s} {t:3d} dk  (hep baştan: {sum(sure.values())} dk)")
+    yaz(f"hızlanma, egit.lr durumu: {sum(sure.values()) / (sure['egit'] + sure['degerlendir']):.2f}x")</code></pre>
+
+  <p><strong>Çıktı</strong> (<code>kod/cikti/0028_cikti.txt</code>, birebir; dosya on parçaya bölünüp sırayla gösterilir, hiçbir satır atlanmadı ya da değiştirilmedi). Her çalıştırmada değişenler: süreler, <code>dvc exp show</code>'daki kısa commit kodları, boş commit değeri.</p>
+
+  <p><em>Bölüm 1 — dvc add.</em> <code>.dvc</code> dosyası, manifest ve md5 doğrulaması, elle örneğin küçük dizini.</p>
+<pre class="cikti">python 3.12.10, numpy 2.4.6
+boş commit: 22.0 GB (kapı: &gt;= 8 GB)
+dvc 3.67.1, git version 2.56.0.windows.4
+
+=== 1. dvc add: ham video dizini ===
+data/ham: 24 dosya, 2460672 bayt (2.46 MB)
+$ dvc add data/ham
+
+--- data/ham.dvc ---
+outs:
+- md5: 8667e2facbcf2139230d905e492f7eda.dir
+  size: 2460672
+  nfiles: 24
+  hash: md5
+  path: ham
+önbellek nesneleri: toplam, .dir = (25, 1)
+manifest: 24 kayıt, ilk kayıt {'md5': 'ef2debeec5a4efe6a7767af52aa30e67', 'relpath': 'video_000.npy'}
+md5(manifest baytları) = 8667e2facbcf2139230d905e492f7eda ; .dvc'deki = 8667e2facbcf2139230d905e492f7eda
+dosya md5'i = manifest md5'i ve önbellekte var: 24/24
+manifest girişleri relpath'e göre sıralı mı: True
+
+--- elle örnek için küçük dizin: data/mini (iki küçük dosya) ---
+md5(a.txt) = ee71517ae5ffad6dfd4ddcc19af016a8
+md5(b.txt) = e422b5a97e010350bc6c4332b6dbb174
+manifest baytları: [{"md5": "ee71517ae5ffad6dfd4ddcc19af016a8", "relpath": "a.txt"}, {"md5": "e422b5a97e010350bc6c4332b6dbb174", "relpath": "b.txt"}]
+md5(manifest) = 5d6adecb0c3d4210c5bc102fa7a9e282 ; .dvc'deki dizin özeti = 5d6adecb0c3d4210c5bc102fa7a9e282.dir
+önbellek yolu: .dvc/cache/files/md5/5d/6adecb0c3d4210c5bc102fa7a9e282.dir</pre>
+
+  <p><em>Bölüm 2 — hat, ilk koşu.</em> İlk <code>repro</code> üç aşamayı koşar; ikincisi hiçbirini. <code>dvc dag</code> grafı gösterir. <code>dvc.lock</code>'tan <code>egit</code> kaydı okunur. Her sürümden sonra <code>dvc push</code> yapılır.</p>
+<pre class="cikti">=== 2. Hat: dvc repro ===
+$ dvc repro
+'data\ham.dvc' didn't change, skipping
+Running stage 'hazirla':
+&gt; python src/hazirla.py
+hazirla: egit 240 kare, dogrulama 240 kare
+Generating lock file 'dvc.lock'
+Updating lock file 'dvc.lock'
+
+Running stage 'egit':
+&gt; python src/egit.py
+egit: lr=0.5 epoch=200 son kayip 0.0340
+Updating lock file 'dvc.lock'
+
+Running stage 'degerlendir':
+&gt; python src/degerlendir.py
+degerlendir: dogrulama dogruluk 0.7167
+Updating lock file 'dvc.lock'
+Use `dvc push` to send your updates to remote storage.
+
+--- ikinci repro (hiçbir şey değişmedi) ---
+$ dvc repro
+'data\ham.dvc' didn't change, skipping
+Stage 'hazirla' didn't change, skipping
+Stage 'egit' didn't change, skipping
+Stage 'degerlendir' didn't change, skipping
+Data and pipelines are up to date.
+$ dvc status
+Data and pipelines are up to date.
+
+--- dvc dag ---
+$ dvc dag
+      +--------------+
+      | data\ham.dvc |
+      +--------------+
+              *
+              *
+              *
+        +---------+
+        | hazirla |
+        +---------+
+         *        **
+       **           **
+      *               **
++------+                *
+| egit |              **
++------+*           **
+         *        **
+          **    **
+            *  *
+      +-------------+
+      | degerlendir |
+      +-------------+
+
+--- dvc.lock (egit aşaması) ---
+  egit:
+    cmd: python src/egit.py
+    deps:
+    - path: data/hazir/egit_X.npy
+      hash: md5
+      md5: 63bf4f6a2fc8d994b5b896ea00598686
+      size: 245888
+    - path: data/hazir/egit_y.npy
+      hash: md5
+      md5: 94fefd03bf224a6c9224b625b734c4c4
+      size: 2048
+    - path: src/egit.py
+      hash: md5
+      md5: d26cb8babfe2c0ecaf2f1bad3ca81056
+      size: 706
+    - path: src/ortak.py
+      hash: md5
+      md5: 69fab7800bbb9976ea8edd4f76b95e50
+      size: 1217
+    params:
+      params.yaml:
+        egit.epoch: 200
+        egit.l2: 0.001
+        egit.lr: 0.5
+    outs:
+    - path: model/agirlik.npy
+      hash: md5
+      md5: a6fd7e8609015c93aedb22cdd7e351c4
+      size: 3212
+    - path: plots/kayip.csv
+      hash: md5
+      md5: 5195f765f5c7b400cf74f50c1bcf6bef
+      size: 2502
+$ dvc metrics show
+Path          dogrulama_dogruluk    dogrulama_kayip    egit_dogruluk
+metrics.json  0.7167                0.8661             1.0
+$ dvc push
+32 files pushed</pre>
+
+  <p><em>Parametre değişimi ve run-cache.</em> <code>egit.lr</code> değişince yalnız iki aşama koşar. Eski değere dönünce run-cache devreye girer. <code>kare_adim</code> değişince üç aşama koşar.</p>
+<pre class="cikti">--- egit.lr 0,5 -&gt; 0,2: yalnız egit ve degerlendir koşmalı ---
+$ dvc repro
+'data\ham.dvc' didn't change, skipping
+Stage 'hazirla' didn't change, skipping
+Running stage 'egit':
+&gt; python src/egit.py
+egit: lr=0.2 epoch=200 son kayip 0.0557
+Updating lock file 'dvc.lock'
+
+Running stage 'degerlendir':
+&gt; python src/degerlendir.py
+degerlendir: dogrulama dogruluk 0.7333
+Updating lock file 'dvc.lock'
+Use `dvc push` to send your updates to remote storage.
+
+--- egit.lr geri 0,5: run-cache durumu ---
+$ dvc repro
+'data\ham.dvc' didn't change, skipping
+Stage 'hazirla' didn't change, skipping
+Stage 'egit' is cached - skipping run, checking out outputs
+Updating lock file 'dvc.lock'
+
+Stage 'degerlendir' is cached - skipping run, checking out outputs
+Updating lock file 'dvc.lock'
+Use `dvc push` to send your updates to remote storage.
+
+--- hazirla.kare_adim 5 -&gt; 4: üç aşama da koşmalı ---
+$ dvc repro
+'data\ham.dvc' didn't change, skipping
+Running stage 'hazirla':
+&gt; python src/hazirla.py
+hazirla: egit 300 kare, dogrulama 300 kare
+Updating lock file 'dvc.lock'
+
+Running stage 'egit':
+&gt; python src/egit.py
+egit: lr=0.5 epoch=200 son kayip 0.0358
+Updating lock file 'dvc.lock'
+
+Running stage 'degerlendir':
+&gt; python src/degerlendir.py
+degerlendir: dogrulama dogruluk 0.6767
+Updating lock file 'dvc.lock'
+Use `dvc push` to send your updates to remote storage.
+(kare_adim geri 5; repro çalıştırıldı)</pre>
+
+  <p><em>Erken kesme.</em> Yalnız yorum satırı değişti.</p>
+<pre class="cikti">--- erken kesme: hazirla.py'ye yalnız yorum satırı eklendi ---
+$ dvc repro
+'data\ham.dvc' didn't change, skipping
+Running stage 'hazirla':
+&gt; python src/hazirla.py
+hazirla: egit 240 kare, dogrulama 240 kare
+Updating lock file 'dvc.lock'
+
+Stage 'egit' didn't change, skipping
+Stage 'degerlendir' didn't change, skipping
+Use `dvc push` to send your updates to remote storage.</pre>
+
+  <p><em>Bölüm 3 — veri sürümü 2.</em> Dört video eklendi: önbellekte +5 nesne; sonra <code>metrics diff</code> ve veri/model özetlerinin etiket başına okunması.</p>
+<pre class="cikti">=== 3. Veri sürümü 2: dört video eklendi ===
+$ dvc add data/ham
+önbellek nesneleri önce (48, 4), sonra (53, 5); yeni nesne 5 (4 video + 1 manifest)
+--- v1 ve v2 manifestlerinin birleşimi: kopya ile içerik adresli saklama ---
+kayıt toplamı 52 (v1 + v2), tekil dosya 28; her sürümü ayrı kopyalasaydık 5331456 bayt, içerik adresli 2870784 bayt (oran 1.857); iki manifest ayrıca
+$ dvc repro
+'data\ham.dvc' didn't change, skipping
+Running stage 'hazirla':
+&gt; python src/hazirla.py
+hazirla: egit 300 kare, dogrulama 260 kare
+Updating lock file 'dvc.lock'
+
+Running stage 'egit':
+&gt; python src/egit.py
+egit: lr=0.5 epoch=200 son kayip 0.0496
+Updating lock file 'dvc.lock'
+
+Running stage 'degerlendir':
+&gt; python src/degerlendir.py
+degerlendir: dogrulama dogruluk 0.7115
+Updating lock file 'dvc.lock'
+Use `dvc push` to send your updates to remote storage.
+$ dvc push
+12 files pushed
+$ dvc metrics diff v1 v2
+Path          Metric              v1      v2      Change
+metrics.json  dogrulama_dogruluk  0.7167  0.7115  -0.0052
+metrics.json  dogrulama_kayip     0.8661  0.8901  0.024
+
+--- veri sürümü ile model sürümünün bağı: etiket başına dvc.lock'tan okunan özetler ---
+v1: veri 8667e2facbcf.dir  model a6fd7e860901
+v2: veri 165394d66719.dir  model c18d682010f0</pre>
+
+  <p><em>Bölüm 4 — deneyler.</em> İki deney ve <code>dvc exp show</code> tablosu.</p>
+<pre class="cikti">=== 4. Deneyler: dvc exp run, dvc exp show ===
+$ dvc exp run -n lr_dusuk -S egit.lr=0.05
+Reproducing experiment 'lr_dusuk'
+'data\ham.dvc' didn't change, skipping
+Stage 'hazirla' didn't change, skipping
+Running stage 'egit':
+&gt; python src/egit.py
+egit: lr=0.05 epoch=200 son kayip 0.2176
+Updating lock file 'dvc.lock'
+
+Running stage 'degerlendir':
+&gt; python src/degerlendir.py
+degerlendir: dogrulama dogruluk 0.7346
+Updating lock file 'dvc.lock'
+
+Ran experiment(s): lr_dusuk
+Experiment results have been applied to your workspace.
+$ dvc exp run -n lr_yuksek -S egit.lr=2.0
+Reproducing experiment 'lr_yuksek'
+'data\ham.dvc' didn't change, skipping
+Stage 'hazirla' didn't change, skipping
+Running stage 'egit':
+&gt; python src/egit.py
+egit: lr=2.0 epoch=200 son kayip 0.0416
+Updating lock file 'dvc.lock'
+
+Running stage 'degerlendir':
+&gt; python src/degerlendir.py
+degerlendir: dogrulama dogruluk 0.6808
+Updating lock file 'dvc.lock'
+
+Ran experiment(s): lr_yuksek
+Experiment results have been applied to your workspace.
+$ dvc exp show --no-pager --only-changed --drop Created
+ ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Experiment                dogrulama_dogruluk   dogrulama_kayip   egit_dogruluk   egit.lr   model\agirlik.npy
+ ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  workspace                             0.6808            1.1806               1   2         782a809cf44c2e793a9681bafd9dac7c
+  main                                  0.7115            0.8901               1   0.5       c18d682010f09f44de3fa854eff1923a
+  ├── d25524e [lr_yuksek]               0.6808            1.1806               1   2         782a809cf44c2e793a9681bafd9dac7c
+  └── 75603cf [lr_dusuk]                0.7346            0.6338            0.96   0.05      b957545396d203ef94fadd93fab83285
+ ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+$ git status --short</pre>
+
+  <p><em>Bölüm 5 ve 6 — uzak depo ve eski sürüme dönüş.</em> Önbellek ve çalışma alanı silinir, <code>pull</code> geri getirir; <code>git checkout v1</code> sonrası <code>dvc checkout</code> eksik nesneleri bildirir, <code>pull</code> tamamlar.</p>
+<pre class="cikti">=== 5. Uzak depo: önbelleği sil, pull ===
+$ dvc remote list
+yerel   C:\iyex\githup\ml-yol-haritasi\asama-8\kod\0028_dvc_demo\_uzak  (default)
+uzak depodaki nesne sayısı: 44; önbellekteki: 68
+önbellek ve çalışma alanındaki veri/model silindi
+$ dvc status
+hazirla:
+	changed deps:
+		deleted:            data\ham
+	changed outs:
+		not in cache:       data\hazir
+egit:
+	changed deps:
+		deleted:            data\hazir\egit_X.npy
+		deleted:            data\hazir\egit_y.npy
+	changed outs:
+		not in cache:       model\agirlik.npy
+degerlendir:
+	changed deps:
+		deleted:            model\agirlik.npy
+		deleted:            data\hazir\dogrulama_X.npy
+		deleted:            data\hazir\dogrulama_y.npy
+data\ham.dvc:
+	changed outs:
+		not in cache:       data\ham
+$ dvc pull
+A       data\ham\
+A       data\hazir\
+A       model\agirlik.npy
+36 files fetched and 34 files added
+$ dvc status
+Data and pipelines are up to date.
+pull sonrası: data/ham'da 28 video; önbellek nesneleri (36, 2)
+
+=== 6. Eski veri sürümüne dön: git checkout v1 + dvc checkout ===
+$ dvc checkout
+M       data\ham\
+ERROR: Checkout failed for following targets:
+model\agirlik.npy
+data\hazir
+Is your cache up to date?
+&lt;https://error.dvc.org/missing-files&gt;
+(yerel önbellekte v1 hat çıktıları yok; uzak depodan çekilir)
+$ dvc pull
+A       data\hazir\
+A       model\agirlik.npy
+8 files fetched and 6 files added
+v1: data/ham'da 24 video; metrics.json = {'dogrulama_dogruluk': 0.7167, 'dogrulama_kayip': 0.8661, 'egit_dogruluk': 1.0}
+v1 etiketindeki ilk çalıştırma metriği: {'dogrulama_dogruluk': 0.7167, 'dogrulama_kayip': 0.8661, 'egit_dogruluk': 1.0}
+$ dvc checkout
+M       data\ham\
+M       data\hazir\
+M       model\agirlik.npy
+main: data/ham'da 28 video; metrics.json = {'dogrulama_dogruluk': 0.7115, 'dogrulama_kayip': 0.8901, 'egit_dogruluk': 1.0}</pre>
+
+  <p><em>Bölüm 7 — önbellek bağlantı türleri</em> (128 MiB tek dosya).</p>
+<pre class="cikti">=== 7. Önbellek bağlantı türleri (128 MiB tek dosya) ===
+dvc add (md5 hesabı + önbelleğe kopya): 3.50 s
+cache.type=copy      çıkış=  0 süre= 2.93 s  dosya var=True   sembolik=False  bağ sayısı=1
+cache.type=hardlink  çıkış=  0 süre= 2.57 s  dosya var=True   sembolik=False  bağ sayısı=2
+cache.type=symlink   çıkış=255 süre= 2.73 s  dosya var=False  sembolik=False  bağ sayısı=-
+   neden: OSError: [WinError 1314] Gereken ayrıcalık istemci tarafından sağlanmıyor:
+cache.type=reflink   çıkış=255 süre= 2.41 s  dosya var=False  sembolik=False  bağ sayısı=-
+   neden: OSError: [Errno 129] reflink is not supported
+hardlink: çalışma alanı dosyasına bir bayt yazıldı
+önbellek nesnesinin md5'i adıyla aynı mı: False</pre>
+
+  <p><em>Bölüm 8 — tuzaklar.</em> Çıktı belirlenimciliği, bölme kararlılığı, kare düzeyi sızıntı, çarpışma üst sınırı.</p>
+<pre class="cikti">=== 8. Tuzaklar ===
+--- aynı içerik, iki yazım, 2 s arayla: dosya özeti aynı mı ---
+np.save            : 78cca9ef74 / 78cca9ef74  aynı mı: True
+np.savez           : 081c671104 / 081c671104  aynı mı: True
+gzip (mtime=şimdi) : 9397d39015 / a4b08100b1  aynı mı: False
+gzip (mtime=0)     : a112c0645d / a112c0645d  aynı mı: True
+
+--- bölme kararlılığı: 24 videoya 4 video eklenince eski videoların kaç tanesinin tarafı değişti ---
+permütasyon (tohum 0) : doğrulamada 7 -&gt; 8 video; eski 24'ten tarafı değişen: 5
+md5(ad) mod 10        : doğrulamada 12 -&gt; 13 video; eski 24'ten tarafı değişen: 0
+
+--- kare düzeyinde sızıntı: aynı model, iki bölme (28 video, her kare) ---
+video düzeyi (md5)          : eğitim 1500 kare, doğrulama 1300 kare, doğrulama doğruluğu 0.7085
+kare düzeyi (rastgele %30)  : eğitim 1952 kare, doğrulama 848 kare, doğrulama doğruluğu 0.7866
+
+--- çarpışma olasılığı üst sınırı (doğum günü sınırı): p &lt;= n^2 / 2^(b+1), b = 128 ---
+n = 1e+06: p &lt;= 1.469e-27
+n = 1e+09: p &lt;= 1.469e-21</pre>
+
+  <p><em>Bölüm 9 — elle örnek doğrulaması.</em></p>
+<pre class="cikti">=== 9. Elle örnek doğrulaması: kirli küme ve süre (süreler varsayımdır, ölçülmedi) ===
+değişiklik yok                    : koşan []                                           0 dk  (hep baştan: 54 dk)
+egit.lr değişti                   : koşan ['degerlendir', 'egit']                     14 dk  (hep baştan: 54 dk)
+hazirla.kare_adim değişti         : koşan ['degerlendir', 'egit', 'hazirla']          54 dk  (hep baştan: 54 dk)
+hazirla.py'ye yorum (çıktı aynı)  : koşan ['hazirla']                                 40 dk  (hep baştan: 54 dk)
+hızlanma, egit.lr durumu: 3.86x
+
+--- deney farkı ne kadar büyük: kareler bağımsız olsaydı standart hata ---
+SE = sqrt(p(1-p)/n) = 0.0281; lr=0.05 ile taban arasındaki fark 0.0231 = 0.82 SE
+--- hash bölmesinin küçük n'de sapması: 24 video, hedef oran 0,3 ---
+beklenen 7.2 video, sd 2.245; gözlenen 12 video = 2.14 sd
+
+temizlik: 0028_dvc_demo silindi: True</pre>
+
+  <h3>Çıktıyı oku</h3>
+  <table>
+    <tr><th>Gözlem</th><th>Sayı</th><th>Anlamı</th></tr>
+    <tr><td>Manifest özeti = <code>.dvc</code> özeti</td><td>24/24 dosya eşleşti</td><td>Matematik 2 doğrulandı</td></tr>
+    <tr><td>Küçük dizin: elle ve DVC dizin özeti</td><td><code>5d6adecb…</code> aynı</td><td>Elle örnek Adım 2 doğrulandı</td></tr>
+    <tr><td>Dört video eklenince yeni nesne</td><td>5 (48 → 53)</td><td>\(k' + 1 = 4 + 1\)</td></tr>
+    <tr><td>İki sürüm: kayıt / tekil dosya</td><td>52 / 28; oran 1,857</td><td>Şekil 3</td></tr>
+    <tr><td>İkinci <code>repro</code></td><td>üç aşama atlandı</td><td>Kirlilik koşulu yanlış</td></tr>
+    <tr><td><code>egit.lr</code> değişti</td><td>hazirla atlandı; egit, degerlendir koştu</td><td>Parametre yalnız kendi aşamasını kirletir</td></tr>
+    <tr><td><code>egit.lr</code> eski değere döndü</td><td>"is cached - skipping run"</td><td>Run-cache</td></tr>
+    <tr><td>Yorum eklendi</td><td>hazirla koştu; egit, degerlendir atlandı</td><td>Erken kesme</td></tr>
+    <tr><td>Uzak depo</td><td>32 + 12 = 44 nesne; yerel 68</td><td>Referanssız nesneler uzağa gitmez</td></tr>
+    <tr><td>v1'e dönüş, <code>pull</code></td><td>8 nesne; metrik 0,7167 geri geldi</td><td>Veri sürümü ve model sürümü bağlı</td></tr>
+    <tr><td>Bağlantı türleri</td><td>copy, hardlink çalıştı; symlink, reflink çalışmadı</td><td>Tablo (Matematik 12)</td></tr>
+    <tr><td>Hardlink + yerinde yazma</td><td>önbellek md5'i adıyla eşleşmedi</td><td>Hata 5</td></tr>
+    <tr><td>Bölme kararlılığı</td><td>5/24 karşı 0/24 taraf değişti</td><td>Matematik 9</td></tr>
+    <tr><td>Kare düzeyi sızıntı</td><td>0,7866 karşı 0,7085</td><td>+0,0781 şişkinlik</td></tr>
+  </table>
+  <p>Sınırlar. (1) Model çok küçüktür (256 girdili softmax regresyonu); eğitim doğruluğu 1,0'a varır, yani ezberler. Bu derste modelin kalitesi değil hattın davranışı ölçülür. (2) <code>dvc push -A</code> (bütün etiket ve commit'ler) bu makinede v1 nesnelerini göndermedi; nedeni araştırılmadı. Bu yüzden her sürümden sonra ayrı <code>dvc push</code> yapıldı. (3) Etiketler sentetiktir. (4) Gerçek bir uzak depo (S3, SSH) ve <code>dvc gc</code> denenmedi; uzak depo yerel bir klasördür.</p>
+</section>
+
+<section id="hatalar">
+  <h2>Sık yapılan hatalar</h2>
+  <div class="kutu uyari"><span class="etiket">Hata 1: git commit yapıp <code>dvc push</code> yapmamak</span>Belirti: etiket ve <code>.dvc</code> dosyası başka makinede var; <code>dvc pull</code> "Some of the cache files do not exist neither locally nor on remote" der. Neden: git yalnız fişi taşır; nesneler ayrı yoldan, <code>dvc push</code> ile gider. Bu dersin geliştirilmesinde yaşandı: <code>push -A</code> v1 nesnelerini göndermedi, sonradan v1'e dönünce eksik nesne uyarısı çıktı. Düzeltme: her veri ya da hat commit'inden sonra <code>dvc push</code>; CI'da "commit varsa nesne uzakta var mı" denetimi.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 2: Belirlenimci olmayan çıktı</span>Belirti: hiçbir şey değişmediği halde alt aşamalar her seferinde yeniden koşar; run-cache vurmaz. Neden: çıktı dosyasına zaman damgası ya da ad girer. Ölçüm: aynı içerik 2 s arayla <code>gzip</code> ile yazıldı; <code>mtime</code> varsayılanıyla iki özet farklı, <code>mtime=0</code> ile aynı. <code>np.save</code> ve <code>np.savez</code> bu NumPy sürümünde iki yazımda aynı özeti verdi (denendi). Düzeltme: çıktıyı belirlenimci yaz (<code>mtime=0</code>, sıralı anahtar, sabit biçim); aynı girdiyle iki kez koşup özetleri karşılaştır.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 3: Parametreyi <code>params:</code> altında bildirmemek</span>Belirti: parametreyi değiştirdin, <code>dvc repro</code> "up to date" dedi. Neden: DVC yalnız adı yazılan anahtarları izler (ölçüm: kilitte yalnız <code>egit.lr</code>, <code>epoch</code>, <code>l2</code> yazılıydı). Kodun içine gömülü sabit ya da başka dosyadan okunan değer görünmez. Bu makinede bildirilmemiş anahtarla ayrıca denenmedi; kural kilit dosyasının içeriğinden çıkar. Düzeltme: aşamanın okuduğu her anahtarı <code>params:</code> altına yaz; sabitleri <code>params.yaml</code>'a taşı.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 4: Bölmeyi her koşuda rastgele yeniden üretmek ya da kare düzeyinde bölmek</span>Belirti: veri eklenince doğrulama kümesi sessizce değişir; ya da doğrulama doğruluğu gerçekçi olmayacak kadar yüksektir. Ölçüm: 4 video eklenince permütasyon bölmesinde 24 eski videonun 5'i taraf değiştirdi; ad özetiyle 0. Kare düzeyinde bölme 0,7866, video düzeyinde 0,7085 verdi. Düzeltme: bölmeyi video düzeyinde, yalnız ada bağlı bir kuralla ya da dondurulmuş bir listeyle yap; listeyi sürümle.</div>
+  <div class="kutu uyari"><span class="etiket">Hata 5: Sabit ya da sembolik bağlı dosyayı yerinde düzenlemek</span>Belirti: <code>dvc status</code> temiz ya da tuhaf; başka bir sürüm bozuk veri görür. Neden: sabit bağda çalışma alanı dosyası ile önbellek nesnesi aynı veridir. Ölçüm: <code>hardlink</code> modunda dosyaya 1 bayt yazıldıktan sonra önbellek nesnesinin md5'i adıyla eşleşmedi. Düzeltme: veriyi yerinde değiştirme; yeni dosya yaz ve <code>dvc add</code> yap. Bağ kullanıyorsan <code>cache.protected</code> ayarına bak (bu makinede denenmedi).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 6: <code>exp show</code> tablosundaki farkı kanıt saymak</span>Belirti: "lr 0,05 daha iyi" diye karar verilir; yeni veriyle sıralama değişir. Neden: ölçülen fark 0,82 standart hata, üstelik kareler bağımlı. Düzeltme: doğrulamayı video düzeyinde ve yeterince büyük tut; farkı bağımsız birim (video) sayısına göre tart; çok tohum ve çok bölme kullan (Aşama 3, Ders 0030).</div>
+  <div class="kutu uyari"><span class="etiket">Hata 7: <code>git checkout</code> yapıp <code>dvc checkout</code>'u unutmak</span>Belirti: kod ve fişler v1; çalışma alanındaki veri hâlâ v2. Eğitim "v1 kodu" ile v2 verisinde koşar ve sonuç yanlış sürüme yazılır. Neden: git dosyaları değiştirir; veriyi DVC getirir. Ölçülen: v1'e geçişte <code>dvc checkout</code> ham dizini 28'den 24 videoya indirdi. Unutulursa uyuşmazlık sessizdir. Bu makinede "unutma" durumu ayrıca denenmedi; <code>dvc status</code> farkı gösterir. Düzeltme: <code>git checkout</code> ardından hemen <code>dvc checkout</code>; ya da git hook ile otomatikleştir.</div>
+</section>
+
+<section id="sinav">
+  <h2>Kendini sına</h2>
+  <p>Beş soru.</p>
+  <p id="puan"></p>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">1. Bir veri sürümünü başkasına teslim etmek için hangi dosyaları git'e koyar, hangisini <code>dvc push</code> ile gönderirsin?</p>
+    <button>Veri dosyalarını git'e, <code>.dvc</code> dosyalarını <code>dvc push</code> ile</button>
+    <button><code>.dvc</code>, <code>dvc.yaml</code> ve <code>dvc.lock</code> dosyalarını git'e; veri nesnelerini <code>dvc push</code> ile uzak depoya</button>
+    <button>Yalnız <code>dvc.lock</code>'u git'e; <code>.dvc</code> dosyaları gerekmez</button>
+    <button>Hiçbirini git'e; <code>dvc push</code> hepsini taşır</button>
+    <p class="aciklama">Doğru: git fişleri ve kilidi sürümler (küçük metin), nesneler uzak depoya gider. <code>dvc push</code> git commit'i göndermez. Biri eksikse "etiket var, veri yok" durumu oluşur (Hata 1).</p>
+  </div>
+
+  <div class="quiz" data-dogru="2">
+    <p class="soru">2. <code>hazirla.py</code>'ye yalnız yorum satırı eklenip <code>dvc repro</code> koşulunca <code>hazirla</code> koştu, <code>egit</code> ve <code>degerlendir</code> atlandı. Neden?</p>
+    <button><code>egit</code> kendi kodunu değiştirmediği için; alt aşamalar kodlarına bakar, girdilerine bakmaz</button>
+    <button>DVC yorum satırını yok sayar; bu yüzden <code>hazirla</code> da koşmamalıydı</button>
+    <button><code>hazirla</code>'nın kod özeti değişti, o yüzden koştu; çıktısının özeti değişmedi, o yüzden alt aşamaların girdi özeti aynı kaldı</button>
+    <button>Run-cache <code>hazirla</code>'yı atlamadı ama alt aşamaları atladı; bu tesadüftür</button>
+    <p class="aciklama">Doğru: dosya özeti bayt düzeyindedir; yorum da baytı değiştirir. Çıktı baytları aynı çıkınca alt aşamaların girdi özeti değişmez (erken kesme). Alt aşamalar kod kadar girdilerine de bakar (Matematik 4–5).</p>
+  </div>
+
+  <div class="quiz" data-dogru="0">
+    <p class="soru">3. \(b = 128\) bitlik özet, \(n = 10^6\) nesne. Çarpışma olasılığının \(n^2/2^{b+1}\) üst sınırı yaklaşık kaçtır?</p>
+    <button>\(1{,}5\times 10^{-27}\)</button>
+    <button>\(1{,}5\times 10^{-21}\)</button>
+    <button>\(2{,}9\times 10^{-27}\)</button>
+    <button>\(1{,}5\times 10^{-33}\)</button>
+    <p class="aciklama">Doğru: \(10^{12}/2^{129} = 10^{12}/6{,}8\times10^{38} = 1{,}469\times10^{-27}\). \(10^{-21}\) \(n = 10^9\) içindir. \(2{,}9\times10^{-27}\) çift sayısını \(n^2\) alıp \(1/2\) çarpanını unutmaktır (\(n^2/2^b\)).</p>
+  </div>
+
+  <div class="quiz" data-dogru="3">
+    <p class="soru">4. 24 videolu bir dizine 4 video eklenip <code>dvc add</code> yapıldı. Önbelleğe kaç yeni nesne girer?</p>
+    <button>4</button>
+    <button>28</button>
+    <button>29</button>
+    <button>5</button>
+    <p class="aciklama">Doğru: 4 yeni video dosyası + yeni manifest = 5. Öteki 24 dosya aynı özetle önbellekte zaten var. Ölçüm: 48 → 53 nesne.</p>
+  </div>
+
+  <div class="quiz" data-dogru="1">
+    <p class="soru">5. <code>dvc exp show</code>'da \(\eta = 0{,}05\) deneyi tabanın 0,0231 üstünde. Doğrulama 260 kare; kareler bağımsız olsaydı standart hata 0,0281. Hangisi doğrudur?</p>
+    <button>Fark 1 standart hatanın altında; öyleyse fark yoktur</button>
+    <button>Fark 1 standart hatanın altında; üstelik kareler bağımlı, bu yüzden sıralama kanıt değil, yalnız kayıt</button>
+    <button>Fark 2 standart hatadan büyük; \(\eta = 0{,}05\) kesin daha iyidir</button>
+    <button>Standart hata yalnız tohum sayısına bağlıdır; bu demoda hesaplanamaz</button>
+    <p class="aciklama">Doğru: \(0{,}0231/0{,}0281 = 0{,}82\). "Fark yoktur" sonucu da çıkmaz; yalnız kanıt eksiktir. Gerçek belirsizlik bundan büyüktür çünkü 260 kare yalnız 13 videodandır. Standart hata veri örneklemine de bağlıdır, yalnız tohuma değil.</p>
+  </div>
+</section>
+
+<section id="alistirma">
+  <h2>Kendin yap</h2>
+  <ol>
+    <li><strong>Elle türet ve doğrula.</strong> Elle örneğin dizinine <code>c.txt</code> (içerik: <code>gunaydin</code> + satır sonu) ekle ve <code>b.txt</code>'yi <code>dunya!</code> + satır sonu yap. Yeni manifestin satırlarını, kaç yeni nesne girdiğini ve hangilerinin aynı kaldığını yaz. Sonra betikteki <code>data/mini</code> bölümünü bu iki değişikliği yapacak biçimde genişlet ve <code>dvc add</code> sonrası önbellek sayısını karşılaştır.
+      <details><summary>Cevap</summary>
+      <p>Yeni manifest üç kayıt içerir (a, b', c), yola göre sıralı: <code>a.txt</code> (eski özet), <code>b.txt</code> (yeni özet), <code>c.txt</code>. Yeni nesneler: \(c\) içeriği, yeni \(b\) içeriği, yeni manifest = 3. <code>a.txt</code> nesnesi aynı kalır; eski \(b\) nesnesi ve eski manifest önbellekte kalır (sürüm 1 onları göstermeye devam eder). Beklenen sayı: önbellek 3 → 6. Özetlerin kendisini <code>hashlib.md5</code> ile hesapla; manifest baytlarını DVC'nin yazdığı biçimle (<code>json.dumps</code> varsayılan ayırıcılar, <code>md5</code> ve <code>relpath</code> anahtarları) kur. Bu makinede egzersiz ayrıca koşturulmadı; Bölüm 1'deki aynı yöntem iki dosyalı durumda doğrulandı.</p></details></li>
+    <li><strong>Kirli küme.</strong> Hat: A → B → C ve A → D. Süreler (dk): \(t_A = 30\), \(t_B = 10\), \(t_C = 5\), \(t_D = 8\). (a) <code>B</code>'nin parametresi değişti ve çıktısı değişti. (b) Aynı değişiklik, ama <code>B</code> aynı baytları üretti. (c) <code>A</code>'nın kodu değişti, çıktısı aynı. Her durumda koşan kümeyi ve süreyi bul. Hep baştan süre kaç dakikadır?
+      <details><summary>Cevap</summary>
+      <p>Hep baştan: \(30 + 10 + 5 + 8 = 53\) dk. (a) \(R = \{B, C\}\), \(D\) etkilenmez (\(B\)'nin alt aşaması değil): \(10 + 5 = 15\) dk. (b) \(B\) koşar, çıktı aynı, \(C\) atlanır: \(R = \{B\}\), 10 dk. (c) \(A\) koşar, çıktı aynı, \(B\) ve \(D\) atlanır: \(R = \{A\}\), 30 dk. Kuralı Bölüm 9'daki kodla aynı yapıda yazıp denetle: <code>alt</code> sözlüğüne \(A: [B, D]\), \(B: [C]\) gir.</p></details></li>
+    <li><strong>Gerçek video için hat tasarla.</strong> 500 GB ham video, 6 saatlik kare çıkarma, etiketler ayrı bir CSV, eğitim 40 dk. <code>dvc.yaml</code> iskeletini yaz: hangi aşamalar, hangi bağımlılıklar, hangi parametreler, hangi çıktılar? Bölmeyi nasıl dondurursun? Hangi değişiklik hangi aşamaları koşturur?
+      <details><summary>Cevap (şekil önerisi)</summary>
+      <p>Öneri; 500 GB bu makinede denenmedi. Ham video <code>dvc add data/video</code> ile izlenir (dizin manifesti). Etiket CSV'si ayrı <code>dvc add</code>. Aşamalar: <code>kareler</code> (deps: <code>data/video</code>, kod; params: <code>kare_adim</code>, çözünürlük; outs: <code>data/kareler</code>); <code>bolme</code> (deps: video adları listesi ya da ham dizin manifesti, kod; params: <code>pay</code>; outs: <code>bolme.json</code>, dondurulmuş liste); <code>egit</code> (deps: <code>data/kareler</code>, <code>bolme.json</code>, etiket CSV; params: <code>lr</code>, <code>epoch</code>; outs: model; metrics). Değişiklikler: <code>lr</code> → yalnız <code>egit</code> (40 dk). Etiket düzeltmesi → yalnız <code>egit</code> (kareler yeniden çıkmaz). <code>kare_adim</code> → <code>kareler</code> + <code>egit</code> (6 sa 40 dk). Yeni video → <code>kareler</code> yeniden koşar; çıkarma videoya göre ayrı çıktıya bölünürse (her video ayrı aşama ya da <code>foreach</code>) yalnız yeni video işlenir. <code>bolme</code> dondurulmuş listeye yeni videoları ad özetiyle ekler.</p></details></li>
+  </ol>
+</section>
+
+<section id="kaynak">
+  <h2>Birincil kaynak</h2>
+  <ul>
+    <li><a href="https://dvc.org/doc">DVC belgesi</a> — <code>dvc add</code>, <code>dvc.yaml</code>/<code>dvc.lock</code>, <code>dvc repro</code>, <code>dvc remote</code>, <code>dvc push</code>/<code>dvc pull</code>, <code>dvc exp</code>, <code>dvc metrics</code> ve önbellek bağlantı türleri (<code>cache.type</code>) komut sayfaları. Bu derste belgeden iddia alınmadı: davranışlar kurulu DVC 3.67.1'de ölçüldü; çıktı kalıpları (<code>didn't change, skipping</code>, <code>is cached</code>) o sürümdendir.</li>
+    <li><a href="https://papers.nips.cc/paper/2015/hash/86df7dcfd896fcaf2674f757a2463eba-Abstract.html">Sculley ve diğ. — Hidden Technical Debt in Machine Learning Systems (NeurIPS 2015)</a> — "Data Dependencies Cost More than Code Dependencies" ve alt başlığı "Unstable Data Dependencies" (sürümlü kopya çaresi ve bedeli); "Reproducibility Debt". Bu dizinin yerel kopyası <code>asama-8/kaynaklar/metin/techdebt2015.txt</code>.</li>
+  </ul>
+  <p class="kutu">Takıldığın yeri sor: "Ders 0028 (Aşama 8), şu adımı anlamadım". Öğretmenin burada; istediğin kadar soru sor.</p>
+</section>
+
+<nav class="alt">
+  <a href="0027-jetson-guc-bellek-sicaklik.html">← Jetson: güç modu, bellek ve sıcaklık</a>
+  <a href="../index.html">Dizin</a>
+  <a href="0029-mlflow-model-kaydi-ve-ci.html">MLflow model kaydı ve CI kalite kapısı →</a>
+</nav>
+
+</main>
+</body>
+</html>
