@@ -6,7 +6,7 @@
 import json, subprocess, sys, time
 from pathlib import Path
 
-ARA, DENEME = 4, 8
+ARA, DENEME = 8, 8
 
 for d in sys.argv[1:]:
     yol = Path(d) / "gist" / "gistler.json"
@@ -22,7 +22,7 @@ for d in sys.argv[1:]:
             if url.startswith("https://gist.github.com/"):
                 break
             print(f"  yeniden ({k + 1}) {g['dosya']}: {r.stderr.strip()[:150]}", flush=True)
-            time.sleep(60 * (k + 1))
+            time.sleep(300 * (k + 1))
         else:
             sys.exit(f"HATA {g['dosya']}: {DENEME} denemede olmadı")
         g["url"] = url; yeni += 1
