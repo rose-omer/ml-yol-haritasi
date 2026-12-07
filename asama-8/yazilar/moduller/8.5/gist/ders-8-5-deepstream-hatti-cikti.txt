@@ -1,0 +1,189 @@
+torch 2.15.0+cu132, PyAV 19.0.2, GPU NVIDIA GeForce RTX 5070 Ti
+TensorRT 11.5.0.63; video 10.3 MB (300 kare, 1080p, H.264); ONNX 5.3 MB; plan 7.4 MB; plan önbellekten
+Motor: girdi images (-1, 3, 640, 640), çıktı output0 (-1, 84, 8400), tür torch.float16, profil (min/opt/max) [(1, 3, 640, 640), (4, 3, 640, 640), (4, 3, 640, 640)]
+=== A. Özel çözümleyici: elle örnek ve ölçek geri dönüşümü ===
+Çapa sayısı: 6400 + 1600 + 400 = 8400; çıktı (4+80) x 8400
+Ölçek r = min(640/1920, 640/1080) = 0.333333; ölçeklenmiş boyut 640 x 360; alt dolgu 280 piksel (asimetrik)
+A kutusu (270, 160, 370, 240), B kutusu (280, 165, 380, 245): kesişim 6750 alan toplamı 16000 birleşim 9250; IoU = 0.7297
+Çözümleyici çıktısı: 2 kutu (4 çapadan: eşik altı 1, NMS ile elenen 1)
+  person  conf 0.80  ağ kutusu -> kaynak: left 810 top 480 width 300 height 240
+  car     conf 0.55  ağ kutusu -> kaynak: left 810 top 480 width 300 height 240
+sinif_sayim: {'person': 1, 'car': 1}
+=== B. Çözümleyici doğrulaması (aynı TensorRT çıktısı üzerinde) ===
+8 kare: Ultralytics NMS 25 kutu; çözümleyici ile kare başına sayısı aynı olan karelerde eşleşen kutu 25; en büyük mutlak fark 0.0000 (piksel/puan)
+10 kare: Ultralytics predict (kendi ön işlemi, simetrik dolgu, FP16 PyTorch) 27 nesne; TensorRT + çözümleyici (asimetrik dolgu) 30 nesne
+=== C. NVMM ve GPU'da kalan kare: kopya bütçesi ===
+1080p kare: NV12 3 110 400 B; RGB uint8 6 220 800 B; RGB float32 24 883 200 B; ağ girdisi FP16 640x640x3 2 457 600 B
+NV12 kare ana bellek -> GPU: sayfalanabilir 0.290 ms (10.7 GB/s); sabitlenmiş 0.089 ms (35.1 GB/s); GPU -> ana bellek 0.070 ms
+ 4 akış x 30 FPS = 120 kare/s: NV12 kopyası 0.37 GB/s (sabitlenmiş: yük %1.1 kopya süresi); ana bellekte RGB float32 yolu 2.99 GB/s
+16 akış x 30 FPS = 480 kare/s: NV12 kopyası 1.49 GB/s (sabitlenmiş: yük %4.2 kopya süresi); ana bellekte RGB float32 yolu 11.94 GB/s
+NVMM'de (DeepStream) kod çözücü çıktısı zaten GPU/cihaz belleğindedir: yukarıdaki H2D kopyası yoktur. Bu makinede NVMM çalıştırılmadı; yalnız kopya maliyeti ölçüldü.
+=== D. nvstreammux batch oluşumu: kapalı formül ve Monte Carlo ===
+N = 4 akış, T = 33.33 ms; ilk buffer t=0, diğer N-1 akışın sonraki karesi U(0,T); batch dolunca ya da τ dolunca itilir
+  τ ms   beklenen boyut (formül/MC)   kare başı bekleme ms (formül/MC)
+   5.0        1.450 / 1.451                  4.21 / 4.21        
+  10.0        1.900 / 1.900                  7.49 / 7.49        
+  20.0        2.800 / 2.801                 12.03 / 12.03       
+  33.3        4.000 / 4.000                 12.50 / 12.51       
+  40.0        4.000 / 4.000                 12.50 / 12.51       
+=== E. Dört akış -> batch oluşturucu -> ön işlem -> TensorRT -> çözümleyici -> meta veri ===
+Kaynak: yerel dosya (canlı değil), 4 NVDEC (h264_cuvid) iş parçacığı, akış başına 2,5 s farklı başlangıç. DeepStream çalıştırılmadı.
+yalnız TensorRT FP16 motoru, batch 1: 5.814 ms/batch (172 kare/s)
+yalnız TensorRT FP16 motoru, batch 4: 5.742 ms/batch (697 kare/s)
+yalnız kod çözme (4 NVDEC iş parçacığı, NV12 -> ana bellek): 1020.7 kare/s toplam
+batch aralık toplam FPS          akış başına FPS  gecikme p50/p95 ort.batch çıkarım oranı   ön/TRT/çözüm ms  tepe MB
+    1      0       84.7   21.4  20.6  21.4  21.4     233/285          1.00          1.00   2.6/ 6.3/ 2.2      135
+    4      0      164.3   41.3  40.4  41.3  41.2     131/171          4.00          1.00   8.4/ 6.7/ 7.7      186
+    4      1      296.3   74.3  73.4  74.2  74.3      69/96           4.00          0.50   9.9/ 6.8/ 8.1      186
+    4      3      499.0  125.4 125.0 124.6 124.0      36/58           4.00          0.25  11.8/ 7.9/ 8.8      186
+Not: akış başına FPS dosya kaynağında kod çözme/ön işlem hızını gösterir, kamera hızını (30) değil.
+Aralık modeli: t_batch = t_ön + (t_TRT + t_çözüm)/(k+1); tahmin FPS = ort.batch / t_batch (kod çözme tavanı ve kuyruk beklemesi yok sayılır)
+  k = 0: t_batch  22.7 ms -> tahmin  176.3 kare/s; ölçülen  164.3 kare/s; kod çözme tavanı 1020.7
+  k = 1: t_batch  15.5 ms -> tahmin  257.6 kare/s; ölçülen  296.3 kare/s; kod çözme tavanı 1020.7
+  k = 3: t_batch  11.9 ms -> tahmin  335.0 kare/s; ölçülen  499.0 kare/s; kod çözme tavanı 1020.7
+=== F. Tek akış: nesne meta verisinden sınıf başına sayım ===
+300 kare okundu, 300 kare işlendi (batch 4), toplam 1430 nesne; kare başına ort. 4.77, en çok 23
+en sık 6 sınıf: person 482, bowl 75, donut 60, bird 56, knife 33, dining table 33
+Meta hiyerarşisi (batch 0, kare 0): BatchMeta -> 4 KareMeta -> kare 0: 6 NesneMeta
+    bowl conf 0.92 left 934 top 0 width 720 height 529
+    bowl conf 0.85 left 243 top 424 width 1404 height 646
+    broccoli conf 0.84 left 819 top 522 width 693 height 548
+İleti yükü, kare 0: tam nesne listesi 373 B; yalnız sınıf sayımı 64 B; örnek: {"sensorId":"akis-0","frame":0,"counts":{"bowl":4,"broccoli":2}}
+4 akış x 30 FPS: tam liste 44.8 kB/s, yalnız sayım 7.7 kB/s (bu kareye göre)
+=== G. Yapılandırma dosyaları: tutarlılık denetimi ve metinler (DeepStream bu makinede ÇALIŞTIRILMADI) ===
+  [TAMAM] nvinfer batch-size <= motor profil üst sınırı: 4 <= 4
+  [TAMAM] sınıf sayısı = çıktı kanalı - 4: 80 = 80
+  [TAMAM] dolgu: maintain-aspect-ratio=1, symmetric-padding=0 (ön işlemle aynı): asimetrik (sağ/alt)
+  [TAMAM] network-mode=2 (FP16) ve motor girdisi FP16: torch.float16
+  [TAMAM] çözümleyici eşiği = pre-cluster-threshold: 0,25
+  [TAMAM] NMS IoU eşiği = çözümleyici denetimindeki: 0,7
+  [TAMAM] streammux timeout 40000 µs = 40 ms (ölçümdeki): 40000 µs
+--- config_infer_yolo11n.txt (bu makinede çalıştırılmadı) ---
+[property]
+gpu-id=0
+net-scale-factor=0.0039215686274509803
+model-color-format=0
+onnx-file=yolo11n.onnx
+model-engine-file=yolo11n.onnx_b4_gpu0_fp16.engine
+labelfile-path=labels.txt
+batch-size=4
+network-mode=2
+num-detected-classes=80
+interval=0
+gie-unique-id=1
+process-mode=1
+network-type=0
+cluster-mode=2
+maintain-aspect-ratio=1
+symmetric-padding=0
+parse-bbox-func-name=NvDsInferParseYolo11
+custom-lib-path=./libnvdsinfer_yolo11.so
+
+[class-attrs-all]
+pre-cluster-threshold=0.25
+nms-iou-threshold=0.7
+topk=300
+--- deepstream_app_config.txt (bu makinede çalıştırılmadı; batch-size=1: tek akış. Dört akışta batch-size=4 ve [source0] num-sources) ---
+[application]
+enable-perf-measurement=1
+perf-measurement-interval-sec=5
+
+[source0]
+enable=1
+type=4
+uri=rtsp://KAMERA/akis
+num-sources=1
+latency=200
+
+[streammux]
+gpu-id=0
+batch-size=1
+batched-push-timeout=40000
+width=1920
+height=1080
+live-source=1
+
+[primary-gie]
+enable=1
+gie-unique-id=1
+config-file=config_infer_yolo11n.txt
+
+[tracker]
+enable=0
+
+[osd]
+enable=1
+border-width=2
+text-size=14
+
+[tiled-display]
+enable=0
+
+[sink0]
+enable=1
+type=1
+sync=0
+
+[message-converter]
+enable=1
+msg-conv-payload-type=1
+msg-conv-config=msgconv_config.txt
+
+[message-consumer0]
+enable=0
+--- gst-launch-1.0 (bu makinede çalıştırılmadı) ---
+gst-launch-1.0 nvstreammux name=mux batch-size=4 width=1920 height=1080 batched-push-timeout=40000 live-source=1 ! nvinfer config-file-path=config_infer_yolo11n.txt batch-size=4 interval=0 ! nvmultistreamtiler rows=2 columns=2 width=1280 height=720 ! nvvideoconvert ! nvdsosd ! nveglglessink sync=0 nvurisrcbin uri=rtsp://K1/akis ! mux.sink_0 nvurisrcbin uri=rtsp://K2/akis ! mux.sink_1 nvurisrcbin uri=rtsp://K3/akis ! mux.sink_2 nvurisrcbin uri=rtsp://K4/akis ! mux.sink_3
+--- pyservicemaker (bu makinede çalıştırılmadı) ---
+from pyservicemaker import Pipeline, Probe, BufferOperator
+import sys
+
+class KareSayaci(BufferOperator):
+    def __init__(self):
+        super().__init__()
+        self.kare = 0
+    def handle_buffer(self, buffer):
+        self.kare += 1
+        return True            # batch'i geçir (yalnız doğrulanmış çağrı kalıbı: handle_buffer)
+
+hat = Pipeline("dort-akis")
+for i, uri in enumerate(sys.argv[1:5]):
+    hat.add("nvurisrcbin", f"src{i}", {"uri": uri})
+hat.add("nvstreammux", "mux", {"batch-size": 4, "width": 1920, "height": 1080, "batched-push-timeout": 40000})
+hat.add("nvinferbin", "infer", {"config-file-path": "config_infer_yolo11n.txt"})
+hat.add("nvosdbin", "osd").add("fakesink", "sink", {"sync": 0})
+for i in range(4):
+    hat.link((f"src{i}", "mux"), ("", "sink_%u"))
+hat.link("mux", "infer", "osd", "sink")
+hat.attach("infer", Probe("sayac", KareSayaci()))
+hat.start().wait()
+--- özel çözümleyici, C++ (derlenmedi, çalıştırılmadı) ---
+extern "C" bool NvDsInferParseYolo11(
+    std::vector<NvDsInferLayerInfo> const &layers, NvDsInferNetworkInfo const &net,
+    NvDsInferParseDetectionParams const &params, std::vector<NvDsInferParseObjectInfo> &objs)
+{
+    const float *o = (const float *)layers[0].buffer;      // (84, 8400), kanal öncelikli
+    const int N = 8400, NC = 80;
+    for (int i = 0; i < N; ++i) {
+        int cls = 0; float p = o[4 * N + i];
+        for (int c = 1; c < NC; ++c) { float q = o[(4 + c) * N + i]; if (q > p) { p = q; cls = c; } }
+        if (p < 0.25f) continue;
+        float cx = o[i], cy = o[N + i], w = o[2 * N + i], h = o[3 * N + i];
+        NvDsInferParseObjectInfo b;
+        b.classId = cls; b.detectionConfidence = p;
+        b.left = cx - w / 2; b.top = cy - h / 2; b.width = w; b.height = h;
+        objs.push_back(b);
+    }
+    return true;
+}
+CHECK_CUSTOM_PARSE_FUNC_PROTOTYPE(NvDsInferParseYolo11);
+[toplam 108 sn; tepe GPU belleği (torch) 186 MB]
+=== H. Aralık modeli, düzeltilmiş (yalnız CPU; Ölçüm E tablosundan) ===
+k=0: ölçülen batch süresi 24.3 ms; aşamalar 8.4 + 6.7 + 7.7 = 22.8 ms; t_ek = 1.5 ms (kuyruk, yığınlama, meta)
+Model: t_batch = (t_ön + t_TRT + t_çözüm)/(k+1) + t_ek; tahmin FPS = ort.batch / t_batch
+  k = 0: t_batch  24.3 ms -> tahmin  164.3 kare/s; ölçülen  164.3 kare/s; sapma %+0
+  k = 1: t_batch  12.9 ms -> tahmin  309.0 kare/s; ölçülen  296.3 kare/s; sapma %+4
+  k = 3: t_batch   7.2 ms -> tahmin  552.1 kare/s; ölçülen  499.0 kare/s; sapma %+11
+Aynı model, her satırın kendi aşama ölçümleriyle (GPU başka süreçlerle paylaşıldığı için aşama süreleri satırlar arasında değişir):
+  k = 0: aşama toplamı  22.8 ms -> t_batch  24.3 ms -> tahmin  164.3 kare/s; ölçülen  164.3 kare/s; sapma %+0
+  k = 1: aşama toplamı  24.8 ms -> t_batch  13.9 ms -> tahmin  286.8 kare/s; ölçülen  296.3 kare/s; sapma %-3
+  k = 3: aşama toplamı  28.5 ms -> t_batch   8.7 ms -> tahmin  461.3 kare/s; ölçülen  499.0 kare/s; sapma %-8
