@@ -1,0 +1,1041 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Derin Öğrenme 7.5 — Çıkarım: kod çözme, KV önbellek, FlashAttention, nicemleme ve vLLM</title>
+</head>
+<body>
+<h1>Derin Öğrenme 7.5 — Çıkarım: kod çözme, KV önbellek, FlashAttention, nicemleme ve vLLM</h1>
+<p>Derin Öğrenme Türkçe · Aşama 7 · Ders 7.5 · Okuma süresi: yaklaşık 230 dk</p>
+<p><strong>Bu dersin sonunda:</strong></p>
+<ul><li>Açgözlü, ışın, sıcaklık, top-k, top-p ve min-p kod çözmeyi elle hesaplar; spekülatif kod çözmenin çıktı dağılımını bozmadığını ispatlarsın.</li><li>KV önbelleğin adım maliyetini <em>O</em>(<em>T</em>²)'den <em>O</em>(<em>T</em>)'ye indirdiğini gösterir, önbellek belleğini formülle hesaplar, MQA ve GQA'nın bellek kazancını yorumlarsın.</li><li>Çevrimiçi softmax'ın doğruluğunu ispatlar, döşemeli FlashAttention'ı iki bloklu örnekte elle yürütür, HBM erişimini sayarsın.</li><li>Afin nicemlemeyi, RTN'yi, GPTQ'nun Hessian tabanlı düzeltmesini, AWQ'nun kanal ölçeğini ve GGUF biçimini açıklarsın.</li><li>Sürekli batch'i, PagedAttention blok tablosunu, yazınca kopyalamayı ve bellek israfını elle hesaplar, vLLM kullanımını anlarsın.</li><li>RoPE ve KV önbellekli GPT projesini kurar; doğrulama perplexity'sini, bayt başına biti ve önbellekli üretimin hızını ölçersin.</li></ul>
+<h2>Bu derste</h2>
+<ul><li>Konu 1: Kod çözme ve örnekleme stratejileri</li><li>Konu 2: KV önbellek, MQA ve GQA</li><li>Konu 3: FlashAttention: çevrimiçi softmax ve döşeme</li><li>Konu 4: LLM nicemleme: GPTQ, AWQ, GGUF</li><li>Konu 5: vLLM ve PagedAttention ile sunum</li><li>Konu 6: Proje: RoPE ve KV önbellekli GPT</li></ul>
+<h2>Konu 1: Kod çözme ve örnekleme stratejileri</h2>
+<h3>Önce hatırla</h3>
+<p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 0001, 0008).</strong> Doğrulama kaybı 3,0 nat ise perplexity nedir? Token başına ortalama log olasılık kaçtır?</p>
+<p><strong>Soru 2 (Ders 0008).</strong> Eğitimde bütün konumların kaybı tek ileri geçişle hesaplanır. Üretimde neden hâlâ token token ilerleriz?</p>
+<p><strong>Soru 3 (Ders 0003).</strong> softmax(<em>z</em> + <em>c</em><strong>1</strong>) = softmax(<em>z</em>) neden doğrudur?</p>
+<h3>Neden gerekli</h3>
+<p>Dil modeli yalnız bir dağılım verir: <code>p(· | x_(&lt;t))</code>. Metni o dağılımdan nasıl seçtiğin sonucu belirler. Üç ayrı sorun var:</p>
+<ul><li><strong>Ne seçeceğiz?</strong> En olası token'ı almak (açgözlü) tekrar döngüsüne düşer. Tam dağılımdan örneklemek kuyruktan anlamsız token çeker. Kesme yöntemleri ikisi arasında denge kurar.</li><li><strong>Çıktı biçimi.</strong> Bir uygulama JSON ister. Model "genelde" geçerli JSON verir; "her zaman" vermez. Maskeleme bunu garantiye çevirir.</li><li><strong>Hız.</strong> Her token bir ileri geçiştir. Küçük bir taslak modelle birkaç token tahmin edip büyük modelle tek geçişte doğrulamak, dağılımı bozmadan geçiş sayısını azaltır.</li></ul>
+<p>Sonraki dersler bu döngünün maliyetine iner: Ders 0013 KV önbellek, Ders 0016 vLLM ile sunum. Burada döngünün <em>ne yaptığını</em> kuruyoruz; maliyeti sonra düşüreceğiz.</p>
+<h3>Sezgi</h3>
+<p>Her adımda model <em>V</em> tane logit verir. Üretim bu logit'leri bir dizi küçük işlemden geçirir:</p>
+<ol><li>Cezaları uygula (tekrar, frekans, varlık). Logit'i değiştirir.</li><li><em>T</em>ₛ'e böl. Dağılımı keskinleştirir ya da düzleştirir.</li><li>Softmax ile olasılığa çevir.</li><li>Kes: top-k, top-p ya da min-p ile kuyruğu at. Kalanı yeniden ölçekle.</li><li>Birini çek (ya da en büyüğünü al).</li></ol>
+<p>Şekil 1, <em>V</em> = 6 küçük bir örnekte üç kesme kuralının hangi token'ları tuttuğunu gösterir. Üçü de aynı şeyi yapar: bir <em>maske</em> koyar. Fark, maskenin nasıl bulunduğudur: sabit sayı (top-k), kümülatif kütle (top-p), en olası token'a oran (min-p).</p>
+<figure><img src="gorsel/k1-sek-01.png" alt="Altı token&#x27;lık dağılımda top-k, top-p ve min-p kesmeleri"></figure>
+<p><em>Şekil 1. <em>z</em> = (2, 1, 0,5, 0, −1, −2) logit'lerinin softmax'ı. Mor kesikli çizgi min-p eşiğidir (<em>ρ</em> = 0,1): çizginin üstündeki <em>a</em>..<em>d</em> kalır. Mavi çubuklar min-p ve top-p kümesidir; top-k=3 yalnız <em>a</em>, <em>b</em>, <em>c</em>'yi tutar. Aynı dağılım sivrileşince top-p ve min-p kümeleri küçülür, düzleşince büyür; top-k hep 3 token tutar (Bölüm 4).</em></p>
+<p>İkinci sezgi hız içindir. Bir iş yerinde stajyer taslak yazar, usta yalnız okur. Usta, staja güvenebildiği yere kadar onaylar; ilk hatada düzeltir ve kendi yazısına geçer. Okumak yazmaktan ucuzdur, çünkü usta bütün taslağı <em>tek bakışta</em> (tek ileri geçişle, paralel) kontrol edebilir. Kural öyle kurulmuştur ki sonuç, ustanın baştan yazacağı metinle <em>aynı olasılıkla</em> çıkar. Şekil 2 tek bir token için bu kuralı çizer; Şekil 3 bir yinelemenin zamanlamasını.</p>
+<figure><img src="gorsel/k1-sek-02.png" alt="Spekülatif örneklemede p ve q çubukları; kabul edilen ve reddedilen kütle"></figure>
+<p><em>Şekil 2. <em>V</em> = 4 için <em>p</em> = (0,40; 0,40; 0,15; 0,05) ve <em>q</em> = (0,20; 0,50; 0,10; 0,20). Her token'da <em>p</em> (yeşil) ve <em>q</em> (turuncu) yan yana. Koyu yeşil kısım min(<em>p</em>, <em>q</em>)'dur: taslak token'ı o kütleyle kabul edilir (toplam <em>β</em> = 0,75). <em>p</em>'nin kabulle karşılanmayan kısmı (<em>p</em> − <em>q</em>)₊'dır: <em>a</em> için 0,20, <em>c</em> için 0,05 (toplam 0,25 = 1 − <em>β</em>). Ret olunca bu kütleden çekilir.</em></p>
+<figure><img src="gorsel/k1-sek-03.png" alt="Bir spekülatif yinelemenin zamanlaması"></figure>
+<p><em>Şekil 3. Bir yineleme (<em>γ</em> = 4): taslak model dört token'ı seri önerir (her adım <em>cT</em>); hedef model önek ve dört öneriyi tek geçişte işler, beş dağılımı birden verir (<em>T</em>). Sonuç <em>n</em> + 1 token'dır; <em>n</em> kabul edilen öneri sayısıdır. Süre <em>T</em>(<em>cγ</em> + 1) (Bölüm 8.5).</em></p>
+<h3>Matematik: adım adım</h3>
+<p>Kaynaklar: Holtzman ve ark., <em>The Curious Case of Neural Text Degeneration</em> (1904.09751; denklem numaraları makalenin); Leviathan ve ark., <em>Fast Inference from Transformers via Speculative Decoding</em> (2211.17192). Min-p ve tekrar/frekans/varlık cezaları bu iki makalede yoktur; kaynak notunda da bulunmaz. Onları yaygın kütüphane tanımlarıyla, açıkça işaretleyerek veriyoruz. Gösterim: model uzunluğu <em>T</em>, sıcaklık <em>T</em>ₛ, sözlük <em>V</em>.</p>
+<h4>Bölüm 1. Otoregresif üretim ve durma koşulları</h4>
+<figure><img src="gorsel/k1-tur-01.png" alt="Türetme kartı: Bölüm 1. Otoregresif üretim ve durma koşulları"></figure>
+<p><em>Türetme kartı: Bölüm 1. Otoregresif üretim ve durma koşulları (adımlar numaralı).</em></p>
+<h4>Bölüm 2. Açgözlü ve ışın araması</h4>
+<p><strong>Açgözlü.</strong> <em>x</em>ₜ₊₁ = arg maxᵥ <em>p</em>ₜ(<em>v</em>). Her adımda en olası token'ı alır; toplamda en olası diziyi bulmayı garanti etmez. Örnek: ilk adımda <em>P</em>(<em>a</em>) = 0,5, <em>P</em>(<em>b</em>) = 0,4, <em>P</em>(<em>c</em>) = 0,1. <em>a</em>'dan sonra olasılık 5 token'a eşit dağılır (her biri 0,2); <em>b</em>'den sonra <em>d</em> 0,9 alır. Açgözlü <em>a</em>'yı seçer ve en iyi iki adımlı dizisi 0,5×0,2 = 0,10 olur. <em>b</em> <em>d</em> dizisi 0,4×0,9 = 0,36'dır.</p>
+<p><strong>Tekrar döngüsü.</strong> Holtzman ve ark. (Şekil 4) bir ifadenin olasılığının her tekrarda arttığını gösterir: aynı ifade ne kadar çok geçtiyse bir kez daha gelme olasılığı o kadar yükselir. Açgözlü kural bu pozitif geri beslemeyi hiç kırmaz, çünkü rastgelelik yoktur. Bir kez <em>A</em> <em>B</em> <em>A</em> kalıbına girince model aynı bağlamı yeniden görür ve aynı token'ı verir. Bu, tam bağlamlı bir model için kesin bir periyodiklik teoremi değildir; gözlemdir. Ölçüt olarak iki sayı kullanırız: <em>distinct-n</em> (benzersiz n-gram oranı) ve <em>tekrar-3gram</em> (daha önce görülmüş 3-gram'ların oranı).</p>
+<p><strong>Işın araması (beam search).</strong> Genişlik <em>b</em>. Algoritma:</p>
+<figure><img src="gorsel/k1-tur-02.png" alt="Türetme kartı: Bölüm 2. Açgözlü ve ışın araması"></figure>
+<p><em>Türetme kartı: Bölüm 2. Açgözlü ve ışın araması (adımlar numaralı).</em></p>
+<p><em>b</em> = 1 açgözlüdür. Maliyet <em>b</em> kat artar (her adımda <em>b</em> dizi için ileri geçiş).</p>
+<p><strong>Uzunluk normalizasyonu.</strong> Her ln <em>p</em> ≤ 0 olduğundan <em>S</em> dizi uzadıkça azalır: normalizasyonsuz (<em>α</em> = 0) kısa diziler kayırılır. <em>α</em> = 1 ortalama token log olasılığını (−lnperplexity) kullanır; uzun diziler dezavantajını kaybeder. Bu form kaynak notunda yoktur; <em>α</em>'lı biçim yaygın uygulamadır. Elle örnek 2 ikisini sayıyla gösterir.</p>
+<p><strong>Açık uçlu üretimde zayıflık.</strong> Çeviri ve özetleme gibi çıktının girdiyle dar sınırlandığı görevlerde ışın iyi çalışır (1904.09751, §2.1). Açık uçlu üretimde Holtzman ve ark. şunu bulur: ışın metni, insan metninden çok daha az şaşırtıcıdır (yüksek olasılık, Şekil 6) ve genişlik arttıkça tekrara düşer (Şekil 3, Şekil 10). Sebep: insan metni model olasılığının tepe noktasında yaşamaz; düşük olasılıklı seçimler içerir. "En olası dizi" ile "iyi metin" aynı şey değildir.</p>
+<h4>Bölüm 3. Sıcaklık</h4>
+<figure><img src="gorsel/k1-tur-03.png" alt="Türetme kartı: Bölüm 3. Sıcaklık"></figure>
+<p><em>Türetme kartı: Bölüm 3. Sıcaklık (adımlar numaralı).</em></p>
+<h4>Bölüm 4. Kesme: top-k, top-p, min-p</h4>
+<p>Hepsi aynı kalıptır: maske <em>m</em> ∈ {0, 1}ⱽ seç,</p>
+<figure><img src="gorsel/k1-form-01.png" alt="Formül: p&#x27;_i = \frac{m_i\,p_i}{\sum_j m_j p_j}."></figure>
+<p>Fark maskenin tanımındadır. <code>p^(kütle) = Σ_j m_j p_j</code> tutulan kütledir.</p>
+<figure><img src="gorsel/k1-tur-04.png" alt="Türetme kartı: Bölüm 4. Kesme: top-k, top-p, min-p"></figure>
+<p><em>Türetme kartı: Bölüm 4. Kesme: top-k, top-p, min-p (adımlar numaralı).</em></p>
+<h4>Bölüm 5. Tekrar, frekans ve varlık cezası (kaynak notunda yok)</h4>
+<figure><img src="gorsel/k1-tur-05.png" alt="Türetme kartı: Bölüm 5. Tekrar, frekans ve varlık cezası (kaynak notunda yok)"></figure>
+<p><em>Türetme kartı: Bölüm 5. Tekrar, frekans ve varlık cezası (kaynak notunda yok) (adımlar numaralı).</em></p>
+<h4>Bölüm 6. Sınırlı (constrained) kod çözme</h4>
+<figure><img src="gorsel/k1-tur-06.png" alt="Türetme kartı: Bölüm 6. Sınırlı (constrained) kod çözme"></figure>
+<p><em>Türetme kartı: Bölüm 6. Sınırlı (constrained) kod çözme (adımlar numaralı).</em></p>
+<h4>Bölüm 7. Dizi log olasılığı ile yanıt puanlama</h4>
+<figure><img src="gorsel/k1-tur-07.png" alt="Türetme kartı: Bölüm 7. Dizi log olasılığı ile yanıt puanlama"></figure>
+<p><em>Türetme kartı: Bölüm 7. Dizi log olasılığı ile yanıt puanlama (adımlar numaralı).</em></p>
+<h4>Bölüm 8. Spekülatif kod çözme (2211.17192)</h4>
+<p><strong>8.1 Algoritma.</strong> Hedef model <em>M</em>ₚ (dağılım <em>p</em>), taslak model <code>M_q</code> (dağılım <em>q</em>), taslak uzunluğu <em>γ</em>. Makale §2.2: top-k, nucleus, sıcaklık gibi her yöntem "ayarlanmış dağılıma" çevrilir; <em>p</em> ve <em>q</em> bu ayarlanmış dağılımlardır. Açgözlü, one-hot dağılımdır. Algoritma 1 (§2.3):</p>
+<figure><img src="gorsel/k1-tur-08.png" alt="Türetme kartı: Bölüm 8. Spekülatif kod çözme (2211.17192)"></figure>
+<p><em>Türetme kartı: Bölüm 8. Spekülatif kod çözme (2211.17192) (adımlar numaralı).</em></p>
+<p>Her yineleme en az 1 token üretir; seri hedef çağrısı sayısı sade yöntemden hiçbir zaman fazla olmaz.</p>
+<p><strong>8.2 Çıktı dağılımının hedefinkiyle aynı olduğunun ispatı</strong> (Ek A.1). Tek konum için <em>x</em>′ ∈ <em>V</em> sabit.</p>
+<figure><img src="gorsel/k1-tur-09.png" alt="Türetme kartı: Bölüm 8. Spekülatif kod çözme (2211.17192)"></figure>
+<p><em>Türetme kartı: Bölüm 8. Spekülatif kod çözme (2211.17192) (adımlar numaralı).</em></p>
+<p><strong>8.3 Kabul oranı.</strong> Tanım 3.2: <code>D_LK (p, q) = Σ_x|p(x) − M(x)|</code>, <em>M</em> = (<em>p</em> + <em>q</em>)/2. Lemma 3.3: |<em>p</em> − <em>M</em>| = |<em>p</em> − <em>q</em>|/2 olduğundan <code>D_LK = (1/2) Σ |p − q|</code>. |<em>p</em> − <em>q</em>| = <em>p</em> + <em>q</em> − 2 min(<em>p</em>, <em>q</em>) yerine koy: <code>D_LK = (1/2)(2 − 2 Σ min(p, q)) = 1 − Σ_x min(p, q)</code>. Bu toplam varyasyon uzaklığıdır. Teorem 3.5: <code>β = 1 − D_LK</code>. Corollary 3.6: α = 𝔼[β] = 𝔼[min(p,q)]; <em>α</em> taslağın hedefe ne kadar benzediğini ölçer.</p>
+<p><strong>8.4 Yineleme başına token sayısı.</strong> <em>β</em>'ların bağımsız ve aynı dağılımlı (i.i.d.) olduğunu varsay (makale: yaklaşık varsayım). <em>P</em>(<em>n</em> ≥ <em>k</em>) = <em>α</em>ᵏ, <em>k</em> = 0..<em>γ</em>. Üretilen token sayısı <em>n</em> + 1. Beklenti:</p>
+<figure><img src="gorsel/k1-form-02.png" alt="Formül: \mathbb E[n+1] = 1 + \sum_{k=1}^{\gamma} P(n\ge k) = \sum_{k=0}^{\gamma}\alpha^k = \frac{1-\alpha^{\gamma+1}}{1-\alpha}. \tag{1}"></figure>
+<p>Uç durumlar: <em>α</em> → 0 ise 1; <em>α</em> → 1 ise <em>γ</em> + 1; <em>γ</em> → ∞ ise 1/(1 − <em>α</em>).</p>
+<p><strong>8.5 Duvar saati.</strong> Maliyet katsayısı <code>c = T_q/T_p</code> (Tanım 3.7). Bir yineleme <em>T</em> <em>cγ</em> (taslak) +<em>T</em> (hedef) sürer ve ortalama (1) kadar token üretir. Token başına maliyet <code>T (cγ + 1)(1 − α)/(1 − α^(γ+1))</code>; sade yöntemde <em>T</em>. Oran (Teorem 3.8):</p>
+<figure><img src="gorsel/k1-form-03.png" alt="Formül: \text{hızlanma} = \frac{1-\alpha^{\gamma+1}}{(1-\alpha)(\gamma c + 1)}."></figure>
+<p><em>γ</em> = 1 için (1 + <em>α</em>)/(1 + <em>c</em>); bu 1'den büyük iff <em>α</em> &gt; <em>c</em> (Corollary 3.9). Varsayım: <em>γ</em> + 1 hedef değerlendirmesi, bir tanesinden daha uzun sürmeden paralel koşar. Decode bellek bant genişliği sınırlı olduğu için bu yaklaşık doğrudur (Ders 0013).</p>
+<p><strong>8.6 İşlem artışı.</strong> Teorem 3.11: toplam işlem sayısı <code>(1 − α)(γĉ + γ + 1)/(1 − α^(γ+1))</code> kat artar (<em>ĉ</em>: taslak ve hedefin işlem oranı). Spekülatif kod çözme gecikmeyi işlemle satın alır; reddedilen öneriler için harcanan işlem boşa gider.</p>
+<p><strong>8.7 Sıfır sıcaklık.</strong> <em>p</em> ve <em>q</em> one-hot ise min(1, <em>p</em>/<em>q</em>) ∈ {0, 1}: öneri yalnız iki modelin en büyük token'ı aynıysa kabul edilir. Çıktı, hedef modelin açgözlü çıktısıyla özdeştir.</p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: <em>V</em> = 6, sıcaklık ve üç kesme</h4>
+<p><em>z</em> = (2; 1; 0,5; 0; −1; −2), token adları <em>a</em>..<em>f</em>.</p>
+<ul><li>exp(<em>z</em>) = (7,3891; 2,7183; 1,6487; 1,0000; 0,3679; 0,1353), toplam 13,2593.</li><li><em>p</em> = (0,5573; 0,2050; 0,1243; 0,0754; 0,0277; 0,0102). Entropi 1,2511 nat (en çok ln 6 = 1,7918).</li><li>Birikimli kütle: (0,5573; 0,7623; 0,8866; 0,9620; 0,9898; 1,0000).</li><li><strong>top-k=3:</strong> {<em>a</em>, <em>b</em>, <em>c</em>}, kütle 0,8866. Yeni <em>p</em>′ = <em>p</em>/0,8866 = (0,6285; 0,2312; 0,1402; 0; 0; 0).</li><li><strong>top-p=0,9:</strong> <em>c</em>₃ = 0,8866 &lt; 0,9 olduğundan <em>d</em> de girer (<em>c</em>₃ &lt; <em>p</em> koşulu). <em>c</em>₄ = 0,9620 ≥ 0,9. Küme {<em>a</em>, <em>b</em>, <em>c</em>, <em>d</em>}, <em>p</em>′ = (0,5793; 0,2131; 0,1293; 0,0784; 0; 0). top-p=0,8 ise <em>c</em>₂ = 0,7623 &lt; 0,8, <em>c</em>₃ = 0,8866 ≥ 0,8: küme {<em>a</em>, <em>b</em>, <em>c</em>}.</li><li><strong>min-p=0,1:</strong> eşik 0,1×0,5573 = 0,0557. <em>d</em> (0,0754) kalır, <em>e</em> (0,0277) atılır: {<em>a</em>, <em>b</em>, <em>c</em>, <em>d</em>}. min-p=0,15: eşik 0,0836, <em>d</em> atılır: {<em>a</em>, <em>b</em>, <em>c</em>}.</li><li><strong>Sıcaklık.</strong> <em>T</em>ₛ = 0,5: <em>z</em>/<em>T</em>ₛ = (4; 2; 1; 0; −2; −4), <em>p</em> = (0,8290; 0,1122; 0,0413; 0,0152; 0,0021; 0,0003), entropi 0,6110. <em>T</em>ₛ = 2: <em>p</em> = (0,3565; 0,2162; 0,1684; 0,1311; 0,0795; 0,0482), entropi 1,6128. Entropi <em>T</em>ₛ ile artıyor: 0,6110 &lt; 1,2511 &lt; 1,6128 &lt; 1,7918.</li><li><strong>Bağlama göre küme boyutu.</strong> Sivri (<em>p</em>ₘₐₓ = 0,9646): top-k=3 → 3 token; top-p=0,9 → 1; min-p=0,1 → 1. Orta (<em>p</em>ₘₐₓ = 0,5573): 3, 4, 4. Düz (<em>p</em>ₘₐₓ = 0,2109): 3, 6, 6. top-k bağlamı görmez; top-p ve min-p uyum sağlar.</li></ul>
+<h4>Örnek 2: ışın aramasında uzunluk normalizasyonu</h4>
+<p>Sözlük {<em>x</em>, <em>y</em>, $}, $ = EOS. Olasılıklar yalnız son token'a bağlı: başlangıçta (<em>x</em>, <em>y</em>, $) = (0,5; 0,4; 0,1); <em>x</em>'ten sonra (0,2; 0,2; 0,6); <em>y</em>'den sonra (0,1; 0,85; 0,05). 4 içerik token'ından sonra EOS zorunlu.</p>
+<ul><li>Dizi <em>x</em>$: 0,5×0,6 = 0,30; uzunluk 2 (EOS dahil); ln 0,30 = −1,204; <em>α</em> = 1 puanı −0,602.</li><li>Dizi <em>yyyy</em>$: 0,4×0,85³ = 0,4×0,614125 = 0,2457; uzunluk 5; ln = −1,404; puan −0,281.</li><li><em>α</em> = 0: <em>x</em>$ kazanır (0,30 &gt; 0,2457). <em>α</em> = 1: <em>yyyy</em>$ kazanır (−0,281 &gt; −0,602).</li><li><strong><em>b</em> = 2 izi.</strong> Adım 1: aday <em>x</em> 0,5; <em>y</em> 0,4; $ 0,1; tut <em>x</em>, <em>y</em>. Adım 2: <em>x</em>$ 0,30; <em>yy</em> 0,34; ... en iyi iki: <em>yy</em> 0,34 ve <em>x</em>$ 0,30; <em>x</em>$ biter. Adım 3: <em>yyy</em> 0,289; <em>yyx</em> 0,034. Adım 4: <em>yyyy</em> 0,2457; <em>yyyx</em> 0,0289. Adım 5: zorunlu EOS, <em>yyyy</em>$ 0,2457 ve <em>yyyx</em>$ 0,0289 biter. Biten: <em>x</em>$, <em>yyyy</em>$, <em>yyyx</em>$. <em>α</em> = 0 → <em>x</em>$; <em>α</em> = 1 → <em>yyyy</em>$.</li><li><strong><em>b</em> = 1</strong> (açgözlü): <em>x</em>, sonra <em>x</em>$. Tek biten <em>x</em>$; <em>α</em> = 1 ile bile <em>yyyy</em>$'yı bulamaz. Genişlik, normalizasyonun işe yaraması için adaylar bulmak zorundadır.</li></ul>
+<h4>Örnek 3: spekülatif örnekleme, <em>V</em> = 4 (Şekil 2)</h4>
+<p><em>p</em> = (0,40; 0,40; 0,15; 0,05), <em>q</em> = (0,20; 0,50; 0,10; 0,20).</p>
+<ul><li>min(<em>p</em>, <em>q</em>) = (0,20; 0,40; 0,10; 0,05); <em>β</em> = 0,75; <code>D_LK = 0,25</code>.</li><li>min(1, <em>p</em>/<em>q</em>) = (1; 0,8; 1; 0,25) (<em>p</em>/<em>q</em> = 2; 0,8; 1,5; 0,25).</li><li>(<em>p</em> − <em>q</em>)₊ = (0,20; 0; 0,05; 0), toplam 0,25 = 1 − <em>β</em>. <em>p</em>′ = (0,8; 0; 0,2; 0).</li><li>Kabul kütlesi <em>q</em> min(1, <em>p</em>/<em>q</em>) = (0,20; 0,40; 0,10; 0,05). Ret kütlesi (1 − <em>β</em>)<em>p</em>′ = 0,25×(0,8; 0; 0,2; 0) = (0,20; 0; 0,05; 0).</li><li>Toplam: (0,40; 0,40; 0,15; 0,05) = <em>p</em>. <em>q</em>'da 0,20 olan <em>d</em>, <em>p</em>'de 0,05'e iner: fazlalık reddedilir ve <em>p</em>′'de <em>d</em> hiç yoktur.</li><li><em>γ</em> = 3, <em>α</em> = 0,75 varsayımıyla (1): (1 − 0,75⁴)/0,25 = (1 − 0,3164)/0,25 = 2,7344 token/yineleme. <em>c</em> = 0,1 ile hızlanma 2,7344/(3×0,1 + 1) = 2,1034.</li></ul>
+<h4>Örnek 4: maskeleme neden "koşullu örnekleme" değildir</h4>
+<p>Geçerli yalnız iki dizi var: <em>ab</em> ve <em>cd</em>. Model: <em>P</em>(<em>a</em>) = 0,5, <em>P</em>(<em>c</em>) = 0,1 (kalan 0,4 geçersiz token'larda); <em>P</em>(<em>b</em> | <em>a</em>) = 0,1, <em>P</em>(<em>d</em> | <em>c</em>) = 0,9.</p>
+<ul><li>Geçerli dizi olasılıkları: <em>P</em>(<em>ab</em>) = 0,05, <em>P</em>(<em>cd</em>) = 0,09. Geçerlik koşuluyla: <em>ab</em>: 0,05/0,14 = 0,357; <em>cd</em>: 0,643.</li><li>Token düzeyinde maskeleme: ilk adım <em>Z</em> = 0,6; <em>P</em>′(<em>a</em>) = 0,5/0,6 = 0,833, <em>P</em>′(<em>c</em>) = 0,167. İkinci adım zorunlu (<em>b</em> ya da <em>d</em>). Sonuç: <em>ab</em>: 0,833, <em>cd</em>: 0,167.</li><li>İki dağılım ters yönlü. Maskeleme gelecekteki geçerlik kütlesini (<em>P</em>(<em>b</em> | <em>a</em>) küçük) görmez. Garanti geçerlik, ama dağılım düzeltilmedi.</li></ul>
+<h3>Kod: sıfırdan ve doğrulama</h3>
+<p>Dosya: <code>asama-7/kod/0012_kod_cozme.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0012_kod_cozme.py &gt; asama-7\kod\cikti\0012_cikti.txt</code>. Tek GPU, tohum sabit, toplam 60 saniye, tepe GPU belleği 0,53 GiB. Hedef model Ders 0008'in kayıtlı GPT'sidir (<code>0008_gpt.py</code> içe aktarılır; yeniden yazılmadı); veri ve BPE de Ders 0008 ve 0002'dendir. Kullanılan sürümler: Python 3.12.10, torch 2.15.0+cu132. Bu derste vLLM yoktur; PagedAttention Ders 0016'dadır.</p>
+<p><strong>Önemli kısıt.</strong> Üretim <em>KV önbelleksiz</em>: her adımda bütün önek yeniden işlenir (Ders 0013'te önbellek eklenecek). Mutlak hız sayıları bu yüzden düşüktür ve yalnız aynı kurulumun kendi içinde karşılaştırılabilir.</p>
+<p><strong>Yardımcı fonksiyonlar.</strong></p>
+<ul><li><code>isle(logit, T, top_k, top_p, min_p)</code>: sıcaklık, softmax, üç kesme, yeniden ölçekleme. Sıra Bölüm 4'teki gibi. top-p'de "kendinden önceki kütle &lt; p" koşulunu kullanır.</li><li><code>ceza_uygula(logit, gecmis, tekrar, frekans, varlik)</code>: Bölüm 5'in üç cezası; geçmiş sayımını <code>scatter_add_</code> ile yapar.</li><li><code>uret(model, ids, n, mod, ...)</code>: toplu üretim döngüsü; <code>uret_tek</code>: üç durma koşuluyla tek dizi.</li><li><code>isin_ara(model, ids, n, b)</code>: ışın araması; her adımda <em>b</em>·<em>V</em> adaydan <em>b</em> en iyiyi tutar. <code>dizi_logp</code>: teacher forcing ile token başına log olasılık.</li><li><code>spek_adim</code> ve <code>spek_uret</code>: Algoritma 1. <code>q_fn</code> ve <code>p_fn</code> arayüzü sayesinde aynı kod hem oyuncak tablolarla (NumPy) hem gerçek modellerle çalışır (<code>model_fn</code> bağlar).</li><li><code>ngram_orani</code> (distinct-n) ve <code>tekrar_orani</code>: tekrar ölçütleri. <code>hedef_nll</code>: üretilen metnin hedef model altındaki token başına NLL'i.</li></ul>
+<p><strong>Bölümler.</strong></p>
+<ol><li>Kurulum: model, veri, tokenizer. Doğrulama kaybı Ders 0008'in 3,2828'iyle aynı çıkar.</li><li>Elle örnek 1: <em>V</em> = 6; sıcaklık, top-k, top-p, min-p; sivri/orta/düz bağlamda küme boyutu; top-p kümesi kaba kuvvetle bulunan en küçük kümeyle 2000 rastgele dağılımda eşit.</li><li>Sıcaklık: limitler, <em>dH</em>/<em>dT</em>ₛ sonlu farkı ile Varₚ(<em>z</em>)/<em>T</em>ₛ³, <em>T</em>ₛ = 200'de birinci derece açılım, gerçek bağlamda entropi ve %99 kütle için token sayısı.</li><li>Durma koşulları: en çok uzunluk, EOS (deneme token'ı), durma dizesi.</li><li>Açgözlü ve ışın: oyuncakta kesin en iyi ve <em>b</em> = 1, 2, <em>α</em> = 0, 1; gerçek modelde 8 istem, 64 token, <em>b</em> = 1, 4, 16; <em>b</em> = 1'in açgözlüyle eşitliği; ışın puanının teacher forcing toplamıyla eşitliği.</li><li>12 yöntemin karşılaştırması: 8 istem × 4 örnek, 96 token.</li><li>Cezalar: elle örnek.</li><li>Sınırlı kod çözme: 26 durumlu DFA ile JSON; 200 örnek; kısıtsız taban.</li><li>Dizi puanlama: toplam ve token başına log olasılık; adım adım ve tek geçiş eşitliği.</li><li>Spekülatif: taslak modelin eğitimi (10a); oyuncakta kesin ve deneysel doğruluk (10.1), ardışık çok token'lı ortak dağılım (10.2), gerçek modelde histogram ve ki-kare (10.3), Algoritma 1'in gerçek modellerle kabul oranı ve hızı (10.4), üretilen metnin hedef altındaki NLL'i (10.5).</li></ol>
+<p>https://gist.github.com/rose-omer/0e36167696e0374fad3b22e8f17d67f0</p>
+<p>https://gist.github.com/rose-omer/32721a4929fbcee603b3c262818e7714</p>
+<p><strong>Çıktıyı oku.</strong></p>
+<ul><li><strong>Bölüm 2:</strong> elle bulunan her sayı tutar (<em>p</em>, birikimli kütle, kümeler, yeni <em>p</em>′, sıcaklıkla entropi 0,6110 &lt; 1,2511 &lt; 1,6128). Küme boyutları: sivri 3, 1, 1; orta 3, 4, 4; düz 3, 6, 6 (top-k, top-p, min-p).</li><li><strong>Bölüm 3:</strong> sonlu fark <em>dH</em>/<em>dT</em>ₛ ile Varₚ(<em>z</em>)/<em>T</em>ₛ³ altı basamağa kadar aynı (ör. <em>T</em>ₛ = 1: +7,553508×10⁻¹). <em>T</em>ₛ = 0,001'de <em>p</em>ₐ = 1,000000; <em>T</em>ₛ = 10⁶'da bütün <em>p</em>ᵢ = 0,166667 = 1/<em>V</em>. Gerçek bağlamda (V=1024): <em>T</em>ₛ = 0,1'de entropi 0,0000, <em>T</em>ₛ = 1'de 2,0890 nat, <em>T</em>ₛ = 100'de 6,9311 nat (ln <em>V</em> = 6,9315). %99 kütle için gereken token sayısı <em>T</em>ₛ = 0,5'te 3, <em>T</em>ₛ = 1'de 269, <em>T</em>ₛ = 2'de 830.</li><li><strong>Bölüm 4:</strong> EOS yer tutucusu (<code>.</code> token'ı) 14 token'da, durma dizesi (<code>.\n</code>) 15 token'da durur; EOS'suz 40 token'ın sonuna kadar gider. Durma dizesi eşleşen kısmı kestiği için metin noktasız biter.</li><li><strong>Bölüm 5, oyuncak:</strong> kesin en iyi <em>α</em> = 0 için <em>x</em>$ (0,3000), <em>α</em> = 1 için <em>yyyy</em>$ (puan −0,2808). <em>b</em> = 1 her iki <em>α</em> için <em>x</em>$ bulur. <em>b</em> = 2 üç dizi bitirir (<em>x</em>$ 0,3000; <em>yyyy</em>$ 0,2456; <em>yyyx</em>$ 0,0289) ve <em>α</em> = 1 ile <em>yyyy</em>$'yı seçer: elle iz ile birebir.</li><li><strong>Bölüm 5, gerçek model:</strong> ışın daha olası dizi bulur ama daha çok tekrar eder. Ortalama toplam log P: açgözlü −88,493 (token başına −1,383), <em>b</em> = 4: −49,584, <em>b</em> = 16: −37,871 (−0,592). Tekrar-3gram oranı 0,264 → 0,373 → 0,480; distinct-2 0,661 → 0,577 → 0,472. İstem 0'da <em>b</em> = 16 metni "Alas, my lord." kalıbını iki kez yineler. Işın puanı teacher forcing toplamından 3,8×10⁻⁶ sapar.</li><li><strong>Bölüm 6:</strong> gerçek metin 3,055 nat (ppl 21,2); saf örnekleme 2,748; top-p=0,9 2,355; top-k=40 2,382; <em>T</em>ₛ = 0,7 1,984; min-p=0,05 2,081; açgözlü 1,340. Açgözlünün tekrar-3gram oranı 0,414 (gerçek metin 0,062). Saf örnekleme gerçek metnin n-gram çeşitliliğine yakın ya da üstündedir (distinct-2 0,948; gerçek 0,883) ama NLL'i düşüktür: kuyruktan seçilen token'lar tutarsız metin üretir (örnekte "sighty likeward flowers"). top-p=0,5 ve min-p=0,2 açgözlüye yaklaşır (tekrar 0,101 ve 0,074). Cezalar tekrarı açgözlüden çok aşağı çeker: tekrar cezası 1,3: 0,024; frekans 0,5: 0,047; varlık 1,0: 0,093.</li><li><strong>Bölüm 7:</strong> elle hesaplar birebir; <em>θ</em> = 1,5 ile <em>a</em> ve <em>b</em> logit'i eşitlenir, softmax 0,4618 / 0,4618.</li><li><strong>Bölüm 8:</strong> 200 kısıtlı örneğin 200'ü <code>json.loads</code> ile ayrışır ve şemaya uyar; kısıtsız tabanda 200'ün 0'ı. Adım başına izinli kütle ortalama 0,0771, ilk adımda 0,0000 (model "\n"den sonra <code>{</code>'ı 5×10⁻⁵'in altında görür): maske modeli güçlü biçimde zorluyor. Örnekler <code>"n":333</code> gibi tekrar eden rakamlar ve anlamsız adlar içerir: biçim güvenceli, içerik değil. Dolgu: ad en çok 8 harf, <em>n</em> en çok 3 rakam ve öndeki sıfır yok (JSON kuralı); ilk uygulamada rakam sıfırı serbest bıraktığımda 200'ün 197'si geçerli çıkmıştı, 3'ü <code>"n":033</code> gibi geçersizdi; DFA'ya kural eklenince 200/200 oldu.</li><li><strong>Bölüm 9:</strong> toplam log P'ye göre sıra: gerçek devamın ilk 4 token'ı (−14,323) &gt; açgözlü (−17,208) &gt; gerçek 12 token (−37,865) &gt; karıştırılmış (−113,330). Token başına: açgözlü (−1,434) &gt; gerçek 12 token (−3,155) &gt; ilk 4 token (−3,581). Toplam, kısa yanıtı kayırır; token başına ortalama, modelin kendi çıktısını (açgözlü) en yüksek puanlar. Adım adım toplam ile tek geçiş 2,0×10⁻⁶ sapar.</li><li><strong>Bölüm 10a:</strong> taslak 525 440 parametre (hedefin %4,8'i); en iyi doğrulama kaybı 3,3406 (hedef 3,2828), 16 saniyede eğitildi. Hedef küçük veride aşırı öğrenmişti; taslak neredeyse onun kadar iyi.</li><li><strong>Bölüm 10.1:</strong> <em>β</em> = 0,75, <em>p</em>′ = (0,8; 0; 0,2; 0); kabul ve ret kütleleri elle bulunanlarla aynı, toplam <em>p</em>'ye eşit (1,1×10⁻¹⁶). 200 000 örnekte en büyük sapma 0,0009 (3 sigma bandı 0,0034).</li><li><strong>Bölüm 10.2:</strong> <em>V</em> = 5, <em>γ</em> = 3, 40 000 deneme: ilk iki token'ın ortak dağılımı için ki-kare 22,3 (serbestlik 24, <em>z</em> = −0,25). Aynı sayım taslak dağılımına karşı 26 271,2: reddedilir. Ortak dağılım <em>p</em>'ye uyar, <em>q</em>'ya uymaz.</li><li><strong>Bölüm 10.3:</strong> gerçek bağlamda <em>β</em> = 0,4856, 1 − TV = 0,4856 (Lemma 3.3 doğrulanır); ölçülen kabul oranı 0,4863. 500 000 örnekte ki-kare: spekülatif 660,5 (serbestlik 606, <em>z</em> = +1,57), hedeften doğrudan 630,4 (<em>z</em> = +0,70), yalnız taslak 2 346 593 (<em>z</em> = +67 387). TV(ampirik, <em>p</em>): 0,00653 / 0,00574 / 0,51467. Spekülatif örnekler doğrudan örnekler kadar <em>p</em>'ye yakındır.</li><li><strong>Bölüm 10.4:</strong> gerçek metinde <em>E</em>[<em>β</em>] = 0,7206 (std 0,196). Yineleme başına token: <em>γ</em> = 1: 1,712 (denklem (1): 1,712); <em>γ</em> = 2: 2,237 (2,252); <em>γ</em> = 4: 2,780 (2,789); <em>γ</em> = 8: 3,531 (3,540). Hedef çağrısı sayısı sade yöntemin 384 çağrısından (6 dizi x 64 token) 226, 173, 141, 113'e iner. Maliyet katsayısı <em>c</em> = 1,79/5,08 = 0,352. Ölçülen duvar saati hızlanması 0,98x, 1,09x, 0,94x, 0,70x; Teorem 3.8'in verdiği 1,27x, 1,32x, 1,16x, 0,93x. <strong>Bu makinede gerçek bir hızlanma yakalanmadı</strong> (en iyisi <em>γ</em> = 2 ile 1,09x, 6 dizilik tek ölçüm). Sebebi ölçmedik; olası neden: teori yalnız model ileri geçişlerini sayar, kod ise her çağrıda GPU'dan CPU'ya aktarım, NumPy örnekleme ve Python döngüsü ekler; 11 milyon parametreli model zaten küçük (5 ms). Çağrı sayısı azalması ölçülmüş ve denklem (1) ile tutarlıdır; hızlanmanın gerçekleşmesi büyük hedef model ve düşük ek yük ister.</li><li><strong>Bölüm 10.5:</strong> 16 dizi × 96 token'ın hedef altında NLL'i: hedeften doğrudan 2,777 (std hatası 0,061), spekülatif 2,535 (0,108), yalnız taslak 3,257 (0,078). Spekülatif ile doğrudan arasındaki fark 0,24 nat; iki std hatasının birleşimi √(0,061² + 0,108²) = 0,124; yani 1,9 sigma. Bu örnek küçüktür (16 dizi, her istem iki kez) ve tek başına kanıt değildir; eşitliği asıl kanıtlayanlar 10.2 ve 10.3'tür. Taslağın sapması (3,257) ise açıkça ayrışır.</li></ul>
+<figure><img src="gorsel/k1-sek-04.png" alt="Sıralı olasılıklar, birikimli kütle ve sıcaklığa göre entropi"></figure>
+<p><em>Şekil 4. Gerçek bir bağlamda (doğrulama[1000:1016], <em>V</em> = 1024) sonraki token dağılımı. Solda sıralı olasılıklar; ortada birikimli kütle ve top-p = 0,5 ile 0,9'un kümeleri; sağda <em>T</em>ₛ ile entropi ve ln <em>V</em> üst sınırı (Bölüm 3).</em></p>
+<figure><img src="gorsel/k1-sek-05.png" alt="Hedef, spekülatif ve taslak dağılımların histogramı; kabul ve artık ayrışımı"></figure>
+<p><em>Şekil 5. Tek bağlamda 500 000 çekilişin histogramı (<em>p</em>'nin en olası 30 token'ı). Yeşil spekülatif çubuklar mavi <em>p</em> çubuklarını izler; turuncu taslak <em>q</em> ayrışır. Sağda <em>p</em> = min(<em>p</em>, <em>q</em>) + (<em>p</em> − <em>q</em>)₊ ayrışımı (Bölüm 8.2).</em></p>
+<figure><img src="gorsel/k1-sek-06.png" alt="Denklem (1) ve Teorem 3.8 eğrileri ve ölçümler"></figure>
+<p><em>Şekil 6. Solda denklem (1): yineleme başına token sayısı <em>α</em> ve <em>γ</em>'ya göre; siyah noktalar ölçümler (eğrilerin üstünde). Sağda Teorem 3.8, <em>γ</em> = 4: <em>c</em> = 0,05 ve ölçülen <em>c</em> = 0,35; eğri 1,0'ın üstünde yalnız <em>α</em> yeterince yüksekse.</em></p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: Işın aramasını açık uçlu üretimde kullanmak.</strong> Belirti: metin "daha olası" ama tekrarlı. Neden: ışın toplam log olasılığı en büyüğe yaklaşır; insan metni model olasılığının tepesinde yaşamaz. Ölçüm: <em>b</em> = 16 açgözlüden çok daha olası bir dizi bulur (toplam log P −37,9 karşı −88,5) ve tekrar-3gram oranı 0,264'ten 0,480'e çıkar. Çözüm: açık uçlu üretimde örnekleme (top-p, min-p); ışını çeviri gibi dar görevlerde kullan.</p>
+<p><strong>Hata 2: Sıcaklığı 0 vermek ve top-p koşulunu ters kurmak.</strong> Belirti: sıfıra bölme (<code>inf</code>/<code>nan</code>), ya da top-p'de boş küme. Neden: <em>T</em>ₛ = 0 limittir, bir değer değil; açgözlü için <code>argmax</code> kullan. top-p'de "kümülatif ≥ <em>p</em> olanı tut" yazarsan <em>p</em>ₘₐₓ ≥ <em>p</em> iken ilk token bile dışarıda kalır. Doğrusu: j. token <em>c</em>ⱼ₋₁ &lt; <em>p</em> ise kümededir.</p>
+<p><strong>Hata 3: Spekülatif kod çözmede p ve q'ya farklı işlem uygulamak.</strong> Belirti: çıktı dağılımı hedefinkinden sapar; ki-kare patlar. Neden: ispat (Bölüm 8.2) aynı ayarlanmış dağılımları ister. Hedefe top-p, taslağa saf örnekleme uygularsan min(1, <em>p</em>/<em>q</em>) yanlış kütleyi yansıtır. Ayrıca ret sonrası artığı normalleştirmeyi unutmak ya da ret edilince <em>q</em>'dan yeniden çekmek de dağılımı bozar. Ölçüm: yalnız taslak ki-kare 2 346 593; doğru algoritma 660,5 (serbestlik 606).</p>
+<p><strong>Hata 4: Spekülatif kod çözmenin her zaman hızlandırdığını sanmak.</strong> Belirti: çağrı sayısı düşer ama süre düşmez. Neden: Teorem 3.8, <em>c</em>'yi ve paralel doğrulamanın bedelsiz olduğunu varsayar; Python, CPU aktarımı ve küçük hedef model bunu bozar. Ölçüm: çağrı sayısı 384'ten 173'e (<em>γ</em> = 2) indi, duvar saati 1,09x, <em>γ</em> = 8'de 0,70x (yavaşlama). Bakılacak ilk sayı <em>α</em> &gt; <em>c</em> mi: burada 0,725 &gt; 0,352 doğru, ama ek yük hâlâ baskın. Çözüm: ölç; <em>γ</em>'yı <em>α</em> ve <em>c</em>'den seç, büyük hedef ve KV önbellekli kurulumda dene.</p>
+<p><strong>Hata 5: Maskeyi token kimliği yerine karakter düzeyinde kurmamak.</strong> Belirti: <code>"}</code> gibi çok karakterli token'lar biçimi bozar ya da gereksiz yere yasaklanır. Neden: DFA karakter dizileri üzerinde tanımlıdır; bir token birden fazla karakter geçirir. Doğrusu: her token için karakterlerini sırayla DFA'dan geçir, takılırsa yasakla, bitirirse yeni durumu tabloya yaz (<code>nxt[s, v]</code>). Ayrıca öndeki sıfır gibi biçim kurallarını (JSON'da <code>033</code> geçersiz) DFA'ya yaz: ilk uygulamada 200'ün 3'ü geçersizdi.</p>
+<p><strong>Hata 6: Dizi puanında uzunluğu yok saymak.</strong> Belirti: "en iyi yanıt" hep en kısası. Neden: her ln <em>p</em> ≤ 0, toplam uzadıkça azalır. Ölçüm: gerçek devamın ilk 4 token'ı (−14,3) 12 token'lık gerçek devamı (−37,9) toplamda yener; token başına sıra tersine döner. Çözüm: token başına ortalama ya da bayt başına normalleştir; hangisini seçtiğini göreve göre belirle.</p>
+<p><strong>Hata 7: Negatif logit'e tekrar cezasını bölmeyle uygulamak.</strong> Belirti: ceza, tekrar eden token'ın olasılığını <em>artırır</em>. Neden: <em>z</em> &lt; 0 için <em>z</em>/<em>θ</em> sıfıra yaklaşır, yani logit büyür. Tanım: <em>z</em> &gt; 0 ise <em>z</em>/<em>θ</em>, <em>z</em> &lt; 0 ise <em>z</em>·<em>θ</em>. Kodda <code>-1,0</code> logit'i <em>θ</em> = 1,5 ile −1,5 olur (Bölüm 7 çıktısı).</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> Olasılıklar azalan sırada (0,50; 0,30; 0,10; 0,06; 0,04). top-p = 0,85 uygulanır. Küme ve ilk token'ın yeni olasılığı nedir?</p>
+<p>a) İlk iki token; 0,50/0,80 = 0,625</p>
+<p>b) İlk üç token; 0,50/0,90 = 0,556</p>
+<p>c) İlk dört token; 0,50/0,96 = 0,521</p>
+<p>d) İlk üç token; 0,50 (yeniden ölçekleme yapılmaz)</p>
+<p><strong>Soru 2.</strong> İki token'lı <em>z</em> = (2, 0) logit'inde <em>T</em>ₛ = 1'de en olası token'ın olasılığı 0,881'dir. <em>T</em>ₛ = 2 yapılırsa ne olur?</p>
+<p>a) 0,731'e düşer; entropi artar</p>
+<p>b) 0,982'ye çıkar; entropi artar</p>
+<p>c) 0,731'e düşer; entropi azalır</p>
+<p>d) 0,881 kalır; sıcaklık yalnız örneklemeyi etkiler</p>
+<p><strong>Soru 3.</strong> Spekülatif kod çözmede <em>α</em> = 0,6, <em>γ</em> = 3, i.i.d. varsayımı. Yineleme başına beklenen token sayısı nedir?</p>
+<p>a) 1 + <em>γα</em> = 2,8</p>
+<p>b) <em>γα</em> = 1,8</p>
+<p>c) (1 − 0,6⁴)/(1 − 0,6) = 2,176</p>
+<p>d) 1/(1 − <em>α</em>) = 2,5</p>
+<p><strong>Soru 4.</strong> <em>p</em> = (0,5; 0,3; 0,2), <em>q</em> = (0,2; 0,3; 0,5). Taslak token'ı reddedilirse yeniden çekilen token hangi dağılımdan gelir ve <em>β</em> kaçtır?</p>
+<p>a) <em>p</em>'den; <em>β</em> = 0,7</p>
+<p>b) <em>q</em>'dan; <em>β</em> = 0,3</p>
+<p>c) (0,3; 0; 0)'dan, normalleştirmeden; <em>β</em> = 0,7</p>
+<p>d) norm(max(0, <em>p</em> − <em>q</em>)) = (1; 0; 0)'dan; <em>β</em> = 0,7</p>
+<p><strong>Soru 5.</strong> JSON maskelemede bir adımda izinli token'ların toplam olasılığı <em>Z</em> = 0,6; izinli bir token <em>a</em>'nın modeldeki olasılığı 0,3'tür. Maskeden sonra <em>a</em>'yı çekme olasılığı nedir ve ne anlama gelir?</p>
+<p>a) 0,3; maske olasılığı değiştirmez</p>
+<p>b) 0,5; model 0,4 kütleyi biçime uymayan token'lara veriyordu</p>
+<p>c) 0,18; olasılık <em>Z</em> ile çarpılır</p>
+<p>d) 0,7; kalan kütle izinli token'lara eklenir</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Elle kesme.</strong> <em>z</em> = (3; 1; 0; −1), <em>T</em>ₛ = 1. <em>p</em>'yi hesapla. top-p=0,9 ve min-p=0,2 kümelerini ve yeni olasılıkları bul.</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>exp <em>z</em> = (20,0855; 2,7183; 1; 0,3679), toplam 24,1717. <em>p</em> = (0,8310; 0,1125; 0,0414; 0,0152). Birikimli: (0,8310; 0,9434; …).</p>
+<p>top-p=0,9: <em>c</em>₁ = 0,8310 &lt; 0,9 olduğundan 2. token girer; <em>c</em>₂ = 0,9434 ≥ 0,9, durur. Küme {1, 2}; <em>p</em>′ = (0,8310/0,9434; 0,1125/0,9434) = (0,8808; 0,1192).</p>
+<p>min-p=0,2: eşik 0,2×0,8310 = 0,1662. 2. token 0,1125 &lt; 0,1662, atılır. Küme {1}, <em>p</em>′ = (1; 0; 0; 0). Aynı dağılımda top-p iki, min-p bir token tutar: min-p daha sıkı, çünkü baskın token varken kuyruğu eşiğin altında bırakır.</p>
+<p><code>import torch</code></p>
+<p><code>z = torch.tensor([3., 1., 0., -1.], dtype=torch.float64)</code></p>
+<p><code>print(torch.softmax(z, 0))</code></p>
+<p><code># isle() için kod bölümüne bak: isle(z, top_p=0.9), isle(z, min_p=0.2)</code></p>
+<ol><li><strong><em>γ</em> seçimi.</strong> <em>α</em> = 0,8, <em>c</em> = 0,2. Teorem 3.8 ile <em>γ</em> = 1..5 için hızlanmayı hesapla. En iyi <em>γ</em> kaçtır? <em>c</em> = 0,05 olsaydı? <strong>Cevap:</strong>  Hızlanma <code>S(γ) = (1 − 0,8^(γ+1))/(0,2 (1 + 0,2γ))</code>. <em>γ</em> = 1: 0,36/0,24 = 1,500. <em>γ</em> = 2: 0,488/0,28 = 1,743. <em>γ</em> = 3: 0,5904/0,32 = 1,845. <em>γ</em> = 4: 0,67232/0,36 = 1,868. <em>γ</em> = 5: 0,737856/0,4 = 1,845. En iyi <em>γ</em> = 4 (1,868). Sonra düşer: her ek taslak adımı <em>c</em> maliyet ekler, ek kabul olasılığı <code>α^(γ+1)</code> ile küçülür. <em>c</em> = 0,05 için <code>S(γ) = (1 − 0,8^(γ+1))/(0,2(1 + 0,05γ))</code>: <em>S</em>(4) = 2,801, <em>S</em>(6) = 3,040, <em>S</em>(7) = 3,084, <em>S</em>(8) = 3,092, <em>S</em>(9) = 3,078. Taslak ucuzlayınca en iyi <em>γ</em> 8'e çıkar. Kodla tara: <code>max(range(1,20), key=lambda g: (1-a**(g+1))/((1-a)*(1+g*c)))</code>.</li><li><strong>Maskeyle iki seçenek.</strong> Çıktı yalnız <code>evet</code> ya da <code>hayır</code> olsun. "Bugüne kadar yazılan önek" durumdur. Bir token'ın izinli olması için hangi koşul yeter? <code>evet</code> BPE'de tek token olmayabilir; bu neyi değiştirir?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>Koşul: <code>önek + token_metni</code>, iki sözcükten birinin öneki olsun. Token karakter dizisi üzerinde çalıştığı için çok parçalı sözcük sorun olmaz: <code>ev</code> ve <code>et</code> ayrı token'sa önce <code>ev</code> izinli olur (önek), sonra yalnız <code>et</code> kalır. Biten dizi tam sözcüğe eşit olunca durulur.</p>
+<p><code>SOZ = ("evet", "hayır")</code></p>
+<p><code>def izinli(onek, token_metni):</code></p>
+<p><code>    yeni = onek + token_metni</code></p>
+<p><code>    return any(s.startswith(yeni) for s in SOZ)</code></p>
+<p><code>def bitti(onek):</code></p>
+<p><code>    return onek in SOZ</code></p>
+<p>Tuzak: <code>evet</code> ile başlayan ve daha uzun bir sözcük de varsa (<code>evetle</code>) <code>bitti</code> erken durdurur; durma dizesini çıktıdan ayrı kural olarak tanımla.</p>
+<p><strong>Medium yazısı fikri.</strong> Başlık: "Aynı model, beş ayrı dil: kod çözme stratejileri ve spekülatif örnekleme". Üç şekil: (1) Şekil 1 gibi kesme kümeleri; (2) ışın genişliği ve tekrar oranı grafiği; (3) Şekil 5 gibi <em>p</em>, <em>q</em> ve spekülatif örneklerin histogramı. Ana fikir: "çıktı dağılımı aynı kalıyor, geçiş sayısı azalıyor".</p>
+<h2>Konu 2: KV önbellek, MQA ve GQA</h2>
+<h3>Önce hatırla</h3>
+<p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 0004).</strong> Çok başlı dikkatte <code>W_Q, W_K, W_V, W_O</code> matrislerinin toplam parametre sayısı nedir? Başlık sayısı <em>h</em> bunu değiştirir mi?</p>
+<p><strong>Soru 2 (Ders 0005).</strong> RoPE'ta <em>q</em>ₘᵀ<em>k</em>ₙ hangi nicelikler üzerinden konuma bağlıdır?</p>
+<p><strong>Soru 3 (Ders 0008).</strong> Önbelleksiz üretimde toplam FLOP, üretilen token sayısı <em>n</em> iki katına çıkınca yaklaşık kaç katına çıktı? Neden?</p>
+<h3>Neden gerekli</h3>
+<p>Ders 0008'in GPT'si ve Ders 0012'nin üretim döngüsü her adımda bütün öneki yeniden işledi. Üç sonuç doğdu:</p>
+<ul><li><strong>Boşa hesap.</strong> <em>t</em>. adımda ilk <em>t</em> − 1 token'ın anahtar ve değerleri bir önceki adımda zaten hesaplanmıştı. Hepsi yeniden hesaplandı. Bu derste ölçülen oran: <em>t</em> = 256 için tam geçiş, bir önbellekli adımın tam 256 katı FLOP harcar.</li><li><strong>Bellek duvarı.</strong> Önbellek hesabı kurtarır ama yeni bir yük getirir: her dizi için 2 <em>M</em> <em>h</em>ₖᵥ <em>d</em>ₖ eleman × token sayısı kadar <em>K</em> ve <em>V</em> saklanır. 7B ölçekli bir modelde (<em>M</em> = 32, <em>h</em> = 32, <em>d</em>ₖ = 128) 4096 token'lık tek dizi 2 GiB tutar. Ağırlıklar 12,55 GiB'tır; 7 dizilik bir batch (MHA, B* = 6,28) önbellekle ağırlığı geçer.</li><li><strong>Bant genişliği.</strong> Kod çözmede her adım bütün önbelleği ve bütün ağırlıkları bellekten okur, çok az hesap yapar. Darboğaz hesap değil, bellek okumasıdır. Önbelleği küçülten her teknik (MQA, GQA, pencere, nicemleme) doğrudan hız demektir.</li></ul>
+<p>Bu ders önce önbelleği kurar ve doğrular, sonra <em>K</em> ve <em>V</em>'yi küçülten tekniklere geçer. Ders 0014 dikkatin <em>hesaplama</em> biçimini (FlashAttention), Ders 0016 önbelleğin <em>bellek yönetimini</em> (PagedAttention) ele alır; ikisi de burada kurduğumuz önbelleğe dayanır.</p>
+<h3>Sezgi</h3>
+<p>Nedensel dikkatte yeni token yalnız geçmişe bakar ve geçmiş token'ların durumu yeni token'dan etkilenmez. Öyleyse her katmanda geçmişin <em>K</em> ve <em>V</em> satırlarını bir kez hesaplayıp saklarız. Yeni token yalnız kendi <em>q</em>, <em>k</em>, <em>v</em>'sini hesaplar; <em>k</em> ve <em>v</em>'yi önbelleğe ekler; <em>q</em>'yu önbellekteki bütün anahtarlarla karşılaştırır.</p>
+<figure><img src="gorsel/k2-sek-01.png" alt="Önbelleksiz ve önbellekli üretimde 6. adımda hangi token&#x27;ların işlendiği"></figure>
+<p><em>Şekil 1. Altıncı adımda önbelleksiz ve önbellekli üretim. Önbelleksiz yöntem 6 token'ı bütün katmanlarda yeniden işler; önbellekli yöntem yalnız yeni token'ı işler ve geçmişin <em>k</em>, <em>v</em> satırlarını okur.</em></p>
+<p>İkinci düşünce: önbellek bellekte durur ve her adım bütünüyle okunur. Bellek okuması hesaplamadan yavaştır. Öyleyse önbelleği küçülten her şey kod çözmeyi hızlandırır. Dikkat başlıklarının hepsinin kendi <em>K</em>, <em>V</em> kümesi olması zorunlu değildir. Sorgu başlıkları ayrı kalır, anahtar/değer başlıkları paylaşılır:</p>
+<figure><img src="gorsel/k2-sek-02.png" alt="MHA, GQA ve MQA&#x27;da sorgu başlıklarının anahtar/değer başlıklarına eşlenmesi"></figure>
+<p><em>Şekil 2. <em>h</em> = 4 sorgu başlığı için üç düzen. Mavi: sorgu başlıkları (hep <em>h</em> tane). Yeşil: önbelleğe giren anahtar/değer başlıkları. Baş <em>i</em>, grup ⌊<em>i</em>/<em>r</em>⌋'yu kullanır (<em>r</em> = <em>h</em>/<em>G</em>). Önbellek belleği <em>G</em>/<em>h</em> oranında küçülür.</em></p>
+<p>Şekil 2'de MQA ve GQA aynı fikrin iki ucudur. GQA-1 = MQA; GQA-<em>h</em> = MHA (GQA makalesi, §2.2). Aradaki değerler kalite ile hız arasında ayar düğmesidir.</p>
+<h3>Matematik: adım adım</h3>
+<p>Kaynaklar: Vaswani ve ark. (1706.03762, §3.2, denklem (1)); Su ve ark., RoFormer (2104.09864, denklem (16)); Shazeer, <em>Fast Transformer Decoding: One Write-Head is All You Need</em> (1911.02150, §2.4, §2.4.1, §3 ve ardındaki başarım analizi); Ainslie ve ark., <em>GQA</em> (2305.13245, §2.1, §2.2, Şekil 1, 2 ve 4). FLOP formülleri, bellek formülü, aritmetik yoğunluk, pencere ve INT8 kısmı bu kaynaklarda yoktur; bu derste türetilir ve her biri kodla doğrulanır.</p>
+<h4>Bölüm 1. Geçmiş neden değişmez: önbellek geçerlidir</h4>
+<figure><img src="gorsel/k2-tur-01.png" alt="Türetme kartı: Bölüm 1. Geçmiş neden değişmez: önbellek geçerlidir"></figure>
+<p><em>Türetme kartı: Bölüm 1. Geçmiş neden değişmez: önbellek geçerlidir (adımlar numaralı).</em></p>
+<h4>Bölüm 2. Maliyet: <em>O</em>(<em>T</em>²)'den <em>O</em>(<em>T</em>)'ye</h4>
+<figure><img src="gorsel/k2-tur-02.png" alt="Türetme kartı: Bölüm 2. Maliyet: O(T²)&#x27;den O(T)&#x27;ye"></figure>
+<p><em>Türetme kartı: Bölüm 2. Maliyet: O(T²)'den O(T)'ye (adımlar numaralı).</em></p>
+<h4>Bölüm 3. Ön doldurma, kod çözme ve aritmetik yoğunluk</h4>
+<figure><img src="gorsel/k2-tur-03.png" alt="Türetme kartı: Bölüm 3. Ön doldurma, kod çözme ve aritmetik yoğunluk"></figure>
+<p><em>Türetme kartı: Bölüm 3. Ön doldurma, kod çözme ve aritmetik yoğunluk (adımlar numaralı).</em></p>
+<h4>Bölüm 4. Önbellek belleği</h4>
+<figure><img src="gorsel/k2-tur-04.png" alt="Türetme kartı: Bölüm 4. Önbellek belleği"></figure>
+<p><em>Türetme kartı: Bölüm 4. Önbellek belleği (adımlar numaralı).</em></p>
+<h4>Bölüm 5. RoPE ile önbellek: döndürülmüş anahtar ve konum ofseti</h4>
+<figure><img src="gorsel/k2-tur-05.png" alt="Türetme kartı: Bölüm 5. RoPE ile önbellek: döndürülmüş anahtar ve konum ofseti"></figure>
+<p><em>Türetme kartı: Bölüm 5. RoPE ile önbellek: döndürülmüş anahtar ve konum ofseti (adımlar numaralı).</em></p>
+<h4>Bölüm 6. MQA ve GQA</h4>
+<figure><img src="gorsel/k2-tur-06.png" alt="Türetme kartı: Bölüm 6. MQA ve GQA"></figure>
+<p><em>Türetme kartı: Bölüm 6. MQA ve GQA (adımlar numaralı).</em></p>
+<h4>Bölüm 7. MHA'dan GQA'ya dönüşüm (uptraining)</h4>
+<figure><img src="gorsel/k2-tur-07.png" alt="Türetme kartı: Bölüm 7. MHA&#x27;dan GQA&#x27;ya dönüşüm (uptraining)"></figure>
+<p><em>Türetme kartı: Bölüm 7. MHA'dan GQA'ya dönüşüm (uptraining) (adımlar numaralı).</em></p>
+<h4>Bölüm 8. Kayan pencere</h4>
+<figure><img src="gorsel/k2-tur-08.png" alt="Türetme kartı: Bölüm 8. Kayan pencere"></figure>
+<p><em>Türetme kartı: Bölüm 8. Kayan pencere (adımlar numaralı).</em></p>
+<h4>Bölüm 9. KV önbellek nicemleme ve gizil dikkat (MLA) fikri</h4>
+<figure><img src="gorsel/k2-tur-09.png" alt="Türetme kartı: Bölüm 9. KV önbellek nicemleme ve gizil dikkat (MLA) fikri"></figure>
+<p><em>Türetme kartı: Bölüm 9. KV önbellek nicemleme ve gizil dikkat (MLA) fikri (adımlar numaralı).</em></p>
+<h4>Bölüm 10. Batch'te farklı uzunluk ve dolgu</h4>
+<figure><img src="gorsel/k2-tur-10.png" alt="Türetme kartı: Bölüm 10. Batch&#x27;te farklı uzunluk ve dolgu"></figure>
+<p><em>Türetme kartı: Bölüm 10. Batch'te farklı uzunluk ve dolgu (adımlar numaralı).</em></p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: tek başlık, <em>d</em>ₖ = 2, 3 token</h4>
+<p><em>q</em>₁ = (1, 0), <em>q</em>₂ = (0, 1), <em>q</em>₃ = (1, 1); <em>k</em>ⱼ = <em>q</em>ⱼ; <em>v</em>₁ = (1, 2), <em>v</em>₂ = (3, 4), <em>v</em>₃ = (5, 6). √(<em>d</em>ₖ) = √2.</p>
+<ul><li><strong>Adım 1.</strong> Önbellek {<em>k</em>₁, <em>v</em>₁}. Skor <em>q</em>₁·<em>k</em>₁/√2 = 0,7071. Tek anahtar: ağırlık 1. Çıkış <em>v</em>₁ = (1; 2).</li><li><strong>Adım 2.</strong> Önbellek {1, 2}. Skorlar (<em>q</em>₂·<em>k</em>₁, <em>q</em>₂·<em>k</em>₂)/√2 = (0; 0,7071). exp = (1; 2,0281), toplam 3,0281. Ağırlık (0,3302; 0,6698). Çıkış 0,3302 (1, 2) + 0,6698 (3, 4) = (2,3395; 3,3395).</li><li><strong>Adım 3.</strong> Önbellek {1, 2, 3}. Skorlar (1; 1; 2)/√2 = (0,7071; 0,7071; 1,4142). exp = (2,0281; 2,0281; 4,1133), toplam 8,1695. Ağırlık (0,2483; 0,2483; 0,5035). Çıkış (3,5105; 4,5105).</li><li>Tek geçişte nedensel dikkatin 3 satırı aynı üç çıkıştır (kodda fark en çok 8,9×10⁻¹⁶).</li><li><strong>İş sayımı.</strong> Önbelleksiz: skor sayısı 1 + 4 + 9 = 14; önbellekli: 1 + 2 + 3 = 6. <em>K</em>, <em>V</em> izdüşümü yapılan token: 1 + 2 + 3 = 6 ve 3. <em>n</em> = 1024 için Σ <em>t</em>² = 358 438 400, Σ <em>t</em> = 524 800: oran (2<em>n</em> + 1)/3 = 683,0.</li></ul>
+<h4>Örnek 2: 7B ölçekli önbellek belleği</h4>
+<p><em>M</em> = 32, <em>h</em> = <em>h</em>ₖᵥ = 32, <em>d</em>ₖ = 128, <em>T</em> = 4096, <em>B</em> = 1, fp16 (<em>s</em> = 2). Bu yapılandırma LLaMA-7B ölçeklidir ve derste varsayımdır (kaynak notunda değil).</p>
+<ul><li>MHA: 2·32 = 64; 64·32 = 2048; 2048·128 = 262 144; 262 144·4096 = 1 073 741 824; ·2 = 2 147 483 648 bayt = 2,000 GiB. Token başına 524 288 bayt (512 KiB).</li><li>GQA-8: <em>h</em>ₖᵥ = 8, bellek dörtte bir: 536 870 912 bayt = 0,500 GiB.</li><li>MQA: <em>h</em>ₖᵥ = 1: 67 108 864 bayt = 64 MiB.</li><li>Ağırlık: 6 738 415 616 parametre ×2 bayt = 13 476 831 232 bayt = 12,55 GiB. MHA için <em>B</em>* = 12,55/2,000 = 6,28 dizi.</li></ul>
+<h4>Örnek 3: GQA, <em>h</em> = 4, <em>G</em> = 2, <em>d</em>ₖ = 2, 2 anahtar</h4>
+<p>Grup 0: <code>K₀ = [(1, 0); (0, 1)]</code>, <code>V₀ = [(1, 0); (0, 1)]</code>. Grup 1: <code>K₁ = [(1, 1); (1, −1)]</code>, <code>V₁ = [(2, 0); (0, 4)]</code>. Sorgular: <em>q</em>₀ = (1, 0), <em>q</em>₁ = (0, 1), <em>q</em>₂ = (1, 1), <em>q</em>₃ = (1, −1). Eşleme <em>c</em>(<em>i</em>) = ⌊<em>i</em>/2⌋ = (0, 0, 1, 1).</p>
+<ul><li>Baş 0: skorlar (1; 0)/√2 = (0,7071; 0). Ağırlık (0,6698; 0,3302). Çıkış = (0,6698; 0,3302).</li><li>Baş 1: skorlar (0; 0,7071). Ağırlık (0,3302; 0,6698). Çıkış (0,3302; 0,6698).</li><li>Baş 2 (grup 1): skorlar (2; 0)/√2 = (1,4142; 0). Ağırlık (0,8044; 0,1956). Çıkış 0,8044 (2, 0) + 0,1956 (0, 4) = (1,6089; 0,7823).</li><li>Baş 3 (grup 1): skorlar (0; 2)/√2 = (0; 1,4142). Ağırlık (0,1956; 0,8044). Çıkış (0,3911; 3,2177).</li><li>Önbellek 2 başlık × 2 anahtar × 2 boyut × 2 (<em>K</em>,<em>V</em>) = 16 eleman; MHA'da 32. Üç uygulama (genişletmeli, genişletmesiz einsum, <code>enable_gqa</code>) bu çıkışlarla aynıdır (fark 0).</li></ul>
+<h4>Örnek 4: pencere <em>W</em> = 3, halka tamponu</h4>
+<ul><li>Konum <em>j</em> yuva j mod 3'e yazılır. <em>j</em> = 0, 1, 2: yuvalar [0, 1, 2].</li><li><em>j</em> = 3: yuva 0 üzerine yazılır: [3, 1, 2]. <em>j</em> = 4: yuva 1: [3, 4, 2]. <em>j</em> = 5: yuva 2: [3, 4, 5].</li><li><em>j</em> = 4 adımının sonunda yuvalar [3, 4, 2]: pencere {2, 3, 4} doğru, yalnız sırası karışık. Softmax toplamı sıraya duyarsız.</li><li>Bellek: 3 yuva × <em>d</em>ₖ; <em>T</em> ne kadar büyürse büyüsün sabit.</li></ul>
+<h4>Örnek 5: köşe noktası ve alt sınır</h4>
+<ul><li><em>I</em>* = 79,4×10¹²/(646×10⁹) = 122,9 ≈ 123 FLOP/bayt.</li><li>MHA, 7B ölçeği, <em>T</em> = 4096, <em>B</em> = 16: bayt = 13,48 GB +16·2,147 GB = 47,84 GB. Süre ≥ 47,84/646 = 74,1 ms; dizi başına ≤ 13,5 token/s; önbellek payı %71,8.</li><li>Aynı <em>B</em> = 16, GQA-8: önbellek 16·0,5369 = 8,59 GB; süre ≥ (13,48 + 8,59)/646 = 34,2 ms; toplam ≤ 468 token/s. MHA'nın 215,9'una göre 2,2 kat.</li></ul>
+<h3>Kod: sıfırdan ve doğrulama</h3>
+<p>Dosya: <code>asama-7/kod/0013_kv_onbellek.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0013_kv_onbellek.py &gt; asama-7\kod\cikti\0013_cikti.txt</code>. Tek GPU, tohum sabit, toplam 150 saniye; tepe GPU belleği 1,45 GiB. Önceki derslerin kodunu içe aktarır: <code>0008_gpt.py</code> (model, veri, tokenizer, doğrulama kaybı) ve onun üzerinden Ders 0007'nin <code>RMSNorm</code>, <code>SwiGLU</code>, <code>rope</code> tanımları. Ders 0008'in ağırlıkları (<code>0008_gpt.pt</code>) kullanılır; yeni eğitilen model yoktur (yalnız Bölüm 10'daki kısa uptraining).</p>
+<p><strong>Önemli sınırlar.</strong> (1) vLLM bu makinede çalışmaz (Windows); bu dersin önbelleği düz bir ön ayrılmış tampondur, blok tablosu Ders 0016'dadır. (2) Model küçüktür (11 milyon parametre); hız ölçümleri çekirdek başlatma yüküyle sınırlıdır ve GPU diğer işlerle paylaşılmıştır, bu yüzden ölçülen süreler gürültülüdür. Dersin güvenilir sonuçları FLOP, bayt ve token eşitliği sayımlarıdır. Bant genişliği etkisi, 7B ölçekli boyutlarda yapılan mikro ölçümle (Bölüm 7) gösterilir.</p>
+<p><strong>Önbelleksiz ve önbellekli üretim:</strong></p>
+<p>https://gist.github.com/rose-omer/cf9a4b997265232af4494bd6d50a6cda</p>
+<p><strong>Önbellek sınıfı</strong> (düz tampon, halka tamponu ve INT8 aynı sınıfta):</p>
+<p>https://gist.github.com/rose-omer/99c42b90a6c28cd7ac56e5fb30cf476c</p>
+<p><strong>Gruplanmış dikkat, genişletmeden</strong> (<em>h</em> = <em>G</em> <em>r</em>; sorgu (<em>B</em>, <em>G</em>, <em>r</em>, <em>T</em>, <em>d</em>ₖ) olarak görülür):</p>
+<p>https://gist.github.com/rose-omer/c9ce0fd2d642dee9bff9abe38849bfb1</p>
+<p><strong>GQA'lı dikkat katmanı</strong> (<em>G</em> = <em>h</em> MHA, <em>G</em> = 1 MQA; anahtar döndürülmüş saklanır, ofset <code>onb.uzunluk</code>):</p>
+<p>https://gist.github.com/rose-omer/a34d31ed10f42685c48327aca794a333</p>
+<p><strong>MHA'dan GQA'ya dönüşüm</strong> (ortalama, ilk başlık ya da rastgele):</p>
+<p>https://gist.github.com/rose-omer/b39b0abe34d40631bc58e092ffa31543</p>
+<p><strong>Bölümler ve doğrulamalar.</strong></p>
+<ol><li>Kurulum: Ders 0008'in 11 015 040 parametreli modeli, doğrulama kaybı 3,2828 (Ders 0008 ile aynı).</li><li>Elle örnek 1: üç adımın her ara sayısı ve iş sayımı (14 / 6 skor; 6 / 3 izdüşüm).</li><li>Doğrulama: <code>KVGPT(G=h)</code> ile Ders 0008'in <code>GPT</code>'si logit farkı 3,8×10⁻⁶. Ön doldurma 48 + kod çözme 80 adımlı önbellekli geçiş, tek geçişle 3,8×10⁻⁶ farkla aynı. Dört istem (2, 5, 2, 11 token) + 200 açgözlü token: önbelleksiz ve önbellekli dizi token token aynı (4/4). <em>B</em> = 8 batch'te 8/8 dizi aynı.</li><li>FLOP: <em>t</em> = 64, 128, 256 için tam geçiş ve kod çözme adımı, <code>FlopCounterMode</code> ile bire bir formül (1,447×10⁹ / 22,6×10⁶, 2,970×10⁹ / 23,2×10⁶, 6,241×10⁹ / 24,4×10⁶); oran tam <em>t</em>. 128 token'lık gerçek döngü 2 894 659 584 FLOP, formül aynı. <em>n</em> = 512 toplam: 3305,38 GFLOP'a karşı 12,48 (oran 264,8); <em>n</em> = 1024: 14859,51 ve 27,39 (oran 542,6).</li><li>Hız: FLOP oranı 65 ile 543 arası olduğu hâlde ölçülen hızlanma <em>B</em> = 1'de 0,79 ile 1,44, <em>B</em> = 16'da <em>n</em> = 512 için 1,92. Neden: 11 milyonluk modelde bir kod çözme adımı çekirdek başlatma ve Python yüküyle sınırlıdır. Kod çözme adımı 2,81 ms (355 token/s, <em>B</em> = 1); 256 token'lık ön doldurma 4,41 ms (58 067 token/s). <em>B</em> = 32'de ön doldurma 503 463 token/s, kod çözme 7865 token/s: ön doldurma token başına 64 kat ucuz.</li><li>Bellek: ölçülen önbellek baytı, formülle 8 kombinasyonda bire bir (<em>G</em> = 6: 4,50 MiB; <em>G</em> = 3: 2,25; <em>G</em> = 2: 1,50; <em>G</em> = 1: 0,75 MiB; <em>T</em> = 256, <em>B</em> = 1, float32). 7B ölçeği tablosu ve MLA sayıları.</li><li>Aritmetik yoğunluk ve mikro ölçüm: ridge 123 FLOP/bayt; kod çözme dikkati MHA'da 600-700 GB/s okur (kopyalama tavanı 646 GB/s). MHA → GQA-8 süre oranı 3,14 ile 4,59 (bayt oranı 4). <code>repeat_interleave</code> ile genişletmek 10-13 kat yavaş (<em>T</em> = 1024: 628,9 <em>μ</em>s'ye karşı 51,9 <em>μ</em>s).</li><li>RoPE: doğru ofsetle 3,8×10⁻⁶, yanlış ofsetle 7,669 logit farkı. RoPE'un ortalamayla değişmesi 2,4×10⁻⁷.</li><li>GQA: elle örnek 3'ün sayıları üç uygulamada aynı; GQA-3 ile "grup içinde ağırlıkları kopyalanmış MHA" farkı 0; parametre sayıları 11 015 040 − <em>M</em>·2 <em>d</em> (<em>h</em> − <em>G</em>) <em>d</em>ₖ ile bire bir.</li><li>Dönüşüm ve uptraining: başlık ortalaması <em>G</em> = 3'te kaybı 3,2828'den 3,8600'e, MQA'da 4,5488'e çıkarır. 150 adım uptraining sonra GQA-3 3,2603, MQA 3,2722 (dönüşümsüz denetim 3,2720). Dönüşümden hemen sonra "ilk başlık" ortalamadan iyi (3,6142 <code>&lt;</code> 3,8600), eğitimden sonra kötü (MQA 3,3750 &gt; 3,2722).</li><li>Pencere: <em>W</em> = 32, ön doldurma 20 ve 48 için halka tamponu ile bant maskeli tam geçiş farkı 3,8×10⁻⁶ ve 3,3×10⁻⁶; önbellek 4 kat küçük, <em>T</em>'den bağımsız.</li><li>INT8: logit farkı 0,037; NLL 3,0650 → 3,0652; önbellek float32'ye göre 3,76, fp16'ya göre 1,88 kat küçük; 4 istemde 480/480 açgözlü token aynı.</li><li>Dolgu: [5, 9, 17, 30] uzunluklu batch'te %49,2 israf; rastgele uzunluklarla %45-60.</li></ol>
+<p>Tam çıktı (<code>asama-7/kod/cikti/0013_cikti.txt</code>; GPU başka işlerle paylaşıldığı için süre ve token/s satırları çalıştırmadan çalıştırmaya değişir):</p>
+<p>https://gist.github.com/rose-omer/08cf57ed1450f32edc3bb4bd6e579755</p>
+<figure><img src="gorsel/k2-sek-03.png" alt="Üretim hızı, önbellek belleği ve kod çözme dikkati süresi"></figure>
+<p><em>Şekil 3. Solda 11 milyonluk modelde token/s: önbelleksiz (kesikli) ve önbellekli (düz), <em>B</em> = 1 ve <em>B</em> = 16. Fark küçük model ve çekirdek başlatma yükü yüzünden FLOP oranından çok küçüktür. Ortada 7B ölçeğinde önbellek belleği (fp16, <em>B</em> = 1) ve ağırlık çizgisi. Sağda tek katman kod çözme dikkati süresi (<em>h</em> = 32, <em>d</em>ₖ = 128, <em>B</em> = 8, fp16): MHA <em>T</em> ile doğrusal artar, GQA-8 dörtte biri, MQA taban gecikmeye (çekirdek başlatma) yaslanır.</em></p>
+<figure><img src="gorsel/k2-sek-04.png" alt="Dönüşümden sonraki kayıp ve uptraining eğrileri"></figure>
+<p><em>Şekil 4. Solda MHA'dan başlık ortalaması (yeşil) ve ilk başlık (kırmızı) ile yapılan dönüşümden hemen sonra doğrulama kaybı. Sağda 150 adımlık uptraining: GQA-3 ve MQA (ortalama) MHA denetimine yaklaşır; MQA "ilk başlık" 3,375'te kalır.</em></p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: Yeni token'a yanlış konum ofseti vermek.</strong> Belirti: önbellekli üretim saçmalar, ama ön doldurma doğru görünür. Neden: kod çözme adımında <code>ofset = 0</code> bırakılırsa yeni token konum 0'da döner; geçmiş anahtarlar doğru konumlarında. Göreli uzaklıklar bozulur (Bölüm 5, adım 3). Ölçüm: ofset 0 verilince en büyük logit farkı 7,669; doğru ofsetle 3,8×10⁻⁶. Çözüm: ofseti önbellek uzunluğundan türet, elle verme; önbellekli ve önbelleksiz üretimi her yeni mimaride karşılaştır.</p>
+<p><strong>Hata 2: FLOP oranından hız beklemek.</strong> Belirti: önbellek eklendi, süre neredeyse değişmedi. Neden: FLOP oranı 542 (<em>n</em> = 1024) ama kod çözme adımı bellek ve çekirdek başlatmasıyla sınırlı; hesap azalması süreye yansımaz (Bölüm 3, adım 5). Ölçüm: <em>B</em> = 1, <em>n</em> = 1024 için hızlanma 1,44; <em>n</em> = 32 için 0,79 (önbellek yazma ve okuma yükü kazancı aştı). Çözüm: önbellek için FLOP değil bayt ve çekirdek sayısını ölç; büyük modelde ve uzun bağlamda ölç.</p>
+<p><strong>Hata 3: GQA'da K ve V'yi genişletip saklamak ya da okumak.</strong> Belirti: GQA modeli MHA'dan neredeyse hızlı değil ve bellek aynı. Neden: <code>repeat_interleave</code> önbelleği <em>r</em> kat büyütür; okuma baytı yeniden MHA'daki kadar olur. Ölçüm: GQA-8, genişletmeyle <em>T</em> = 1024 için 628,9 <em>μ</em>s; genişletmesiz <code>enable_gqa</code> ile 51,9 <em>μ</em>s. Çözüm: önbelleğe <em>G</em> başlıkla yaz; sorguyu (<em>B</em>, <em>G</em>, <em>r</em>, …) olarak gruplayarak oku.</p>
+<p><strong>Hata 4: Baş-grup eşlemesini ters kurmak.</strong> Belirti: dönüşümden sonra kayıp beklenenden çok yüksek. Neden: baş <em>i</em>, ⌊<em>i</em>/<em>r</em>⌋ grubunu kullanmalıdır (<em>h</em> = 4, <em>G</em> = 2 için (0, 0, 1, 1)). <code>K.repeat(1, r, 1, 1)</code> ise (0, 1, 0, 1) üretir: farklı bir eşleme. Dönüşümde ortalanan başlık blokları ile çalışma anındaki eşleme aynı olmalı. Bu hatanın kayıp etkisi derste ölçülmedi; çıktıdaki doğru eşleme <code>[0, 0, 1, 1]</code>. Çözüm: <code>repeat_interleave</code> ya da <code>reshape(B, G, r, ...)</code> kullan.</p>
+<p><strong>Hata 5: Dönüşüm yöntemini dönüşümden hemen sonraki kayba bakarak seçmek.</strong> Belirti: eğitimsiz kayıpta "ilk başlık" iyi görünür, sonradan geride kalır. Ölçüm: <em>G</em> = 3 için ilk başlık 3,6142, ortalama 3,8600 (ilk daha iyi); 150 adım sonra MQA ortalama 3,2722, ilk başlık 3,3750. Olası neden (derste sınanmadı): ilk başlık bir başlığın bilgisini tam korur, ortalama hepsini bulanıklaştırır; uptraining sonrası ortalamanın hepsini kapsaması öne çıkar. Makalede sıralama (Şekil 4) ortalama &gt; ilk &gt; rastgele. Çözüm: yöntemi uptraining sonrası karşılaştır.</p>
+<p><strong>Hata 6: Eğitilmiş tam dikkatli modele pencere uygulamak.</strong> Belirti: ilk <em>W</em> token iyi, sonrası bozulur. Ölçüm: ilk 32 konumda fark 0; tüm konumlarda logit farkı 2,461. Neden: model bütün geçmişe bakmayı öğrenmişti; pencere başka bir fonksiyondur. Çözüm: pencereyi eğitimde de kullan; halka tamponunun doğruluğunu bant maskeli tam geçişle karşılaştır (kod bunu yapar).</p>
+<p><strong>Hata 7: Önbelleği en uzun diziye göre ayırmak.</strong> Belirti: bellek dolu, GPU boş. Neden: dolgu israfı. Ölçüm: uzunluk [5, 9, 17, 30]: 120 yuva ayrılır, 61 gerekir (%49,2 israf). Çözüm: bloklu önbellek (Ders 0016).</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> <em>M</em> = 32, <em>h</em> = 32, <em>h</em>ₖᵥ = 8, <em>d</em>ₖ = 128, <em>T</em> = 4096, <em>B</em> = 1, fp16. KV önbellek belleği nedir?</p>
+<p>a) 2 GiB</p>
+<p>b) 0,5 GiB</p>
+<p>c) 64 MiB</p>
+<p>d) 1 GiB</p>
+<p><strong>Soru 2.</strong> Bu dersin modelinde <em>t</em> = 256 için, bütün öneki yeniden işleyen adımın FLOP'unun KV önbellekli kod çözme adımına oranı kaçtır ve neden?</p>
+<p>a) Yaklaşık 2; yalnız dikkat <em>t</em>²'den <em>t</em>'ye iner</p>
+<p>b) Yaklaşık 16; √<em>t</em></p>
+<p>c) Tam 256; <code>F_tam (t) = t·F_kod (t)</code></p>
+<p>d) 65 536; her adım <em>t</em>² katı iş yapar</p>
+<p><strong>Soru 3.</strong> Köşe noktası <em>I</em>* ≈ 123 FLOP/bayt olan GPU'da fp16 ağırlıklı doğrusal katman, <em>B</em> = 8 diziyle kod çözmede çalışır. Sınırlayıcı kaynak nedir?</p>
+<p>a) Bellek bant genişliği: <code>I≈ B = 8 &lt; 123</code></p>
+<p>b) Hesap gücü: <em>I</em> ≈ <em>B</em>·123</p>
+<p>c) Hesap gücü: tek token olduğu için işlem az olmasına rağmen</p>
+<p>d) Hiçbiri: <em>B</em> = 8 ön doldurma sayılır</p>
+<p><strong>Soru 4.</strong> Önbellekte 100 token var. Yeni (101.) token'ın RoPE konumu ve ofseti nedir (0 tabanlı)?</p>
+<p>a) Konum 0; ofset 0</p>
+<p>b) Konum 101; ofset 101</p>
+<p>c) Konum 99; ofset 99</p>
+<p>d) Konum 100; ofset 100 (önbellek uzunluğu)</p>
+<p><strong>Soru 5.</strong> MHA'dan GQA'ya dönüşümde bir grubun iki başlığının <code>W_K</code> satırı (2, 4) ve (6, 0)'dır. Makalenin ortalama kuralı hangi satırı verir ve neden?</p>
+<p>a) (8, 4); toplam, çünkü iki başlığın bilgisi korunur</p>
+<p>b) (4, 2); ortalama, iki satıra Frobenius uzaklığı toplamını en aza indirir</p>
+<p>c) (2, 4); ilk başlık, sonuncu bilgiye zarar verir</p>
+<p>d) (3, 1); ortalamanın yarısı, ölçeği korumak için</p>
+<p>Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Önbellek belleği.</strong> <em>M</em> = 40, <em>h</em> = 40, <em>d</em>ₖ = 128, <em>T</em> = 8192, <em>B</em> = 4, fp16. MHA, GQA-8 ve MQA için önbellek belleğini hesapla. MHA için 80 GB'lık bir GPU'da 13 milyar parametreli fp16 ağırlıkla (26 GB) bu batch sığar mı?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>Genel: 2·40·<em>h</em>ₖᵥ·128·8192·4·2 = <em>h</em>ₖᵥ·671 088 640 bayt.</p>
+<p>GQA-8: 8·671 088 640 = 5 368 709 120 bayt = 5,000 GiB. MHA (<em>h</em>ₖᵥ = 40): 26 843 545 600 bayt = 25,000 GiB. MQA: 671 088 640 bayt = 0,625 GiB.</p>
+<p>MHA: ağırlık 26 GB = 24,2 GiB, önbellek 25 GiB, toplam ≈ 49,2 GiB; 80 GB'a (74,5 GiB) sığar, ama etkinlikler ve çalışma belleği için yer kalır (≈ 25 GiB). Batch'i <em>B</em> = 8'e çıkarırsan önbellek 50 GiB olur ve toplam 74,2 GiB ile sınırda kalır. GQA-8'de <em>B</em> = 8 için 10 GiB: sığar.</p>
+<p><code>M, d_k, T, B, s = 40, 128, 8192, 4, 2</code></p>
+<p><code>for ad, h_kv in (("MHA", 40), ("GQA-8", 8), ("MQA", 1)):</code></p>
+<p><code>    bayt = 2 * M * h_kv * d_k * T * B * s</code></p>
+<p><code>    print(ad, bayt, bayt / 2**30)</code></p>
+<ol><li><strong>Köşe noktası ve batch.</strong> Bir GPU'nun tepe hesap gücü 80 TFLOP/s, bant genişliği 650 GB/s. fp16 ağırlıkla doğrusal katman kod çözmede hangi batch'ten sonra hesap sınırlı olur? <em>h</em> = 32, <em>G</em> = 8 dikkati için batch bunu değiştirir mi? <strong>Cevap:</strong>  <em>I</em>* = 80×10¹²/(650×10⁹) = 123,1 FLOP/bayt. Doğrusal katman <em>I</em> ≈ <em>N</em> = <em>B</em> (Bölüm 3, adım 2). B ≳ 123'ten sonra hesap sınırlı olur; ondan küçük her batch bellek sınırlı. Dikkat için <em>I</em> = <em>h</em>/<em>G</em> = 4 FLOP/bayt ve <em>B</em>'den bağımsız (her dizinin kendi <em>K</em>, <em>V</em>'si var). Batch'i ne kadar büyütürsen büyüt kod çözme dikkati bellek sınırlı kalır; <em>G</em> küçültmek <em>I</em>'yı <em>h</em>/<em>G</em>'ye çıkarır (MQA'da 32), yine 123'ün altında. Pratik sonuç: büyük batch ağırlık okumasını paylaşır, ama <em>B</em> arttıkça toplam bayt içinde önbellek payı büyür (Bölüm 7 çıktısı: MHA, <em>B</em> = 32, önbellek payı %83,6).</li><li><strong>Halka tamponu.</strong> <em>W</em> = 4, konumlar 0, …, 9 sırayla yazılır. Son durumda 4 yuvanın içeriği nedir? <em>j</em> = 9'daki yeni token hangi konumlara bakar?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>Yuva = j mod 4. Her yuvada en son yazılan kayıt kalır: yuva 0 ← 8, yuva 1 ← 9, yuva 2 ← 6, yuva 3 ← 7. İçerik [8, 9, 6, 7].</p>
+<p><em>j</em> = 9, pencere 4: 9, 8, 7, 6 konumlarına bakar; yuvalarda tam bunlar var, sırası karışık. Softmax toplamı sıraya duyarsız, konum bilgisi döndürülmüş <em>k</em>'da.</p>
+<p><code>W = 4</code></p>
+<p><code>yuva = [None] * W</code></p>
+<p><code>for j in range(10):</code></p>
+<p><code>    yuva[j % W] = j</code></p>
+<p><code>print(yuva)   # [8, 9, 6, 7]</code></p>
+<p><strong>Medium yazısı fikri.</strong> Başlık: "KV önbellek: 542 kat az FLOP, ama neden 1,4 kat hızlanma?" Üç şekil: (1) Şekil 1 gibi önbelleksiz ve önbellekli adım; (2) Şekil 3 sağ panel: MHA, GQA-8 ve MQA'da kod çözme dikkati süresi; (3) Şekil 4: başlık ortalamasının kaybı ve 150 adımda kapanması.</p>
+<h2>Konu 3: FlashAttention: çevrimiçi softmax ve döşeme</h2>
+<h3>Önce hatırla</h3>
+<p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 0003).</strong> Tek başlıkta dizi uzunluğu <em>T</em> = 4096 için skor matrisi <em>QK</em>ᵀ kaç elemandır? fp16'da kaç MiB tutar?</p>
+<p><strong>Soru 2 (Ders 0013).</strong> Aritmetik yoğunluk nedir ve köşe noktasının altındaki işlem neden bellek sınırlıdır?</p>
+<p><strong>Soru 3 (Ders 0003).</strong> <em>y</em> = softmax(<em>x</em>) için Jacobian nedir? ∂<em>L</em>/∂<em>x</em> için hangi vektör çarpımı yeter?</p>
+<h3>Neden gerekli</h3>
+<p>Ders 0003'ün dikkati <em>S</em> = <em>QK</em>ᵀ ve <em>P</em> = softmax(<em>S</em>) matrislerini <em>T</em>×<em>T</em> boyutunda bellekte kurar. Üç sonuç doğar:</p>
+<ul><li><strong>Bellek duvarı.</strong> Tek başlık, <em>T</em> = 8192, fp16: <em>S</em> ve <em>P</em> 128 MiB'er. Bu derste ölçüldü: 8 başlık, <em>T</em> = 8192, ileri geçişte girdilerin ötesinde ayrılan tepe bellek standart dikkatte 2112 MB, SDPA flash arka ucunda 8,3 MB. Standart yol <em>T</em> iki katına çıkınca 4 kat bellek ister (ölçüm: <em>T</em> = 4096'da 548 MB, <em>T</em> = 8192'de 2112 MB); flash yol <em>T</em> = 32768'de 33 MB'ta kaldı (<em>T</em> ile doğrusal).</li><li><strong>Hız.</strong> <em>T</em>×<em>T</em> matrislerin HBM'e yazılıp geri okunması süreyi belirler; FLOP değil. FlashAttention makalesinin Şekil 2'sinde (GPT-2 medium, A100) FLOP'lar 66,6'dan 75,2 GFLOP'a <em>artar</em>, HBM trafiği 40,3'ten 4,4 GB'a iner, süre 41,7'den 7,3 ms'ye düşer.</li><li><strong>Eşdeğerlik.</strong> Bu kazanç yaklaşıklıkla gelmez. Sonuç aynı sayılardır (bu derste farklar 10⁻¹⁶, float64). Uzun bağlam (Ders 0005-0006 ve 0013) ancak <em>T</em>² belleği kalktığı için mümkün olur.</li></ul>
+<p>Bu ders algoritmayı NumPy'de sıfırdan yazar ve doğrular. Gerçek hızı veren birleştirilmiş CUDA çekirdeğini yazmayız (Triton bu ortamda yok); hızı PyTorch'un hazır arka uçlarında ölçeriz. Ders 0015 nicemlemeyi, Ders 0016 PagedAttention'ı anlatır; ikisi de bu dersin kazandığı belleğin üstüne kurulur.</p>
+<h3>Sezgi</h3>
+<p>Tezgâh benzetmesi: HBM büyük ama uzaktaki depo, SRAM tezgâhın üstü. Standart dikkat her ara sonucu depoya yazıp geri alır. FlashAttention <em>Q</em>, <em>K</em>, <em>V</em>'yi bloklar hâlinde tezgâha taşır, bütün işi orada bitirir, depoya yalnız son çıkışı yazar. Güçlük softmax'tadır: satırın tamamını görmeden normalleştirilemez. Çevrimiçi softmax bu engeli kaldırır: her satır için "şimdiye kadarki en büyük skor" ve "şimdiye kadarki toplam" tutulur; yeni blok gelince eski toplam ve eski çıkış düzeltilir.</p>
+<figure><img src="gorsel/k3-sek-01.png" alt="HBM ve SRAM arasında döşeme: K ve V blokları dışta, Q blokları içte"></figure>
+<p><em>Şekil 1. Döşeme. Mavi: SRAM'e alınan bloklar. Skor bloğu <em>A</em>ᵢⱼ (şekilde S_ij) yalnız SRAM'de kurulur ve atılır. HBM'e yalnız <em>O</em>ᵢ ve satır istatistikleri geri yazılır (FlashAttention Algoritma 1).</em></p>
+<figure><img src="gorsel/k3-sek-02.png" alt="Çevrimiçi softmax: iki blokta koşan m ve l ile çıkışın yeniden ölçeklenmesi"></figure>
+<p><em>Şekil 2. İki bloklu çevrimiçi softmax. Blok 1'den sonra (<em>m</em>, ℓ, <em>O</em>) = (2; 1,3679; (0,7311; 0,5379)). Blok 2 en büyüğü 3'e çıkarır; eski ℓ ve eski <em>O</em>, <em>e</em>²⁻³ = 0,3679 ile ölçeklenip yeni bloğun katkısı eklenir. Sayılar Bölüm "Elle örnek"te tek tek türetilir ve kodla doğrulanır.</em></p>
+<figure><img src="gorsel/k3-sek-03.png" alt="Nedensel maskede 4x4 blok ızgarasında hesaplanan ve atlanan bloklar"></figure>
+<p><em>Şekil 3. Nedensel maskede blok atlama. Köşegenin üstündeki bloklar <em>j</em>ₘᵢₙ &gt; <em>i</em>ₘₐₓ olduğundan hiç hesaplanmaz; her satırda maske yalnız köşegen blokta uygulanır (FlashAttention-2 §3.1.1).</em></p>
+<h3>Matematik: adım adım</h3>
+<p>Kaynaklar: Milakov, Gimelshein, <em>Online normalizer calculation for softmax</em> (1805.02867: denklem (1), (2), Algoritma 1-3, Teorem 1); Dao ve ark., <em>FlashAttention</em> (2205.14135: §2.1, §3.1, Algoritma 0, 1, 2, Teorem 2, Ek B.2 denklem (1)-(6), Ek B.3, Ek C); Dao, <em>FlashAttention-2</em> (2307.08691: §2.3, §3.1.1, §3.2, §3.3). Aritmetik yoğunluk, IO sayımı örnekleri, sabitler ve PyTorch arka ucu kısmı bu makalelerde yok ya da farklı sabitlerle var; bu derste türetilir ve her biri kodla doğrulanır.</p>
+<p><strong>Gösterim.</strong> Dizi uzunluğu <em>T</em> (makalelerde <em>N</em>), başlık boyutu <em>d</em>, ölçek <em>τ</em> = 1/√<em>d</em>. Skor matrisi <em>A</em> = <em>τQK</em>ᵀ (makalelerde <em>S</em>); SRAM boyutu <em>S</em> eleman (makalelerde <em>M</em>; bu dersin dizisinde <em>M</em> katman sayısıdır). Logsumexp lseᵢ (makalelerde <em>L</em>; bu dizide <em>L</em> kayıptır). Blok boyutları <em>B</em>ᵣ (sorgu), <code>B_c</code> (anahtar); bu derste batch yok. Birim: "eleman"; bayt için fp16'da 2 ile çarp.</p>
+<h4>Bölüm 1. GPU bellek hiyerarşisi (tek paragraf)</h4>
+<p>FlashAttention §2.1: A100'de 40-80 GB HBM var, bant genişliği 1,5-2,0 TB/s; SM başına 192 KB çip üstü SRAM var (108 SM), bant genişliği yaklaşık 19 TB/s. SRAM HBM'den bir mertebe hızlı, birkaç mertebe küçüktür. Bir çekirdek girdiyi HBM'den yazmaç ve SRAM'e yükler, hesaplar, çıktıyı HBM'e yazar. İşlem, hesaba göre bellek erişimi baskınsa <em>bellek sınırlı</em>dır. Ayrıntı (önbellek satırları, birleşik erişim, doluluk) Aşama 8, Ders 0001 ve 0003'te; bu ders ona dayanmaz.</p>
+<h4>Bölüm 2. Standart dikkatin IO maliyeti (Algoritma 0)</h4>
+<figure><img src="gorsel/k3-tur-01.png" alt="Türetme kartı: Bölüm 2. Standart dikkatin IO maliyeti (Algoritma 0)"></figure>
+<p><em>Türetme kartı: Bölüm 2. Standart dikkatin IO maliyeti (Algoritma 0) (adımlar numaralı).</em></p>
+<h4>Bölüm 3. Saf, güvenli ve çevrimiçi softmax</h4>
+<figure><img src="gorsel/k3-tur-02.png" alt="Türetme kartı: Bölüm 3. Saf, güvenli ve çevrimiçi softmax"></figure>
+<p><em>Türetme kartı: Bölüm 3. Saf, güvenli ve çevrimiçi softmax (adımlar numaralı).</em></p>
+<h4>Bölüm 4. Blok birleştirme: softmax'ın cebirsel toplaması</h4>
+<p>FlashAttention §3.1, <code>x∈ℝ^B</code> için: <em>m</em>(<em>x</em>) = maxᵢ <em>x</em>ᵢ, <code>f(x) = (e^(x_1−m(x)), …, e^(x_B−m(x)))</code>, ℓ(<em>x</em>) = Σᵢ <em>f</em>(<em>x</em>)ᵢ, softmax(<em>x</em>) = <em>f</em>(<em>x</em>)/ℓ(<em>x</em>).</p>
+<figure><img src="gorsel/k3-tur-03.png" alt="Türetme kartı: Bölüm 4. Blok birleştirme: softmax&#x27;ın cebirsel toplaması"></figure>
+<p><em>Türetme kartı: Bölüm 4. Blok birleştirme: softmax'ın cebirsel toplaması (adımlar numaralı).</em></p>
+<h4>Bölüm 5. Çıkış birikimi: <code>e^(m_(eski)−m_(yeni))</code> ile yeniden ölçekleme</h4>
+<p>Hedef: bir sorgu satırı <em>i</em> için <em>O</em>ᵢ = Σⱼ <em>P</em>ᵢⱼ<em>v</em>ⱼ, <code>P_ij = e^(A_ij−m)/ℓ</code>. Bloklar <code>j = 1, 2, …, T_c</code> sırayla gelir. <em>O</em>⁽ʲ⁾, ilk <em>j</em> bloğa göre normalleşmiş çıkıştır.</p>
+<figure><img src="gorsel/k3-tur-04.png" alt="Türetme kartı: Bölüm 5. Çıkış birikimi: e^(m_(eski)−m_(yeni)) ile yeniden ölçekleme"></figure>
+<p><em>Türetme kartı: Bölüm 5. Çıkış birikimi: e^(m_(eski)−m_(yeni)) ile yeniden ölçekleme (adımlar numaralı).</em></p>
+<h4>Bölüm 6. Döşeme ve döngü düzeni</h4>
+<figure><img src="gorsel/k3-tur-05.png" alt="Türetme kartı: Bölüm 6. Döşeme ve döngü düzeni"></figure>
+<p><em>Türetme kartı: Bölüm 6. Döşeme ve döngü düzeni (adımlar numaralı).</em></p>
+<h4>Bölüm 7. IO karmaşıklığı (Teorem 2)</h4>
+<figure><img src="gorsel/k3-tur-06.png" alt="Türetme kartı: Bölüm 7. IO karmaşıklığı (Teorem 2)"></figure>
+<p><em>Türetme kartı: Bölüm 7. IO karmaşıklığı (Teorem 2) (adımlar numaralı).</em></p>
+<h4>Bölüm 8. Geri geçiş: <em>P</em> saklanmaz, yeniden hesaplanır</h4>
+<figure><img src="gorsel/k3-tur-07.png" alt="Türetme kartı: Bölüm 8. Geri geçiş: P saklanmaz, yeniden hesaplanır"></figure>
+<p><em>Türetme kartı: Bölüm 8. Geri geçiş: P saklanmaz, yeniden hesaplanır (adımlar numaralı).</em></p>
+<h4>Bölüm 9. Nedensel maske ve blok atlama</h4>
+<figure><img src="gorsel/k3-tur-08.png" alt="Türetme kartı: Bölüm 9. Nedensel maske ve blok atlama"></figure>
+<p><em>Türetme kartı: Bölüm 9. Nedensel maske ve blok atlama (adımlar numaralı).</em></p>
+<h4>Bölüm 10. FlashAttention-2: iş bölümü</h4>
+<figure><img src="gorsel/k3-tur-09.png" alt="Türetme kartı: Bölüm 10. FlashAttention-2: iş bölümü"></figure>
+<p><em>Türetme kartı: Bölüm 10. FlashAttention-2: iş bölümü (adımlar numaralı).</em></p>
+<h4>Bölüm 11. Tam dikkat: yaklaşık yöntemlerden farkı</h4>
+<figure><img src="gorsel/k3-tur-10.png" alt="Türetme kartı: Bölüm 11. Tam dikkat: yaklaşık yöntemlerden farkı"></figure>
+<p><em>Türetme kartı: Bölüm 11. Tam dikkat: yaklaşık yöntemlerden farkı (adımlar numaralı).</em></p>
+<h4>Bölüm 12. PyTorch: <code>scaled_dot_product_attention</code> arka uç seçimi</h4>
+<figure><img src="gorsel/k3-tur-11.png" alt="Türetme kartı: Bölüm 12. PyTorch: scaled_dot_product_attention arka uç seçimi"></figure>
+<p><em>Türetme kartı: Bölüm 12. PyTorch: scaled_dot_product_attention arka uç seçimi (adımlar numaralı).</em></p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: iki bloklu, dört skorluk dizide çevrimiçi softmax (<em>d</em> = 2)</h4>
+<p>Skorlar <em>s</em> = (2, 1, 3, 0) (ölçek zaten uygulanmış); <em>v</em>₁ = (1, 0), <em>v</em>₂ = (0, 2), <em>v</em>₃ = (3, 1), <em>v</em>₄ = (2, 4). Bloklar: {1, 2} ve {3, 4}.</p>
+<figure><img src="gorsel/k3-tur-12.png" alt="Türetme kartı: Örnek 1: iki bloklu, dört skorluk dizide çevrimiçi softmax (d = 2)"></figure>
+<p><em>Türetme kartı: Örnek 1: iki bloklu, dört skorluk dizide çevrimiçi softmax (d = 2) (adımlar numaralı).</em></p>
+<h4>Örnek 2: HBM erişim sayımı, <em>T</em> = 1024, <em>d</em> = 64, <em>S</em> = 51 200</h4>
+<figure><img src="gorsel/k3-tur-13.png" alt="Türetme kartı: Örnek 2: HBM erişim sayımı, T = 1024, d = 64, S = 51 200"></figure>
+<p><em>Türetme kartı: Örnek 2: HBM erişim sayımı, T = 1024, d = 64, S = 51 200 (adımlar numaralı).</em></p>
+<h4>Örnek 3: nedensel blok sayımı, <em>T</em>ᵣ = 4</h4>
+<p>Izgara 4×4 = 16 blok. <em>i</em> = 1: 1 blok, <em>i</em> = 2: 2, <em>i</em> = 3: 3, <em>i</em> = 4: 4. Toplam 10 hesaplanır, 6 atlanır; oran 10/16 = 0,625 (Şekil 3). <em>T</em>ᵣ = 8 için 36/64 = 0,5625; <em>T</em>ᵣ = 16 için 136/256 = 0,5312. Kod çıktıları aynı.</p>
+<h4>Örnek 4: fp16 taşması</h4>
+<p>ln 65504 = 11,0899. <em>x</em> = 12 için <em>e</em>¹² = 162 754,8 &gt; 65 504: ∞. Güvenli softmax'ta en büyük girdi <em>e</em>⁰ = 1 olur: taşma yok. Çevrimiçi softmax'ta <code>e^(m−m^(yeni)) ≤ 1</code>: ölçekleyici de taşmaz.</p>
+<h3>Kod: sıfırdan ve doğrulama</h3>
+<p>Dosya: <code>asama-7/kod/0014_flashattention.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0014_flashattention.py &gt; asama-7\kod\cikti\0014_cikti.txt</code>. Tek GPU, tohum sabit; çalışma süresi yaklaşık 15 saniye (kapıda kuyruk beklemesi hariç); tepe GPU belleği 2,10 GiB.</p>
+<p><strong>Önemli sınırlar.</strong> (1) FlashAttention'ın gerçek hızı tek bir birleştirilmiş CUDA/Triton çekirdeğinden gelir; bu derste çekirdek yazılmaz. NumPy ve PyTorch "döşeme" sürümleri algoritmayı ve belleği gösterir, hızı göstermez. (2) HBM sayımı bir <em>model</em>dir (eleman sayar); ölçülen GPU trafiği değildir. <em>S</em> = 51 200 eleman, A100'ün SM başına SRAM'inden küçük bir varsayımdır. (3) GPU canlı uygulamayla paylaşıldığı için süreler çalıştırmadan çalıştırmaya değişir; küçük <em>T</em> süreleri çekirdek başlatma gürültüsündedir. (4) Bu ders Ders 0008'in GPT'sini kullanmaz: dikkat tek başına, rastgele <em>Q</em>, <em>K</em>, <em>V</em> ile sınanır; model içi kullanımı Ders 0013'ün katmanına <code>F.scaled_dot_product_attention</code> çağrısı koymaktır.</p>
+<p><strong>Çevrimiçi softmax döngüsü</strong> (1805.02867 Algoritma 3, satır 3-6):</p>
+<p><code>m, d_ = -np.inf, 0.0</code></p>
+<p><code>for xj in x:</code></p>
+<p><code>    m_y = max(m, xj)</code></p>
+<p><code>    d_ = d_ * (0.0 if m == -np.inf else math.exp(m - m_y)) + math.exp(xj - m_y)</code></p>
+<p><code>    m = m_y</code></p>
+<p><code>cev = np.exp(x - m) / d_</code></p>
+<p><strong>Bloklu ileri geçiş, FlashAttention-2 sırası</strong> (dosyadan birebir; <code>ist</code> sözlüğü blok ve HBM eleman sayacıdır; <code>sira="fa1"</code> Algoritma 1 sırasıdır):</p>
+<p>https://gist.github.com/rose-omer/cdae5ffa391b36f618450238cd2dcc6a</p>
+<p><strong>Geri geçiş, <em>P</em> yeniden hesaplanır</strong> (Ek B.2, denklem (3)-(6)):</p>
+<p>https://gist.github.com/rose-omer/953a664d5a1979b37cc57fbc73e8b265</p>
+<p><strong>SDPA arka ucunu zorlama ve ölçüm:</strong></p>
+<p><code>from torch.nn.attention import SDPBackend, sdpa_kernel</code></p>
+<p><code>with sdpa_kernel(SDPBackend.FLASH_ATTENTION):</code></p>
+<p><code>    o = F.scaled_dot_product_attention(q, k, v, is_causal=True)</code></p>
+<p>Tam çıktı (<code>asama-7/kod/cikti/0014_cikti.txt</code>; GPU süreleri paylaşımlı GPU'da çalıştırmadan çalıştırmaya değişir, diğer satırlar sabittir):</p>
+<p>https://gist.github.com/rose-omer/06f2e44cba13507f29321205b6149390</p>
+<figure><img src="gorsel/k3-sek-04.png" alt="HBM erişim sayısı: standart ve FlashAttention"></figure>
+<p><em>Şekil 4. Solda <em>d</em> = 64, <em>S</em> = 51 200 için HBM erişimi (eleman): ikisi de <em>T</em>² ile büyür, ama FlashAttention'ın sabiti ≈ <em>S</em>/(3<em>d</em>²) kat küçüktür. Sağda <em>T</em> = 4096, <em>d</em> = 64 için oran SRAM boyutuyla artar; <em>S</em> küçükken (<code>B_c</code> küçük) kazanç yok.</em></p>
+<figure><img src="gorsel/k3-sek-05.png" alt="GPU süre ve bellek ölçümü"></figure>
+<p><em>Şekil 5. RTX 5070 Ti, fp16, nedensel, 8 başlık, <em>d</em> = 64. Solda süre: standart yol <em>T</em>² ile hızla büyür; SDPA flash ve verimli arka uçları çok altında; PyTorch döşeme sürümü (Python döngüsü, çekirdek birleştirmesi yok) daha yavaştır. Sağda ek tepe bellek: standart <em>T</em>², diğerleri <em>T</em> ile; döşeme sürümü <em>T</em>'den neredeyse bağımsız ve küçük.</em></p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: Eski çıkışı e^(m_(eski)−m_(yeni)) ile ölçeklemeyi unutmak.</strong> Belirti: sonuç yaklaşık doğru görünür, ama bazı satırlarda büyük sapma. Neden: eski çıkış eski tabana göre ölçülmüştü; yeni en büyük gelince taban değişir (Bölüm 5, adım 5). Ölçüm (<em>T</em> = 100, <em>d</em> = 16, blok 16): en büyük fark 0,778; doğru kodda 3,3×10⁻¹⁶. Çözüm: her çıktı güncellemesinde ℓ ve <em>O</em>'yu aynı çarpanla ölçekle; blok sayısı 1 olan küçük bir testle (sorun yok) ve çok bloklu testle karşılaştır.</p>
+<p><strong>Hata 2: Her bloğun softmax'ını ayrı alıp ortalamak.</strong> Belirti: çıkış "makul" ama yanlış. Neden: blok içi normalleştirme her bloğa eşit ağırlık verir; gerçek ağırlık ℓ ile orantılıdır (Bölüm 4, adım 3). Ölçüm (4 blok, her biri 25 anahtar): en büyük fark 0,252. Çözüm: normalleştirmeyi ertele; (<em>m</em>, ℓ) ile birleştir.</p>
+<p><strong>Hata 3: Tümüyle maskeli satırda −∞ − (−∞).</strong> Belirti: çıkışta nan. Neden: ilk blokta satırın bütün girdileri −∞ ise <em>m̃</em> = −∞ ve <code>e^(m̃−m^(yeni)) = e^(−∞+∞)</code> tanımsızdır. Ölçüm (ilk 8 satır ilk anahtar bloğunu göremiyor): korumasız kodda 128 nan eleman (8×16); korumalı kodda 0 nan, fark 3,3×10⁻¹⁶. Çözüm: <em>m</em> sonlu değilse çıkarılan değeri 0 al; ℓ = 0 kalan satırda bölmeyi koru. Sol dolgulu batch'te bu satırlar gerçekten oluşur (Ders 0013).</p>
+<p><strong>Hata 4: "FlashAttention FLOP azaltır" sanmak.</strong> Belirti: FLOP sayacı artıyor, şaşırırsın. Neden: yeniden hesap <em>QK</em>ᵀ'ı geri geçişte bir kez daha yapar; toplam 12<em>T</em>²<em>d</em>'den 14<em>T</em>²<em>d</em>'ye (oran 1,17); makalede 66,6'dan 75,2 GFLOP'a (1,13). Kazanç HBM trafiğindedir (40,3'ten 4,4 GB). Çözüm: dikkat çekirdeklerini FLOP'la değil bayt ve süreyle karşılaştır.</p>
+<p><strong>Hata 5: Python döngüsüyle yazılmış döşemeden hız beklemek.</strong> Belirti: bellek düştü, süre fırladı. Neden: her blok için ayrı çekirdek başlar ve ara sonuçlar yine HBM'e gider; birleştirme (kernel fusion) yok (Algoritma 1, "Kernel fusion"). Ölçüm (<em>T</em> = 8192, 8 başlık): PyTorch döşeme 42,3 MB, 856,1 ms; standart 2112 MB, 20,3 ms; SDPA flash 8,3 MB, 0,92 ms. Çözüm: üretimde hazır arka uç kullan; kendi sürümünü yalnız algoritmayı öğrenmek ve doğrulamak için yaz.</p>
+<p><strong>Hata 6: Kazancın her başlık boyutunda aynı olduğunu varsaymak.</strong> Belirti: <em>d</em> = 128 modelde beklenen hızlanma gelmiyor. Neden: kazanç ≈ <em>S</em>/(3<em>d</em>²) (Bölüm 7, adım 5); <em>d</em> iki katına çıkınca dörtte birine iner. Ölçüm (model): <em>d</em> = 64 için standart/flash yoğunluk 31,5 ve 123,5 FLOP/bayt; <em>d</em> = 128 için 62,1 ve 64,9. Gerçek çekirdekler bloğu yazmaçlarda ve paylaşılan bellekte ayrı seçer; bu sayı yalnız eleman modelinin sonucudur. Çözüm: <em>d</em> büyükken hesabı sabit modelle değil çekirdeği ölçerek yap.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> Elle örnekte blok 2'de eski ℓ ve eski <em>O</em> hangi çarpanla ölçeklenir? (<em>m</em>ₑₛₖᵢ = 2, <code>m_(yeni) = 3</code>)</p>
+<p>a) <em>e</em>³⁻² = 2,718</p>
+<p>b) <em>e</em>²⁻³ = 0,3679</p>
+<p>c) 1/ℓʸᵉⁿⁱ = 0,644</p>
+<p>d) <em>e</em>⁻³ = 0,0498</p>
+<p><strong>Soru 2.</strong> <em>T</em> = 1024, <em>d</em> = 64, <em>S</em> = 51 200 eleman. Algoritma 1'e göre <code>T_c</code> kaçtır?</p>
+<p>a) 16</p>
+<p>b) 21</p>
+<p>c) 6</p>
+<p>d) 200</p>
+<p><strong>Soru 3.</strong> FlashAttention standart dikkatten neden hızlıdır?</p>
+<p>a) HBM okuma ve yazmasını azaltır; FLOP'lar aynı ya da biraz fazladır</p>
+<p>b) FLOP'u <em>O</em>(<em>T</em>²<em>d</em>)'den <em>O</em>(<em>Td</em>)'ye indirir</p>
+<p>c) Softmax'ı yaklaşık hesaplar</p>
+<p>d) Skor matrisini fp8'e nicemler</p>
+<p><strong>Soru 4.</strong> Geri geçişte <em>P</em> yeniden hesaplanabilsin diye ileri geçişten HBM'de ne saklanır?</p>
+<p>a) <em>S</em> ve <em>P</em> (her biri <em>T</em>×<em>T</em>)</p>
+<p>b) Yalnız <em>Q</em>, <em>K</em>, <em>V</em>; <em>O</em> bile yok</p>
+<p>c) Yalnız her bloğun <em>m</em>'si</p>
+<p>d) <em>O</em> ve satır başına lseᵢ = <em>m</em>ᵢ + ln ℓᵢ (<em>O</em>(<em>T</em>))</p>
+<p><strong>Soru 5.</strong> Nedensel maskede <code>T_r = T_c = 8</code> kare blok. Kaç blok hesaplanır?</p>
+<p>a) 64</p>
+<p>b) 28</p>
+<p>c) 36</p>
+<p>d) 32</p>
+<p>Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Elle çevrimiçi softmax.</strong> <em>s</em> = (1, 0, 2, −1), <em>v</em> = (1, 2, 3, 4) (<em>d</em> = 1), bloklar {1, 0} ve {2, −1}. Her adımda <em>m</em>, ℓ, <em>O</em>'yu yaz; standart sonuçla karşılaştır. Elle örnekteki <em>s</em> ile ilişkisi nedir?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>Blok 1: <em>m̃</em> = 1, <em>P̃</em> = (1; 0,3679), ℓ̃ = 1,3679, <em>P̃V</em> = 1 + 0,3679·2 = 1,7358. <em>m</em> = 1, ℓ = 1,3679, <em>O</em> = 1,7358/1,3679 = 1,2690.</p>
+<p>Blok 2: <em>m̃</em> = 2, <em>P̃</em> = (1; <em>e</em>⁻³ = 0,0498), ℓ̃ = 1,0498, <em>P̃V</em> = 3 + 0,0498·4 = 3,1991. <em>m</em>ʸᵉⁿⁱ = 2; eski çarpan <em>e</em>¹⁻² = 0,3679; ℓʸᵉⁿⁱ = 0,3679·1,3679 + 1,0498 = 1,5530. <em>O</em> = (0,5032·1,2690 + 3,1991)/1,5530 = (0,6386 + 3,1991)/1,5530 = 2,4712 (yuvarlama payı 0,0001).</p>
+<p>Standart: <em>P</em> = (0,2369; 0,0871; 0,6439; 0,0321), <em>O</em> = 0,2369 + 0,1742 + 1,9317 + 0,1283 = 2,4711. Bu <em>s</em>, elle örnekteki <em>s</em>'nin her elemanından 1 çıkarılmış hâlidir: softmax kaymaya değişmez, <em>P</em> aynı çıkar. <em>m</em> 1 kayar, ℓ aynı kalır (1,5530), lse 1 kayar.</p>
+<p><code>import numpy as np</code></p>
+<p><code>s = np.array([1, 0, 2, -1.]); v = np.array([1, 2, 3, 4.])</code></p>
+<p><code>p = np.exp(s - s.max()); p /= p.sum()</code></p>
+<p><code>print(p, p @ v)   # 2.4711</code></p>
+<ol><li><strong>IO sayımı, <em>d</em> = 128.</strong> <em>T</em> = 2048, <em>d</em> = 128, <em>S</em> = 65 536 eleman. <code>B_c</code>, <em>B</em>ᵣ, <code>T_c</code> ve standart ile FlashAttention'ın HBM eleman sayısını hesapla. Oran nedir? Neden <em>d</em> = 64'ten çok küçük?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p><code>B_c = ⌈65 536/512⌉ = 128</code>; <em>B</em>ᵣ = min(128, 128) = 128; <code>T_c = 2048/128 = 16</code>.</p>
+<p>Standart: 4<em>T</em>² + 4<em>Td</em> = 16 777 216 + 1 048 576 = 17 825 792. FlashAttention: <code>2Td + T_c (3Td + 4T) = 524 288 + 16·(786 432 + 8192) = 13 238 272</code>.</p>
+<p>Oran 1,35. Tahmin <em>S</em>/(3<em>d</em>²) = 65 536/49 152 = 1,33. <em>d</em> iki katına çıkınca <code>B_c = S/(4d)</code> yarıya iner, <code>T_c</code> iki katına çıkar ve her tur iki kat veri taşır: erişim 4 kat artar (sabit <em>S</em>'de). Kazanç <em>d</em>² ile düşer.</p>
+<p><code>import math</code></p>
+<p><code>N, d, M = 2048, 128, 65536</code></p>
+<p><code>Bc = math.ceil(M / (4 * d)); Tc = math.ceil(N / Bc)</code></p>
+<p><code>fl = 2*N*d + Tc*(3*N*d + 4*N); st = 4*N*N + 4*N*d</code></p>
+<p><code>print(Bc, Tc, fl, st, st / fl)</code></p>
+<ol><li><strong>Nedensel blok sayısı.</strong> <em>T</em> = 1000, blok 128. Kaç sorgu bloğu, kaç blok çifti var? Nedensel maskede kaçı hesaplanır ve hangi oranda iş kalır? Son blok neden özel?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p><code>T_r = T_c = ⌈1000/128⌉ = 8</code> (7 tam blok = 896 satır, son blok 104 satır). Toplam 64 çift. Nedensel: 8·9/2 = 36 hesaplanır, 28 atlanır; oran 36/64 = 0,5625.</p>
+<p>Son blok 104 satır ve 104 sütun içerir (8×8 ızgara tam kare değil); atlama ölçütü yine <em>j</em>ₘᵢₙ &gt; <em>i</em>ₘₐₓ ile sütun ve satır indeksleriyle yapılır, <em>T</em>'nin blok katı olması gerekmez. Kod bunu <em>T</em> = 100, blok 16 ve 7/13 gibi bölünmeyen boyutlarda sınadı (farklar 10⁻¹⁶).</p>
+<p><code>Tr = -(-1000 // 128)</code></p>
+<p><code>print(Tr, Tr * Tr, Tr * (Tr + 1) // 2, Tr * (Tr + 1) / 2 / Tr**2)</code></p>
+<p><strong>Medium yazısı fikri.</strong> Başlık: "FlashAttention yaklaşık değil: aynı sayılar, 250 kat az bellek". Üç şekil: (1) Şekil 2 gibi iki blokta (<em>m</em>, ℓ, <em>O</em>) ve <em>e</em>⁻¹ ölçeği; (2) Şekil 5 sağ panel: <em>T</em> ile bellek; (3) Şekil 3: nedensel blok ızgarası.</p>
+<h2>Konu 4: LLM nicemleme: GPTQ, AWQ, GGUF</h2>
+<h3>Önce hatırla</h3>
+<p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 0013).</strong> 7 milyar parametreli modelin fp16 ağırlığı kaç GB'tır? Bant genişliği 646 GB/s olan GPU'da batch 1 decode için token/s üst sınırı nedir?</p>
+<p><strong>Soru 2 (Ders 0008).</strong> Doğrulama kaybı ℒ=3,2828 olan modelin perplexity'si nedir? Kayıp 0,01 artarsa perplexity kaç kat artar?</p>
+<p><strong>Soru 3.</strong> Soru 3 (doğrusal cebir): <code>e∈ℝ^(1× n)</code> bir ağırlık satırının hatası, <code>X∈ℝ^(n× m)</code> girdi matrisi olsun. ‖<em>eX</em>‖₂²'yi <em>XX</em>ᵀ ile yaz.</p>
+<h3>Neden gerekli</h3>
+<p>Büyük dil modelinin üretim maliyeti iki şeyle ölçülür: ağırlıkların kapladığı bellek ve her token'da okunan bayt. Ders 0013'te decode'un bellek bant genişliğiyle sınırlı olduğunu gördün. Bu durumda ağırlığı küçültmek hem sığdırma hem hız kazandırır.</p>
+<ul><li><strong>Sığdırma.</strong> 7 milyar parametre fp16'da 14,00 GB tutar; 4-bit ve grup 128'de 3,64 GB. 16 GB'lık kartta ilki KV önbelleğe yer bırakmaz, ikincisi bırakır.</li><li><strong>Hız.</strong> Decode süresi yaklaşık bayt ÷ bant genişliği. 646 GB/s ile üst sınır fp16'da 46,1 token/s, 4-bit g128'de 177,6 token/s (bu derste hesaplandı; int4 çekirdeği ölçülmedi, gerçek hız çekirdeğe bağlıdır).</li><li><strong>Neden yalnız ağırlık.</strong> Decode'da bir token'ın aktivasyonu <em>d</em> elemandır; ağırlık ∼ <em>d</em>² elemandır. Okunan baytın neredeyse tamamı ağırlıktır. AWQ makalesi Şekil 3'te aynı sonucu verir: W4A16 aritmetik yoğunluğu 4 kat artırır; üretim aşaması bellek sınırlıdır. Aktivasyonu da nicemlemek (W8A8) hesabı hızlandırır ama aktivasyonda aykırı değerlerle uğraşmayı gerektirir; bu ders yalnız ağırlık yoluna odaklanır. W8A8, PTQ ve QAT genel çerçevesi Aşama 8, Ders 0006-0008'dedir; bu ders onlara dayanmaz.</li><li><strong>Bedel.</strong> Nicemleme yuvarlama hatası ekler. Önemli olan, bu hatanın modelin <em>çıkışını</em> ne kadar bozduğudur. Üç yöntem bu soruya üç cevap verir: RTN hatayı umursamaz; GPTQ çıkış hatasını doğrudan küçültür; AWQ hassas kanalları korur. GGUF ise bir dosya biçimi ve blok düzenidir: hangi bitin nerede durduğunu söyler.</li></ul>
+<p>Bu derste çekirdek NumPy'de (float64) yazılır; gerçek bir 4-bit matris çarpımı çekirdeği yoktur. Nicemleme "sahte" yapılır: ağırlık nicemlenir, geri açılır ve fp32 olarak yerine konur. Bu, nicemleme <em>hatasını</em> doğru ölçer; <em>hızı</em> ölçmez.</p>
+<h3>Sezgi</h3>
+<p>Ağırlıkları bir cetvele yuvarlamak gibi düşün. 4-bit, cetvelde 16 çentik demektir. Çentik aralığı <em>s</em> kadardır ve cetvelin boyu grubun en büyük ve en küçük ağırlığına göre kurulur. Gruptaki tek bir büyük ağırlık cetveli uzatır ve bütün çentikleri seyreltir. Grup küçüldükçe cetvel kısalır ve hata düşer; ama her grup kendi ölçeğini saklar, bit/ağırlık artar.</p>
+<p>RTN her ağırlığı ayrı ayrı en yakın çentiğe yuvarlar. GPTQ bir sütunu yuvarlar, yaptığı hatayı hemen henüz yuvarlanmamış sütunlara dağıtır: "bu sütunda 0,1 fazla verdim; sonrakiler biraz eksik versin ki çıkışta toplam tutsun". Hatanın nasıl dağıtılacağını veri belirler: <em>X</em>'te birlikte değişen kanallar birbirini telafi eder. AWQ ise hatayı azaltmaya değil, <em>nereye yazılacağını</em> seçmeye bakar: aktivasyonu büyük olan kanalın ağırlığını yuvarlama hatası çıkışa 10 kat büyür; bu kanalın ağırlığını <em>s</em> ile büyütür (çentiğe göre göreli hata <em>s</em> kat küçülür), aktivasyonunu <em>s</em>'e bölerek işlevi aynen korur.</p>
+<figure><img src="gorsel/k4-sek-01.png" alt="GPTQ: sütun sütun nicemle, hatayı kalan sütunlara dağıt; blok sonunda toplu güncelle"></figure>
+<p><em>Şekil 1. GPTQ akışı (2210.17323 Şekil 2 ve Algoritma 1). Yeşil: nicemlenmiş sütunlar. Mavi: işlenen blok; turuncu: o an nicemlenen sütun. Hata, blok içinde hemen, blok dışına blok bitince (tembel toplu güncelleme) dağıtılır.</em></p>
+<figure><img src="gorsel/k4-sek-02.png" alt="AWQ: W diag(s) ve diag(s)^-1 X ile eşdeğer dönüşüm; salient kanalın nicemleme hatası s kat küçülür"></figure>
+<p><em>Şekil 2. AWQ'nun eşdeğer dönüşümü (2306.00978 denk. (2), (3) ve (4)). Mavi: öne çıkan kanalın ağırlığı. <em>s</em> &gt; 1 ile ağırlık çentik aralığına göre büyür, yuvarlama hatası aynı kalır, çıkıştaki katkısı 1/<em>s</em> ile küçülür.</em></p>
+<figure><img src="gorsel/k4-sek-03.png" alt="GGUF dosya düzeni ve Q4_K süper blok düzeni"></figure>
+<p><em>Şekil 3. GGUF düzeni ve Q4_K süper bloğu. Yerleşim llama.cpp belgesinden bilinen biçimdir; bu ders kaynak notunda yoktur. Kodda bir deneme dosyası yazılıp geri okunarak yalnız <em>iç tutarlılık</em> sınandı, llama.cpp ile uyum sınanmadı.</em></p>
+<h3>Matematik: adım adım</h3>
+<p>Kaynaklar: Frantar ve ark., <em>GPTQ</em> (2210.17323: §3 denk. (1)-(3); §4 Adım 1-3, denk. (4), (5), Algoritma 1; §5 sonuçlar); Lin ve ark., <em>AWQ</em> (2306.00978: §3 denk. (1)-(5), Şekil 2-3, Tablo 2-3); Dettmers ve ark., <em>LLM.int8()</em> (2208.07339: §2, §3.2 denk. (1)-(8), α = 6,0). GGUF/k-quant düzeni, bit/ağırlık hesapları ve bellek tabloları bu makalelerde yok; derste türetilir ve kodla sayılır.</p>
+<p><strong>Gösterim.</strong> Doğrusal katman <em>y</em> = <em>Wx</em>, <code>W∈ℝ^(d_(çık)× d_(gir))</code> (PyTorch'un <code>weight</code>'i). Kalibrasyon girdileri <code>A∈ℝ^(n× d_(gir))</code> (satır = token); makalelerdeki <em>X</em> = <em>A</em>ᵀ. Nicemleme bit sayısı <em>b</em> (makalelerde <em>N</em>), grup boyutu <em>g</em>, ölçek <em>s</em>, sıfır noktası <em>z</em>. Bu dizide <em>M</em> katman sayısıdır, bu derste kullanılmaz.</p>
+<h4>Bölüm 1. Afin ve simetrik nicemleme (tek paragraf)</h4>
+<p>Bir grup w∈ℝᵍ için afin nicemleme <em>r</em> = <em>s</em> (<em>q</em> − <em>z</em>) biçimindedir; <em>q</em> ∈ {0, …, 2ᵇ − 1} tam sayı, <em>s</em> &gt; 0 ölçek, <em>z</em> tam sayı sıfır noktası. Min-maks seçimi: <em>s</em> = (max <em>w</em> − min <em>w</em>)/(2ᵇ − 1), <em>z</em> = round(−min <em>w</em>/<em>s</em>), <em>q</em> = clip(round(<em>w</em>/<em>s</em>) + <em>z</em>, 0, 2ᵇ − 1), geri açılmış değer <em>ŵ</em> = <em>s</em>(<em>q</em> − <em>z</em>). Simetrik nicemleme <em>z</em> = 0 alır ve <em>q</em> işaretli tam sayıdır: <em>s</em> = max |<em>w</em>|/(2ᵇ⁻¹ − 1), <em>q</em> ∈ [−(2ᵇ⁻¹ − 1), 2ᵇ⁻¹ − 1]. (AWQ denk. (1) paydayı 2ᴺ⁻¹ yazar; kodda 2ᵇ⁻¹ − 1 kullanıldı, çünkü +2ᵇ⁻¹ <em>b</em> bitte yoktur.) Asimetrik dağılımda (örneğin ReLU çıkışı) afin, aralığı boşa harcamaz; ağırlıklarda dağılım yaklaşık simetriktir ama grup küçükken küçük örneklem asimetrisi afini üstün kılar (ölçüm: Bölüm 2'de afin g128 MSE 0,039; simetrik 0,093).</p>
+<figure><img src="gorsel/k4-tur-01.png" alt="Türetme kartı: Bölüm 1. Afin ve simetrik nicemleme (tek paragraf)"></figure>
+<p><em>Türetme kartı: Bölüm 1. Afin ve simetrik nicemleme (tek paragraf) (adımlar numaralı).</em></p>
+<h4>Bölüm 2. RTN ve grup başına ölçek</h4>
+<p>RTN (round-to-nearest): her ağırlık kendi grubunun ızgarasında en yakın çentiğe yuvarlanır; veri kullanılmaz. Hata ∝ <em>s</em>² ve <em>s</em> ∝ grup aralığı olduğundan tek aykırı değer bütün grubu bozar. Satırı gruplara bölmek aykırının etkisini yalnız kendi grubuna hapseder.</p>
+<figure><img src="gorsel/k4-tur-02.png" alt="Türetme kartı: Bölüm 2. RTN ve grup başına ölçek"></figure>
+<p><em>Türetme kartı: Bölüm 2. RTN ve grup başına ölçek (adımlar numaralı).</em></p>
+<h4>Bölüm 3. Aykırı kanallar ve LLM.int8()</h4>
+<p>LLM.int8() (2208.07339) iki parça kullanır. Birincisi <em>vektörel</em> nicemleme: <em>X</em>'in her satırı ve <em>W</em>'nin her sütunu kendi mutlak maksimumuyla ölçeklenir (§2.1):</p>
+<p><code>C ≈ (1/127^2) (X_i8 W_i8)∘(c_x⊗c_w)</code>, <em>X</em>ᵢ₈ = round (127 <em>X</em>/<em>c</em>ₓ), <code>W_i8 = round (127 W/c_w)</code>, <code>c_x, c_w</code> satır ve sütun mutlak maksimumları.</p>
+<p>İkincisi karışık duyarlıkta ayrıştırma (denk. (8)): eşik <em>α</em> = 6,0 üstünde en az bir büyük değer içeren özellik boyutları kümesi <em>O</em> fp16'da çarpılır, kalan %99,9'u 8-bitte:</p>
+<p><code>C_f16 ≈ Σ_(h∈O) X_f16^h W_f16^h + S_f16·Σ_(h∉O) X_i8^h W_i8^h</code>.</p>
+<p>Makalenin gözlemi: yaklaşık 6,7 milyar parametrede bütün katmanlar ve dizi konumlarının %75'i büyüklüğü diğerlerinin 20 katına varan özelliklerden etkilenir; 150 000 aykırı değer yalnız 6 özellik boyutunda toplanır; bu boyutları sıfırlamak doğrulama perplexity'sini %600-1000 bozar, rastgele aynı sayıda boyutu sıfırlamak yaklaşık %0,1 bozar. |<em>O</em>| ≤ 7 (13B'ye dek), ek bellek yaklaşık %0,1.</p>
+<figure><img src="gorsel/k4-tur-03.png" alt="Türetme kartı: Bölüm 3. Aykırı kanallar ve LLM.int8()"></figure>
+<p><em>Türetme kartı: Bölüm 3. Aykırı kanallar ve LLM.int8() (adımlar numaralı).</em></p>
+<h4>Bölüm 4. GPTQ'nun amacı ve OBQ güncellemesi</h4>
+<figure><img src="gorsel/k4-tur-04.png" alt="Türetme kartı: Bölüm 4. GPTQ&#x27;nun amacı ve OBQ güncellemesi"></figure>
+<p><em>Türetme kartı: Bölüm 4. GPTQ'nun amacı ve OBQ güncellemesi (adımlar numaralı).</em></p>
+<h4>Bölüm 5. Tembel toplu güncelleme ve Cholesky</h4>
+<figure><img src="gorsel/k4-tur-05.png" alt="Türetme kartı: Bölüm 5. Tembel toplu güncelleme ve Cholesky"></figure>
+<p><em>Türetme kartı: Bölüm 5. Tembel toplu güncelleme ve Cholesky (adımlar numaralı).</em></p>
+<h4>Bölüm 6. AWQ</h4>
+<figure><img src="gorsel/k4-tur-06.png" alt="Türetme kartı: Bölüm 6. AWQ"></figure>
+<p><em>Türetme kartı: Bölüm 6. AWQ (adımlar numaralı).</em></p>
+<h4>Bölüm 7. GGUF ve k-quant</h4>
+<p>GGUF, llama.cpp'nin tek dosyalık model biçimidir. Aşağıdaki yerleşim llama.cpp belgesinden bilinir; bu dizinin kaynak notunda yoktur, bu yüzden kodda bir deneme dosyası yazılıp okunarak <em>iç tutarlılık</em> sınanır ve bayt sayıları elle toplanır. Dış doğrulama (llama.cpp ile okuma) yapılmadı.</p>
+<figure><img src="gorsel/k4-tur-07.png" alt="Türetme kartı: Bölüm 7. GGUF ve k-quant"></figure>
+<p><em>Türetme kartı: Bölüm 7. GGUF ve k-quant (adımlar numaralı).</em></p>
+<h4>Bölüm 8. Kaybı ölçmek ve biçim seçimi</h4>
+<figure><img src="gorsel/k4-tur-08.png" alt="Türetme kartı: Bölüm 8. Kaybı ölçmek ve biçim seçimi"></figure>
+<p><em>Türetme kartı: Bölüm 8. Kaybı ölçmek ve biçim seçimi (adımlar numaralı).</em></p>
+<figure><img src="gorsel/k4-tab-01.png" alt="Tablo"></figure>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: 8 ağırlık, 4-bit afin nicemleme</h4>
+<p><em>w</em> = (0,12; −0,05; 0,31; −0,22; 0,04; 0,18; −0,30; 0,09).</p>
+<figure><img src="gorsel/k4-tur-09.png" alt="Türetme kartı: Örnek 1: 8 ağırlık, 4-bit afin nicemleme"></figure>
+<p><em>Türetme kartı: Örnek 1: 8 ağırlık, 4-bit afin nicemleme (adımlar numaralı).</em></p>
+<h4>Örnek 2: grup başına ölçek, 16 ağırlık</h4>
+<p>Örnek 1'in 8 ağırlığı ve ikinci 8 ağırlık (1,50; −0,02; 0,07; 0,15; −0,11; 0,06; 0,02; −0,09).</p>
+<figure><img src="gorsel/k4-tur-10.png" alt="Türetme kartı: Örnek 2: grup başına ölçek, 16 ağırlık"></figure>
+<p><em>Türetme kartı: Örnek 2: grup başına ölçek, 16 ağırlık (adımlar numaralı).</em></p>
+<h4>Örnek 3: GPTQ, 1 satır, 3 ağırlık, ızgara adımı 0,5</h4>
+<p><em>w</em> = (0,7; 0,3; 0,3), quant(<em>x</em>) = 0,5 round(2<em>x</em>), <code>H=2XX^ᵀ=[(4, 2, 0); (2, 4, 2); (0, 2, 4)]</code> (<em>XX</em>ᵀ = (1/2)<em>H</em>).</p>
+<figure><img src="gorsel/k4-tur-11.png" alt="Türetme kartı: Örnek 3: GPTQ, 1 satır, 3 ağırlık, ızgara adımı 0,5"></figure>
+<p><em>Türetme kartı: Örnek 3: GPTQ, 1 satır, 3 ağırlık, ızgara adımı 0,5 (adımlar numaralı).</em></p>
+<h4>Örnek 4: AWQ, tek salient kanal (<em>g</em> = 8, simetrik 4-bit)</h4>
+<p><em>w</em> = (0,20; −0,35; 0,28; 0,40; −0,12; 0,31; −0,40; 0,15), <em>x</em> = (1, 1, 1, 1, 1, 1, 1, 10). Kanal 7'nin aktivasyonu 10 kat; <em>w</em>₇ = 0,15 grubun en büyüğü değil.</p>
+<figure><img src="gorsel/k4-tur-12.png" alt="Türetme kartı: Örnek 4: AWQ, tek salient kanal (g = 8, simetrik 4-bit)"></figure>
+<p><em>Türetme kartı: Örnek 4: AWQ, tek salient kanal (g = 8, simetrik 4-bit) (adımlar numaralı).</em></p>
+<h4>Örnek 5: LLM.int8() ayrıştırması</h4>
+<p><em>x</em> = (0,5; −1; 30), <em>w</em> = (0,10; −0,07; 0,10). Gerçek: 0,05 + 0,07 + 3,00 = 3,12. Eşik 6,0: boyut 3 aykırı.</p>
+<figure><img src="gorsel/k4-tur-13.png" alt="Türetme kartı: Örnek 5: LLM.int8() ayrıştırması"></figure>
+<p><em>Türetme kartı: Örnek 5: LLM.int8() ayrıştırması (adımlar numaralı).</em></p>
+<h4>Örnek 6: bellek ve Q4_K bayt sayımı</h4>
+<figure><img src="gorsel/k4-tur-14.png" alt="Türetme kartı: Örnek 6: bellek ve Q4_K bayt sayımı"></figure>
+<p><em>Türetme kartı: Örnek 6: bellek ve Q4_K bayt sayımı (adımlar numaralı).</em></p>
+<h3>Kod: sıfırdan ve doğrulama</h3>
+<p>Dosya: <code>asama-7/kod/0015_nicemleme.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0015_nicemleme.py &gt; asama-7\kod\cikti\0015_cikti.txt</code>. Tek GPU, tohum sabit (15); çalışma süresi 128 saniye (kapıda kuyruk beklemesi hariç); tepe GPU belleği 0,48 GiB. Ders 0008'in GPT'sini (<code>cikti/0008_gpt.pt</code>) <code>import_module("0008_gpt")</code> ile içe aktarır, yeniden yazmaz.</p>
+<p><strong>Önemli sınırlar.</strong> (1) Nicemleme <em>sahte</em> (fake-quant): ağırlık nicemlenir, geri açılır, fp32 olarak yerine yazılır. Bellek ve hız kazancı ölçülmedi; gerçek 4-bit çekirdek (Marlin, ExLlama vb.) bu ortamda yok. (2) Model küçüktür (11 M parametre, <em>d</em> = 384); 4-bit bu ölçekte neredeyse bedavadır, büyük modellerdeki davranışı (GPTQ makalesinde 175B) buradan çıkarma. (3) GPTQ ardışıktır (blok <em>b</em>, nicemlenmiş 0..<em>b</em> − 1 bloklarının çıktısıyla kalibre edilir); blok içindeki beş katmanın girdileri aynı geçişte toplanır. AWQ ise nicemlenmemiş modelin aktivasyonlarını kullanır ve ağırlık kırpma yapmaz. (4) Kalibrasyon: eğitim kümesinden 128 pencere × 256 token (32 768 token); doğrulama kümesine dokunulmaz. (5) Gömme ve bağlı çıkış başı, RMSNorm kazançları fp32 kalır (nicemlenen: 10,62 M / toplam 11,02 M). (6) GGUF yazıcı ve okuyucu yalnız kendi içinde sınandı; llama.cpp ile uyum sınanmadı. Q4_K ve Q6_K matematiği llama.cpp düzeninden benzetildi, bit düzeni birebir değildir. (7) GPU canlı uygulamayla paylaşılır; süreler gürültülüdür.</p>
+<p><strong>Afin nicemleme ve RTN</strong> (dosyadan birebir):</p>
+<p>https://gist.github.com/rose-omer/56fd8eaa201acb7dd8843b9c2cf5a866</p>
+<p><strong>GPTQ</strong> (2210.17323 Algoritma 1; dosyadan birebir):</p>
+<p>https://gist.github.com/rose-omer/60322c7ddbb8b86d545eece258a06e40</p>
+<p><strong>Saf OBQ</strong> (denk. 2 ve 3; Cholesky yolunu doğrulamak için):</p>
+<p>https://gist.github.com/rose-omer/1b4f8f7eccb9e084de66b269cb479369</p>
+<p><strong>AWQ ölçek araması</strong> (2306.00978 denk. 5):</p>
+<p>https://gist.github.com/rose-omer/8e09594a13fb64c495a769705b42be6f</p>
+<p><strong>LLM.int8() vektörel nicemleme ve ayrıştırma</strong> (2208.07339 denk. 8):</p>
+<p>https://gist.github.com/rose-omer/9edb4c2ba452b1d0591f69f84c31006f</p>
+<p><strong>Q4_K süper blok benzetimi:</strong></p>
+<p>https://gist.github.com/rose-omer/98b171e803a2a74511b8eb6193c8daf9</p>
+<p><strong>GGUF yazıcı</strong> (başlık, üst veri, tensor bilgisi, hizalı veri):</p>
+<p>https://gist.github.com/rose-omer/64d2d3add211da48849da47aa0c40052</p>
+<p><strong>Çıktı</strong> (<code>asama-7/kod/cikti/0015_cikti.txt</code>'in tamamı, birebir):</p>
+<p>https://gist.github.com/rose-omer/b0f93333802e7a1a5f8ef170f1b077fb</p>
+<p>Şekiller: <code>0015_katman_hatasi.png</code>, <code>0015_gpt_nicemleme.png</code>.</p>
+<figure><img src="gorsel/k4-sek-04.png" alt="Grup boyutu, katman hatası ve AWQ ölçek araması"></figure>
+<p><em>Şekil 4. Solda grup boyutuna göre 4-bit RTN hatası (aykırı sütunlu sentetik matris). Ortada sentetik katmanda kalibrasyon dışı bağıl çıkış hatası (log eksen): GPTQ en düşük, AWQ ikinci, RTN en yüksek. Sağda AWQ'nun <em>α</em> ızgarası: en iyi <em>α</em> = 0,30, <em>α</em> = 0 (RTN) ve <em>α</em> = 1 daha kötü.</em></p>
+<figure><img src="gorsel/k4-sek-05.png" alt="GPT nicemleme perplexity ve kanal en büyük aktivasyonu"></figure>
+<p><em>Şekil 5. Solda Ders 0008 GPT'sinin doğrulama perplexity'si: kesikli çizgi fp32; gri RTN, mavi GPTQ, turuncu AWQ. Sağda her doğrusal katmanın girdisinde kanal başına en büyük |<em>a</em>|: kırmızı çizgi LLM.int8() eşiği 6,0; yalnız <em>W</em>₂ girdileri (SwiGLU ara çıktısı) aşar.</em></p>
+<h3>Ders 0008'in GPT'sini nicemlemek: bulgular</h3>
+<p>Ders 0008'in GPT'si (<em>V</em> = 1024, <em>d</em> = 384, <em>h</em> = 6, <em>M</em> = 6, 11,02 M parametre) altı blokta 10,62 M doğrusal ağırlık taşır. Hepsi nicemlendi; gömme, bağlı çıkış başı ve normlar fp32 kaldı. Ölçüt: Ders 0008 ile aynı örtüşmesiz <em>T</em> = 256 pencereleri üzerinde fp32 doğrulama kaybı (bf16 autocast yok). Taban: kayıp 3,2828, perplexity 26,650.</p>
+<figure><img src="gorsel/k4-tab-02.png" alt="Tablo"></figure>
+<figure><img src="gorsel/k4-tur-15.png" alt="Türetme kartı: "></figure>
+<p><em>Türetme kartı:  (adımlar numaralı).</em></p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: "4-bit" etiketine bakıp boyutu N/2 bayt sanmak.</strong> Belirti: dosya beklenenden büyük. Neden: grup başına ölçek ve sıfır noktası ağırlık başına (16 + 4)/<em>g</em> bit ekler (Bölüm 1, adım 3). Ölçüm (4-bit, afin, fp16 ölçek + 4-bit <em>z</em>): <em>g</em> = 128: 4,156; <em>g</em> = 64: 4,312; <em>g</em> = 32: 4,625; <em>g</em> = 16: 5,250 bit/ağırlık. Q4_K ve Q4_0 de 4,5'tir. Çözüm: boyutu hep <code>b + (16 + b_z)/g</code> ile hesapla, "Q4" dosyasında 4 bit/ağırlık bekleme.</p>
+<p><strong>Hata 2: Aykırı kanallı katmanı satır başına tek ölçekle nicemlemek.</strong> Belirti: 4-bit'te beklenmedik büyük hata. Neden: tek büyük ağırlık satırın bütün çentiklerini seyreltir (Bölüm 2). Ölçüm (512×1024, 8 sütun 8 kat geniş): MSE satır başına 0,202; <em>g</em> = 128: 0,039; <em>g</em> = 32: 0,0138. Çözüm: grup başına ölçek; aykırı kanal varsa AWQ ya da LLM.int8() ayrıştırması.</p>
+<p><strong>Hata 3: GPTQ'yu sönümlemeden ya da az örnekle çalıştırmak.</strong> Belirti: nan, ya da kalibrasyon dışında RTN'den kötü sonuç. Neden: <code>m &lt; d_gir</code> ise <em>H</em> = 2<em>XX</em>ᵀ tekildir. Ölçüm: 60 örnek, 96 girdi: rank 60; sönümleme 0,01 ile çalışır ama hata 1889,1 (2000 örnekle 1281,9; RTN 3067,5). Çözüm: örnek sayısı <code>≫ d_gir</code> olsun (makale: 128 × 2048 token), sönümlemeyi (%1) bırakma, <em>H</em>'nin rankını yazdır.</p>
+<p><strong>Hata 4: Sütun sırasının her katmanda önemsiz olduğunu varsaymak.</strong> Belirti: aynı katmanda ardışık sıra ile <em>H</em>ⱼⱼ'ye göre sıra farklı hata verir. Neden: makalenin "keyfi sıra" içgörüsü büyük katmanlar içindir (§4 Adım 1). Ölçüm (40×96, 3-bit, kanal ölçekleri lognormal sentetik girdi): sıralı 1289,5; rastgele 960,7; azalan <em>H</em>ⱼⱼ 494,8; RTN 3067,5. Çözüm: kendi katmanında sıralamayı bir kez ölç; yaygın uygulamalardaki "aktivasyon sırası" seçeneğini bil (makalede yok). Bu seçenek grup ölçeğiyle birlikte kullanılacaksa sütunların grup üyeliği karışır, uygulamanın bunu nasıl çözdüğüne bak.</p>
+<p><strong>Hata 5: AWQ'nun her modelde kazandıracağını sanmak.</strong> Belirti: AWQ ile RTN aynı çıkar. Neden: AWQ kanallar arasında aktivasyon büyüklüğü farkından kazanır. Ölçüm (gerçek GPT, blok 2, 4-bit g128, bağıl hata): <code>W_qkv</code> için RTN 0,00262, AWQ 0,00261; <em>W</em>₁ 0,00565 / 0,00565 (girdi kanallarının en büyüğü ortancanın yalnız 1,3 katı). Sentetik katmanda (kanallar 9-15 kat farklı) 0,00838'den 0,00548'e düştü. Çözüm: önce max |<em>a</em>|/medyan oranına bak; küçükse AWQ ek fayda vermez.</p>
+<p><strong>Hata 6: Perplexity farkına bakıp 4-bit'in "bedava" olduğunu genellemek.</strong> Belirti: 4-bit tablo satırlarının hepsi fp32 ile aynı. Neden: bu 11 M parametreli modelde 4-bit hata ölçüm gürültüsü düzeyindedir (kayıp farkı −0,0006 ile −0,0014); 3 ve 2 bitte yöntemler ayrışır. Üstelik perplexity görev doğruluğunu garanti etmez. Çözüm: hedef bit genişliğinde, hedef modelde, hedef görevde ölç; bu derstekileri büyük modele taşıma.</p>
+<p><strong>Hata 7: GGUF tensör boyutlarını PyTorch sırasıyla yazmak.</strong> Belirti: llama.cpp'de şekil uyuşmazlığı, ya da matris devrik okunur. Neden: <code>ne[0]</code> en hızlı eksendir. <code>(d_çık, d_gir) = (4, 64)</code> matrisi dosyada <code>ne = [64, 4]</code> olur (deneme dosyasında ölçüldü). Çözüm: boyutları tersine çevir; kuantize eksen <code>d_gir</code>'dir ve blok boyutunun (32 ya da 256) katı olmalıdır (Q4_K için <code>d_gir = 384</code> olmaz, 1024 olur).</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> Q4_K süper bloğunda 256 ağırlık kaç bayttır ve bit/ağırlık nedir?</p>
+<p>a) 128 bayt; 4,0</p>
+<p>b) 144 bayt; 4,5</p>
+<p>c) 140 bayt; 4,375</p>
+<p>d) 210 bayt; 6,5625</p>
+<p><strong>Soru 2.</strong> GPTQ'nun katman başına minimize ettiği nicelik hangisidir?</p>
+<p>a) <code>‖W − Ŵ‖_F^2</code> (ağırlık hatası)</p>
+<p>b) Doğrulama kaybı (uçtan uca geri yayılım)</p>
+<p>c) ‖<em>WX</em> − <em>ŴX</em>‖₂² (kalibrasyon girdilerinde çıkış hatası)</p>
+<p>d) max |<em>W</em> − <em>Ŵ</em>|</p>
+<p><strong>Soru 3.</strong> GPTQ Algoritma 1'de Cholesky(<em>H</em>⁻¹)ᵀ kullanılmasının sonucu nedir?</p>
+<p>a) Denk. (2)-(3) ile aynı güncellemeyi, ters Hessian'ı tekrar tekrar güncellemeden ve sayısal olarak kararlı verir</p>
+<p>b) Daha az hata veren farklı bir nicemleme sonucu verir</p>
+<p>c) Hessian'ı hiç hesaplamayı gereksiz kılar</p>
+<p>d) Sütun sırasını otomatik seçer</p>
+<p><strong>Soru 4.</strong> AWQ'da <code>s = s_X^α</code> ve <em>α</em> = 0 seçilirse ne olur?</p>
+<p>a) En saldırgan ölçekleme: aktivasyonu en büyük kanal en çok büyür</p>
+<p>b) Bütün ağırlıklar fp16'da kalır</p>
+<p>c) Ölçekler sıfır olur ve çıkış sıfırlanır</p>
+<p>d) <em>s</em> = 1: ölçekleme yok, sonuç RTN ile aynıdır</p>
+<p><strong>Soru 5.</strong> Doğrulama kaybı 3,2828'den 3,2937'ye çıkıyor (3-bit RTN g128). Perplexity yaklaşık kaç kat artar?</p>
+<p>a) 1,109 kat</p>
+<p>b) 1,011 kat</p>
+<p>c) 1,0033 kat</p>
+<p>d) 2,718 kat</p>
+<p>Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Bellek ve decode sınırı.</strong> 13 milyar parametreli model. fp16, Q6_K (6,5625 bit) ve Q4_K (4,5 bit) için dosya boyutunu GB olarak ve 646 GB/s'te token/s üst sınırını hesapla. Hangisi 16 GB'lık karta sığar?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>fp16: 13·10⁹·16/8 = 26,0 GB; 646/26 = 24,8 token/s; sığmaz. Q6_K: 13·10⁹·6,5625/8 = 10,66 GB; 646/10,66 = 60,6 token/s; sığar (KV önbellek için ~5 GB kalır). Q4_K: 13·10⁹·4,5/8 = 7,31 GB; 646/7,31 = 88,3 token/s. Bunlar üst sınırdır; gerçek hız çekirdeğe bağlıdır.</p>
+<p><code>N, BW = 13e9, 646e9</code></p>
+<p><code>for ad, b in (("fp16", 16), ("Q6_K", 6.5625), ("Q4_K", 4.5)):</code></p>
+<p><code>    gb = N * b / 8 / 1e9</code></p>
+<p><code>    print(ad, round(gb, 2), round(BW / (gb * 1e9), 1))</code></p>
+<ol><li><strong>Elle GPTQ, 2 ağırlık.</strong> <code>H=2XX^ᵀ=[(4, 2); (2, 4)]</code>, <em>w</em> = (0,7; 0,2), ızgara adımı 0,5. RTN ve GPTQ sonuçlarını ve (1/2)<em>δHδ</em>ᵀ hatalarını hesapla.</li></ol>
+<p><strong>Cevap:</strong></p>
+<p><code>H⁻¹=1/12[(4, −2); (−2, 4)]</code>, [<em>H</em>⁻¹]₁₁ = 1/3. RTN: 0,7 → 0,5, 0,2 → round(0,4) = 0 → 0. <em>δ</em> = (−0,2; −0,2); (1/2)(4·0,04 + 2·2·0,04 + 4·0,04) = 1/2·0,48 = 0,24.</p>
+<p>GPTQ: <em>w</em>₁ → 0,5; (0,7 − 0,5)/(1/3) = 0,6; <em>w</em>₂ = 0,2 − 0,6·(−1/6) = 0,3 → round(0,6) = 1 → 0,5. <em>ŵ</em> = (0,5; 0,5), <em>δ</em> = (−0,2; 0,3); (1/2)(4·0,04 + 2·2·(−0,06) + 4·0,09) = (1/2)(0,16 − 0,24 + 0,36) = 0,14. GPTQ'nun ikinci ağırlığı yukarı yuvarlaması, birinci ağırlığın aşağı yuvarlamasını çıkışta dengeler (<em>H</em>₁₂ &gt; 0).</p>
+<p>https://gist.github.com/rose-omer/58b191eb25aded12cd8fd2e532778ff5</p>
+<ol><li><strong>AWQ ölçeği ve eşdeğerlik.</strong> <code>s_X = (0,5; 2; 8)</code>, <em>α</em> = 0,5. Normlanmış <em>s</em>'yi hesapla. <em>w</em> = (0,2; −0,1; 0,3), <em>x</em> = (1; 1; 1) için <em>Wx</em> ile (<em>w</em>∘<em>s</em>)·(<em>x</em>/<em>s</em>)'in eşit olduğunu göster. Hangi kanalın ağırlığı en çok büyür?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p><code>s_X^(0,5) = (0,7071; 1,4142; 2,8284)</code>. Normlayıcı √(max·min) = √(2,8284·0,7071) = √2 = 1,4142. <em>s</em> = (0,5; 1; 2).</p>
+<p><em>w</em>∘<em>s</em> = (0,1; −0,1; 0,6); <em>x</em>/<em>s</em> = (2; 1; 0,5); çarpım 0,2 − 0,1 + 0,3 = 0,4; <em>Wx</em> = 0,2 − 0,1 + 0,3 = 0,4. Eşit. 3. kanal (aktivasyonu en büyük) 2 kat büyür; 1. kanal yarıya iner. Dikkat: 0,6 artık grubun en büyüğü olabilir (Δ′ &gt; Δ); gerçek AWQ bunu <em>α</em> araması ile dengeler (Örnek 4).</p>
+<p><code>import numpy as np</code></p>
+<p><code>sx = np.array([.5, 2, 8]); s = sx ** .5</code></p>
+<p><code>s = s / np.sqrt(s.max() * s.min())</code></p>
+<p><code>w = np.array([.2, -.1, .3]); x = np.ones(3)</code></p>
+<p><code>print(s, w @ x, (w * s) @ (x / s))</code></p>
+<p><strong>Medium yazısı fikri.</strong> Başlık: "4-bit neden neredeyse bedava, 2-bit neden değil: küçük bir GPT'de RTN, GPTQ ve AWQ". Üç şekil: (1) Şekil 1 gibi GPTQ'nun hatayı sağa dağıtışı ve 3 ağırlıklık örnek (0,24'ten 0,14'e); (2) Şekil 5 sol: bit sayısına göre perplexity (RTN, GPTQ, AWQ); (3) Şekil 3: Q4_K süper blok baytları.</p>
+<h2>Konu 5: vLLM ve PagedAttention ile sunum</h2>
+<h3>Önce hatırla</h3>
+<p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 0013).</strong> 40 katmanlı, gizli boyutu 5120 olan fp16 modelde (OPT-13B boyutu) bir token'ın KV önbellek baytı nedir? 2048 token'lık bir istek kaç GB tutar?</p>
+<p><strong>Soru 2 (Ders 0013).</strong> batch 1 decode neden bellek bant genişliğiyle sınırlıdır? Batch'i <em>B</em>'ye çıkarmak adım süresini neden hemen <em>B</em> katına çıkarmaz?</p>
+<p><strong>Soru 3 (Ders 0014).</strong> softmax'ı bloklara bölerek hesaplarken paydayı neden bütün bloklar üzerinden almak gerekir? Her blok kendi içinde normalleşirse ne olur?</p>
+<h3>Neden gerekli</h3>
+<p>Eğitilmiş modeli kullanıma sunmak ayrı bir mühendislik işidir. Ders 0013'te tek isteğin KV önbelleğini gördün. Sunucuda yüzlerce istek aynı anda gelir. Hepsinin KV'si GPU belleğinde durur; bellek biter, verim düşer. vLLM makalesi (Kwon ve ark., 2309.06180) bu darboğazı bellek yönetimiyle çözer ve aynı gecikmede 2-4 kat verim bildirir (özet).</p>
+<ul><li><strong>Üç ölçüt.</strong> TTFT (time to first token): isteğin gelişinden ilk token'a kadar süre; kullanıcı beklemeyi hisseder. Token arası süre (ITL): iki ardışık token arası; akışın akıcılığı. Verim: saniyede üretilen toplam token; maliyeti belirler. Üçü birbirini çeker: batch büyütmek verimi artırır, ITL'yi uzatır.</li><li><strong>KV önbellek bellekle sınırlı.</strong> OPT-13B'de bir token 800 KiB tutar (Soru 1). Sunucunun verimi, aynı anda kaç isteğin KV'sinin sığdığına bağlıdır (makale §3).</li><li><strong>Bitişik ayırma israf eder.</strong> Çıktı uzunluğu önceden bilinmez; eski sistemler her isteğe en uzun uzunluk kadar bitişik yer ayırır. Makale Şekil 2: eski sistemlerde KV belleğinin gerçek token durumuna giden payı %20,4'e kadar düşer; vLLM'de %96,3. Bu derste aynı ölçüm sıfırdan yazılmış benzetimde yapılır.</li><li><strong>İşletim sistemi fikri.</strong> Sanal bellek de aynı sorunu çözer: süreç bitişik adres görür, fiziksel sayfalar dağınıktır. PagedAttention KV önbelleği sabit boyutlu bloklara böler ve bir blok tablosuyla eşler.</li><li><strong>Kapsam sınırı.</strong> Genel dinamik batch ve sunucu araçları (Triton gibi) Aşama 8, Ders 0020-0021'dedir. Bu ders yalnız LLM'e özgü kısmı, yani KV bellek yönetimini ve LLM zamanlamasını işler.</li></ul>
+<p><strong>Ortam notu.</strong> vLLM Windows'ta resmî olarak desteklenmez; bu makinede kurulu değildir (kod çıktısında doğrulandı). Bu derste: (1) blok ayırıcı, blok tablosu, yazınca kopyala, ön ek önbelleği, önleme ve PagedAttention sıfırdan yazılır; Ders 0008'in GPT'si üzerinde gerçek çıktı doğrulanır. (2) vLLM kullanımı yalnız gösterilir; <strong>bu makinede çalıştırılmadı</strong>. (3) Ölçüm, Hugging Face <code>generate</code> ile eşzamanlı batch üzerinden yapılır. vLLM'in kendi sayılarını ölçmedik; makale sayıları makaleden alıntıdır ve öyle işaretlenir.</p>
+<h3>Sezgi</h3>
+<p>Kütüphanede kitap rafı düşün. Eski sistem her okura "en kalın kitabın sığacağı" bitişik bir raf ayırır. Okur ince kitap okusa da raf boş kalır; ayrıca ardışık boş raflar parçalanır ve yeni okura bitişik yer bulunmaz. PagedAttention küçük, eşit çekmeceler kullanır. Okur kitabını çekmece çekmece büyütür; çekmeceler odanın her yerinde olabilir. Okurun elinde yalnız bir liste vardır: "1. bölüm: çekmece 7, 2. bölüm: çekmece 1, ...". Bu liste blok tablosudur.</p>
+<figure><img src="gorsel/k5-sek-01.png" alt="Blok tablosu: mantıksal KV blokları fiziksel havuzdaki bitişik olmayan bloklara eşlenir"></figure>
+<p><em>Şekil 1. Blok tablosu (2309.06180 Şekil 6 ve 7 gibi; blok numaraları bu dersin kodundan: serbest liste karıştırılır, bloklar bitişik değildir). A isteği 9 token; B isteği (6 token) yeşil. Mavi: tam bloklar; turuncu: kısmen dolu son blok.</em></p>
+<p>İki istek aynı istemle başlıyorsa (paralel örnekleme, ışın arama, ortak sistem istemi) tablolar aynı fiziksel blokları gösterebilir. Referans sayacı kaç tablonun bir bloğu gösterdiğini tutar. Bir istek ortak ve yarım dolu bloğa yazmak isterse önce bloğu kopyalar; buna yazınca kopyala (copy-on-write) denir.</p>
+<figure><img src="gorsel/k5-sek-02.png" alt="Yazınca kopyala: iki örnek aynı bloğu paylaşır; ilk yazan örnek bloğu kopyalar, referans sayacı 2&#x27;den 1&#x27;e düşer"></figure>
+<p><em>Şekil 2. Yazınca kopyala (2309.06180 Şekil 8). Kod çıktısındaki gerçek blok numaraları: kopya (kaynak 6, hedef 1). Prompt'un tam blokları ortak kalır; yalnız yarım dolu son blok kopyalanır.</em></p>
+<figure><img src="gorsel/k5-sek-03.png" alt="Statik batch ile sürekli batch: 4 slot, çıktı uzunlukları 10, 40, 25, 100; statik batch&#x27;te biten istekler boşta bekler"></figure>
+<p><em>Şekil 3. Statik ve sürekli batch (2309.06180 §2.3: iterasyon düzeyinde zamanlama, Orca). Üstte yalnız ilk grup (10, 40, 25, 100); ince çerçeveli kutular boşa giden slot-adımlardır. Altta aynı 8 istek sürekli batch'te: her slotun satırı soldan sağa biten isteklerin sırasıdır. Sayılar Elle örnek 4'te (statik 160 adım, sürekli 100 adım).</em></p>
+<h3>Matematik: adım adım</h3>
+<p>Kaynak: Kwon ve ark., <em>Efficient Memory Management for Large Language Model Serving with PagedAttention</em> (2309.06180): §2.2-2.3 (üretim ve batch), §3 ve §3.1 (bellek sorunları, Şekil 2-3), §4.1 denk. (3), (4) (PagedAttention), §4.2-4.4 (KV yöneticisi, paylaşım, yazınca kopyala, ışın arama, ortak ön ek), §4.5 (zamanlama ve önleme), §6.3-6.4, §7.2-7.3 (ölçümler), Tablo 1. Makalede <em>olmayanlar</em>: <em>t</em>(<em>B</em>) = <em>t</em>₀ + <em>aB</em> maliyet modeli, blok boyutu için kapalı biçimli israf ifadesi, parçalı ön doldurma (sonraki çalışma; vLLM'in sonraki sürümlerinde var) ve otomatik ön ek önbelleği (makale §4.4 yalnız önceden tanımlı ortak ön ekleri anlatır). Bunlar derste kodla sınanarak verilir.</p>
+<p><strong>Gösterim.</strong> <em>B</em>: blok boyutu (token); <em>L</em>ᵢ: isteğin o anki uzunluğu (istem + üretilen); <em>p</em>ᵢ, <em>o</em>ᵢ: istem ve çıktı uzunluğu; <em>κ</em>: bir token'ın KV baytı; <em>N</em>: havuzdaki slot sayısı; <em>S</em>: statik batch boyutu. Bu dizide <em>M</em> katman sayısıdır; makaledeki blok boyutu <em>B</em> ve batch boyutu için de <em>B</em> kullanılır: bağlamdan ayırt edilir (batch için bu derste çoğunlukla "eşzamanlı istek sayısı" <em>n</em> yazılır).</p>
+<h4>Bölüm 1. Sunum ölçütleri ve adım süresi modeli</h4>
+<figure><img src="gorsel/k5-tur-01.png" alt="Türetme kartı: Bölüm 1. Sunum ölçütleri ve adım süresi modeli"></figure>
+<p><em>Türetme kartı: Bölüm 1. Sunum ölçütleri ve adım süresi modeli (adımlar numaralı).</em></p>
+<h4>Bölüm 2. Statik batch ve sürekli batch</h4>
+<figure><img src="gorsel/k5-tur-02.png" alt="Türetme kartı: Bölüm 2. Statik batch ve sürekli batch"></figure>
+<p><em>Türetme kartı: Bölüm 2. Statik batch ve sürekli batch (adımlar numaralı).</em></p>
+<h4>Bölüm 3. Bitişik ayırmanın üç israfı (§3.1, Şekil 2-3)</h4>
+<p>Eski sistem isteğe <em>R</em>ᵢ slot ayırır (en uzun uzunluk ya da tahmin). <em>t</em> anında istek <em>L</em>ᵢ(<em>t</em>) = <em>p</em>ᵢ + <em>g</em>ᵢ(<em>t</em>) slot kullanır; <em>g</em>ᵢ üretilen token. Sonunda <em>p</em>ᵢ + <em>o</em>ᵢ slot kullanacaktır.</p>
+<figure><img src="gorsel/k5-tur-03.png" alt="Türetme kartı: Bölüm 3. Bitişik ayırmanın üç israfı (§3.1, Şekil 2-3)"></figure>
+<p><em>Türetme kartı: Bölüm 3. Bitişik ayırmanın üç israfı (§3.1, Şekil 2-3) (adımlar numaralı).</em></p>
+<h4>Bölüm 4. Sayfalı ayırma: israfın sınırı</h4>
+<figure><img src="gorsel/k5-tur-04.png" alt="Türetme kartı: Bölüm 4. Sayfalı ayırma: israfın sınırı"></figure>
+<p><em>Türetme kartı: Bölüm 4. Sayfalı ayırma: israfın sınırı (adımlar numaralı).</em></p>
+<h4>Bölüm 5. PagedAttention: denklem (4)</h4>
+<p>Başlangıç, denklem (3): <em>a</em>ᵢⱼ = (exp(<em>q</em>ᵢᵀ<em>k</em>ⱼ/√<em>d</em>))/(Σₜ₌₁ⁱ exp(<em>q</em>ᵢᵀ<em>k</em>ₜ/√<em>d</em>)), <em>o</em>ᵢ = Σⱼ₌₁ⁱ <em>a</em>ᵢⱼ<em>v</em>ⱼ.</p>
+<figure><img src="gorsel/k5-tur-05.png" alt="Türetme kartı: Bölüm 5. PagedAttention: denklem (4)"></figure>
+<p><em>Türetme kartı: Bölüm 5. PagedAttention: denklem (4) (adımlar numaralı).</em></p>
+<h4>Bölüm 6. Paylaşım: referans sayacı ve yazınca kopyala</h4>
+<figure><img src="gorsel/k5-tur-06.png" alt="Türetme kartı: Bölüm 6. Paylaşım: referans sayacı ve yazınca kopyala"></figure>
+<p><em>Türetme kartı: Bölüm 6. Paylaşım: referans sayacı ve yazınca kopyala (adımlar numaralı).</em></p>
+<h4>Bölüm 7. Ön ek önbelleği</h4>
+<figure><img src="gorsel/k5-tur-07.png" alt="Türetme kartı: Bölüm 7. Ön ek önbelleği"></figure>
+<p><em>Türetme kartı: Bölüm 7. Ön ek önbelleği (adımlar numaralı).</em></p>
+<h4>Bölüm 8. Önleme: takas ve yeniden hesaplama</h4>
+<figure><img src="gorsel/k5-tur-08.png" alt="Türetme kartı: Bölüm 8. Önleme: takas ve yeniden hesaplama"></figure>
+<p><em>Türetme kartı: Bölüm 8. Önleme: takas ve yeniden hesaplama (adımlar numaralı).</em></p>
+<h4>Bölüm 9. Parçalı ön doldurma (chunked prefill)</h4>
+<figure><img src="gorsel/k5-tur-09.png" alt="Türetme kartı: Bölüm 9. Parçalı ön doldurma (chunked prefill)"></figure>
+<p><em>Türetme kartı: Bölüm 9. Parçalı ön doldurma (chunked prefill) (adımlar numaralı).</em></p>
+<h4>Bölüm 10. vLLM'de kullanım (bu makinede çalıştırılmadı)</h4>
+<figure><img src="gorsel/k5-tur-10.png" alt="Türetme kartı: Bölüm 10. vLLM&#x27;de kullanım (bu makinede çalıştırılmadı)"></figure>
+<p><em>Türetme kartı: Bölüm 10. vLLM'de kullanım (bu makinede çalıştırılmadı) (adımlar numaralı).</em></p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: blok tablosu, <em>B</em> = 4, 7 token'lık istem (makale Şekil 6 gibi)</h4>
+<figure><img src="gorsel/k5-tur-11.png" alt="Türetme kartı: Örnek 1: blok tablosu, B = 4, 7 token&#x27;lık istem (makale Şekil 6 gibi)"></figure>
+<p><em>Türetme kartı: Örnek 1: blok tablosu, B = 4, 7 token'lık istem (makale Şekil 6 gibi) (adımlar numaralı).</em></p>
+<h4>Örnek 2: çatallama ve yazınca kopyala (7 token, iki örnek, <em>B</em> = 4)</h4>
+<figure><img src="gorsel/k5-tur-12.png" alt="Türetme kartı: Örnek 2: çatallama ve yazınca kopyala (7 token, iki örnek, B = 4)"></figure>
+<p><em>Türetme kartı: Örnek 2: çatallama ve yazınca kopyala (7 token, iki örnek, B = 4) (adımlar numaralı).</em></p>
+<h4>Örnek 3: üç istekte bellek israfı (en uzun uzunluk 512, <em>B</em> = 16)</h4>
+<figure><img src="gorsel/k5-tur-13.png" alt="Türetme kartı: Örnek 3: üç istekte bellek israfı (en uzun uzunluk 512, B = 16)"></figure>
+<p><em>Türetme kartı: Örnek 3: üç istekte bellek israfı (en uzun uzunluk 512, B = 16) (adımlar numaralı).</em></p>
+<h4>Örnek 4: statik ve sürekli batch (4 slot, 8 istek)</h4>
+<figure><img src="gorsel/k5-tur-14.png" alt="Türetme kartı: Örnek 4: statik ve sürekli batch (4 slot, 8 istek)"></figure>
+<p><em>Türetme kartı: Örnek 4: statik ve sürekli batch (4 slot, 8 istek) (adımlar numaralı).</em></p>
+<h4>Örnek 5: PagedAttention ile elle dikkat (<em>d</em>ₖ = 1, <em>q</em> = 1, <em>k</em> = (0, 1, 2), <em>v</em> = (1, 2, 3), <em>B</em> = 2)</h4>
+<figure><img src="gorsel/k5-tur-15.png" alt="Türetme kartı: Örnek 5: PagedAttention ile elle dikkat (dₖ = 1, q = 1, k = (0, 1, 2), v = (1, 2, 3), B = 2)"></figure>
+<p><em>Türetme kartı: Örnek 5: PagedAttention ile elle dikkat (dₖ = 1, q = 1, k = (0, 1, 2), v = (1, 2, 3), B = 2) (adımlar numaralı).</em></p>
+<h3>Kod: sıfırdan ve doğrulama</h3>
+<p>Dosya: <code>asama-7/kod/0016_vllm_paged.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0016_vllm_paged.py &gt; asama-7\kod\cikti\0016_cikti.txt</code>. Süre 45 s, tepe GPU belleği 1,67 GiB. Tohum sabit. Model: Ders 0008'in GPT'si (<code>0008_gpt.pt</code>), Ders 0013'teki <code>KVGPT</code> ile yüklenir (<code>import_module("0013_kv_onbellek")</code>); dikkat katmanı burada yeniden yazılır: K ve V bitişik tamponda değil, blok havuzunda durur. Ölçüm modeli: <code>Qwen/Qwen2.5-0.5B-Instruct</code>, bf16, Hugging Face <code>generate</code>.</p>
+<p><strong>Önemli sınırlar.</strong> (1) vLLM çalıştırılmadı; yazılan ayırıcı vLLM'in KV yöneticisinin işlevini (blok tablosu, referans sayacı, yazınca kopyala, ön ek özetleri, önleme) küçük ölçekte yeniden üretir, hızını değil <em>doğruluğunu ve bellek davranışını</em> sınar. (2) Dikkat çekirdeği saf PyTorch'tur: önce bloklar toplanır (gather) ya da denk. (4)'ün blok döngüsü kullanılır; gerçek vLLM çekirdeği tek GPU çekirdeğinde bloktan okur. (3) Sürekli batch ve statik batch karşılaştırması <em>benzetimdir</em>; maliyet modeli (adım süresi <em>t</em>₀ + <em>an</em>, ön doldurma <em>c</em>ₚ) Hugging Face ölçümünden uydurulmuştur. (4) Sayfalı benzetimdeki "verim" yineleme sayısı oranıdır (her yineleme batch kadar token üretir); önlemenin yeniden hesaplama maliyeti ayrıca hesaplanır (çıktı 15b).</p>
+<p><strong>Blok ayırıcı</strong> (dosyadan birebir):</p>
+<p>https://gist.github.com/rose-omer/f9100384aa3fb0680826c7201b1d9899</p>
+<p><strong>PagedAttention, denk. (4)</strong> ve sayfalı ileri geçiş (tek geçişte ön doldurma ve kod çözme karışık; blok tablosundan okur):</p>
+<p>https://gist.github.com/rose-omer/55d6550130c1347580d8f02563ac12c3</p>
+<p>https://gist.github.com/rose-omer/44eb0c94897fb4e59f3cd6652e523305</p>
+<p><strong>Önleme</strong> (takas ve yeniden hesaplama):</p>
+<p><code>def takas_cik(self, dizi):</code></p>
+<p><code>    veri = [(self.K[l][dizi.tablo].cpu(), self.V[l][dizi.tablo].cpu()) for l in range(self.M)]</code></p>
+<p><code>    nb = len(dizi.tablo)</code></p>
+<p><code>    self.yon.birak(dizi)</code></p>
+<p><code>    return veri, nb</code></p>
+<p><code>def takas_gir(self, dizi, veri, nb):</code></p>
+<p><code>    for _ in range(nb):</code></p>
+<p><code>        dizi.tablo.append(self.yon._al())</code></p>
+<p><code>    for l, (k, v) in enumerate(veri):</code></p>
+<p><code>        self.K[l][dizi.tablo] = k.to(AYGIT)</code></p>
+<p><code>        self.V[l][dizi.tablo] = v.to(AYGIT)</code></p>
+<p><code>def yeniden_hesaplamaya_at(self, dizi):</code></p>
+<p><code>    self.yon.birak(dizi)</code></p>
+<p><code>    dizi.n_onb = 0</code></p>
+<p><strong>Bellek benzetimi</strong> (doymuş kuyruk; bitişik ayırıcı ilk uyan boşluğu arar, sayfalı ayırıcı blok sayar ve havuz dolunca en son kabul edileni önler):</p>
+<p>https://gist.github.com/rose-omer/53d9a84f0c3dba00bafc45ad8d2edb65</p>
+<p><strong>vLLM kullanımı</strong> (dosyada sabit olarak durur; <strong>bu makinede çalıştırılmadı</strong>, Linux ya da WSL2 gerekir; son satır kabuk komutudur, Python değildir):</p>
+<p><code>VLLM_KULLANIM = """from vllm import LLM, SamplingParams</code></p>
+<p><code>llm = LLM(model="Qwen/Qwen2.5-0.5B-Instruct", gpu_memory_utilization=0.5, max_model_len=2048)</code></p>
+<p><code>cikti = llm.generate(["Merhaba"], SamplingParams(temperature=0.0, max_tokens=64))</code></p>
+<p><code>print(cikti[0].outputs[0].text)</code></p>
+<p><code>vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8100 --gpu-memory-utilization 0.5 --max-model-len 2048</code></p>
+<p><code>"""</code></p>
+<p>Çıktı (dosyadan birebir, <code>0016_cikti.txt</code>):</p>
+<p>https://gist.github.com/rose-omer/30342d4559b5eea02e52a07add7f56bd</p>
+<figure><img src="gorsel/k5-sek-04.png" alt="Sol: KV havuzunun kime gittiği, Max, Pow2, Oracle ve sayfalı şemada. Sağ: blok boyutuna göre iç parçalanma."></figure>
+<p><em>Şekil 4. Sol: KV havuzu payları (doymuş dönem ortalaması; yeşil kullanılan, turuncu ileride kullanılacak rezerv, kırmızı hiç kullanılmayacak iç parçalanma, mor dış parçalanma, gri bir isteğe yetmeyen artık). Sağ: blok boyutuna göre iç parçalanma (çıktı 12).</em></p>
+<figure><img src="gorsel/k5-sek-05.png" alt="Hugging Face generate: eşzamanlı istek sayısına göre verim, TTFT ve kod çözme adımı; benzetimde token arası süre."></figure>
+<p><em>Şekil 5. Sol ve orta: Qwen2.5-0.5B, Hugging Face <code>generate</code>, eşzamanlı istek sayısına göre verim, TTFT ve adım süresi (çıktı 14). Sağ: benzetimde token arası süre (çıktı 15).</em></p>
+<h3>Bulgular: bu ölçümler neyi gösterir</h3>
+<figure><img src="gorsel/k5-tur-16.png" alt="Türetme kartı: "></figure>
+<p><em>Türetme kartı:  (adımlar numaralı).</em></p>
+<p><strong>Sınırlar.</strong> vLLM'in kendi çekirdeği, CUDA graph'ı ve zamanlayıcısı çalıştırılmadı; hızlar Hugging Face <code>generate</code> ile ölçüldü. Benzetimdeki iş yükü (lognormal uzunluklar) gerçek trafik değildir; sayılar yön gösterir. Makalenin 2-4 kat verim sayısı bu derste yeniden üretilmedi.</p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: her isteğe en uzun uzunluk kadar bitişik yer ayırmak.</strong> Belirti: GPU belleği dolu görünür, eşzamanlı istek sayısı çok düşük, verim düşük. Neden: çıktı uzunluğu bilinmez; rezerv ve iç parçalanma havuzu yer (Bölüm 3). Ölçüm (benzetim, 15 700 slot, rezerv 2048): ortalama 7,0 eşzamanlı istek; havuzun yalnız 0,162'si kullanılan token, 0,683'ü iç parçalanma. Çözüm: sayfalı ayırma (43,3 istek) ya da en azından gerçek uzunluğa yakın rezerv.</p>
+<p><strong>Hata 2: blok başına ayrı softmax almak.</strong> Belirti: çıktı bozuk, hata mesajı yok. Neden: payda bütün bloklar üzerinden alınmalıdır (denk. (4)); blok içi normalleştirme ağırlıkların toplamını blok sayısına çıkarır. Ölçüm: elle örnekte 4,7311 (doğrusu 2,5752); <em>B</em> = 4, <em>L</em> = 10 rastgele örnekte fark 1,405. Çözüm: önce bütün skorlar (ya da çalışan <em>m</em>, ℓ), sonra ortak payda; birim testle sıradan dikkatle karşılaştır (fark 10⁻¹⁶ olmalı).</p>
+<p><strong>Hata 3: ortak bloğa kopyalamadan yazmak.</strong> Belirti: paralel örneklemede bir örneğin token'ı öbürünün bağlamında görünür; çıktılar birbirine karışır. Neden: yarım dolu son istem bloğu iki tablodan gösterilir; ikisi de aynı slotlara farklı token'ın KV'sini yazar. Çözüm: yazmadan önce sayaca bak; sayaç &gt; 1 ise bloğu kopyala (Bölüm 6). Kodda sayaçlar [2, 1] olunca ikinci örnek kopyasız yazar ve üç örneğin de çıktısı bağımsız üretimle aynı çıktı (3/3).</p>
+<p><strong>Hata 4: ön ek özetini yalnız bloğun token'larından üretmek.</strong> Belirti: ön ek önbelleği isabet eder ama çıktı farklı olur. Neden: bir bloğun K ve V'si yalnız kendi token'larına değil konumuna (RoPE) ve önündeki bütün bağlama bağlıdır. Aynı 16 token farklı konumda ya da farklı öncülden sonra farklı KV üretir. Çözüm: zincir özeti <em>h</em>ⱼ = <em>H</em>(<em>h</em>ⱼ₋₁, token'lar) (Bölüm 7). Kodda zincirli eşleme logit'i değiştirmedi (fark 2,86·10⁻⁶). İkinci tuzak: istemin tamamı önbellekteyse hiç token hesaplanmaz ve son logit'i yoktur; en az 1 token hesapla.</p>
+<p><strong>Hata 5: önlemede dizinin yalnız bazı bloklarını atmak.</strong> Belirti: dizi geri dönünce KV'nin ortası boş; dikkat çöp okur. Neden: bir dizinin bütün blokları her adımda birlikte okunur. Çözüm: ya hep ya hiç; aynı isteğin dizileri birlikte (§4.5). Geri getirirken ya bütün blokları yaz (takas) ya da bütün token'ları yeniden hesapla. Kodda ikisi de 30 token'ı kesintisiz üretimle aynı verdi.</p>
+<p><strong>Hata 6: benzetim sayısını gerçek hız diye sunmak.</strong> Belirti: "5,2 kat hızlanma" cümlesi. Neden: benzetimde her yineleme aynı süredir, ön doldurma ve önleme maliyeti sayılmaz. Ölçüm: çıktı 15b önlemenin yeniden hesaplama ekini ayrı hesaplar; yine de gerçek vLLM çekirdeği, CUDA graph ve zamanlayıcı ek yükü yoktur. Çözüm: benzetimi "yön gösterir" diye işaretle; sayıyı gerçek sistemde ölç.</p>
+<p><strong>Hata 7: sunucuyu varsayılan portta başlatmak.</strong> Belirti: "address already in use", ya da bağlandığın servis başka bir hizmettir. Neden: 8000 gibi yaygın portlar çoğu makinede başka hizmetle çakışır; bu makinede 8000, 1984, 8554, 8555 canlı kuruluma aittir. Çözüm: <code>--port 8100</code> gibi boş bir port seç ve önce dinleyen var mı bak.</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> Statik batch'te 4 istek var; çıktı uzunlukları 10, 40, 25 ve 100 token. Boşa giden slot-adım oranı nedir?</p>
+<p>a) 0,4375</p>
+<p>b) 0,5625</p>
+<p>c) 0,25</p>
+<p>d) 0,175</p>
+<p><strong>Soru 2.</strong> Blok boyutu <em>B</em> = 16. 50 token'lık bir dizi kaç fiziksel blok tutar ve kaç slot boşa gider?</p>
+<p>a) 3 blok, 14 slot</p>
+<p>b) 4 blok, 2 slot</p>
+<p>c) 4 blok, 14 slot</p>
+<p>d) 4 blok, 64 slot</p>
+<p><strong>Soru 3.</strong> İki örnek, referans sayacı 2 olan, yarım dolu bir bloğu paylaşıyor. Örnek 1 bloğa yeni token yazmak istiyor. Ne olur?</p>
+<p>a) Yeni blok alınır, içerik kopyalanır, eski bloğun sayacı 1'e düşer, örnek 1 tablosunu yeni bloğa çevirir ve oraya yazar</p>
+<p>b) Örnek 1 doğrudan yazar; örnek 2 de yeni token'ı görür</p>
+<p>c) Her iki örneğin tablosu da yeni bloğa taşınır</p>
+<p>d) Sayaç 3'e çıkar ve örnek 1 yazar</p>
+<p><strong>Soru 4.</strong> B=16, 48 token'lık ortak sistem istemi, 4 istek, ön ek önbelleği açık, ilk istek önbelleği doldurdu. Ön doldurmada kaç token hesaplanmaz (atlanır)?</p>
+<p>a) 48</p>
+<p>b) 96</p>
+<p>c) 192</p>
+<p>d) 144</p>
+<p><strong>Soru 5.</strong> PagedAttention çekirdeği her bloğun skorlarına ayrı ayrı softmax uygular ve çıktıları toplarsa ne olur?</p>
+<p>a) Sonuç aynı kalır; yalnız bellek erişimi değişir</p>
+<p>b) Ağırlıkların toplamı blok sayısına çıkar; çıktı yanlış olur</p>
+<p>c) Sonuç aynı kalır, çünkü softmax bloklara bağımsızdır</p>
+<p>d) Çıktı NaN olur</p>
+<p>Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>KV havuzu boyutu.</strong> 32 katmanlı, <em>H</em>ₖᵥ = 8, <em>d</em>ₖ = 128, fp16 bir model. KV'ye 24 GiB kaldı. (a) <em>κ</em> kaç bayt? (b) <em>B</em> = 16 ile kaç blok ve kaç token? (c) Max rezerv 4096 ile kaç eşzamanlı istek? (d) Ortalama uzunluğu 600 token olan istekle sayfalı ayırmada yaklaşık kaç istek (istek başına (<em>B</em> − 1)/2 israf ekle)?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>(a) <em>κ</em> = 2·32·8·128·2 = 131 072 bayt = 128 KiB. (b) Blok = 16·128 KiB = 2 MiB; 24·1024/2 = 12 288 blok = 196 608 token. (c) ⌊196 608/4096⌋ = 48 istek. (d) 196 608/(600 + 7,5) = 323,6, yani yaklaşık 323 istek; Max rezervin 6,7 katı.</p>
+<p><code>kappa = 2 * 32 * 8 * 128 * 2</code></p>
+<p><code>blok = 16 * kappa</code></p>
+<p><code>n_blok = 24 * 2**30 // blok</code></p>
+<p><code>print(kappa, blok, n_blok, n_blok * 16, n_blok * 16 // 4096, (n_blok * 16) / (600 + 7.5))</code></p>
+<ol><li><strong>Paylaşım.</strong> İstem <em>p</em> = 1000, çıktı <em>o</em> = 200, <em>n</em> = 5 örnek, <em>B</em> = 16. Paylaşımsız ve paylaşımlı blok sayısını ve tasarruf oranını hesapla.</li></ol>
+<p><strong>Cevap:</strong></p>
+<p><em>s</em> = ⌊1000/16⌋ = 62; ⌈1200/16⌉ = 75. Paylaşımsız 5·75 = 375. Paylaşımlı 62 + 5·(75 − 62) = 127. Tasarruf 1 − 127/375 = 0,661; formülle (<em>n</em> − 1)<em>s</em>/(<em>n</em>·75) = 4·62/375 = 0,661.</p>
+<p><code>B, p, o, n = 16, 1000, 200, 5</code></p>
+<p><code>s, tum = p // B, -(-(p + o) // B)</code></p>
+<p><code>ayri, pay = n * tum, s + n * (tum - s)</code></p>
+<p><code>print(ayri, pay, 1 - pay / ayri, (n - 1) * s / (n * tum))</code></p>
+<ol><li><strong>Parçalı ön doldurma bütçesi.</strong> Maliyet modeli <code>t = 31,48 + 0,051 n_dec + 0,0118 n_(pref)</code> ms. Çalışan 20 kod çözme isteği var; yeni istem 4000 token. (a) Parçasız o adımın süresi? (b) Adım bütçesi <em>T</em> = 256 iken adım süresi, parça sayısı ve istemin TTFT'si (yalnız bu istemin adımları)?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>(a) Parçasız: 31,48 + 0,051·20 + 0,0118·4000 = 79,70 ms. Kod çözen 20 istek bir adımda 79,70 ms bekler (normal adım 32,50 ms). (b) <em>T</em> = 256: kod çözme 20 token yer, ön doldurmaya 256 − 20 = 236 token kalır. Adım 31,48 + 1,02 + 0,0118·236 = 35,28 ms. Parça sayısı ⌈4000/236⌉ = 17 (son parça 224 token). İstemin TTFT'si ≈ 599,7 ms. Kazanç: kod çözenlerin en kötü adımı 79,70'ten 35,28 ms'ye iner; bedel: bu istemin ilk token'ı 79,7 ms yerine ≈ 600 ms'de gelir.</p>
+<p>https://gist.github.com/rose-omer/5bed9b33a58e3714148aee10a8dade73</p>
+<p><strong>Medium yazısı fikri.</strong> Başlık: "KV önbellek neden bitişik olmak zorunda değil: sıfırdan PagedAttention". Üç şekil: (1) Şekil 1 gibi blok tablosu ve 9 token'lık isteğin üç fiziksel bloğu; (2) Şekil 4 sol: Max, Pow2, Oracle ve sayfalı ayırmada KV havuzunun paylaşımı; (3) Şekil 2: yazınca kopyala ve sayaçlar.</p>
+<h2>Konu 6: Proje: RoPE ve KV önbellekli GPT</h2>
+<h3>Önce hatırla</h3>
+<p>Üç soru. Cevabı açmadan önce kâğıda yaz.</p>
+<p><strong>Soru 1 (Ders 0005).</strong> RoPE'ta sorgu <em>m</em>. konumda, anahtar <em>n</em>. konumdayken skor neye bağlıdır? Neden?</p>
+<p><strong>Soru 2 (Ders 0008).</strong> GPT'nin başlangıç kaybı neden yaklaşık ln <em>V</em> olmalıdır? <em>V</em> = 1024 için değeri nedir?</p>
+<p><strong>Soru 3 (Ders 0013).</strong> bir token'ın fp32 KV önbellek baytı, <em>M</em> = 6, <em>h</em> = 6, <em>d</em>ₕ = 64 için nedir?</p>
+<h3>Neden gerekli</h3>
+<p>Önceki on altı ders parçaları tek tek verdi: BPE (0002), dikkat (0003-0004), RoPE (0005-0006), blok (0007), GPT (0008), veri ve ölçek (0009-0011), kod çözme (0012), KV önbellek (0013). Gerçek işte parçalar birlikte çalışmalı ve her birinin katkısı ölçülmeli. Bu proje o birleşimdir.</p>
+<ul><li><strong>Doğrulama.</strong> Parçalar tek başına doğruysa bütün doğru olmayabilir: konum kaydırması, önbellekte yanlış ofset, eğitimde ve çıkarımda farklı RoPE tablosu sessiz hatalardır. Projede "önbellekli çıktı = önbelleksiz çıktı" ve "bu model = Ders 0008 GPT'si" eşitliklerini sayıyla sınarsın.</li><li><strong>Karşılaştırma.</strong> "RoPE mutlak konumdan iyidir" cümlesi tek koşuyla kanıtlanmaz. Aynı bütçe, üç tohum, ortalama ve standart sapma gerekir (Aşama 3, Ders 0030).</li><li><strong>Rapor.</strong> Proje bir sonuç tablosu ve yeniden üretilebilirlik kaydıyla biter. Okuyan başka biri aynı sayıyı çıkarabilmelidir.</li></ul>
+<p><strong>Ölçek sınırı.</strong> Model 11 milyon parametrelidir ve 1,1 MB'lık TinyShakespeare üzerinde eğitilir. Müfredattaki "birkaç saat" yerine koşu başına yaklaşık yarım dakika sürer (tek GPU, bellek 6 GB altında). Sonuçlar bu ölçeğe aittir; "RoPE her ölçekte kazanır" çıkarımı yapılamaz.</p>
+<h3>Sezgi</h3>
+<p>Konum bilgisini vermenin iki yolu var. Mutlak konumda her sıraya bir etiket yapıştırırsın: "bu 17. kelime". Etiket tablosu 256 satırdır; 257. sıra için etiket yoktur. RoPE'ta etiket yapıştırmazsın; sorguyu ve anahtarı konumlarına göre <em>çevirirsin</em>. İki vektör arasındaki açı farkı yalnız aralarındaki mesafeye bağlıdır. Çeviri bir formüldür; tablo yoktur, 257. sıra için de çalışır, ama model o açıları hiç görmediyse sonuç bozulabilir. PI ve NTK bu açıları sıkıştırır.</p>
+<p>KV önbellek ise bir defter tutmaktır. Yeni kelime yazarken önceki kelimelerin anahtar ve değerlerini yeniden hesaplamazsın; defterden okursun. Defterde anahtar <em>çevrilmiş</em> hâliyle durur, çünkü çeviri yalnız kendi konumuna bağlıdır, sorgunun konumuna bağlı değildir.</p>
+<figure><img src="gorsel/k6-sek-01.png" alt="KV önbellekli üretim: ön doldurma bütün istemi bir geçişte işler, kod çözme her adımda tek token işler ve önbelleğe ekler"></figure>
+<p><em>Şekil 1. KV önbellekli üretim. Ön doldurma bütün istemi bir ileri geçişte işler ve önbelleği doldurur. Kod çözme adımı tek token işler, onun K ve V'sini ekler (anahtar RoPE ile döndürülmüş saklanır). Sarı: önbellekteki eski konumlar; yeşil: bu adımın yazdığı.</em></p>
+<blockquote><p><strong>Özet.</strong> Proje beş parçadır: <code>tokenizer</code> (Ders 0002'nin BPE'si), <code>model</code> (GPT + RoPE + önbellek), <code>train</code>, <code>generate</code>, <code>eval</code>. Hepsi tek dosyada, aynı başlıklarla.</p></blockquote>
+<h3>Matematik: adım adım</h3>
+<p>Kaynaklar: Su ve ark., RoFormer (2104.09864) §3.4, denk. (13), (15), (16), §3.4.2 (34); Chen ve ark., Position Interpolation (2306.15595) denk. (3), (4); Peng ve ark., YaRN (2309.00071) denk. (18), (19), (22); Shazeer, GLU Variants (2002.05202); Radford ve ark., GPT-2 raporu §2.2 (bayt düzeyi BPE); Jurafsky ve Martin, Böl. 3 (perplexity). Kaynakta <em>olmayanlar</em>: KV önbellek formülleri ve proje ölçütleri; bunlar derste türetilir ve kodla sınanır.</p>
+<p><strong>Gösterim.</strong> <em>V</em>: sözlük; <em>d</em>: gizli boyut; <em>M</em>: blok sayısı; <em>h</em>: baş sayısı; <em>d</em>ₕ = <em>d</em>/<em>h</em>; <em>T</em>: bağlam uzunluğu; <code>h_ff</code>: SwiGLU gizli boyutu; <em>N</em>: parametre; <em>D</em>: eğitim token'ı; <em>L</em>: kayıp (nat/token); <em>κ</em>: bir token'ın KV baytı. Kayıp doğal logaritmayla; taban 2 gerekirse log₂ ya da /ln 2 açıkça yazılır.</p>
+<h4>Bölüm 1. Proje tanımı: parametre sayısı ve token bütçesi</h4>
+<figure><img src="gorsel/k6-tur-01.png" alt="Türetme kartı: Bölüm 1. Proje tanımı: parametre sayısı ve token bütçesi"></figure>
+<p><em>Türetme kartı: Bölüm 1. Proje tanımı: parametre sayısı ve token bütçesi (adımlar numaralı).</em></p>
+<h4>Bölüm 2. RoPE: göreli konumu dönmeden türetmek (RoFormer §3.4)</h4>
+<figure><img src="gorsel/k6-tur-02.png" alt="Türetme kartı: Bölüm 2. RoPE: göreli konumu dönmeden türetmek (RoFormer §3.4)"></figure>
+<p><em>Türetme kartı: Bölüm 2. RoPE: göreli konumu dönmeden türetmek (RoFormer §3.4) (adımlar numaralı).</em></p>
+<h4>Bölüm 3. Öğrenilmiş mutlak konum</h4>
+<figure><img src="gorsel/k6-tur-03.png" alt="Türetme kartı: Bölüm 3. Öğrenilmiş mutlak konum"></figure>
+<p><em>Türetme kartı: Bölüm 3. Öğrenilmiş mutlak konum (adımlar numaralı).</em></p>
+<h4>Bölüm 4. KV önbellek: neden doğru, ne kazandırır</h4>
+<figure><img src="gorsel/k6-tur-04.png" alt="Türetme kartı: Bölüm 4. KV önbellek: neden doğru, ne kazandırır"></figure>
+<p><em>Türetme kartı: Bölüm 4. KV önbellek: neden doğru, ne kazandırır (adımlar numaralı).</em></p>
+<h4>Bölüm 5. Perplexity ve bayt başına bit</h4>
+<figure><img src="gorsel/k6-tur-05.png" alt="Türetme kartı: Bölüm 5. Perplexity ve bayt başına bit"></figure>
+<p><em>Türetme kartı: Bölüm 5. Perplexity ve bayt başına bit (adımlar numaralı).</em></p>
+<h4>Bölüm 6. Eğitim uzunluğunun ötesi: PI ve NTK-aware</h4>
+<figure><img src="gorsel/k6-tur-06.png" alt="Türetme kartı: Bölüm 6. Eğitim uzunluğunun ötesi: PI ve NTK-aware"></figure>
+<p><em>Türetme kartı: Bölüm 6. Eğitim uzunluğunun ötesi: PI ve NTK-aware (adımlar numaralı).</em></p>
+<h3>Elle örnek</h3>
+<h4>Örnek 1: RoPE ile dikkat, <em>d</em>ₕ = 4, üç token (kodun 3. başlığı aynı sayıları basar)</h4>
+<figure><img src="gorsel/k6-tur-07.png" alt="Türetme kartı: Örnek 1: RoPE ile dikkat, dₕ = 4, üç token (kodun 3. başlığı aynı sayıları basar)"></figure>
+<p><em>Türetme kartı: Örnek 1: RoPE ile dikkat, dₕ = 4, üç token (kodun 3. başlığı aynı sayıları basar) (adımlar numaralı).</em></p>
+<h4>Örnek 2: aynı üç token, KV önbellekle</h4>
+<figure><img src="gorsel/k6-tur-08.png" alt="Türetme kartı: Örnek 2: aynı üç token, KV önbellekle"></figure>
+<p><em>Türetme kartı: Örnek 2: aynı üç token, KV önbellekle (adımlar numaralı).</em></p>
+<h4>Örnek 3: kayıptan bayt başına bite</h4>
+<figure><img src="gorsel/k6-tur-09.png" alt="Türetme kartı: Örnek 3: kayıptan bayt başına bite"></figure>
+<p><em>Türetme kartı: Örnek 3: kayıptan bayt başına bite (adımlar numaralı).</em></p>
+<h4>Örnek 4: eğitimde görülen açılar ve NTK çarpanları (<em>d</em>ₕ = 64, <em>T</em> = 256, <em>s</em> = 2)</h4>
+<figure><img src="gorsel/k6-tur-10.png" alt="Türetme kartı: Örnek 4: eğitimde görülen açılar ve NTK çarpanları (dₕ = 64, T = 256, s = 2)"></figure>
+<p><em>Türetme kartı: Örnek 4: eğitimde görülen açılar ve NTK çarpanları (dₕ = 64, T = 256, s = 2) (adımlar numaralı).</em></p>
+<h3>Kod: sıfırdan ve doğrulama</h3>
+<p>Dosya: <code>asama-7/kod/0017_rope_kv_gpt.py</code>. Çalıştırma (depo kökünden): <code>python araclar\gpu_calistir.py asama-7\.venv-gpu\Scripts\python.exe -X utf8 asama-7\kod\0017_rope_kv_gpt.py &gt; asama-7\kod\cikti\0017_cikti.txt</code>. Süre 227 s, tepe GPU belleği 1,90 GiB. Tohumlar 0, 1, 2. Proje beş parçaya bölünmüştür ve hepsi bu dosyadadır: <code>tokenizer.py</code> işi <code>veri_yukle</code> (Ders 0002'nin BPE'si, <code>0002_bpe_1024.json</code>), <code>model.py</code> işi <code>GPT17</code>, <code>train.py</code> işi <code>kos</code> (Ders 0008'in <code>egit</code> döngüsü), <code>generate.py</code> işi <code>uret</code> (Ders 0012'nin <code>isle</code> işleviyle), <code>eval.py</code> işi <code>kayip_bpb</code>, <code>konum_kaybi</code>. İçe aktarılanlar: Ders 0007 (RMSNorm, SwiGLU, <code>rope</code>), Ders 0008 (<code>egit</code>, <code>dogrulama_kaybi</code>, <code>yukle</code>), Ders 0012 (<code>isle</code>), Ders 0013 (doğrulama için <code>KVGPT</code>).</p>
+<p><strong>Önemli sınırlar.</strong> (1) Model 11 milyon parametre; koşu 30 s; sonuçlar bu ölçeğe aittir. (2) Veri TinyShakespeare, bölme Ders 0008 ile aynı; ayrı test kümesi yok, en iyi kontrol noktası doğrulama kümesinde seçilir. (3) Hız ölçümü fp32, tek GPU, küçük model; sayılar bu makineye aittir. (4) Mutlak konum modeli aynı adım ve token bütçesiyle eğitildi, ayrıca ayarlanmadı.</p>
+<p><strong>Konum tablosu ve önbellek</strong> (dosyadan birebir):</p>
+<p>https://gist.github.com/rose-omer/a00d0ce4309c61a16113b8fe1c9f4424</p>
+<p>https://gist.github.com/rose-omer/6e4585f9ebe734e17924337a981f0c22</p>
+<p><strong>Dikkat ve GPT</strong> (dosyadan birebir):</p>
+<p>https://gist.github.com/rose-omer/c5dc004172c6c5808b6ac006eb66655e</p>
+<p>https://gist.github.com/rose-omer/2a8475f333367a20230b6db30e713d6e</p>
+<p><strong>Üretim ve değerlendirme</strong> (dosyadan birebir):</p>
+<p>https://gist.github.com/rose-omer/fdb0f654f1ddbd2318e0b62f1b9acf9d</p>
+<p>https://gist.github.com/rose-omer/6fdf6fcc1e2924347905459cfa96f348</p>
+<p><code>def bpb(kayip, bt):</code></p>
+<p><code>    """Bayt başına bit = (nat/token) / ln 2 / (bayt/token)."""</code></p>
+<p><code>    return kayip / math.log(2) / bt</code></p>
+<p><code>def kayip_bpb(model, tok, dogr, T):</code></p>
+<p><code>    k = g.dogrulama_kaybi(model, dogr, T, B=16 if T &gt; 256 else 64)</code></p>
+<p><code>    return k, math.exp(k), bpb(k, bayt_tok(tok, dogr, T))</code></p>
+<p>Çıktı (dosyadan birebir, <code>0017_cikti.txt</code>), 1-4. başlıklar: kurulum, yapılandırma, elle örnek, model doğrulamaları.</p>
+<p>https://gist.github.com/rose-omer/c5d9f1c9c77d9bde71fbd66603fba00a</p>
+<p>5-6. başlıklar: eğitim günlüğü (tohum 0 RoPE), koşu özeti, sonuç 1.</p>
+<p>https://gist.github.com/rose-omer/123879edd30849aaa965f1e42e155bef</p>
+<p>7-8. başlıklar: üretim örnekleri, önbellek eşitliği ve hız.</p>
+<p>https://gist.github.com/rose-omer/9eefcf549b8e6fb8332ed3b325653558</p>
+<p>9-11. başlıklar: RoPE ve mutlak konum, uzatma, yeniden üretilebilirlik kaydı.</p>
+<p>https://gist.github.com/rose-omer/9ab30e316def1b27279fff6f0cbbea1d</p>
+<h3>Bulgular: bu ölçümler neyi gösterir</h3>
+<p><strong>Sonuç tablosu</strong> (3 tohum, ortalama ± standart sapma; doğrulama kümesi, <em>T</em> = 256 için 193 pencere):</p>
+<figure><img src="gorsel/k6-tab-01.png" alt="Tablo"></figure>
+<p>PI ve NTK satırlarının <em>T</em> = 256 sütunları, ölçek uygulanmış RoPE tablosuyla eğitim uzunluğunda ölçülmüştür (kodun 10. başlığı).</p>
+<figure><img src="gorsel/k6-tur-11.png" alt="Türetme kartı: "></figure>
+<p><em>Türetme kartı:  (adımlar numaralı).</em></p>
+<figure><img src="gorsel/k6-sek-02.png" alt="T = 512 pencerede 64&#x27;lük konum dilimlerine göre kayıp: ölçeksiz RoPE, PI ve NTK-aware"></figure>
+<p><em>Şekil 2. Eğitim uzunluğunun 2 katında (<em>T</em> = 512) konuma göre doğrulama kaybı, tohum 0, 64'lük dilimlerin ortalaması (kodun 10. başlığı). Kesik çizgi eğitim uzunluğu 256. Mavi: ölçeksiz RoPE (ikinci yarıda artar); turuncu: PI (baştan yüksek, düz); yeşil: NTK-aware (düşük kalır).</em></p>
+<figure><img src="gorsel/k6-sek-03.png" alt="Sol: RoPE ve mutlak konum için doğrulama kaybı eğrileri, üç tohum. Sağ: konuma göre kayıp, T = 512"></figure>
+<p><em>Şekil 3. Koddan üretilen grafik. Sol: doğrulama kaybı eğrileri, mavi RoPE, turuncu mutlak konum, üçer tohum. Sağ: Şekil 2'nin 32'lik dilimli hâli.</em></p>
+<p><strong>Emin olunmayanlar.</strong> (a) Mutlak konum farkının bütçe kaynaklı olduğu çıkarımı eğitim kayıplarından geliyor; uzun eğitimle sınanmadı. (b) KV önbellek hızının küçük çıkmasının nedeni (çekirdek başlatma yükü) ölçülmedi. (c) Ölçeksiz RoPE'un 2 katta yalnız ×1,087 bozulması bu küçük, kısa bağlamlı modele ve bu veriye özgü olabilir; nedeni araştırılmadı. (d) Tek GPU, tek veri kümesi; seçim yanlılığı doğrulama kümesinde kaldı.</p>
+<h4>Medium yazısı taslağı</h4>
+<p><strong>Başlık:</strong> "11 milyon parametreli bir GPT'yi sıfırdan kurdum: RoPE, KV önbellek ve ölçtüğüm her şey". <strong>Alt başlık:</strong> "Beş ölçüm, üç tohum, bir yenilgi: önbellek 121 kat az iş yaptı ama 1,4 kat hızlandı."</p>
+<ol><li><strong>Giriş (150 kelime).</strong> Amaç: parçaları birleştirmek ve her iddiayı sayıya bağlamak. Model tablosu: <em>M</em> = 6, <em>h</em> = 6, <em>d</em> = 384, <em>T</em> = 256, 11,0 milyon parametre, 7,4 milyon token.</li><li><strong>RoPE'u tek paragrafta türet.</strong> Dönme matrisi, <em>R</em>ₘᵀ<em>R</em>ₙ = <em>R</em>ₙ₋ₘ, <em>d</em>ₕ = 4 örneği (Örnek 1).</li><li><strong>Sonuç 1.</strong> Perplexity 26,35, bayt başına 2,09 bit; neden bayt başına bit (sözlükten bağımsız).</li><li><strong>KV önbellek.</strong> "Çıktı bire bir aynı, işlem sayısı 121 kat az, süre 1,4 kat kısa": neden fark var (tahmin, ölçülmedi).</li><li><strong>RoPE ve mutlak konum.</strong> Üç tohumlu tablo; "bu bütçede" kaydı.</li><li><strong>Bağlamı 2 katına çıkarmak.</strong> Şekil 2; PI'nin ince ayarsız bedeli; NTK'nin bedeli.</li><li><strong>Yeniden üretilebilirlik kutusu.</strong> Ortam, tohum, karma, günlük.</li><li><strong>Sınırlar.</strong> Yukarıdaki "Emin olunmayanlar" kutusu.</li></ol>
+<p>Şekiller: Şekil 1 (önbellek akışı), Şekil 2 (konuma göre kayıp), Şekil 3 sol (kayıp eğrileri).</p>
+<h3>Sık yapılan hatalar</h3>
+<p><strong>Hata 1: önbellekli adımda konumu 0'dan başlatmak.</strong> Belirti: ilk birkaç token doğru, sonra önbellekli çıktı önbelleksizden ayrılır; hata mesajı yok. Neden: yeni token'ın konumu <em>P</em> (önbellek uzunluğu) olmalı; 0 kullanılırsa sorgu ve anahtar yanlış açıyla döner. Kodda konum <code>of = onb.uzunluk</code>'tan gelir. Sınama: önbellekli adım logit'i ile tam ileri geçiş logit'i karşılaştırılır (fark 3,81·10⁻⁶, eşik 10⁻⁴). Bu hata derste yapılmadı; testin yakalayacağı varsayımdır.</p>
+<p><strong>Hata 2: önbelleğe döndürülmemiş anahtar yazıp sonra döndürmek.</strong> Belirti: skorlar çift dönmüş anahtarla hesaplanır; çıktı sessizce bozulur. Neden: RoPE'ta önbellekte döndürülmüş anahtar saklanır; her adımda yeniden döndürmek açıyı 2× yapar. Çözüm: anahtarı yazıldığı adımda bir kez döndür (Örnek 2) ve aynı test.</p>
+<p><strong>Hata 3: mutlak konum modelini eğitim uzunluğunun ötesinde çalıştırmak.</strong> Belirti: <code>IndexError: index out of range in self</code> (ölçüldü, kodun 10. başlığı). GPU'da aynı hata asenkron çekirdek hatası olarak görünür ve CUDA bağlamını bozar; bu yüzden gösterim CPU'daki küçük kopyada yapıldı. Çözüm: bağlam sınırını girdi uzunluğunda denetle; ya da göreli konum (RoPE) kullan.</p>
+<p><strong>Hata 4: PI'yi ince ayarsız "bedava uzatma" saymak.</strong> Belirti: uzun bağlamda perplexity kötü. Ölçüm: <em>T</em> = 256 uzunluğunda bile 26,35 → 52,67 (×2,0); <em>T</em> = 512'de 52,73. Neden: konumlar 1/<em>s</em> ile sıkışınca modelin görmediği ince açı farkları ortaya çıkar. Çözüm: PI'yi kısa ince ayarla kullan (PI makalesi), ince ayar yoksa NTK-aware dene (×1,026).</p>
+<p><strong>Hata 5: tek tohumla karşılaştırma.</strong> Belirti: "A, B'den iyi" sonucu tohuma göre değişir. Ölçüm: mutlak konum farkı tohumlara göre +0,31 ile +0,40 nat; RoPE perplexity 26,04 ile 26,52. Fark büyük olduğundan burada 3 tohum yetti; küçük farklarda (NTK ile ölçeksiz arası 0,03 nat gibi) tohum standart sapması (0,01-0,02) farkın büyüklüğündedir. Çözüm: en az 3 tohum, ortalama ± std.</p>
+<p><strong>Hata 6: hız oranını işlem sayısı oranından beklemek.</strong> Belirti: "121 kat az işlem, o hâlde 121 kat hızlı". Ölçüm: 1,4× (<em>B</em> = 1) ve 1,0× (<em>B</em> = 16). Neden (olası): küçük modelde adım süresi çekirdek başlatma ile sınırlı. Çözüm: hızı her zaman o modelde, o batch'te ölç; FLOP oranıyla tahmin etme.</p>
+<p><strong>Hata 7: en iyi kontrol noktasını doğrulama kümesinde seçip aynı kümeyi raporlamak.</strong> Belirti: rapordaki sayı yeni veride görülenden iyimser. Çözüm: seçim için doğrulama, rapor için ayrı test kümesi; yoksa yanlılığı tabloda yaz (bu derste yazıldı).</p>
+<h3>Kendini sına</h3>
+<p>Beş soru. Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<p><strong>Soru 1.</strong> RoPE'lu bir modelde sorgu konum 9'da, anahtar konum 4'tedir. İkisi birden 100 konum kaydırılırsa (109 ve 104) dikkat skoru ne olur?</p>
+<p>a) Büyür, çünkü açılar büyür</p>
+<p>b) Küçülür, çünkü yüksek konumda dönme etkisi azalır</p>
+<p>c) Değişmez, çünkü yalnız fark <em>m</em> − <em>n</em> = 5 etkilidir</p>
+<p>d) Tanımsız olur, çünkü 100 eğitim uzunluğunu aşar</p>
+<p><strong>Soru 2.</strong> İstem <em>P</em> = 4 token, üretim <em>n</em> = 10 token. KV önbelleksiz üretimde işlenen toplam token sayısının önbellekliye oranı yaklaşık kaçtır?</p>
+<p>a) 6,5</p>
+<p>b) 8,5</p>
+<p>c) 10</p>
+<p>d) 3,25</p>
+<p><strong>Soru 3.</strong> <em>M</em> = 12 katman, <em>h</em> = 8 KV başı (MHA), <em>d</em>ₕ = 64, bf16, <em>T</em> = 1024, batch 1. KV önbellek kaç MiB tutar?</p>
+<p>a) 12 MiB</p>
+<p>b) 24 MiB</p>
+<p>c) 48 MiB</p>
+<p>d) 96 MiB</p>
+<p><strong>Soru 4.</strong> Bir model <em>L</em> = 3,0 nat/token kayıp veriyor; hedef token'ların ortalaması 2,5 bayt. Bayt başına bit kaçtır?</p>
+<p>a) 1,20</p>
+<p>b) 0,83</p>
+<p>c) 4,33</p>
+<p>d) 1,73</p>
+<p><strong>Soru 5.</strong> NTK-aware, <em>s</em> = 4, <em>d</em>ₕ = 64. En düşük frekanslı çiftin (<em>i</em> = 31) frekansı ölçeksize göre kaç katıdır? En yüksek frekanslı çiftin (<em>i</em> = 0) frekansı?</p>
+<p>a) 1/2 ve 1/2</p>
+<p>b) 1/4 ve 1</p>
+<p>c) 1/16 ve 1</p>
+<p>d) 1 ve 1/4</p>
+<p>Cevap anahtarı ve açıklamalar yazının sonundaki Cevaplar bölümünde.</p>
+<h3>Kendin yap</h3>
+<ol><li><strong>Eğitim belleği.</strong> Bu projenin modelinde (<em>M</em> = 6, <em>h</em> = 6, <em>d</em>ₕ = 64) batch 32, <em>T</em> = 256, bf16 KV önbellek kaç bayt tutar? Kaç MiB?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p><em>κ</em> = 2·6·6·64·2 = 9216 bayt/token. 9216·256·32 = 75 497 472 bayt = 72 MiB. Aynı batch fp32 olursa 144 MiB.</p>
+<p><code>kappa = 2 * 6 * 6 * 64 * 2</code></p>
+<p><code>toplam = kappa * 256 * 32</code></p>
+<p><code>print(kappa, toplam, toplam / 2**20)</code></p>
+<ol><li><strong>NTK tabanı.</strong> <em>d</em>ₕ = 64, eğitim <em>T</em> = 256, hedef <em>T</em>′ = 2048 (<em>s</em> = 8). <em>b</em>′ kaçtır? <em>i</em> = 16 ve <em>i</em> = 31 çarpanları?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p><code>b′ = 10000·8^(64/62) = 85 550,4</code>. <em>i</em> = 16: <code>8^(−32/62) = 0,3419</code>. <em>i</em> = 31: 8⁻¹ = 0,125. <em>i</em> = 1: <code>8^(−2/62) = 0,9351</code>. Ölçeksiz kaydırma bu kadar büyük bir oranda (8×) ince ayarsız kullanılırsa bozulma bu derstekinden (2×) çok büyük olur; bu denenmedi.</p>
+<p><code>s, dh = 8, 64</code></p>
+<p><code>print(10000 * s ** (dh / (dh - 2)))</code></p>
+<p><code>print(s ** (-32 / 62), s ** (-2 / 62), 1 / s)</code></p>
+<ol><li><strong>Tokenizer'dan bağımsız karşılaştırma.</strong> A modeli 3,10 nat/token ve 2,0 bayt/token (küçük sözlük); B modeli 2,80 nat/token ve 2,5 bayt/token (büyük sözlük). Hangisi daha iyi? Neden token başına perplexity yanıltır?</li></ol>
+<p><strong>Cevap:</strong></p>
+<p>A: 3,10/ln 2/2,0 = 2,236 bit/bayt. B: 2,80/ln 2/2,5 = 1,616 bit/bayt. B daha iyi. Perplexity A için <code>e^(3,10) = 22,2</code>, B için <code>e^(2,80) = 16,4</code>: B yine iyi görünür ama fark bayt başına bitteki farktan farklı büyüklüktedir, çünkü B her token'da daha çok bayt tahmin eder. Sözlük büyüdükçe token başına kayıp artar; ölçüt bayt başına bite çevrilmeden karşılaştırılamaz.</p>
+<p><code>import math</code></p>
+<p><code>for L, c in ((3.10, 2.0), (2.80, 2.5)):</code></p>
+<p><code>    print(L / math.log(2) / c, math.exp(L))</code></p>
+<h2>Cevaplar</h2>
+<h3>Konu 1: Kod çözme ve örnekleme stratejileri</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Perplexity <code>= exp(−(1/N) Σ ln p) = e^(3,0) = 20,09</code>. Token başına ortalama log olasılık −3,0 nattır. Bu derste "bir dizinin hedef model altındaki puanı" aynı büyüklüktür.</p>
+<p><strong>Soru 2.</strong> Eğitimde hedef token'lar bilinir (öğretmen zorlaması, teacher forcing); nedensel maske her konumun yalnız öncesini görmesini sağlar. Üretimde <em>x</em>ₜ₊₁ henüz yoktur; onu seçmeden <em>x</em>ₜ₊₂ için bağlam kurulamaz. Bu seri bağımlılık bu dersin hız sorunudur.</p>
+<p><strong>Soru 3.</strong> <code>e^(z_i+c)/Σ_j e^(z_j+c) = e^c e^(z_i)/e^c Σ_j e^(z_j) = e^(z_i)/Σ_j e^(z_j)</code>. Ortak çarpan sadeleşir. Bölüm 3'te <em>z</em>ₘₐₓ'ı çıkararak limitleri bu özellikle alacağız.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: b)</strong> Doğru: birikimli kütle (0,50; 0,80; 0,90; …). <em>c</em>₂ = 0,80 &lt; 0,85 olduğundan üçüncü token da girer; <em>c</em>₃ = 0,90 ≥ 0,85 durur (Bölüm 4: j. token kümededir iff <em>c</em>ⱼ₋₁ &lt; <em>p</em>). Yeni olasılık 0,50/0,90 = 0,556. İlk şık, <em>c</em>₂'de "neredeyse" durmaktır: 0,80 eşiğe ulaşmadı. Üçüncü şık, eşiği aşan tokenı fazladan eklemektir. Dördüncü şık, kesmeden sonra yeniden ölçeklemeyi unutur; <em>p</em>′ toplamı 1 olmalı.</p>
+<p><strong>Soru 2: a)</strong> Doğru: <em>z</em>/<em>T</em>ₛ = (1, 0), <em>p</em> = <em>e</em>/(<em>e</em> + 1) = 0,731. Dağılım düzleşti; entropi Varₚ(<em>z</em>)/<em>T</em>ₛ³ ≥ 0 türeviyle artar (Bölüm 3, adım 6). 0,982, <em>T</em>ₛ = 0,5 değeridir (<em>z</em>/<em>T</em>ₛ = (4, 0)). Sıcaklık logit'i böler; dağılımın kendisini değiştirir, yalnız örneklemeyi değil: açgözlü seçim değişmez, ama örnekleme dağılımı değişir.</p>
+<p><strong>Soru 3: c)</strong> Doğru: Denklem (1): Σₖ₌₀³ 0,6ᵏ = 1 + 0,6 + 0,36 + 0,216 = 2,176. 2,8, <em>P</em>(<em>n</em> ≥ <em>k</em>)'yi <em>α</em> sanıp doğrusal toplamdır; oysa kabuller zincir halinde çarpılır (<em>α</em>ᵏ). 1,8 ise "+1" bonus token'ı (ya da düzeltme token'ı) atlar. 2,5, <em>γ</em> → ∞ limitidir; <em>γ</em> = 3 bu sınırı aşamaz. (<em>c</em> = 0,1 ile hızlanma 2,176/1,3 = 1,674.)</p>
+<p><strong>Soru 4: d)</strong> Doğru: min(<em>p</em>, <em>q</em>) = (0,2; 0,3; 0,2), <em>β</em> = 0,7. (<em>p</em> − <em>q</em>)₊ = (0,3; 0; 0), toplamı 1 − <em>β</em> = 0,3; normalleştirince (1; 0; 0). <em>p</em>'den çekmek çıktıyı bozar: kabul edilen kütle zaten min(<em>p</em>, <em>q</em>) kadar <em>p</em>'yi doldurmuştur, ret kısmı yalnız eksik kalan kütleyi tamamlamalıdır (Bölüm 8.2). <em>q</em>'dan çekmek aynı yanlışın başka biçimidir. Normalleştirmemek, 1'den küçük toplamlı bir dağılımla çekmek demektir.</p>
+<p><strong>Soru 5: b)</strong> Doğru: <em>p</em>′(<em>a</em>) = 0,3/0,6 = 0,5 (Bölüm 6, adım 3). 1 − <em>Z</em> = 0,4 kütle biçime aykırıydı; model bu adımda biçimi pek sevmiyor. 0,3, maskesiz olasılıktır. 0,18 bölme yerine çarpmadır. 0,7, kütleyi toplamak değil, <em>oranlamak</em> gerektiğini atlar. Küçük <em>Z</em> uyarı işaretidir: model başka bir şey yazmak istiyor, maske onu zorluyor.</p>
+<h3>Konu 2: KV önbellek, MQA ve GQA</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Her matris <em>d</em>×<em>d</em> olduğundan toplam 4<em>d</em>². <em>h</em> değiştirmez: her başlığın <em>d</em>ₖ = <em>d</em>/<em>h</em> boyutlu dilimi aynı <em>d</em>×<em>d</em> matrisin içindedir. Bu derste <code>W_K</code> ve <code>W_V</code>'nin boyutunu <em>h</em> yerine <em>G</em> başlığa göre küçülteceğiz; <code>W_Q</code> ve <code>W_O</code> aynı kalacak.</p>
+<p><strong>Soru 2.</strong> Yalnız göreli uzaklık <em>n</em> − <em>m</em> üzerinden (RoFormer, denklem (16)): <code>q_m^T k_n = x_m^T W_q R_(Θ,n−m) W_k x_n</code>. Bu derste anahtarı kendi mutlak konumuyla döndürüp saklayacağız; çarpımda <em>R</em>ₘᵀ<em>R</em>ₙ = <em>R</em>ₙ₋ₘ kendiliğinden çıkar.</p>
+<p><strong>Soru 3.</strong> Yaklaşık 4 katına (3,97; 4,04; 4,12; 4,26; Ders 0008 çıktısı). Her adım bütün öneki yeniden işler: <em>t</em>. adımda <em>t</em> token ⇒ toplam <code>Σ_(t≤n) t ∝ n^2</code>. Dikkatin <em>t</em>² terimi yavaş yavaş <em>n</em>³ payını büyütür; oran 4'ten yukarı sapar. Bu derste bunu <em>n</em>'ye doğrusal hâle indireceğiz.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: b)</strong> Doğru: 2·32·8·128·4096·2 = 536 870 912 bayt = 0,5 GiB. 2 GiB, <em>h</em>ₖᵥ = <em>h</em> = 32 (MHA) değeridir. 64 MiB <em>h</em>ₖᵥ = 1 (MQA). 1 GiB, fp16 yerine 4 bayt ya da <em>h</em>ₖᵥ = 16 varsaymaktır. GQA'da <em>h</em>ₖᵥ grup sayısıdır, sorgu başlığı sayısı değil.</p>
+<p><strong>Soru 2: c)</strong> Doğru: tam geçiş <em>t</em> token'ın her birine <code>F_kod</code> ile aynı biçimde 2<em>N</em> + 2<em>dV</em> + 4<em>Mdt</em> FLOP harcar, yani <code>t·F_kod (t)</code> (Bölüm 2, adım 6). Ölçüm: 6\,241\,124\,352 / 24\,379\,392 = 256,0. Yalnız dikkat terimi azalsa oran 256 olmazdı; ama doğrusal katmanlar da <em>t</em> kat azalır. <em>t</em>² yalnız dikkat teriminin büyümesidir, toplam oranın değil.</p>
+<p><strong>Soru 3: a)</strong> Doğru: <em>I</em> ≈ <em>N</em> = <em>B</em> = 8 FLOP/bayt, <em>I</em>* = 123'ün çok altında; ağırlık okuması süreyi belirler (Bölüm 3, adım 2 ve 4). Hesap gücü sınırı <em>I</em> &gt; <em>I</em>* ister; <em>B</em> = 123 civarına ya da ön doldurmaya (<em>N</em> = <em>BP</em>) gelmek gerekir. Ön doldurma tek dizinin istemidir, <em>B</em> dizinin sonraki token'ı değil.</p>
+<p><strong>Soru 4: d)</strong> Doğru: konumlar 0..99 doluysa yeni token 100'dür; ofset önbellek uzunluğu <em>P</em>. Konum 0, yeni token'ı geçmişin başına koyar (Hata 1, logit farkı 7,669). 101 bir token atlar; göreli uzaklıklar 1 kayar. 99, son önbellek token'ının konumudur.</p>
+<p><strong>Soru 5: b)</strong> Doğru: (1/2)((2, 4) + (6, 0)) = (4, 2). <code>min_W Σ ‖W − W_i‖^2</code> çözümü ortalamadır (Bölüm 7, adım 2). Toplam (8, 4) anahtar büyüklüğünü iki katına çıkarır; softmax girdisi ölçeklenir. İlk başlık yöntemi makalede ikinci sıradadır. (3, 1) hiçbir kuralın sonucu değildir.</p>
+<h3>Konu 3: FlashAttention: çevrimiçi softmax ve döşeme</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> <em>T</em>×<em>T</em> = 16 777 216 eleman × 2 bayt = 32 MiB. Softmax sonrası <em>P</em> için bir 32 MiB daha. 8 başlık ve 32 katman olsa, geri geçiş için saklanan <em>P</em> tek başına 8·32·32 MiB = 8 GiB eder. Bu derste bu matrisi hiç saklamayacağız.</p>
+<p><strong>Soru 2.</strong> Aritmetik yoğunluk <em>I</em> = FLOP / bellekten taşınan bayt. GPU'nun köşe noktası <em>I</em>* = tepe FLOP/s ÷ bant genişliği (Ders 0013'te yaklaşık 123 FLOP/bayt). \(I</p>
+<p><strong>Soru 3.</strong> ∂<em>y</em>/∂<em>x</em> = diag(<em>y</em>) − <em>yy</em>ᵀ. Böylece <code>g_x = y∘g_y − (y^T g_y) y</code>: <em>T</em>×<em>T</em> Jacobian kurmak gerekmez; bir iç çarpım yeter. Bu derste aynı iç çarpım <code>D_i = P_(i:)^T dP_(i:) = dO_i·O_i</code> olarak geri geçişi <em>P</em>'siz kılacak.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: b)</strong> Doğru: eski toplam <em>e</em>ˢ⁻² tabanındaydı; yeni taban <em>e</em>ˢ⁻³. Geçiş <em>e</em>²⁻³. <em>e</em>³⁻² &gt; 1 ölçekler büyütür ve taşmaya yol açabilir; yönü ters. 1/ℓʸᵉⁿⁱ son bölmedir, ölçekleme değil. <em>e</em>⁻³, blok 2'deki ikinci skorun <em>P̃</em> değeridir.</p>
+<p><strong>Soru 2: c)</strong> Doğru: <code>B_c = ⌈51 200/(4·64)⌉ = 200</code>; <code>T_c = ⌈1024/200⌉ = 6</code>. 16, <em>T</em>ᵣ = 1024/64'tür (sorgu blokları). 21, <em>T</em> = 4096 için <code>T_c</code>'dir. 200, <code>B_c</code>'nin kendisidir.</p>
+<p><strong>Soru 3: a)</strong> Doğru: algoritma tam dikkattir ve FLOP'u <em>O</em>(<em>T</em>²<em>d</em>) kalır (FlashAttention Teorem 1); geri geçişte yeniden hesapla 66,6'dan 75,2 GFLOP'a bile çıkar. Süre <em>T</em>² HBM trafiğine bağlıydı; o 40,3'ten 4,4 GB'a indi. Yaklaşık hesap ve nicemleme yoktur; sonuç 10⁻¹⁶ farkla aynıdır.</p>
+<p><strong>Soru 4: d)</strong> Doğru: <code>P_ij = e^(A_ij−lse_i)</code> ve <em>D</em>ᵢ = <em>dO</em>ᵢ·<em>O</em>ᵢ için <em>O</em> gerekir. <em>S</em>, <em>P</em> saklamak <em>T</em>² bellek demektir (standart yol). <em>Q</em>, <em>K</em>, <em>V</em> girdidir ve zaten vardır, ama <em>D</em>ᵢ için <em>O</em> şart. Yalnız <em>m</em> yetmez, ℓ de gerekir; lse ikisini tek sayıda toplar.</p>
+<p><strong>Soru 5: c)</strong> Doğru: köşegen dahil alt üçgen 8·9/2 = 36 (kod: <em>T</em> = 256, blok 32: 36 hesaplanan, 28 atlanan). 64 maskesiz toplamdır. 28 atlanan blok sayısıdır, hesaplanan değil. 32 tam yarıdır; köşegen bloklar da hesaplandığı için yarıdan fazla.</p>
+<h3>Konu 4: LLM nicemleme: GPTQ, AWQ, GGUF</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> 7·10⁹·2 bayt = 14 GB. Her token için ağırlıkların tamamı bellekten okunur: 646/14 = 46,1 token/s. Süreyi bayt sayısı belirler, FLOP değil (Ders 0013'te köşe noktası yaklaşık 123 FLOP/bayt; decode'da aritmetik yoğunluk yaklaşık 1). Ağırlığı 4 bite indirmek bayt sayısını 4'te 1'ine indirir. Bu dersin tüm gerekçesi budur.</p>
+<p><strong>Soru 2.</strong> <code>ppl=e^ℒ=e^(3,2828)=26,65</code>. Kayıp Δ kadar artarsa perplexity <code>e^Δ</code> kat artar: Δ = 0,01 için <code>e^(0,01) = 1,0101</code>, yani yaklaşık %1. Nicemleme kaybını kayıp farkı olarak yazmak bu yüzden doğaldır: fark, perplexity oranının logaritmasıdır.</p>
+<p><strong>Soru 3.</strong> ‖<em>eX</em>‖₂² = <em>eXX</em>ᵀ<em>e</em>ᵀ. Hata, <em>XX</em>ᵀ ile ağırlıklı bir ikinci dereceden formdur: veride büyük değişen yönlerdeki hata pahalıdır, hiç değişmeyen yöndeki hata bedavadır. GPTQ bu formu <em>H</em> = 2<em>XX</em>ᵀ diye adlandırır ve ‖<em>eX</em>‖² = (1/2) <em>eHe</em>ᵀ olur. Bu derste her şey bu formdan çıkar.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: b)</strong> Doğru: 128 (4-bit <em>q</em>) +12 (16 sayı × 6 bit) +2 + 2 (fp16 <em>d</em>, <em>d</em>ₘᵢₙ) = 144; 144·8/256 = 4,5. 128 yalnız <em>q</em>'dur, ölçekleri unutur. 140 bir ölçek çiftini eksik sayar. 210 bayt Q6_K'dır.</p>
+<p><strong>Soru 2: c)</strong> Doğru: denk. (1). Ağırlık hatasını küçülten yöntem RTN'dir (her ağırlığı ayrı yuvarlar). GPTQ geri yayılım kullanmaz, katman katman çalışır. Ağırlık hatası ile çıkış hatası farklıdır: <em>H</em> ağırlıklı formdur, bazı yönlerdeki hata bedavadır.</p>
+<p><strong>Soru 3: a)</strong> Doğru: <code>U_(j,j:) = [H_(F_j)^(−1)]_(j,j:)/√([H_(F_j)^(−1)]_jj)</code>, yani güncelleme <code>E_j U_(j,j:)</code> denk. (2)'dir; kodda saf OBQ ile fark 0 çıktı. Sonuç iyileşmez, yalnız kararlılık ve hız kazanılır. <em>H</em> yine gerekir. Sıra seçimi ayrı bir konudur.</p>
+<p><strong>Soru 4: d)</strong> Doğru: <code>s_X^0 = 1</code>. <em>α</em> = 1 en saldırgan uçtur (denk. 5 açıklaması). Ağırlıklar yine nicemlenir. Ölçek 1'dir, sıfır değil. Kodda <em>α</em> = 0 hatası 3,25×10⁻², en iyi <em>α</em> = 0,30 hatası 2,12×10⁻².</p>
+<p><strong>Soru 5: b)</strong> Doğru: <code>e^Δ = e^(0,0109) = 1,0110</code> (26,650 → 26,942). 1,109 farkı 10 ile çarpmak olur. 1,0033 Δ'yı 3'e bölmektir. <em>e</em> = 2,718 kayıp 1 artınca olur.</p>
+<h3>Konu 5: vLLM ve PagedAttention ile sunum</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> <em>κ</em> = 2·<em>M</em>·<em>H</em>ₖᵥ·<em>d</em>ₖ·<em>s</em>. Burada <em>H</em>ₖᵥ<em>d</em>ₖ = 5120 (her başta KV var; MHA), <em>M</em> = 40, <em>s</em> = 2 bayt. <em>κ</em> = 2·40·5120·2 = 819 200 bayt = 800 KiB. 2048 token için 819 200·2048 = 1,678 GB (1,56 GiB). Makale §3 bu sayıyı "800 KB" ve "1,6 GB" diye verir. Bir kartın belleği onlarca GB'tır: yalnız KV'ye ayrılsa bile birkaç on istek sığar.</p>
+<p><strong>Soru 2.</strong> Her adımda ağırlıkların tamamı bellekten bir kez okunur; aritmetik yoğunluk yaklaşık 1 FLOP/bayttır. Batch'teki <em>B</em> istek aynı ağırlık okumasını paylaşır: ağırlık baytı <em>B</em>'den bağımsızdır, yalnız KV okuması ve hesap <em>B</em> ile büyür. Adım süresi <em>t</em>₀ + <em>aB</em> olur, <em>t</em>₀ ağırlık okumasının payıdır. Verimin (token/s) neredeyse <em>B</em> ile doğrusal artmasının nedeni budur. Bu ders bunu ölçer.</p>
+<p><strong>Soru 3.</strong> <code>a_ij = e^(s_ij)/Σ_t e^(s_it)</code>. Payda bütün anahtarları toplar. Blok başına ayrı softmax, her bloğa toplam 1 ağırlık verir: büyük skorlu bloğun payı küçülür, küçük skorlu bloğun payı şişer. Çevrimiçi softmax (Ders 0014) çalışan en büyük değer ve toplamla paydayı doğru taşır. PagedAttention denklem (4)'te payda açıkça tüm ⌈<em>i</em>/<em>B</em>⌉ blok üzerinden toplanır. Bu derste yanlış payda ölçülür: fark 1,405.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: b)</strong> Doğru: grup 100 adım sürer, ayrılan 4·100 = 400 slot-adım, kullanılan 10 + 40 + 25 + 100 = 175. Boşa giden 1 − 175/400 = 0,5625. 0,4375 doluluktur (tersi). 0,25 ve 0,175 uydurma oranlardır: 175 toplamı 400'e bölünmeden okunmuş.</p>
+<p><strong>Soru 2: c)</strong> Doğru: ⌈50/16⌉ = 4 blok, 4·16 − 50 = 14 slot. 3 blok yalnız 48 token alır. 2 slot yanlış çıkarımdır (50 mod 16 = 2 son bloktaki dolu slot sayısıdır, boş değil). 64 ayrılan toplam slottur, israf değil. İsraf her zaman ≤ <em>B</em> − 1 = 15.</p>
+<p><strong>Soru 3: a)</strong> Doğru: yazınca kopyala (Şekil 2). Doğrudan yazmak diğer örneği bozar. İki tabloyu da taşımak gereksiz kopya ve veri hareketi demektir; ikinci örnek sayaç 1 olduktan sonra yerinde yazar. Sayacı artırmak paylaşımı artırır, yazma sorununu çözmez.</p>
+<p><strong>Soru 4: d)</strong> Doğru: sonraki 3 istek 48'er token atlar: 3·48 = 144 (kodda 238 → 94). 48 yalnız bir isteğin kazancıdır. 192 ilk isteğin de atladığını varsayar; ilk istek hesaplar. 96 iki isteği sayar.</p>
+<p><strong>Soru 5: b)</strong> Doğru: payda bütün anahtarları kapsamalıdır (denk. (4)). Blok başına normalleştirme her bloğa 1 toplam ağırlık verir. Elle örnekte 4,7311 çıktı, doğrusu 2,5752. Softmax bloklara bağımsız değildir: payda toplamdır. NaN çıkmaz; hata sessizdir.</p>
+<h3>Konu 6: Proje: RoPE ve KV önbellekli GPT</h3>
+<h4>Önce hatırla</h4>
+<p><strong>Soru 1.</strong> Yalnız <em>m</em> − <em>n</em>'ye (ve <em>q</em>, <em>k</em> içeriğine). Dönme matrisleri dik olduğu için (<em>R</em>ₘ<em>q</em>)ᵀ(<em>R</em>ₙ<em>k</em>) = <em>q</em>ᵀ<em>R</em>ₘᵀ<em>R</em>ₙ<em>k</em> = <em>q</em>ᵀ<em>R</em>ₙ₋ₘ<em>k</em> (RoFormer (16)). Mutlak konum <em>m</em> ve <em>n</em> ayrı ayrı skora girmez.</p>
+<p><strong>Soru 2.</strong> İlk ağırlıklar küçük olduğunda logit'ler birbirine yakındır; softmax yaklaşık tekdüze olur ve hedefin olasılığı 1/<em>V</em> çıkar. Kayıp ln <em>V</em> = ln 1024 = 6,9315 nat. Bundan çok büyük bir ilk kayıp ilklendirme hatasıdır (Ders 0008, bölüm 4).</p>
+<p><strong>Soru 3.</strong> 2·<em>M</em>·<em>h</em>·<em>d</em>ₕ·4 = 2·6·6·64·4 = 18 432 bayt. Çarpan 2: K ve V. Bu derste önbellek baytı bu formülle ölçülür.</p>
+<h4>Kendini sına</h4>
+<p><strong>Soru 1: c)</strong> Doğru: (<em>R</em>ₘ<em>q</em>)ᵀ(<em>R</em>ₙ<em>k</em>) = <em>q</em>ᵀ<em>R</em>ₙ₋ₘ<em>k</em> (RoFormer (16)); skor yalnız farka bağlıdır. Örnek 1'de (2, 0) ve (7, 5) konum çiftleri için skor −2,012351 iki durumda aynı çıktı. Sayısal olarak yeni konumlar eğitimde görülmediyse model yine de farklı davranabilir; ama skor formülünün kendisi kaymaya duyarsızdır. Büyüme ya da küçülme ifadesi yanlıştır.</p>
+<p><strong>Soru 2: a)</strong> Doğru: önbelleksiz Σₜ₌₄¹³ <em>t</em> = 85; önbellekli <em>P</em> + <em>n</em> − 1 = 13; oran 85/13 = 6,54. 8,5 değeri 85/10'dur (paydada yanlışlıkla <em>n</em>). 10 yalnız <em>n</em>'dir. 3,25 13/4'tür. Gerçek proje için oran 121,0 çıktı; ölçülen hız oranı ise 1,4 idi.</p>
+<p><strong>Soru 3: b)</strong> Doğru: <em>κ</em> = 2·12·8·64·2 = 24 576 bayt/token; ×1024 = 25 165 824 bayt = 24 MiB. 48 MiB fp32 olurdu. 12 MiB K ve V'den yalnız birini sayar. 96 MiB hem fp32'dir hem fazladan 2 çarpanı içerir.</p>
+<p><strong>Soru 4: d)</strong> Doğru: 3,0/ln 2 = 4,328 bit/token; /2,5 = 1,731. 1,20 ln 2 bölmesi unutulmuş (3/2,5). 0,83 ln 2 ile çarpılmış. 4,33 bayta bölünmemiş bit/token değeridir.</p>
+<p><strong>Soru 5: b)</strong> Doğru: <code>θ′_i/θ_i = s^(−2i/(d_h−2))</code> (YaRN (19), (22) açılımı). <em>i</em> = 31: <code>4^(−62/62) = 1/4</code> (PI ile aynı); <em>i</em> = 0: 4⁰ = 1. Yüksek frekans korunur, düşük frekans tam <em>s</em> kat yavaşlar. Ters sıra yanlıştır; 1/16 üssü yanlış yorumlar.</p>
+<h2>Ders özeti</h2>
+<ul><li><em>V</em> = 6, <em>z</em> = (2; 1; 0,5; 0; −1; −2) için <em>p</em> = (0,5573; 0,2050; 0,1243; 0,0754; 0,0277; 0,0102), entropi 1,2511 nat'tır. top-k = 3 kütlesi 0,8866; <em>T</em>ₛ = 0,5 entropiyi 0,6110'a, <em>T</em>ₛ = 2 ise 1,6128'e getirir. Spekülatif kod çözmede kabul olasılığı min(1, <em>p</em>/<em>q</em>)'dur ve çıktı dağılımı hedef modelinkiyle aynı kalır.</li><li>KV önbellek geçmiş <em>K</em> ve <em>V</em> tensörlerini saklar. Üç token'lık örnekte skor sayısı 14'ten 6'ya iner. LLaMA-7B ölçeğinde (<em>T</em> = 4096, <em>B</em> = 1, fp16) MHA önbelleği 2,000 GiB, GQA-8 0,500 GiB, MQA 64 MiB tutar.</li><li>Çevrimiçi softmax koşan <em>m</em> ve <em>ℓ</em> ile bloklar halinde çalışır; çıktıyı <em>e</em>(meski − myeni) ile yeniden ölçekler. Nedensel maskede 4×4 ızgarada 10 blok hesaplanır, 6 blok atlanır (10/16 = 0,625). fp16'da <em>e</em>¹² = 162 754,8 taşar (en büyük değer 65 504).</li><li>Nicemleme bellek bant genişliği sınırlı decode'u hızlandırır: bellek = parametre × bit / 8. GPTQ <em>H</em> = 2<em>XX</em>ᵀ Hessian'ı ile nicemlenmemiş ağırlıkları düzeltir. AWQ önemli kanalları aktivasyon büyüklüğüyle seçer. GGUF, llama.cpp'nin dosya biçimidir.</li><li>PagedAttention KV önbelleği sabit boyutlu bloklara böler ve blok tablosuyla adresler; sürekli batch iterasyon düzeyinde zamanlar. Çatallamada bloklar yazınca kopyalanır; bitişik ayırmaya karşı bellek israfı üç istekli örnekte (en uzun uzunluk 512, <em>B</em> = 16) hesaplanır.</li><li>Proje sıfırdan GPT'yi RoPE ve KV önbellekle birleştirir. Kayıp 3,2828 nat/token iken PPL 26,65'tir; çıktılar: doğrulama perplexity'si, aynı tohumla greedy, sıcaklık ve top-p örnekleri, önbellekli üretimin token/s oranı ve eğitim uzunluğunun 2 katında perplexity.</li></ul>
+<h2>Gezinme</h2>
+<ul><li>Önceki ders: Derin Öğrenme 7.4 — Ön eğitim (yakında)</li><li>Sonraki ders: Derin Öğrenme 7.6 — İnce ayar, hizalama ve değerlendirme (yakında)</li><li>Aşama dizini: <a href="https://rose-omer.github.io/ml-yol-haritasi/asama-7/index.html">Derin Öğrenme 7 — Transformer, LLM ve görü-dil modelleri: dizin</a></li><li>Kod (depo): <a href="https://github.com/rose-omer/ml-yol-haritasi">https://github.com/rose-omer/ml-yol-haritasi</a></li></ul>
+<h2>Kaynaklar</h2>
+<p>Kaynak 1: <a href="https://arxiv.org/abs/1904.09751">Holtzman, Buys, Du, Forbes, Choi — The Curious Case of Neural Text Degeneration</a> — Konu 1: (ICLR 2020). §2 (denklem (1)), §3.1 nucleus (denklem (2), (3)), §3.2 top-k, §3.3 sıcaklık (denklem (4)); Şekil 4 (tekrarın pozitif geri beslemesi), Şekil 5 (düz ve sivri dağılım), Şekil 6 (ışın ve insan metninin perplexity'si). Konu 6: (2019). Top-p (nucleus) örnekleme.</p>
+<p>Kaynak 2: <a href="https://arxiv.org/abs/2211.17192">Leviathan, Kalman, Matias — Fast Inference from Transformers via Speculative Decoding</a> — Konu 1: (ICML 2023). §2.2 standartlaştırma, §2.3 ve Algoritma 1; Tanım 3.1, 3.2, Lemma 3.3, Teorem 3.5, denklem (1), Tanım 3.7, Teorem 3.8, Corollary 3.9, Teorem 3.11; Ek A.1 doğruluk ispatı.</p>
+<p>Kaynak 3: <a href="https://arxiv.org/abs/1911.02150">Shazeer — Fast Transformer Decoding: One Write-Head is All You Need</a> — Konu 2: (2019). §2.4 (artımlı çok başlı dikkat), §2.4.1 (başarım analizi, oran Θ(<em>n</em>/<em>d</em> + 1/<em>b</em>)), §3 (çoklu sorgulu dikkat) ve başarım analizi (oran Θ(1/<em>d</em> + <em>n</em>/(<em>dh</em>) + 1/<em>b</em>)), Tablo 1 (WMT14: ln PPL 1,424 ve 1,439), §4.3 hız, Tablo 2 (kod çözme adımı 47 ms ve 3,9 ms).</p>
+<p>Kaynak 4: <a href="https://arxiv.org/abs/2305.13245">Ainslie ve ark. — GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</a> — Konu 2: (2023). §2.1 (uptraining, başlık ortalaması, Şekil 1), §2.2 (grup sorgulu dikkat, Şekil 2), §3.2 (Şekil 3) ve §3.3 (Şekil 4, 5).</p>
+<p>Kaynak 5: <a href="https://arxiv.org/abs/1706.03762">Vaswani ve ark. — Attention Is All You Need</a> — Konu 2: (2017). §3.2.1, denklem (1).</p>
+<p>Kaynak 6: <a href="https://arxiv.org/abs/2104.09864">Su ve ark. — RoFormer: Enhanced Transformer with Rotary Position Embedding</a> — Konu 2: (2021). §3.2.2, denklem (16). Konu 6: (2021). §3.4, denklem (13), (15), (16); §3.4.2 denklem (34).</p>
+<p>Kaynak 7: <a href="https://arxiv.org/abs/1805.02867">Milakov, Gimelshein — Online normalizer calculation for softmax</a> — Konu 3: (2018). Denklem (1), (2); Algoritma 1, 2, 3; Teorem 1 ve ispatı; erişim sayısı 4'ten 3'e.</p>
+<p>Kaynak 8: <a href="https://arxiv.org/abs/2205.14135">Dao ve ark. — FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> — Konu 3: (2022). §2.1 (bellek hiyerarşisi), Algoritma 0, §3.1 (döşeme, yeniden hesaplama), Algoritma 1, Teorem 1 ve 2, Önerme 3, Şekil 2, Ek B.2 (denklem (1)-(6)), Ek B.3 (Algoritma 2: ayrıntılı ileri geçiş), Ek C (Teorem 1 ve 2 ispatları; çıkış güncellemesinin doğruluğu).</p>
+<p>Kaynak 9: <a href="https://arxiv.org/abs/2307.08691">Dao — FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning</a> — Konu 3: (2023). §2.3, §3.1.1 (ölçeksiz çıkış, logsumexp, nedensel atlama), §3.2 (dizi ekseni paralelliği), §3.3 (warp bölüşümü).</p>
+<p>Kaynak 10: <a href="https://arxiv.org/abs/2210.17323">Frantar ve ark. — GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers</a> — Konu 4: (2022). §3 denklem (1)-(3); §4 Adım 1 (keyfi sıra), Adım 2 (tembel toplu güncelleme, denklem (4), (5)), Adım 3 (Cholesky), Algoritma 1; §5 (kalibrasyon verisi, Tablo 2 süreler, OPT-175B sonuçları).</p>
+<p>Kaynak 11: <a href="https://arxiv.org/abs/2306.00978">Lin ve ark. — AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration</a> — Konu 4: (2023). §3: denklem (1)-(5), Tablo 1-3, Şekil 2-3; ek: ızgara boyutu 20.</p>
+<p>Kaynak 12: <a href="https://arxiv.org/abs/2208.07339">Dettmers ve ark. — LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale</a> — Konu 4: (2022). §2 (vektörel nicemleme, zeropoint, denklem (1)-(5)); §3.2 (karışık duyarlıkta ayrıştırma, denklem (8), eşik 6,0); aykırı özellik analizi.</p>
+<p>Kaynak 13: <a href="https://arxiv.org/abs/2309.06180">Kwon ve ark. — Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Konu 5: (2023). §2.2-2.3 (üretim, iterasyon düzeyinde zamanlama); §3 ve §3.1, Şekil 2-3 (bellek israfı); §4.1 denklem (3), (4); §4.2-4.4 (KV yöneticisi, blok tablosu, paylaşım, yazınca kopyala, ışın arama, ortak ön ek); §4.5 (ya hep ya hiç, takas, yeniden hesaplama); Tablo 1; §6.3-6.4; §7.2-7.3.</p>
+<p>Kaynak 14: <a href="https://arxiv.org/abs/2306.15595">Chen ve ark. — Extending Context Window of Large Language Models via Positional Interpolation</a> — Konu 6: (2023). §2.2-2.3, denklem (3), (4).</p>
+<p>Kaynak 15: <a href="https://arxiv.org/abs/2309.00071">Peng ve ark. — YaRN: Efficient Context Window Extension of Large Language Models</a> — Konu 6: (2023). Ek A.2, denklem (18), (19), (22) (NTK-aware).</p>
+<p>Kaynak 16:  — Konu 6: Radford ve ark. — Language Models are Unsupervised Multitask Learners (GPT-2 raporu, 2019). §2.2 (bayt düzeyi BPE).</p>
+<p>Kaynak 17: <a href="https://arxiv.org/abs/2002.05202">Shazeer — GLU Variants Improve Transformer</a> — Konu 6: (2020). SwiGLU.</p>
+<p>Kaynak 18: <a href="https://arxiv.org/abs/2203.15556">Hoffmann ve ark. — Training Compute-Optimal Large Language Models</a> — Konu 6: (2022). <em>D</em>/<em>N</em> ≈ 20 önerisi.</p>
+<p>Kaynak 19:  — Konu 6: Jurafsky, Martin — Speech and Language Processing, 3. baskı taslağı, Böl. 3 (perplexity).</p>
+<p>Takıldığın adımı yorumlara yaz; ders numarasını ve adımı belirt.</p>
+</body>
+</html>
