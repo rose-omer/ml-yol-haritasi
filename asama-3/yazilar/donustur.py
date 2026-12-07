@@ -30,7 +30,9 @@ def asama_adi():
     ilk = open(os.path.join(KOK, "MUFREDAT.md"), encoding="utf-8").readline()
     return re.sub(r"^#\s*Aşama\s+\d+\s*(?:müfredatı)?\s*[—-]\s*", "", ilk).strip()
 YAZI = os.path.join(KOK, "yazilar")
-EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+_CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+# Edge 158 başsız kipte boş çıktı veriyor (2026-12-07); Chrome varsa o kullanılır
+EDGE = _CHROME if os.path.exists(_CHROME) else r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 MJ = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"
 DEPO = "https://github.com/rose-omer/ml-yol-haritasi"
 SERI = "Derin Öğrenme"
@@ -574,9 +576,20 @@ def marks_of(toks):
 
 
 # =========================================================== ders ayrıştırma
+def formul_lt(s):
+    """<pre>/<code>/<script>/<style> dışındaki \\( \\) ve \\[ \\] içinde, etiket başlatmayan "<" işaretini \\lt yapar."""
+    parca = re.split(r"(<(?:pre|script|style|code)\b.*?</(?:pre|script|style|code)>)", s, flags=re.S)
+    lt = lambda m: re.sub(r"<(?![a-zA-Z/!])", lambda _: "\\lt ", m.group(0))
+    return "".join(p if i % 2 else re.sub(r"\\\[.*?\\\]|\\\(.*?\\\)", lt, p, flags=re.S) for i, p in enumerate(parca))
+
+
 def img_svg(s, kl):
     """Dersteki <img src="x.png" alt=...> öğesini, PNG'yi gömen bir <svg>'ye çevirir; sonrası SVG şekliyle aynı yoldan gider."""
     import base64
+    s = re.sub(r"</?picture\b[^>]*>|<source\b[^>]*>", "", s)   # <picture>: yalnız açık tema <img> kalır
+    # <figure> dışındaki çıplak <img> da şekil olur (Aşama 5 ve 7'nin bazı dersleri)
+    s = "".join(p if p.startswith("<figure") else re.sub(r"<img\s[^>]*>", r"<figure>\g<0></figure>", p)
+                for p in re.split(r"(<figure\b.*?</figure>)", s, flags=re.S))
     def cevir(m):
         src = re.search(r'src="([^"]+)"', m.group(0)); al = re.search(r'alt="([^"]*)"', m.group(0))
         yol = os.path.normpath(os.path.join(kl, src.group(1))) if src else ""
@@ -627,6 +640,11 @@ class Ders:
         s = open(yol, encoding="utf-8").read()
         if ON_ISLE[0]: s = ON_ISLE[0](s)      # modül kipi: "Ders 4'te" -> "Konu 4'te" / "Ders 3.2'de"
         s = img_svg(s, os.path.dirname(os.path.abspath(yol)))     # <figure><img PNG> -> svg içinde <image> (Aşama 4+)
+        s = formul_lt(s)                                           # formüldeki ham "<" ayrıştırıcıyı bozar
+        # "Önce hatırla" cevabında <p> dışındaki ayrı satır formül (yalnız <p> okunur): satır içi formüllü <p> olur
+        s = re.sub(r"(<details>.*?</details>)", lambda m: re.sub(r"(</p>|</summary>)(\s*)\\\[(.*?)\\\](\s*)(?=<p>|</details>)",
+                   lambda f: f"{f.group(1)}{f.group(2)}<p>\\({f.group(3).strip()}\\)</p>{f.group(4)}", m.group(1), flags=re.S),
+                   s, flags=re.S)
         self.svgs = []; self.svg_onarim = []
         for i, sv in enumerate(re.findall(r"<svg.*?</svg>", s, flags=re.S)):
             sv, n_on = svg_onar(sv)
