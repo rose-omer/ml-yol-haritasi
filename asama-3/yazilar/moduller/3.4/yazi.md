@@ -1468,7 +1468,7 @@ Bu kod bu makinede çalıştırıldı (PyTorch 2.15, CPU). Çıkış şekilleri:
 
 **Hata 2: Dondurulmuş (frozen) ağda BatchNorm.** Belirti: ağırlıkları dondurup ince ayar yapıyorsun ama hareketli ortalamalar değişiyor, eski model bozuluyor. Neden: `requires_grad=False` yalnız *γ*, *β*'yı dondurur; buffer'lar train modunda her ileri geçişte güncellenir. Düzeltme: dondurulan BatchNorm katmanlarını `eval()` modunda tut.
 
-**Hata 3: Gradyan denetiminde \(L=\sum y\).** Belirti: sayısal ve analitik gradyan sıfır, test "geçti". Neden: BatchNorm'dan geçen sabit gradyan sıfır olur (bölüm 5). Düzeltme: rastgele sabit ağırlıkla *L* = Σ *w*ᵢ*y*ᵢ kullan.
+**Hata 3: Gradyan denetiminde L = Σ y.** Belirti: sayısal ve analitik gradyan sıfır, test "geçti". Neden: BatchNorm'dan geçen sabit gradyan sıfır olur (bölüm 5). Düzeltme: rastgele sabit ağırlıkla *L* = Σ *w*ᵢ*y*ᵢ kullan.
 
 **Hata 4: Küçük batch ve karışık batch.** Belirti: batch 2-4 iken kayıp gürültülü, doğrulama çıkarımı kararsız. Neden: istatistik gürültülü (Şekil 5). Batch örnekleri sıralıysa (hep aynı sınıf) istatistik veriyi temsil etmez. Düzeltme: batch'i büyüt, karıştır (`shuffle`), olmuyorsa GroupNorm'a geç (Konu 4).
 
@@ -2026,7 +2026,7 @@ Bu kod bu makinede çalıştırıldı (PyTorch 2.15, CPU). `nn.RMSNorm`'in varsa
 
 **Hata 1: Yanlış eksen.** Belirti: LayerNorm yazdın ama çıktı batch'e bağlı ya da ortalama sıfır değil. Neden: `mean(axis=0)` (batch) yerine `mean(axis=-1)` gerekir. Düzeltme: kodda yaptığımız gibi, ortalamayı aldığın eksende çıktının ortalamasının 0 olduğunu ve öbür örnekleri değiştirince çıktının değişmediğini sına.
 
-**Hata 2: GroupNorm'da \(C\), \(G\)'ye bölünmüyor.** Belirti: `num_channels must be divisible by num_groups` hatası. Düzeltme: *G*'yi *C*'nin böleni seç (ör. *C* = 48 için *G* = 8 ya da 6).
+**Hata 2: GroupNorm'da C, G'ye bölünmüyor.** Belirti: `num_channels must be divisible by num_groups` hatası. Düzeltme: *G*'yi *C*'nin böleni seç (ör. *C* = 48 için *G* = 8 ya da 6).
 
 **Hata 3: Tam bağlı çıktıda InstanceNorm.** Belirti: çıktı neredeyse sıfır, kayıp düşmüyor (PyTorch'un `InstanceNorm`'u eğitimde `ValueError: Expected more than 1 spatial element when training` verir). Neden: *H* = *W* = 1 ise her küme tek elemanlıdır (bölüm "Elle örnek"). Düzeltme: LayerNorm ya da GroupNorm kullan.
 
@@ -3282,8 +3282,8 @@ d) Eniyileyiciyi değiştir; Adam yerine düz SGD kullanmayı dene
 
 ## Gezinme
 
-- Önceki ders: Derin Öğrenme 3.3 — Optimizasyon (yakında)
-- Sonraki ders: Derin Öğrenme 3.5 — Genelleme (yakında)
+- Önceki ders: [Derin Öğrenme 3.3 — Optimizasyon](https://medium.com/p/03bce7d416da)
+- Sonraki ders: [Derin Öğrenme 3.5 — Genelleme](https://medium.com/p/bb9e99aeb4b9)
 - Aşama dizini: [Derin Öğrenme 3 — Derin öğrenme çekirdeği: dizin](https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html)
 - Kod (depo): [https://github.com/rose-omer/ml-yol-haritasi](https://github.com/rose-omer/ml-yol-haritasi)
 

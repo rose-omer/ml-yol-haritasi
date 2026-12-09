@@ -1999,8 +1999,8 @@ d) 10,0: sınıf sayısına eşit
 
 ## Gezinme
 
-- Önceki ders: Derin Öğrenme 3.1 — Yapı taşları (yakında)
-- Sonraki ders: Derin Öğrenme 3.3 — Optimizasyon (yakında)
+- Önceki ders: [Derin Öğrenme 3.1 — Yapı taşları](https://medium.com/p/4f69d8aab8e8)
+- Sonraki ders: [Derin Öğrenme 3.3 — Optimizasyon](https://medium.com/p/03bce7d416da)
 - Aşama dizini: [Derin Öğrenme 3 — Derin öğrenme çekirdeği: dizin](https://rose-omer.github.io/ml-yol-haritasi/asama-3/index.html)
 - Kod (depo): [https://github.com/rose-omer/ml-yol-haritasi](https://github.com/rose-omer/ml-yol-haritasi)
 
